@@ -276,6 +276,8 @@ export class CodexInjector {
         if (!liveIds.has(targetId)) this.#newDocumentScripts.delete(targetId);
         continue;
       }
+      // 媒体垃圾回收进行中会短暂阻塞渲染进程主线程，本轮跳过健康检查避免误判失联杀掉播放会话。
+      if (session.rpcBridge?.isGcInFlight) continue;
       try {
         const config = this.#config;
         const check = await this.#evaluate(session.connection, `(() => {
@@ -297,8 +299,15 @@ export class CodexInjector {
           if (JSON.stringify(health.config) !== JSON.stringify(config)) {
             await this.#evaluate(session.connection, buildConfigUpdateSource(config));
           }
-          // 上次失败后每轮都复查，尽快确认是偶发还是真的断了。
-          if (session.failures > 0 || this.#now() - session.probedAt >= this.#probeIntervalMs) {
+          // 期间已有正常 RPC 回包送达页面，说明整条 binding ↔ callFunctionOn 链路畅通，免发额外 rpc.ping。
+          const delivered = session.rpcBridge?.deliveryCount ?? 0;
+          if (delivered > session.lastDeliveryCount) {
+            session.lastDeliveryCount = delivered;
+            session.probedAt = this.#now();
+            session.failures = 0;
+            this.#resets.delete(targetId);
+          } else if (session.failures > 0 || this.#now() - session.probedAt >= this.#probeIntervalMs) {
+            // 上次失败后每轮都复查，尽快确认是偶发还是真的断了。
             session.probedAt = this.#now();
             await this.#probe(session.connection);
             if (this.#stopped) return;
@@ -338,7 +347,14 @@ export class CodexInjector {
           connection.close();
           return;
         }
-        this.#sessions.set(target.id, { connection, target, rpcBridge, failures: 0, probedAt: this.#now() });
+        this.#sessions.set(target.id, {
+          connection,
+          target,
+          rpcBridge,
+          failures: 0,
+          probedAt: this.#now(),
+          lastDeliveryCount: rpcBridge?.deliveryCount ?? 0
+        });
         this.#logger.info(`[agent-companion] 已注入 ${target.title || target.url}：${result.status}`);
       } catch (error) {
         connection.close();

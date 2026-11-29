@@ -1,8 +1,14 @@
 import { randomUUID } from "node:crypto";
-import { FfmpegFmp4Session } from "../../sdk/media.mjs";
+import { DEFAULT_TRANSCODE_MAX_HEIGHT, HlsProxy, LocalHlsSession } from "../../sdk/media.mjs";
 import { HongguoError, HongguoSdkClient } from "./hongguo-sdk-client.mjs";
 import { HongguoListStorage, normalizeListEntry } from "./hongguo-list-storage.mjs";
 import { HongguoImageLoader, isHongguoImageUrl } from "./hongguo-image-loader.mjs";
+
+const LOCAL_HLS_SYNTHETIC_ORIGIN = "https://agent-companion.local";
+
+function localHlsPlaylistUrl(playbackId) {
+  return `${LOCAL_HLS_SYNTHETIC_ORIGIN}/hls/${encodeURIComponent(String(playbackId))}/index.m3u8`;
+}
 
 const DEFAULT_FEED_PAGE_SIZE = 20;
 const MAX_FEED_PAGE_SIZE = 40;
@@ -86,7 +92,8 @@ export class HongguoService {
   #feeds = new Map();
   #knownImages = new Set();
   #random;
-  #ffmpegSessionFactory;
+  #localHlsSessionFactory;
+  #hlsProxy;
   #imageLoader;
   #logger;
   #disposed = false;
@@ -94,14 +101,21 @@ export class HongguoService {
   constructor({
     client = new HongguoSdkClient(),
     listStorage = new HongguoListStorage(),
-    ffmpegSessionFactory = (options) => new FfmpegFmp4Session(options),
+    localHlsSessionFactory,
+    ffmpegSessionFactory,
+    hlsProxyFactory,
     randomImpl = Math.random,
     imageLoader = new HongguoImageLoader(),
     logger = null
   } = {}) {
     this.#client = client;
     this.#listStorage = listStorage;
-    this.#ffmpegSessionFactory = ffmpegSessionFactory;
+    this.#localHlsSessionFactory = localHlsSessionFactory
+      ?? ffmpegSessionFactory
+      ?? ((options) => new LocalHlsSession(options));
+    this.#hlsProxy = hlsProxyFactory === null
+      ? null
+      : (hlsProxyFactory ?? ((options) => new HlsProxy(options)))({ upstream: null });
     this.#imageLoader = imageLoader;
     this.#logger = logger;
     if (typeof randomImpl !== "function") throw new TypeError("randomImpl 必须是函数");
@@ -296,12 +310,11 @@ export class HongguoService {
     return { index, episodeId: String(target.id), stream: chosen, contentKey, durationSeconds: playback.duration_seconds ?? null };
   }
 
-  #createDirectSession(source) {
-    return this.#ffmpegSessionFactory({
+  #createLocalHlsSession(source) {
+    return this.#localHlsSessionFactory({
       inputUrl: source.stream.url,
       decryptionKey: source.contentKey || null,
-      // 描述来源编码，供 ffmpeg 策略决定是否复制视频轨/转码：
-      // bytevc1(HEVC) 在 Chromium 里不稳定，统一走 VideoToolbox H.264。
+      // 描述来源编码，供 ffmpeg 策略决定音频复制与 VideoToolbox H.264 3s Closed GOP 输出。
       mediaSource: {
         MediaStreams: [
           {
@@ -315,8 +328,33 @@ export class HongguoService {
         ],
         BitRate: Number(source.stream.bitrate) || undefined
       },
-      durationSeconds: source.durationSeconds
+      durationSeconds: source.durationSeconds,
+      maxHeight: DEFAULT_TRANSCODE_MAX_HEIGHT
     });
+  }
+
+  async #registerLocalProxy(localHlsSession) {
+    if (!this.#hlsProxy || typeof this.#hlsProxy.registerLocal !== "function") return null;
+    try {
+      await this.#hlsProxy.start();
+      return this.#hlsProxy.registerLocal({
+        readResource: (resource, options) => localHlsSession.readResource(resource, options)
+      });
+    } catch (error) {
+      this.#logger?.warn?.("红果本地 HLS 代理不可用，回退到有界 RPC 加载通道", {
+        code: error?.code,
+        message: error?.message
+      });
+      return null;
+    }
+  }
+
+  #destroySession(session) {
+    session?.localHlsSession?.destroy?.();
+    if (session?.hlsProxySession?.secret) {
+      this.#hlsProxy?.unregister(session.hlsProxySession.secret);
+      session.hlsProxySession = null;
+    }
   }
 
   async handleRpc(method, params = {}, context = {}) {
@@ -375,13 +413,15 @@ export class HongguoService {
           seriesId,
           episode: source.index,
           source,
-          directSession: null
+          localHlsSession: null,
+          hlsProxySession: null
         };
         try {
-          session.directSession = this.#createDirectSession(source);
+          session.localHlsSession = this.#createLocalHlsSession(source);
+          session.hlsProxySession = await this.#registerLocalProxy(session.localHlsSession);
           signal.throwIfAborted();
         } catch (error) {
-          session.directSession?.destroy();
+          this.#destroySession(session);
           if (signal.aborted) throw signal.reason;
           throw error instanceof HongguoError ? error : new HongguoError(
             error?.code === "FFMPEG_UNAVAILABLE" ? "FFMPEG_UNAVAILABLE" : "PLAYBACK_UNAVAILABLE",
@@ -391,39 +431,37 @@ export class HongguoService {
         }
         for (const [oldId, oldSession] of this.#sessions) {
           if (oldSession.targetId !== context.targetId) continue;
-          oldSession.directSession?.destroy();
+          this.#destroySession(oldSession);
           this.#sessions.delete(oldId);
         }
         this.#sessions.set(playbackId, session);
+        const hlsProxyUrl = session.hlsProxySession?.urlFor("index.m3u8") ?? null;
         return {
           playbackId,
-          streamMode: "ffmpeg-fmp4",
+          streamMode: "local-hls",
+          hlsUrl: localHlsPlaylistUrl(playbackId),
+          ...(hlsProxyUrl ? { hlsProxyUrl } : {}),
           dramaId: seriesId,
           episode: source.index,
-          durationSeconds: source.durationSeconds,
-          mediaBitrate: Number(source.stream.bitrate) || null
+          durationSeconds: source.durationSeconds
         };
       } finally {
         if (this.#pendingPlayback.get(context.targetId) === controller) this.#pendingPlayback.delete(context.targetId);
       }
     }
-    if (method === "hongguo.playback.direct.init") {
+    if (method === "hongguo.playback.hls.fetch") {
       const playbackId = stringParam(params.playbackId, "播放会话");
-      return this.#session(playbackId, context).directSession.initialize({ signal: context.signal });
-    }
-    if (method === "hongguo.playback.direct.next") {
-      const playbackId = stringParam(params.playbackId, "播放会话");
-      return this.#session(playbackId, context).directSession.next({ signal: context.signal });
-    }
-    if (method === "hongguo.playback.direct.seek") {
-      const playbackId = stringParam(params.playbackId, "播放会话");
-      return this.#session(playbackId, context).directSession.seek(Number(params.timeSeconds) || 0, { signal: context.signal });
+      const resource = stringParam(params.resource, "本地 HLS 资源名");
+      const loaded = await this.#session(playbackId, context).localHlsSession.readResource(resource, { signal: context.signal });
+      return loaded.encoding === "utf8"
+        ? { data: loaded.text, encoding: "utf8", contentType: loaded.contentType }
+        : encodeBytes(loaded.bytes, loaded.contentType);
     }
     if (method === "hongguo.playback.stop") {
       const playbackId = stringParam(params.playbackId, "播放会话");
       const session = this.#sessions.get(playbackId);
       if (session?.targetId === context.targetId) {
-        session.directSession?.destroy();
+        this.#destroySession(session);
         this.#sessions.delete(playbackId);
       }
       return { stopped: true };
@@ -437,20 +475,23 @@ export class HongguoService {
     this.#clearTargetFeeds(targetId);
     for (const [playbackId, session] of this.#sessions) {
       if (session.targetId !== targetId) continue;
-      session.directSession?.destroy();
+      this.#destroySession(session);
       this.#sessions.delete(playbackId);
     }
   }
 
-  dispose() {
+  async dispose() {
     this.#disposed = true;
     for (const controller of this.#pendingPlayback.values()) controller.abort(new HongguoError("CANCELLED", "红果后台服务已关闭"));
     this.#pendingPlayback.clear();
-    for (const session of this.#sessions.values()) session.directSession?.destroy();
+    for (const session of this.#sessions.values()) this.#destroySession(session);
     this.#sessions.clear();
     this.#feeds.clear();
     this.#knownImages.clear();
     this.#client.dispose?.();
-    return this.#imageLoader.dispose?.();
+    await Promise.allSettled([
+      Promise.resolve(this.#imageLoader.dispose?.()),
+      Promise.resolve(this.#hlsProxy?.close?.())
+    ]);
   }
 }

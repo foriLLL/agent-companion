@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { execFile, spawn } from "node:child_process";
 import { createServer } from "node:http";
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -25,14 +25,31 @@ try {
     await run(bun, ["build", source, "--target", "browser", "--outfile", path.join(temporary, output)], { cwd: root });
   }
   // 所有媒体由本机生成，测试不接触真实服务器或用户凭据。
-  const baseArgs = ["-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i", "color=c=blue:size=160x90:rate=10", "-t", "8", "-c:v", "libx264", "-profile:v", "baseline", "-level", "3.0", "-g", "10", "-pix_fmt", "yuv420p", "-an"];
-  await run(ffmpeg, [...baseArgs, "-movflags", "frag_keyframe+empty_moov+default_base_moof", path.join(temporary, "clip.mp4")]);
-  await run(ffmpeg, [...baseArgs, "-f", "hls", "-hls_time", "1", "-hls_list_size", "0", path.join(temporary, "stream.m3u8")]);
-  const mp4 = await readFile(path.join(temporary, "clip.mp4"));
-  let offset = 0;
-  while (offset < mp4.length && mp4.toString("ascii", offset + 4, offset + 8) !== "moof") offset += mp4.readUInt32BE(offset);
-  assert.ok(offset > 0 && offset < mp4.length);
-  await writeFile(path.join(temporary, "fixture.json"), JSON.stringify({ init: mp4.subarray(0, offset).toString("base64"), media: mp4.subarray(offset).toString("base64") }));
+  const baseArgs = ["-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i", "color=c=blue:size=160x90:rate=10", "-t", "6", "-c:v", "libx264", "-profile:v", "baseline", "-level", "3.0", "-g", "30", "-force_key_frames", "expr:gte(t,n_forced*3)", "-pix_fmt", "yuv420p", "-an"];
+  await run(ffmpeg, [...baseArgs, "-movflags", "+faststart", path.join(temporary, "clip.mp4")]);
+  await run(ffmpeg, [...baseArgs, "-f", "hls", "-hls_time", "2", "-hls_list_size", "0", path.join(temporary, "stream.m3u8")]);
+  const localHlsDir = path.join(temporary, "local-hls");
+  await mkdir(localHlsDir, { recursive: true });
+  await run(ffmpeg, [
+    ...baseArgs,
+    "-f", "hls",
+    "-hls_time", "3",
+    "-hls_segment_type", "fmp4",
+    "-hls_fmp4_init_filename", "init.mp4",
+    "-hls_segment_filename", path.join(localHlsDir, "seg_%d.m4s"),
+    "-hls_flags", "independent_segments",
+    "-hls_list_size", "0",
+    path.join(localHlsDir, "index.m3u8")
+  ]);
+  const localHls = {};
+  for (const entry of await readdir(localHlsDir)) {
+    const filePath = path.join(localHlsDir, entry);
+    localHls[entry] = entry.endsWith(".m3u8")
+      ? await readFile(filePath, "utf8")
+      : (await readFile(filePath)).toString("base64");
+  }
+  assert.ok(localHls["index.m3u8"] && localHls["init.mp4"] && localHls["seg_0.m4s"]);
+  await writeFile(path.join(temporary, "fixture.json"), JSON.stringify({ localHls }));
   await writeFile(path.join(temporary, "page.mjs"), await readFile(path.join(root, "scripts/fixtures/media-modules-page.mjs")));
   server = createServer(async (request, response) => {
     try {

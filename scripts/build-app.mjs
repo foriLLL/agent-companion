@@ -155,7 +155,6 @@ async function main() {
     [join(repoRoot, "LICENSE"), "LICENSE"],
     [join(repoRoot, "THIRD_PARTY_NOTICES.md"), "THIRD_PARTY_NOTICES.md"],
     [join(repoRoot, "node_modules", "hls.js", "LICENSE"), "hls.js.LICENSE"],
-    [join(repoRoot, "node_modules", "mp4box", "LICENSE"), "mp4box.LICENSE"],
     [join(repoRoot, "node_modules", "undici", "LICENSE"), "undici.LICENSE"],
     [join(repoRoot, "node_modules", "openhongguo", "LICENSE"), "openhongguo.LICENSE"],
     [join(repoRoot, "packaging", "licenses", "BUN-LICENSE.md"), "BUN-LICENSE.md"]

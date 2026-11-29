@@ -4,10 +4,10 @@ import { rpcError } from "../../sdk/service.mjs";
 export const EMBY_OPERATIONS = Object.freeze([
   "connection.status", "auth.login", "auth.logout", "servers.list", "servers.switch", "servers.remove",
   "home.get", "library.get", "search", "series.get", "playback.open", "playback.progress", "playback.stop",
-  "playback.direct.init", "playback.direct.next", "playback.direct.seek", "playback.subtitle.load", "playback.subtitle.select", "resource.load"
+  "playback.hls.fetch", "playback.fallback", "playback.subtitle.load", "playback.subtitle.select", "resource.load"
 ]);
 
-// api.media.interceptor：平台的 CDP 媒体拦截，用于原生 MP4 直放。embyService 只供测试替换。
+// api.media.interceptor：平台的 CDP 媒体拦截，用于原生 Direct Play。embyService 只供测试替换。
 export function createService({ embyService, media, logger = console } = {}) {
   const engine = embyService ?? new EmbyService({ logger, interceptor: media?.interceptor ?? null });
   const owners = new Map();

@@ -198,7 +198,7 @@ test("大体积 RPC 响应累计到阈值后主动回收 Renderer 媒体垃圾",
   });
   await bridge.attach();
 
-  emitRequest(connection, { id: "media", method: "playback.direct.next", params: {} });
+  emitRequest(connection, { id: "media", method: "playback.hls.fetch", params: {} });
   await waitFor(() => connection.calls.some(({ method }) => method === "HeapProfiler.collectGarbage"));
 
   const deliveryIndex = connection.calls.findIndex(({ method }) => method === "Runtime.callFunctionOn");
@@ -532,5 +532,32 @@ test("rpc.ping 同样只接受顶层页面", async () => {
   await waitFor(() => connection.contextChecks.includes(11));
   await new Promise((resolve) => setTimeout(resolve, 5));
   assert.equal(connection.responses.length, 0);
+  bridge.detach();
+});
+
+test("平坦大 Base64 响应走零拷贝快速通道，累计 deliveryCount 且遵守上限校验", async () => {
+  const connection = new FakeConnection();
+  const payload = "A".repeat(128 * 1024);
+  const bridge = new CdpRpcBridge(connection, {
+    handler: async (method) => method === "huge"
+      ? { data: "B".repeat(25 * 1024 * 1024), encoding: "base64", contentType: "video/mp4" }
+      : { data: payload, encoding: "base64", contentType: "video/mp4" }
+  });
+  await bridge.attach();
+  assert.equal(bridge.deliveryCount, 0);
+
+  emitRequest(connection, { id: "seg-1", method: "emby.playback.hls.fetch", params: {} }, 7);
+  await waitFor(() => connection.responses.length === 1);
+  assert.equal(bridge.deliveryCount, 1);
+  assert.deepEqual(connection.responses[0].response, {
+    id: "seg-1",
+    ok: true,
+    result: { data: payload, encoding: "base64", contentType: "video/mp4" }
+  });
+
+  emitRequest(connection, { id: "too-big", method: "huge", params: {} }, 7);
+  await waitFor(() => connection.responses.length === 2);
+  assert.equal(connection.responses[1].response.ok, false);
+  assert.equal(connection.responses[1].response.error.code, "RPC_RESPONSE_TOO_LARGE");
   bridge.detach();
 });

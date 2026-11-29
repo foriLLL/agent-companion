@@ -59,6 +59,8 @@ class AutoReplyWebSocket {
       result = { identifier };
     } else if (message.method === "Page.removeScriptToEvaluateOnNewDocument") {
       this.scripts.delete(message.params.identifier);
+    } else if (message.method === "Runtime.callFunctionOn") {
+      result = { result: { value: true } };
     } else if (message.method === "Runtime.evaluate") {
       const source = message.params.expression;
       if (source.includes("bootstrap(")) {
@@ -77,6 +79,10 @@ class AutoReplyWebSocket {
         result = { result: { value: { status: "defined", id } } };
       } else if (source.includes("probeRpc(")) {
         result = { result: { value: this.probe } };
+      } else if (source.includes("window.top")) {
+        result = { result: { value: true } };
+      } else if (message.params.returnByValue === false) {
+        result = { result: { objectId: "sink-1" } };
       } else if (source.startsWith('globalThis["__AGENT_COMPANION__"]?.runtime?.applyConfig(')) {
         this.health.config = JSON.parse(source.slice(source.indexOf("applyConfig(") + "applyConfig(".length, -1));
         result = { result: { value: true } };
@@ -93,6 +99,10 @@ class AutoReplyWebSocket {
     if (this.readyState === 3) return;
     this.readyState = 3;
     this.#emit("close", {});
+  }
+
+  emitMessage(payload) {
+    this.#emit("message", { data: JSON.stringify(payload) });
   }
 
   #emit(type, event) {
@@ -665,4 +675,33 @@ test("onEvent 抛错或拒绝都不影响会话重建", async (t) => {
     assert.notEqual(AutoReplyWebSocket.instances.at(-1), socket);
     injector.stop();
   }
+});
+
+test("已有正常 RPC 回包时跳过探活，不因媒体流量触发冗余 rpc.ping", async (t) => {
+  const { injector, clock, socket } = await steppedInjector(t);
+
+  // 通过真实的 Runtime.bindingCalled 触发一次 RPC 回包，推进 bridge.deliveryCount。
+  socket.emitMessage({
+    method: "Runtime.bindingCalled",
+    params: {
+      name: RPC_BINDING_NAME,
+      executionContextId: 1,
+      payload: JSON.stringify({ id: "live-1", method: "rpc.ping", params: {} })
+    }
+  });
+  for (let i = 0; i < 20 && !socket.calls.some(({ method }) => method === "Runtime.callFunctionOn"); i += 1) {
+    await new Promise((resolve) => setTimeout(resolve, 5));
+  }
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  assert.equal(socket.calls.some(({ method }) => method === "Runtime.callFunctionOn"), true);
+
+  // 周期内已有真实 RPC 交付：跳过冗余的 probeRpc。
+  clock.advance(5_000);
+  await injector.scanNow();
+  assert.equal(probeCalls(socket).length, 0, "周期内有 RPC 交付时跳过冗余 rpc.ping");
+
+  // 下一周期没有新 RPC 交付时恢复常规探活。
+  clock.advance(5_000);
+  await injector.scanNow();
+  assert.equal(probeCalls(socket).length, 1);
 });

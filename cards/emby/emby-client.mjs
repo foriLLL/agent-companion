@@ -190,14 +190,14 @@ export async function assertLoginHostAllowed(baseUrl, { dnsLookup = defaultDnsLo
 
 function createExternalStreamTransport(dnsLookup) {
   const connector = buildConnector({
-    timeout: 10_000,
+    timeout: 15_000,
     keepAlive: true,
     keepAliveInitialDelay: 10_000
   });
   const agent = new Agent({
     connections: 4,
     pipelining: 1,
-    headersTimeout: 10_000,
+    headersTimeout: 20_000,
     bodyTimeout: 30_000,
     connect(options, callback) {
       if (options.protocol !== "https:") {
@@ -600,7 +600,9 @@ export class EmbyClient {
     // 媒体流的 JS 层空闲超时（见 createStreamIdleGuard）：默认 fetch 时开启；注入 fetchImpl 的测试按需显式传入。
     this.streamIdleTimeoutMs = streamIdleTimeoutMs
       ?? (fetchImpl === globalThis.fetch ? DEFAULT_STREAM_IDLE_TIMEOUT_MS : null);
+    // 图片、HLS 分片与字幕各自隔离并发池：媒体库 60 张海报排队加载不会阻塞首帧 HLS 分片。
     this.resourceSemaphore = new Semaphore(resourceConcurrency);
+    this.hlsSemaphore = new Semaphore(4);
     this.subtitleSemaphore = new Semaphore(2);
     // 外部媒体 URL 校验（DNS 解析）按 href 短 TTL 缓存：direct-mp4 每 1MB 一个 Range，
     // 每个 Range 都重新解析一次 CDN 域名是纯浪费。安全性不受影响——真正发连接时
@@ -955,7 +957,11 @@ export class EmbyClient {
   async loadResource(input, { signal, responseType = "bytes", maxBytes = this.resourceLimit, resourceType } = {}) {
     const url = validateSameOriginResource(this.baseUrl, input);
     try {
-      const semaphore = resourceType === "subtitle" ? this.subtitleSemaphore : this.resourceSemaphore;
+      const semaphore = resourceType === "subtitle"
+        ? this.subtitleSemaphore
+        : resourceType === "hls"
+          ? this.hlsSemaphore
+          : this.resourceSemaphore;
       return await semaphore.use(signal, async () => {
         const result = await this.request(url, { responseType, maxBytes, signal });
         if (responseType === "text" && (/mpegurl/i.test(result.contentType) || /\.m3u8(?:$|\?)/i.test(result.url))) {
@@ -1100,7 +1106,7 @@ export class EmbyClient {
 
     const baseOrigin = new URL(this.baseUrl).origin;
     let requestUrl = resolvedUrl
-      ? await validateExternalMediaUrl(resolvedUrl, { dnsLookup: this.dnsLookup })
+      ? await this.validateExternalUrlOnce(resolvedUrl)
       : new URL(sanitizeDirectStreamUrl(this.baseUrl, input));
     let external = requestUrl.origin !== baseOrigin;
 
@@ -1195,13 +1201,16 @@ export class EmbyClient {
 
       // 成功时由包装后的 body 读完、出错或取消时 release。
       const body = idleGuard ? idleGuard.wrapBody(response.body) : response.body;
+      const finalExternalUrl = external
+        ? (typeof response.url === "string" && response.url.startsWith("https://") ? response.url : requestUrl.href)
+        : null;
       return {
         body,
         start: contentRange.start,
         end: contentRange.end,
         total: contentRange.total,
         contentType: response.headers.get("content-type") ?? "application/octet-stream",
-        resolvedUrl: external ? requestUrl.href : null,
+        resolvedUrl: finalExternalUrl,
         cancel: async (reason) => {
           if (typeof body?.cancel === "function") {
             await body.cancel(reason).catch(() => {});

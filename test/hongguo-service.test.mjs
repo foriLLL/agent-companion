@@ -59,13 +59,14 @@ function createService({ sdk = fakeSdk(), sessions = [], list = [], imageLoader 
     listStorage: fakeListStorage(list),
     randomImpl: () => 0.5,
     imageLoader,
-    ffmpegSessionFactory: (options) => {
+    hlsProxyFactory: null,
+    localHlsSessionFactory: (options) => {
       const session = {
         options,
         destroyed: false,
-        initialize: async () => ({ durationSeconds: options.durationSeconds, tracks: [] }),
-        next: async () => ({ segments: [], end: false }),
-        seek: async (seconds) => ({ timeSeconds: seconds }),
+        readResource: async (resource) => resource === "index.m3u8"
+          ? { encoding: "utf8", text: "#EXTM3U\nseg_0.m4s\n", contentType: "application/vnd.apple.mpegurl" }
+          : { encoding: "base64", bytes: new Uint8Array([1, 2, 3]), contentType: "video/mp4" },
         destroy() { this.destroyed = true; }
       };
       created.push(session);
@@ -204,12 +205,27 @@ test("playback.open 选最高码率流并下传解密密钥", async () => {
     { dramaId: "100", episode: 2 },
     { targetId: "t1" }
   );
-  assert.equal(playback.streamMode, "ffmpeg-fmp4");
+  assert.equal(playback.streamMode, "local-hls");
+  assert.match(playback.hlsUrl, /^https:\/\/agent-companion\.local\/hls\/.+\/index\.m3u8$/);
   assert.equal(playback.episode, 2);
   const session = created[0];
   assert.equal(session.options.inputUrl, "https://cdn/720.mp4");
   assert.equal(session.options.decryptionKey, "00112233");
   assert.equal(session.options.mediaSource.MediaStreams[0].Codec, "hevc");
+  const playlist = await service.handleRpc(
+    "hongguo.playback.hls.fetch",
+    { playbackId: playback.playbackId, resource: "index.m3u8" },
+    { targetId: "t1" }
+  );
+  assert.equal(playlist.encoding, "utf8");
+  assert.match(playlist.data, /#EXTM3U/);
+  const segment = await service.handleRpc(
+    "hongguo.playback.hls.fetch",
+    { playbackId: playback.playbackId, resource: "seg_0.m4s" },
+    { targetId: "t1" }
+  );
+  assert.equal(segment.encoding, "base64");
+  assert.deepEqual([...Buffer.from(segment.data, "base64")], [1, 2, 3]);
 });
 
 test("加密内容缺密钥时报错而不是静默播空", async () => {
@@ -372,7 +388,7 @@ test("被取消的迟到播放不会创建资源，也不会破坏同一 generat
   await rejected;
   assert.equal(created.length, 1);
   assert.equal(created[0].destroyed, false);
-  await registry.handleRpc("hongguo.playback.direct.next", { playbackId: second.playbackId }, context);
+  await registry.handleRpc("hongguo.playback.hls.fetch", { playbackId: second.playbackId, resource: "index.m3u8" }, context);
 });
 
 test("新播放主动替换在途请求，目标清理阻止迟到会话复活", async () => {
@@ -395,7 +411,7 @@ test("新播放主动替换在途请求，目标清理阻止迟到会话复活",
   assert.equal(created.length, 1);
   assert.equal(created[0].destroyed, false);
   service.disposeTarget("t1");
-  await assert.rejects(service.handleRpc("hongguo.playback.direct.next", { playbackId: second.playbackId }, context), { code: "PLAYBACK_NOT_FOUND" });
+  await assert.rejects(service.handleRpc("hongguo.playback.hls.fetch", { playbackId: second.playbackId, resource: "index.m3u8" }, context), { code: "PLAYBACK_NOT_FOUND" });
 });
 
 test("清理在途播放目标后，SDK 迟到返回不创建会话", async () => {

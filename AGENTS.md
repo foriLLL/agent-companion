@@ -15,7 +15,7 @@ Antigravity（预览，macOS）是第二个宿主：后台 agent 里的 `antigra
 - JavaScript ESM (`.mjs`, `"type": "module"`)，Node.js >= 22
 - 打包用 Bun (`bun --compile`)；引导/备用设置 App 为 Swift/SwiftUI (AppKit)；
   原生助手 `companion-native` 为 Swift 命令行（NSWorkspace 观察与进程动作）
-- 依赖本地精确锁定，无 CDN：hls.js、mp4box、undici、openhongguo；FFmpeg 由用户自行安装
+- 依赖本地精确锁定，无 CDN：hls.js、undici、openhongguo；FFmpeg 由用户自行安装
 
 ## 目录结构
 - `src/agent/` — 无感注入 agent：`controller.mjs` 状态机（纯逻辑）、`adapter.mjs`

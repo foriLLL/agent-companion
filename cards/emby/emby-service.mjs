@@ -1,16 +1,14 @@
 import { randomUUID } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
 import {
-  DirectMp4Session,
-  FfmpegFmp4Session,
+  DEFAULT_TRANSCODE_MAX_HEIGHT,
   HlsProxy,
+  LocalHlsSession,
   MediaError,
   SUBTITLE_WINDOW_SECONDS,
   SubtitleLoader,
   assToWebVtt,
   extractSubtitleWindow,
-  ffmpegStrategy,
-  mediaSourceExceedsDirectBitrate,
   resolveFfmpegPath,
   videoBitrateFor,
   videoColorInfo
@@ -185,24 +183,54 @@ function mediaSourceVideoStream(mediaSource) {
   return streams.find((stream) => String(stream?.Type ?? "").toLowerCase() === "video") ?? null;
 }
 
-// DirectMp4Session 会把媒体源内的全部音视频轨道写入同一个 MSE MIME。
-// Renderer 稳定支持的直连交集只有单路 H.264 + 至多单路 AAC；HEVC、EC-3、
-// 多音轨以及超过本机 MSE/CDP 安全吞吐的超高码率源，必须先交给 FFmpeg
-// 规整/降码率，否则会在浏览器端失败或持续缓冲，且来不及自动降级。
-export function mediaSourceSupportsRendererFmp4(mediaSource) {
+const LOCAL_HLS_SYNTHETIC_ORIGIN = "https://agent-companion.local";
+
+function localHlsPlaylistUrl(playbackId) {
+  return `${LOCAL_HLS_SYNTHETIC_ORIGIN}/hls/${encodeURIComponent(String(playbackId))}/index.m3u8`;
+}
+
+// 原生 Direct Play（<video src> 经 CDP Fetch 拦截直通 Chromium 网络栈，不走 CDP Base64 与 MSE）：
+// - 不受 40 Mbps 的 CDP 通道限制；
+// - 根据渲染层实时 canPlayType 探测放行浏览器支持的编解码器（如 macOS 硬件 HEVC MP4、WebM VP9）；
+// - HDR/杜比视界仍需本机 libplacebo 色调映射，交由 LocalHlsSession 处理。
+export function mediaSourceSupportsNativeDirect(mediaSource, capabilities = null) {
+  const container = mediaSourceContainer(mediaSource);
+  if (!["mp4", "m4v", "mov", "webm"].includes(container)) return false;
   const streams = Array.isArray(mediaSource?.MediaStreams) ? mediaSource.MediaStreams : [];
   const videos = streams.filter((stream) => String(stream?.Type ?? "").toLowerCase() === "video");
   const audios = streams.filter((stream) => String(stream?.Type ?? "").toLowerCase() === "audio");
   if (videos.length !== 1 || audios.length > 1) return false;
+  if (videoColorInfo(mediaSource).requiresToneMapping) return false;
+
   const videoCodec = String(videos[0]?.Codec ?? "").toLowerCase();
   const videoBitDepth = Number(videos[0]?.BitDepth);
   const audioCodec = String(audios[0]?.Codec ?? "").toLowerCase();
-  return !videoColorInfo(mediaSource).requiresToneMapping
-    && ["h264", "avc", "avc1"].includes(videoCodec)
-    && (!Number.isFinite(videoBitDepth) || videoBitDepth <= 8)
-    && (audios.length === 0 || ["aac", "mp4a"].includes(audioCodec))
-    && !mediaSourceExceedsDirectBitrate(mediaSource);
+
+  let videoSupported = false;
+  if (container === "webm") {
+    videoSupported = ["vp9", "vp09", "vp8"].includes(videoCodec) && capabilities?.vp9Webm === true;
+  } else {
+    const isH264 = ["h264", "avc", "avc1"].includes(videoCodec)
+      && (!Number.isFinite(videoBitDepth) || videoBitDepth <= 8);
+    const isHevc = ["hevc", "h265", "hvc1", "hev1"].includes(videoCodec)
+      && capabilities?.hevcMp4 === true;
+    const isAv1 = ["av1", "av01"].includes(videoCodec)
+      && capabilities?.av1Mp4 === true;
+    videoSupported = (isH264 && capabilities?.h264Mp4 !== false) || isHevc || isAv1;
+  }
+  if (!videoSupported) return false;
+
+  if (audios.length === 0) return true;
+  if (["aac", "mp4a"].includes(audioCodec)) return capabilities?.aac !== false;
+  if (audioCodec === "mp3") return true;
+  if (audioCodec === "opus") return capabilities?.opus === true;
+  if (audioCodec === "ac3") return capabilities?.ac3 === true;
+  if (["eac3", "ec-3"].includes(audioCodec)) return capabilities?.eac3 === true;
+  return false;
 }
+
+// 兼容导出别名
+export const mediaSourceSupportsRendererFmp4 = mediaSourceSupportsNativeDirect;
 
 function mediaSourceHasSubtitles(mediaSource) {
   const streams = Array.isArray(mediaSource?.MediaStreams) ? mediaSource.MediaStreams : [];
@@ -235,7 +263,10 @@ function mediaSourceResolutionRank(mediaSource) {
   return height;
 }
 
-function mediaSourcePlaybackMode(mediaSource) {
+function mediaSourcePlaybackMode(mediaSource, {
+  capabilities = null,
+  mediaTransport = "intercept"
+} = {}) {
   if (
     mediaSource?.SupportsTranscoding === true
     || (typeof mediaSource?.TranscodingUrl === "string" && mediaSource.TranscodingUrl.length > 0)
@@ -243,40 +274,45 @@ function mediaSourcePlaybackMode(mediaSource) {
   const supportsDirect = mediaSource?.SupportsDirectPlay === true || mediaSource?.SupportsDirectStream === true;
   const hasDirectUrl = typeof mediaSource?.DirectStreamUrl === "string" && mediaSource.DirectStreamUrl.length > 0;
   if (!supportsDirect || !hasDirectUrl) return null;
-  const container = mediaSourceContainer(mediaSource);
-  return ["mp4", "m4v", "mov"].includes(container) && mediaSourceSupportsRendererFmp4(mediaSource)
-    ? "direct-mp4"
-    : "ffmpeg-fmp4";
+  if (mediaSourceSupportsNativeDirect(mediaSource, capabilities) && mediaTransport === "intercept") {
+    return "direct-mp4";
+  }
+  return "local-hls";
 }
 
-function estimatedPlaybackCost(mediaSource, { localFfmpegAvailable = true } = {}) {
-  const mode = mediaSourcePlaybackMode(mediaSource);
+function estimatedPlaybackCost(mediaSource, {
+  localFfmpegAvailable = true,
+  capabilities = null,
+  mediaTransport = "intercept"
+} = {}) {
+  const mode = mediaSourcePlaybackMode(mediaSource, { capabilities, mediaTransport });
   if (!mode) return Number.POSITIVE_INFINITY;
   // EmbyClient 的 HLS 请求上限固定为 8 Mbps；服务端转码不占本机输入 + 输出两条链路。
   if (mode === "hls") return 8_000_000;
 
   const inputBitrate = mediaSourceBitrate(mediaSource);
-  const knownInputBitrate = inputBitrate > 0 ? inputBitrate : 40_000_000;
-  if (mode === "direct-mp4") return knownInputBitrate;
+  const knownInputBitrate = inputBitrate > 0 ? inputBitrate : 16_000_000;
+  // 原生 Direct Play 零转码、零 CDP 流量，优先级显著高于本地 FFmpeg 转码。
+  if (mode === "direct-mp4") return Math.round(knownInputBitrate * 0.4);
   if (!localFfmpegAvailable) return Number.MAX_SAFE_INTEGER;
 
-  // 本机 FFmpeg 路径同时搬运“服务器→FFmpeg”的输入和“FFmpeg→Renderer”的输出。
-  // copy 时二者近似同码率；重编码时输出按实际 VideoToolbox 档位估算。按总数据成本
-  // 排序能避开“35 Mbps 直放卡顿，却把同一 35 Mbps 再转一次而更慢”的错误决策。
-  const strategy = ffmpegStrategy(mediaSource);
-  const outputBitrate = strategy.copyVideo
-    ? knownInputBitrate
-    : Number(videoBitrateFor(mediaSource));
-  return knownInputBitrate + (Number.isFinite(outputBitrate) ? outputBitrate : knownInputBitrate);
+  const outputBitrate = Number(videoBitrateFor(mediaSource, { maxHeight: DEFAULT_TRANSCODE_MAX_HEIGHT }));
+  const hdrPenalty = videoColorInfo(mediaSource).requiresToneMapping ? 20_000_000 : 0;
+  return knownInputBitrate + (Number.isFinite(outputBitrate) ? outputBitrate : knownInputBitrate) + hdrPenalty;
 }
 
-function mseBitrateFor(mediaSource, streamMode, subtitle = null) {
-  const sourceBitrate = mediaSourceBitrate(mediaSource);
-  if (streamMode !== "ffmpeg-fmp4") return sourceBitrate || undefined;
-  const strategy = ffmpegStrategy(mediaSource, subtitle);
-  if (strategy.copyVideo) return sourceBitrate || undefined;
-  const encodedBitrate = Number(videoBitrateFor(mediaSource));
-  return Number.isFinite(encodedBitrate) && encodedBitrate > 0 ? encodedBitrate : undefined;
+function formatQualityLabel(mediaSource, streamMode, maxHeight = null) {
+  if (!mediaSource) return "";
+  const base = mapMediaSourceOption(mediaSource).label;
+  if (streamMode !== "local-hls") return base;
+  const downscaled = Number.isSafeInteger(maxHeight)
+    && maxHeight > 0
+    && mediaSourceHeight(mediaSource) > maxHeight;
+  const toneMapped = videoColorInfo(mediaSource).requiresToneMapping;
+  if (downscaled && toneMapped) return `${base} → ${maxHeight}p SDR`;
+  if (downscaled) return `${base} → ${maxHeight}p`;
+  if (toneMapped) return `${base} → SDR`;
+  return base;
 }
 
 // 归一化的分辨率档（跨集稳定；码率数字会微调，这里丢弃）。
@@ -315,59 +351,76 @@ export function mapMediaSourceOption(mediaSource, ordinal = 0) {
   };
 }
 
-export function mapMediaSourceOptions(mediaSources, { localFfmpegAvailable = true } = {}) {
+export function mapMediaSourceOptions(mediaSources, {
+  localFfmpegAvailable = true,
+  capabilities = null,
+  mediaTransport = "intercept"
+} = {}) {
   const list = Array.isArray(mediaSources) ? mediaSources : [];
-  const recommendedOrdinal = pickMediaSource(list, { localFfmpegAvailable }).ordinal;
+  const recommendedOrdinal = pickMediaSource(list, { localFfmpegAvailable, capabilities, mediaTransport }).ordinal;
   return list.map((source, ordinal) => ({
     ...mapMediaSourceOption(source, ordinal),
     recommended: ordinal === recommendedOrdinal
   }));
 }
 
-// 选源优先级：
-// 1. 传入的 preferredSourceKey 命中（跨集稳定键）→ 强制用它。
-// 2. 有字幕源时仍只在有字幕源中选，避免默认字幕消失。
-// 3. 先保留最高分辨率档；同档优先逐行源，再按端到端播放成本选择。
-//    这会在 35 Mbps H.264 直放与 11 Mbps HEVC 硬件转码之间选择后者，
-//    但在没有 FFmpeg 时回退可直放源；不再依赖 Emby 返回顺序或盲选最高码率。
-// 返回 { mediaSource, ordinal }。
+// 选源优先级（流畅优先 + 尊重显式选择）：
+// 1. 传入的 preferredSourceKey 命中（跨集稳定键）→ 强制用它（且若为 4K 则放行原分辨率转码）。
+// 2. 本机无 FFmpeg 时，优先过滤出不依赖 FFmpeg 的可播放源；全都需要 FFmpeg 时保留候选以便给出明确错误。
+// 3. 有字幕源时优先保留有字幕源，避免默认字幕消失。
+// 4. 在清晰度 >= 1080p 的档位里优先选择零转码（Direct Play / 服务端 HLS）与低综合成本源，
+//    避免默认硬挑 4K HDR MKV 拖慢起播；没有 1080p+ 时回退到可用最高分辨率档。
+// 返回 { mediaSource, ordinal, explicit }。
 export function pickMediaSource(mediaSources, {
   preferredSourceKey = null,
-  localFfmpegAvailable = true
+  localFfmpegAvailable = true,
+  capabilities = null,
+  mediaTransport = "intercept"
 } = {}) {
   const list = Array.isArray(mediaSources) ? mediaSources : [];
-  if (list.length === 0) return { mediaSource: undefined, ordinal: -1 };
+  if (list.length === 0) return { mediaSource: undefined, ordinal: -1, explicit: false };
 
   if (preferredSourceKey) {
     const ordinal = list.findIndex((source, index) => computeSourceKey(source, index) === preferredSourceKey);
-    if (ordinal >= 0) return { mediaSource: list[ordinal], ordinal };
+    if (ordinal >= 0) return { mediaSource: list[ordinal], ordinal, explicit: true };
   }
 
-  const playable = list
-    .map((source, ordinal) => ({ source, ordinal }))
-    .filter(({ source }) => {
-      const mode = mediaSourcePlaybackMode(source);
-      return mode && (mode !== "ffmpeg-fmp4" || localFfmpegAvailable);
-    });
-  if (playable.length === 0) return { mediaSource: undefined, ordinal: -1 };
+  const modeOptions = { capabilities, mediaTransport, localFfmpegAvailable };
+  const allPlayable = list
+    .map((source, ordinal) => ({
+      source,
+      ordinal,
+      mode: mediaSourcePlaybackMode(source, modeOptions)
+    }))
+    .filter(({ mode }) => Boolean(mode));
+  if (allPlayable.length === 0) return { mediaSource: undefined, ordinal: -1, explicit: false };
+
+  const withoutFfmpeg = localFfmpegAvailable
+    ? allPlayable
+    : allPlayable.filter(({ mode }) => mode !== "local-hls");
+  const playable = withoutFfmpeg.length > 0 ? withoutFfmpeg : allPlayable;
 
   const subtitled = playable.filter(({ source }) => mediaSourceHasSubtitles(source));
   const candidates = subtitled.length > 0 ? subtitled : playable;
+  const hdPlus = candidates.filter(({ source }) => mediaSourceResolutionRank(source) >= 1080);
   const highestResolution = Math.max(...candidates.map(({ source }) => mediaSourceResolutionRank(source)));
-  const highestQuality = candidates.filter(({ source }) => (
-    mediaSourceResolutionRank(source) === highestResolution
-  ));
-  highestQuality.sort((a, b) => {
+  const pool = hdPlus.length > 0
+    ? hdPlus
+    : candidates.filter(({ source }) => mediaSourceResolutionRank(source) === highestResolution);
+
+  const modeRank = (mode) => (mode === "direct-mp4" ? 0 : mode === "hls" ? 1 : 2);
+  pool.sort((a, b) => {
     const aInterlaced = mediaSourceVideoStream(a.source)?.IsInterlaced === true ? 1 : 0;
     const bInterlaced = mediaSourceVideoStream(b.source)?.IsInterlaced === true ? 1 : 0;
     if (aInterlaced !== bInterlaced) return aInterlaced - bInterlaced;
-    const byCost = estimatedPlaybackCost(a.source, { localFfmpegAvailable })
-      - estimatedPlaybackCost(b.source, { localFfmpegAvailable });
+    const byMode = modeRank(a.mode) - modeRank(b.mode);
+    if (byMode !== 0) return byMode;
+    const byCost = estimatedPlaybackCost(a.source, modeOptions) - estimatedPlaybackCost(b.source, modeOptions);
     if (byCost !== 0) return byCost;
     const byBitrate = mediaSourceBitrate(a.source) - mediaSourceBitrate(b.source);
     return byBitrate || a.ordinal - b.ordinal;
   });
-  return { mediaSource: highestQuality[0].source, ordinal: highestQuality[0].ordinal };
+  return { mediaSource: pool[0].source, ordinal: pool[0].ordinal, explicit: false };
 }
 
 
@@ -404,7 +457,7 @@ export class EmbyService {
     storage = new EmbyStorage(),
     fetchImpl = globalThis.fetch,
     clientFactory,
-    directSessionFactory,
+    localHlsSessionFactory,
     ffmpegSessionFactory,
     subtitleWindowImpl = extractSubtitleWindow,
     hlsProxyFactory,
@@ -417,7 +470,7 @@ export class EmbyService {
     ffmpegAvailable,
     loginHostGuard = assertLoginHostAllowed,
     // 平台注入的 CDP 媒体拦截（api.media.interceptor）：登记代理端口、把 loopback 地址换成拦截地址。
-    // 没有时（测试、一次性注入）原生直放不可用，回退到 MSE + RPC 分片。
+    // 没有时（测试、一次性注入）原生直放不可用，自动走本地 FFmpeg HLS。
     interceptor = null,
     now = Date.now
   } = {}) {
@@ -433,16 +486,15 @@ export class EmbyService {
     this.storage = storage;
     this.fetchImpl = fetchImpl;
     this.clientFactory = clientFactory ?? ((options) => new EmbyClient({ ...options, fetchImpl: this.fetchImpl, resourceLimit }));
-    this.directSessionFactory = directSessionFactory ?? ((options) => new DirectMp4Session(options));
-    this.ffmpegSessionFactory = ffmpegSessionFactory ?? ((options) => new FfmpegFmp4Session(options));
+    const customLocalFactory = localHlsSessionFactory ?? ffmpegSessionFactory;
+    this.localHlsSessionFactory = customLocalFactory ?? ((options) => new LocalHlsSession(options));
     this.subtitleWindowImpl = subtitleWindowImpl;
     this.ffmpegAvailable = typeof ffmpegAvailable === "boolean"
       ? ffmpegAvailable
-      : (typeof ffmpegSessionFactory === "function" || Boolean(resolveFfmpegPath()));
-    // Emby 本地媒体代理：HLS 在 CSP 允许的宿主可走 loopback；原生 MP4 经 CDP
-    // 媒体拦截持续 Range 播放，避开主文档 CSP 与 RPC + Base64 分片通道。
-    // lazy start（首次代理播放时启动）；
-    // 传 hlsProxyFactory: null 可整体关闭（测试用）。
+      : (typeof customLocalFactory === "function" || Boolean(resolveFfmpegPath()));
+    // Emby 本地媒体代理：远端与本地 HLS 在 CSP 允许的宿主直连 loopback；
+    // 原生直放经 CDP 媒体拦截持续 Range 播放，避开主文档 CSP 与 RPC 分片通道。
+    // lazy start（首次代理播放时启动）；传 hlsProxyFactory: null 可整体关闭（测试用）。
     this.hlsProxy = hlsProxyFactory === null
       ? null
       : (hlsProxyFactory ?? ((options) => new HlsProxy(options)))({
@@ -483,13 +535,12 @@ export class EmbyService {
       case "home.get": return this.home({ signal, refresh: params?.refresh === true });
       case "library.get": return this.library(params, { signal });
       case "search": return this.search(params, { signal });
-      case "series.get": return this.series(params, { signal });
+      case "series.get": return this.series(params, { signal, mediaTransport: context.mediaTransport });
       case "playback.open": return this.openPlayback(params, { signal, targetId: context.targetId, mediaTransport: context.mediaTransport });
       case "playback.progress": return this.progressPlayback(params, { signal });
       case "playback.stop": return this.stopPlayback(params, { signal });
-      case "playback.direct.init": return this.initializeDirectPlayback(params, { signal });
-      case "playback.direct.next": return this.nextDirectPlayback(params, { signal });
-      case "playback.direct.seek": return this.seekDirectPlayback(params, { signal });
+      case "playback.hls.fetch": return this.fetchLocalHls(params, { signal });
+      case "playback.fallback": return this.fallbackToLocalHls(params, { signal });
       case "playback.subtitle.load": return this.loadSubtitle(params, { signal });
       case "playback.subtitle.select": return this.selectSubtitle(params, { signal });
       case "resource.load": return this.loadResource(params, { signal });
@@ -727,7 +778,7 @@ export class EmbyService {
     });
   }
 
-  async series(params, { signal } = {}) {
+  async series(params, { signal, mediaTransport } = {}) {
     const seriesId = requiredString(params, "seriesId", "缺少剧集 ID");
     return this.#withSession(async (client, config) => {
       const { seasons, selectedSeasonId, episodesResponse } = await this.#metadataRequest(
@@ -756,7 +807,9 @@ export class EmbyService {
         try {
           const playbackInfo = await client.getPlaybackInfo(representativeEpisode.id, config.userId, { signal });
           sourceOptions = mapMediaSourceOptions(playbackInfo?.MediaSources, {
-            localFfmpegAvailable: this.ffmpegAvailable
+            localFfmpegAvailable: this.ffmpegAvailable,
+            capabilities: params?.clientCapabilities ?? null,
+            mediaTransport: mediaTransport ?? (this.interceptor ? "intercept" : undefined)
           });
         } catch (error) {
           this.#log("warn", "枚举 Emby 媒体源失败", { message: error?.message });
@@ -785,20 +838,24 @@ export class EmbyService {
       const preferredSourceKey = typeof params?.preferredSourceKey === "string" && params.preferredSourceKey.length > 0
         ? params.preferredSourceKey
         : null;
+      const capabilities = params?.clientCapabilities && typeof params.clientCapabilities === "object"
+        ? params.clientCapabilities
+        : null;
+      const effectiveMediaTransport = mediaTransport === "intercept" ? "intercept" : null;
 
-      // 优先尊重用户偏好；默认在最高画质档内按真实播放成本选源。
-      const { mediaSource } = pickMediaSource(mediaSources, {
+      // 优先尊重用户偏好；默认在 1080p+ 档内按真实播放成本选源（直放 / 服务端 HLS 优于本机转码）。
+      const picked = pickMediaSource(mediaSources, {
         preferredSourceKey,
-        localFfmpegAvailable: this.ffmpegAvailable
+        localFfmpegAvailable: this.ffmpegAvailable,
+        capabilities,
+        mediaTransport: effectiveMediaTransport
       });
-      const selectedMode = mediaSourcePlaybackMode(mediaSource);
+      const mediaSource = picked.mediaSource;
+      const selectedMode = mediaSourcePlaybackMode(mediaSource, {
+        capabilities,
+        mediaTransport: effectiveMediaTransport
+      });
       if (!selectedMode) throw new EmbyError("NOT_PLAYABLE", "Emby 未返回可播放的媒体源");
-      if (selectedMode === "ffmpeg-fmp4" && !this.ffmpegAvailable) {
-        throw new EmbyError("FFMPEG_UNAVAILABLE", "此片源需要系统 FFmpeg；请选择兼容片源或安装 FFmpeg");
-      }
-      const transcodingSource = selectedMode === "hls" ? mediaSource : null;
-      const directSource = selectedMode === "direct-mp4" ? mediaSource : null;
-      const ffmpegSource = selectedMode === "ffmpeg-fmp4" ? mediaSource : null;
       const mediaSourceId = mediaSource?.Id;
       const playSessionId = playbackInfo?.PlaySessionId;
       if (!mediaSourceId || !playSessionId) {
@@ -806,7 +863,6 @@ export class EmbyService {
       }
 
       const playbackId = this.randomUUIDImpl();
-      const baseStreamMode = selectedMode;
       const subtitles = mapSubtitleStreams(mediaSource);
       const preferredSubtitle = preferredSubtitleIndexFromPreference(subtitles, params?.subtitlePreference);
       const selectedSubtitleStreamIndex = preferredSubtitle !== undefined
@@ -814,9 +870,18 @@ export class EmbyService {
         : defaultSubtitleIndex(mediaSource, subtitles);
       const selectedSubtitle = subtitles.find((subtitle) => subtitle.index === selectedSubtitleStreamIndex) ?? null;
       const subtitleMode = selectedSubtitle?.mode ?? "off";
-      const streamMode = subtitleMode === "burn-in" && baseStreamMode !== "hls"
-        ? "ffmpeg-fmp4"
+      let baseStreamMode = selectedMode;
+      let streamMode = subtitleMode === "burn-in" && baseStreamMode !== "hls"
+        ? "local-hls"
         : baseStreamMode;
+      if (streamMode === "local-hls" && !this.ffmpegAvailable) {
+        throw new EmbyError("FFMPEG_UNAVAILABLE", "此片源需要系统 FFmpeg；请选择兼容片源或安装 FFmpeg");
+      }
+      // 显式选择高分片源（如 4K 芯片）时放行原分辨率转码；默认走 1080p 流畅上限。
+      const transcodeMaxHeight = (picked.explicit && mediaSourceResolutionRank(mediaSource) > DEFAULT_TRANSCODE_MAX_HEIGHT)
+        ? null
+        : DEFAULT_TRANSCODE_MAX_HEIGHT;
+
       const session = {
         playbackId,
         targetId,
@@ -829,11 +894,14 @@ export class EmbyService {
         isPaused: false,
         isMuted: false,
         volumeLevel: 100,
-        playMethod: transcodingSource ? "Transcode" : "DirectStream",
+        playMethod: selectedMode === "hls" ? "Transcode" : "DirectStream",
         baseStreamMode,
         streamMode,
-        directSession: null,
-        directInitialization: null,
+        mediaTransport: mediaTransport ?? null,
+        transcodeMaxHeight,
+        localHlsSession: null,
+        hlsProxySession: null,
+        startedAbortController: new AbortController(),
         directResolvedUrl: null,
         directStreamUrl: null,
         directStreamGeneration: 0,
@@ -854,153 +922,88 @@ export class EmbyService {
           ? Number(mediaSource.RunTimeTicks) / 10_000_000
           : null
       };
-      // 同一渲染目标每次只保留一个活动会话。渲染器快速重开 / 导航 / 漏发 stop 时，
-      // 旧会话的 ffmpeg 子进程会一直存活、服务端也一直显示 Playing，直到目标断开。
-      // 停旧会话（至少一个网络 RTT）与下面的流搭建/烧录字幕下载互不依赖：并行启动，
-      // 注册新会话前再 await，首帧少一个串行 RTT（内部 allSettled，不会 reject）。
+
+      // 停旧会话与新会话资源准备并行启动，注册新会话前再 await，首帧少一个串行 RTT。
       const stopOldSessions = this.#stopSessionsForTarget(client, targetId, { signal });
-      if (directSource || ffmpegSource) {
-        const localSource = directSource ?? ffmpegSource;
-        session.directStreamUrl = sanitizeDirectStreamUrl(client.baseUrl, localSource.DirectStreamUrl);
-        session.readRange = async ({
-          start,
-          end,
-          resolvedUrl,
-          refreshPositionTicks = session.positionTicks,
-          signal: rangeSignal
-        }) => {
-          const load = async (cachedUrl) => {
-            const generation = session.directStreamGeneration;
-            const result = await client.loadDirectRange(session.directStreamUrl, {
-              start,
-              end,
-              resolvedUrl: cachedUrl,
-              signal: rangeSignal
-            });
-            return { generation, result };
-          };
-          let loaded;
-          try {
-            loaded = await load(resolvedUrl ?? session.directResolvedUrl);
-          } catch (error) {
-            if (error?.code !== "DIRECT_URL_EXPIRED") throw error;
-            session.directResolvedUrl = null;
-            try {
-              loaded = await load(null);
-            } catch (retryError) {
-              if (retryError?.code !== "DIRECT_URL_EXPIRED") throw retryError;
-              await this.#refreshDirectStreamUrl(client, session, refreshPositionTicks, rangeSignal);
-              loaded = await load(null);
-            }
-          }
-          if (
-            loaded.result.resolvedUrl
-            && loaded.generation === session.directStreamGeneration
-          ) {
-            session.directResolvedUrl = loaded.result.resolvedUrl;
-          }
-          return loaded.result;
-        };
-        if (typeof client.openDirectRangeStream === "function") {
-          session.openRangeStream = async ({
-            start,
-            end = null,
-            refreshPositionTicks = session.positionTicks,
-            signal: rangeSignal
-          }) => {
-            const open = async (cachedUrl) => {
-              const generation = session.directStreamGeneration;
-              const result = await client.openDirectRangeStream(session.directStreamUrl, {
-                start,
-                end,
-                resolvedUrl: cachedUrl,
-                signal: rangeSignal
-              });
-              return { generation, result };
-            };
-            let opened;
-            try {
-              opened = await open(session.directResolvedUrl);
-            } catch (error) {
-              if (error?.code !== "DIRECT_URL_EXPIRED") throw error;
-              session.directResolvedUrl = null;
-              try {
-                opened = await open(null);
-              } catch (retryError) {
-                if (retryError?.code !== "DIRECT_URL_EXPIRED") throw retryError;
-                await this.#refreshDirectStreamUrl(client, session, refreshPositionTicks, rangeSignal);
-                opened = await open(null);
-              }
-            }
-            if (
-              opened.result.resolvedUrl
-              && opened.generation === session.directStreamGeneration
-            ) {
-              session.directResolvedUrl = opened.result.resolvedUrl;
-            }
-            return opened.result;
-          };
-        }
+      if (selectedMode !== "hls") {
+        session.directStreamUrl = sanitizeDirectStreamUrl(client.baseUrl, mediaSource.DirectStreamUrl);
+        this.#attachRangeReaders(client, session);
         if (needsLocalSubtitleFile(selectedSubtitle)) {
           session.subtitleData = await this.#loadBurnInSubtitle(client, session, selectedSubtitle, signal);
         }
-        session.directSession = this.#createDirectSession(session, selectedSubtitle);
       }
-      // 停旧会话在流搭建前已并行启动（见上方注释），注册新会话前确保收尾。
-      await stopOldSessions;
-      this.playbacks.set(playbackId, session);
+
+      let directMediaUrl = null;
+      let hlsUrl = null;
+      let hlsProxyUrl = null;
       try {
-        await this.#reportPlaybackStartedBestEffort(client, session, { signal });
+        if (session.streamMode === "direct-mp4") {
+          const mediaProxySession = await this.#registerMediaProxySession(client, session.directStreamUrl);
+          directMediaUrl = mediaProxySession
+            ? (this.interceptor?.toUrl(mediaProxySession.urlFor(session.directStreamUrl)) ?? null)
+            : null;
+          if (directMediaUrl) {
+            session.hlsProxySession = mediaProxySession;
+          } else {
+            if (mediaProxySession) this.hlsProxy.unregister(mediaProxySession.secret);
+            if (!this.ffmpegAvailable) {
+              throw new EmbyError("FFMPEG_UNAVAILABLE", "原生直放通道不可用且未安装系统 FFmpeg");
+            }
+            session.baseStreamMode = "local-hls";
+            session.streamMode = "local-hls";
+          }
+        }
+        if (session.streamMode === "local-hls") {
+          session.localHlsSession = this.#createLocalHlsSession(session, selectedSubtitle);
+          hlsUrl = localHlsPlaylistUrl(playbackId);
+          const localProxySession = await this.#registerLocalHlsProxySession(session.localHlsSession);
+          if (localProxySession) {
+            session.hlsProxySession = localProxySession;
+            hlsProxyUrl = localProxySession.urlFor("index.m3u8");
+          }
+        } else if (session.streamMode === "hls") {
+          hlsUrl = client.hlsUrl(itemId, session);
+          const remoteProxySession = await this.#registerMediaProxySession(client, hlsUrl);
+          if (remoteProxySession) {
+            session.hlsProxySession = remoteProxySession;
+            hlsProxyUrl = remoteProxySession.urlFor(hlsUrl);
+          }
+        }
+        await stopOldSessions;
+        signal?.throwIfAborted();
       } catch (error) {
-        this.playbacks.delete(playbackId);
         session.subtitleLoader?.dispose();
         session.subtitleFullLoader?.dispose();
-        session.directSession?.destroy();
-        if (transcodingSource) await client.stopActiveEncoding(playSessionId).catch(() => {});
+        session.localHlsSession?.destroy();
+        this.#releaseHlsProxySession(session);
+        if (selectedMode === "hls") await client.stopActiveEncoding(playSessionId).catch(() => {});
         throw error;
       }
+
+      this.playbacks.set(playbackId, session);
+      // Started 只是服务端续播遥测，后台异步发送，绝不阻塞首帧起播。
+      void this.#reportPlaybackStartedBestEffort(client, session, {
+        signal: session.startedAbortController.signal
+      }).catch(() => {});
+
       const result = {
         playbackId,
         itemId,
         mediaSourceId,
         playSessionId,
-        streamMode,
+        streamMode: session.streamMode,
         startPositionTicks,
         subtitles,
         selectedSubtitleIndex: selectedSubtitleStreamIndex,
         subtitleMode,
-        // 播放界面 chrome 透出的画质标签（与选源 chips 同源：分辨率档 + 容器 + 编码）
-        qualityLabel: mapMediaSourceOption(mediaSource).label + (streamMode === "ffmpeg-fmp4" && videoColorInfo(mediaSource).requiresToneMapping ? " → SDR" : ""),
+        qualityLabel: formatQualityLabel(mediaSource, session.streamMode, session.transcodeMaxHeight),
         sourceKey: mediaSourceId
           ? computeSourceKey(mediaSource, mediaSources.indexOf(mediaSource))
           : null
       };
-      // Renderer 的 SourceBuffer 配额按字节而不是按时长计算。把实际送入 MSE
-      // 的估算视频码率传给前端，让相同的内存预算在 2 Mbps 与 40 Mbps 下都成立。
-      const mediaBitrate = mseBitrateFor(mediaSource, streamMode, selectedSubtitle);
-      if (mediaBitrate !== undefined) result.mediaBitrate = mediaBitrate;
-      // 原生直放只在 CDP 媒体拦截可用时开启：Codex 的 CSP 禁止页面（含 blob
-      // 子文档）直连 loopback，其余情况由 Renderer 走 MSE + RPC 分片。
-      if (mediaTransport === "intercept" && streamMode === "direct-mp4" && session.directStreamUrl) {
-        const mediaProxySession = await this.#registerMediaProxySession(client, session.directStreamUrl);
-        const directMediaUrl = mediaProxySession
-          ? (this.interceptor?.toUrl(mediaProxySession.urlFor(session.directStreamUrl)) ?? null)
-          : null;
-        if (directMediaUrl) {
-          session.hlsProxySession = mediaProxySession;
-          result.directMediaUrl = directMediaUrl;
-        } else if (mediaProxySession) {
-          this.hlsProxy.unregister(mediaProxySession.secret);
-        }
-      }
-      if (transcodingSource) {
-        result.hlsUrl = client.hlsUrl(itemId, session);
-        const hlsProxySession = await this.#registerMediaProxySession(client, result.hlsUrl);
-        if (hlsProxySession) {
-          session.hlsProxySession = hlsProxySession;
-          result.hlsProxyUrl = hlsProxySession.urlFor(result.hlsUrl);
-        }
-      }
+      if (directMediaUrl) result.directMediaUrl = directMediaUrl;
+      if (hlsUrl) result.hlsUrl = hlsUrl;
+      if (hlsProxyUrl) result.hlsProxyUrl = hlsProxyUrl;
       return result;
     });
   }
@@ -1032,11 +1035,11 @@ export class EmbyService {
           const abort = () => controller.abort(loadSignal.reason);
           loadSignal.addEventListener("abort", abort, { once: true });
           if (loadSignal.aborted) abort();
-          // 服务端已缓存的字幕通常瞬间返回；给它短暂先手，避免无谓启动 FFmpeg。
-          const window = delay(300, undefined, { signal: controller.signal }).then(() => this.subtitleWindowImpl({
-              readRange: session.readRange, openRangeStream: session.openRangeStream,
-              index: subtitle.index, positionSeconds, signal: controller.signal
-            }));
+          // 前端已等到首帧出画才拉字幕；给服务端字幕接口 500ms 先手，超时即启动本地窗口提取。
+          const window = delay(500, undefined, { signal: controller.signal }).then(() => this.subtitleWindowImpl({
+            readRange: session.readRange, openRangeStream: session.openRangeStream,
+            index: subtitle.index, positionSeconds, signal: controller.signal
+          }));
           try {
             result = await Promise.any([window, full]);
           } catch (error) {
@@ -1125,14 +1128,32 @@ export class EmbyService {
     }
 
     return this.#withSession(async (client) => {
-      const nextStreamMode = nextMode === "burn-in" && session.baseStreamMode !== "hls"
-        ? "ffmpeg-fmp4"
+      let nextStreamMode = nextMode === "burn-in" && session.baseStreamMode !== "hls"
+        ? "local-hls"
         : session.baseStreamMode;
       let replacement = null;
-      let replacementInitialization = null;
+      let replacementProxy = null;
+      let replacementDirectMediaUrl = null;
       let replacementHls = null;
       let subtitleData = null;
-      if (nextStreamMode !== "hls") {
+
+      if (nextStreamMode === "direct-mp4") {
+        const mediaProxySession = await this.#registerMediaProxySession(client, session.directStreamUrl);
+        replacementDirectMediaUrl = mediaProxySession
+          ? (this.interceptor?.toUrl(mediaProxySession.urlFor(session.directStreamUrl)) ?? null)
+          : null;
+        if (replacementDirectMediaUrl) {
+          replacementProxy = mediaProxySession;
+        } else {
+          if (mediaProxySession) this.hlsProxy.unregister(mediaProxySession.secret);
+          nextStreamMode = "local-hls";
+        }
+      }
+
+      if (nextStreamMode === "local-hls") {
+        if (!this.ffmpegAvailable) {
+          throw new EmbyError("FFMPEG_UNAVAILABLE", "此字幕需要系统 FFmpeg 烧录；请关闭字幕或安装 FFmpeg");
+        }
         subtitleData = needsLocalSubtitleFile(subtitle)
           ? await this.#loadBurnInSubtitle(client, session, subtitle, signal)
           : null;
@@ -1143,28 +1164,24 @@ export class EmbyService {
           positionTicks,
           subtitleData
         };
-        const initializeReplacement = async ({ preferChunkedRange = false } = {}) => {
-          const next = this.#createDirectSession(candidate, subtitle, { preferChunkedRange });
+        const warmReplacement = async ({ preferChunkedRange = false } = {}) => {
+          const next = this.#createLocalHlsSession(candidate, subtitle, { preferChunkedRange });
           try {
-            const initialization = await next.initialize({
-              startTimeSeconds: positionTicks / 10_000_000,
-              signal
-            });
-            return { directSession: next, initialization };
+            await next.warm({ startTimeSeconds: positionTicks / 10_000_000, signal });
+            return next;
           } catch (error) {
             next.destroy();
             throw error;
           }
         };
         try {
-          ({ directSession: replacement, initialization: replacementInitialization } = await initializeReplacement());
+          replacement = await warmReplacement();
         } catch (error) {
           // 切换本机烧录字幕时，旧 FFmpeg 会保留到新流就绪。少数 CDN 会拒绝两条
           // 长 Range 流重复读取 MKV 尾部，并把它误报成签名过期；有限分块 Range
           // 不依赖第二条长连接，且仍保持“新流成功后再替换旧流”的事务语义。
           if (
             error?.code !== "DIRECT_URL_EXPIRED"
-            || nextStreamMode !== "ffmpeg-fmp4"
             || typeof session.openRangeStream !== "function"
             || typeof session.readRange !== "function"
           ) throw error;
@@ -1172,26 +1189,19 @@ export class EmbyService {
             mediaSourceId: session.mediaSourceId
           });
           try {
-            ({ directSession: replacement, initialization: replacementInitialization } = await initializeReplacement({
-              preferChunkedRange: true
-            }));
+            replacement = await warmReplacement({ preferChunkedRange: true });
           } catch (retryError) {
-            // 分块重试仍被拒：这类 CDN 的反盗连按“同一签名地址不能有第二个读者”卡，
-            // 新旧流根本无法共存（线上实测：分块请求也一律 403）。此时事务语义让位于
-            // 可用性——先停掉旧流（放弃第一位读者），再试最后一次；再失败才向上抛，
-            // 旧播放由渲染层走播放错误页重开。
             if (retryError?.code !== "DIRECT_URL_EXPIRED") throw retryError;
             this.#log("warn", "CDN 拒绝新旧媒体流共存，停止旧流后重试字幕流初始化", {
               mediaSourceId: session.mediaSourceId
             });
-            session.directSession?.destroy();
-            session.directSession = null;
-            ({ directSession: replacement, initialization: replacementInitialization } = await initializeReplacement({
-              preferChunkedRange: true
-            }));
+            session.localHlsSession?.destroy();
+            session.localHlsSession = null;
+            replacement = await warmReplacement({ preferChunkedRange: true });
           }
         }
-      } else {
+        replacementProxy = await this.#registerLocalHlsProxySession(replacement);
+      } else if (nextStreamMode === "hls") {
         replacementHls = await this.#prepareHlsSubtitleSelection(
           client,
           session,
@@ -1202,10 +1212,13 @@ export class EmbyService {
         );
       }
 
-      const previousDirect = session.directSession;
+      const previousLocal = session.localHlsSession;
       const previousHls = session.streamMode === "hls" ? { ...session } : null;
-      session.directSession = replacement;
-      session.directInitialization = replacementInitialization;
+      const previousProxy = session.hlsProxySession;
+      session.localHlsSession = replacement;
+      if (replacementProxy || nextStreamMode !== "hls") {
+        session.hlsProxySession = replacementProxy;
+      }
       session.streamMode = nextStreamMode;
       session.playMethod = nextStreamMode === "hls" ? "Transcode" : "DirectStream";
       if (replacementHls) {
@@ -1220,7 +1233,10 @@ export class EmbyService {
       session.subtitleData = subtitleData;
       session.positionTicks = positionTicks;
       session.startTimeTicks = positionTicks;
-      previousDirect?.destroy();
+      previousLocal?.destroy();
+      if (previousProxy && previousProxy !== session.hlsProxySession) {
+        this.hlsProxy?.unregister(previousProxy.secret);
+      }
       if (previousHls) {
         const cleanup = await Promise.allSettled([
           client.reportPlaybackStopped(previousHls, { signal }),
@@ -1234,37 +1250,77 @@ export class EmbyService {
           });
         }
       }
-      return this.#subtitleSelectionDto(session, true, client);
+      return this.#subtitleSelectionDto(session, true, client, replacementDirectMediaUrl);
     });
   }
 
-  async initializeDirectPlayback(params, { signal } = {}) {
-    const session = this.#directPlayback(params);
-    if (session.directInitialization) {
-      const initialization = session.directInitialization;
-      session.directInitialization = null;
-      return initialization;
+  async fetchLocalHls(params, { signal } = {}) {
+    const session = this.#playback(params);
+    if (session.streamMode !== "local-hls" || !session.localHlsSession) {
+      throw new EmbyError("PLAYBACK_MODE_MISMATCH", "当前播放会话不是本地 HLS 模式");
     }
-    return session.directSession.initialize({
-      startTimeSeconds: session.startTimeTicks / 10_000_000,
-      signal
-    });
+    const resource = requiredString(params, "resource", "缺少本地 HLS 资源名");
+    const loaded = await session.localHlsSession.readResource(resource, { signal });
+    if (loaded.encoding === "utf8") {
+      return { data: loaded.text, encoding: "utf8", contentType: loaded.contentType };
+    }
+    return {
+      data: Buffer.from(loaded.bytes).toString("base64"),
+      encoding: "base64",
+      contentType: loaded.contentType
+    };
   }
 
-  async nextDirectPlayback(params, { signal } = {}) {
-    return this.#directPlayback(params).directSession.next({ signal });
-  }
-
-  async seekDirectPlayback(params, { signal } = {}) {
-    const session = this.#directPlayback(params);
-    const timeSeconds = Math.max(0, Number(params?.timeSeconds) || 0);
-    session.positionTicks = secondsToTicks(timeSeconds);
-    const result = await session.directSession.seek(timeSeconds, { signal });
-    const actualTimeSeconds = Number(result?.timeSeconds);
-    session.startTimeTicks = secondsToTicks(
-      Number.isFinite(actualTimeSeconds) && actualTimeSeconds >= 0 ? actualTimeSeconds : timeSeconds
-    );
-    return result;
+  async fallbackToLocalHls(params, { signal } = {}) {
+    signal?.throwIfAborted();
+    const session = this.#playback(params);
+    if (params?.positionTicks !== undefined) {
+      session.positionTicks = Math.max(0, Math.round(Number(params.positionTicks) || 0));
+      session.startTimeTicks = session.positionTicks;
+    } else if (params?.positionSeconds !== undefined) {
+      session.positionTicks = secondsToTicks(params.positionSeconds);
+      session.startTimeTicks = session.positionTicks;
+    }
+    if (session.streamMode === "local-hls" && session.localHlsSession) {
+      return {
+        playbackId: session.playbackId,
+        streamMode: "local-hls",
+        hlsUrl: localHlsPlaylistUrl(session.playbackId),
+        ...(session.hlsProxySession ? { hlsProxyUrl: session.hlsProxySession.urlFor("index.m3u8") } : {}),
+        startPositionTicks: session.positionTicks,
+        qualityLabel: formatQualityLabel(session.mediaSource, "local-hls", session.transcodeMaxHeight)
+      };
+    }
+    if (session.streamMode !== "direct-mp4") {
+      throw new EmbyError("PLAYBACK_MODE_MISMATCH", "当前播放会话不支持降级到本地 HLS");
+    }
+    if (!this.ffmpegAvailable) {
+      throw new EmbyError("FFMPEG_UNAVAILABLE", "原生直放失败且未安装系统 FFmpeg");
+    }
+    const selectedSubtitle = session.subtitles.find((subtitle) => subtitle.index === session.subtitleStreamIndex) ?? null;
+    const localSession = this.#createLocalHlsSession(session, selectedSubtitle);
+    let localProxySession = null;
+    try {
+      localProxySession = await this.#registerLocalHlsProxySession(localSession);
+      signal?.throwIfAborted();
+    } catch (error) {
+      localSession.destroy();
+      if (localProxySession?.secret) this.hlsProxy?.unregister(localProxySession.secret);
+      throw error;
+    }
+    this.#releaseHlsProxySession(session);
+    session.localHlsSession = localSession;
+    session.hlsProxySession = localProxySession;
+    session.streamMode = "local-hls";
+    session.baseStreamMode = "local-hls";
+    return {
+      playbackId: session.playbackId,
+      streamMode: "local-hls",
+      hlsUrl: localHlsPlaylistUrl(session.playbackId),
+      ...(localProxySession ? { hlsProxyUrl: localProxySession.urlFor("index.m3u8") } : {}),
+      startPositionTicks: session.positionTicks,
+      qualityLabel: formatQualityLabel(session.mediaSource, "local-hls", session.transcodeMaxHeight)
+    };
   }
 
   async progressPlayback(params, { signal } = {}) {
@@ -1314,6 +1370,7 @@ export class EmbyService {
       const result = await client.loadResource(url, {
         signal,
         responseType: wantsText ? "text" : "bytes",
+        resourceType,
         maxBytes: Math.min(DEFAULT_RESOURCE_LIMIT, Math.max(1, Number(params?.maxBytes) || DEFAULT_RESOURCE_LIMIT))
       });
       return wantsText
@@ -1333,10 +1390,10 @@ export class EmbyService {
     if (failures.length > 0) {
       this.#log("warn", "renderer 断开后仍有 Emby 播放会话未停止", { count: failures.length });
       // 重试耗尽：远端或许还显示 Playing，但本地不能留僵尸会话——#stopOne 失败路径
-      // 不会从 playbacks 移除，directSession 已销毁的会话仍会被 progressPlayback
-      // 命中、继续向服务端上报进度。与 #stopSessionsForTarget 语义一致：本地一定回收。
+      // 不会从 playbacks 移除，本地一定回收。
       for (const session of failures) {
-        session.directSession?.destroy();
+        session.startedAbortController?.abort();
+        session.localHlsSession?.destroy();
         this.#releaseHlsProxySession(session);
         this.playbacks.delete(session.playbackId);
       }
@@ -1522,12 +1579,13 @@ export class EmbyService {
   }
 
   async #stopOne(client, session, { signal } = {}) {
+    session.startedAbortController?.abort();
     session.subtitleLoader?.dispose();
     session.subtitleFullLoader?.dispose();
     const existing = this.stoppingPlaybacks.get(session.playbackId);
     if (existing) return existing;
     const stopping = (async () => {
-      session.directSession?.destroy();
+      session.localHlsSession?.destroy();
       this.#releaseHlsProxySession(session);
       const operations = [client.reportPlaybackStopped(session, { signal })];
       if (session.playMethod === "Transcode") {
@@ -1564,10 +1622,11 @@ export class EmbyService {
     const sessions = [...this.playbacks.values()].filter((session) => session.targetId === targetId);
     await Promise.allSettled(sessions.map(async (session) => {
       session.stopped = true;
+      session.startedAbortController?.abort();
       // 与 #stopOne 一致：字幕加载器（含 FFmpeg 子进程与缓存）随会话一起回收。
       session.subtitleLoader?.dispose();
       session.subtitleFullLoader?.dispose();
-      session.directSession?.destroy();
+      session.localHlsSession?.destroy();
       this.#releaseHlsProxySession(session);
       this.playbacks.delete(session.playbackId);
       if (!client) return;
@@ -1644,7 +1703,7 @@ export class EmbyService {
 
   // 切换 / 移除 / 重新登录另一个服务器时，必须容忍旧服务器的停止上报失败：
   // 若旧服务器离线，reportPlaybackStopped 会失败，绝不能因此把用户卡在坏服务器上。
-  // 本地资源一定回收（销毁 directSession、清空 playbacks），只把远端上报失败降级为日志。
+  // 本地资源一定回收（销毁 localHlsSession、清空 playbacks），只把远端上报失败降级为日志。
   async #stopAllBestEffort({ signal } = {}) {
     try {
       await this.#stopAllWithRetry({ signal });
@@ -1652,7 +1711,8 @@ export class EmbyService {
       this.#log("warn", "切换服务器前停止播放失败，已本地清理", { code: error?.code, message: error?.message });
     } finally {
       for (const session of this.playbacks.values()) {
-        session.directSession?.destroy();
+        session.startedAbortController?.abort();
+        session.localHlsSession?.destroy();
         this.#releaseHlsProxySession(session);
       }
       this.playbacks.clear();
@@ -1683,6 +1743,88 @@ export class EmbyService {
     const session = this.playbacks.get(playbackId);
     if (!session) throw new EmbyError("PLAYBACK_NOT_FOUND", "播放会话不存在或已经结束");
     return session;
+  }
+
+  #attachRangeReaders(client, session) {
+    session.readRange = async ({
+      start,
+      end,
+      resolvedUrl,
+      refreshPositionTicks = session.positionTicks,
+      signal: rangeSignal
+    }) => {
+      const load = async (cachedUrl) => {
+        const generation = session.directStreamGeneration;
+        const result = await client.loadDirectRange(session.directStreamUrl, {
+          start,
+          end,
+          resolvedUrl: cachedUrl,
+          signal: rangeSignal
+        });
+        return { generation, result };
+      };
+      let loaded;
+      try {
+        loaded = await load(resolvedUrl ?? session.directResolvedUrl);
+      } catch (error) {
+        if (error?.code !== "DIRECT_URL_EXPIRED") throw error;
+        session.directResolvedUrl = null;
+        try {
+          loaded = await load(null);
+        } catch (retryError) {
+          if (retryError?.code !== "DIRECT_URL_EXPIRED") throw retryError;
+          await this.#refreshDirectStreamUrl(client, session, refreshPositionTicks, rangeSignal);
+          loaded = await load(null);
+        }
+      }
+      if (
+        loaded.result.resolvedUrl
+        && loaded.generation === session.directStreamGeneration
+      ) {
+        session.directResolvedUrl = loaded.result.resolvedUrl;
+      }
+      return loaded.result;
+    };
+    if (typeof client.openDirectRangeStream === "function") {
+      session.openRangeStream = async ({
+        start,
+        end = null,
+        refreshPositionTicks = session.positionTicks,
+        signal: rangeSignal
+      }) => {
+        const open = async (cachedUrl) => {
+          const generation = session.directStreamGeneration;
+          const result = await client.openDirectRangeStream(session.directStreamUrl, {
+            start,
+            end,
+            resolvedUrl: cachedUrl,
+            signal: rangeSignal
+          });
+          return { generation, result };
+        };
+        let opened;
+        try {
+          opened = await open(session.directResolvedUrl);
+        } catch (error) {
+          if (error?.code !== "DIRECT_URL_EXPIRED") throw error;
+          session.directResolvedUrl = null;
+          try {
+            opened = await open(null);
+          } catch (retryError) {
+            if (retryError?.code !== "DIRECT_URL_EXPIRED") throw retryError;
+            await this.#refreshDirectStreamUrl(client, session, refreshPositionTicks, rangeSignal);
+            opened = await open(null);
+          }
+        }
+        if (
+          opened.result.resolvedUrl
+          && opened.generation === session.directStreamGeneration
+        ) {
+          session.directResolvedUrl = opened.result.resolvedUrl;
+        }
+        return opened.result;
+      };
+    }
   }
 
   // 旧直连入口整体过期（重解析后 CDN 仍拒绝）时，重新取 PlaybackInfo 换新的 DirectStreamUrl。
@@ -1716,21 +1858,20 @@ export class EmbyService {
     return session.directRefreshPromise;
   }
 
-  #createDirectSession(session, subtitle, { preferChunkedRange = false } = {}) {
+  #createLocalHlsSession(session, subtitle, { preferChunkedRange = false } = {}) {
     const readRange = typeof session.readRange === "function"
       ? (options) => session.readRange({ ...options, refreshPositionTicks: session.positionTicks })
       : null;
     const openRangeStream = !preferChunkedRange && typeof session.openRangeStream === "function"
       ? (options) => session.openRangeStream({ ...options, refreshPositionTicks: session.positionTicks })
       : null;
-    if (session.streamMode === "direct-mp4") {
-      return this.directSessionFactory({ readRange, openRangeStream });
-    }
-    return this.ffmpegSessionFactory({
+    return this.localHlsSessionFactory({
       readRange,
       openRangeStream,
       mediaSource: session.mediaSource,
       durationSeconds: session.durationSeconds,
+      initialStartTimeSeconds: session.startTimeTicks / 10_000_000,
+      maxHeight: session.transcodeMaxHeight ?? null,
       subtitleTrack: subtitle?.mode === "burn-in" ? subtitle : null,
       subtitleData: subtitle?.mode === "burn-in" ? session.subtitleData : null
     });
@@ -1819,14 +1960,11 @@ export class EmbyService {
       : session.durationSeconds;
     const hlsUrl = client.hlsUrl(session.itemId, candidate);
     try {
-      // manifest 探测（触发服务端转码并验证 URL 可用）与 reportPlaybackStarted 互不
-      // 依赖：并行发起，字幕切换少一个串行 RTT。探测保留 GET（Emby 收到 manifest
-      // 请求才启动转码，改 HEAD 不会触发）；渲染侧 hls.js 经本地代理的二次拉取
-      // 命中已启动的转码会话，代价很小。任一步失败都停掉编码会话再抛。
       await Promise.all([
         client.loadResource(hlsUrl, {
           signal,
           responseType: "text",
+          resourceType: "hls",
           maxBytes: MAX_HLS_MANIFEST_BYTES
         }),
         this.#reportPlaybackStartedBestEffort(client, candidate, { signal })
@@ -1838,7 +1976,7 @@ export class EmbyService {
     return candidate;
   }
 
-  #subtitleSelectionDto(session, restartRequired, client = null) {
+  #subtitleSelectionDto(session, restartRequired, client = null, directMediaUrl = null) {
     const result = {
       playbackId: session.playbackId,
       mediaSourceId: session.mediaSourceId,
@@ -1849,30 +1987,27 @@ export class EmbyService {
       streamMode: session.streamMode,
       startPositionTicks: session.positionTicks
     };
-    const mediaBitrate = mseBitrateFor(
-      session.mediaSource,
-      session.streamMode,
-      session.subtitles.find((subtitle) => subtitle.index === session.subtitleStreamIndex) ?? null
-    );
-    if (mediaBitrate !== undefined) result.mediaBitrate = mediaBitrate;
-    // 字幕切换可能换了媒体源（HLS 重新选源），画质标签同步更新。
-    if (session.mediaSource) result.qualityLabel = mapMediaSourceOption(session.mediaSource).label;
-    if (session.streamMode === "hls") {
+    if (session.mediaSource) {
+      result.qualityLabel = formatQualityLabel(session.mediaSource, session.streamMode, session.transcodeMaxHeight);
+    }
+    if (session.streamMode === "direct-mp4" && directMediaUrl) {
+      result.directMediaUrl = directMediaUrl;
+    } else if (session.streamMode === "local-hls") {
+      result.hlsUrl = localHlsPlaylistUrl(session.playbackId);
+      const hlsProxyUrl = session.hlsProxySession?.urlFor("index.m3u8");
+      if (hlsProxyUrl) result.hlsProxyUrl = hlsProxyUrl;
+    } else if (session.streamMode === "hls") {
       const activeClient = client ?? this.client;
       result.hlsUrl = activeClient.hlsUrl(session.itemId, session);
-      // 字幕切换重建了 hlsUrl（PlaySessionId / 烧录参数变化），代理入口同步更新；
-      // 会话 secret 不变（pathPrefix 以 itemId 为界，与本会话一致）。
       const hlsProxyUrl = session.hlsProxySession?.urlFor(result.hlsUrl);
       if (hlsProxyUrl) result.hlsProxyUrl = hlsProxyUrl;
     }
     return result;
   }
 
-  // 为一次 HLS 或原生 MP4 播放注册本地代理会话。pathPrefix 取媒体 URL 所在目录
+  // 为一次远端 HLS 或原生直放注册本地代理会话。pathPrefix 取媒体 URL 所在目录
   // （含 baseUrl 可能携带的子路径，如 /emby/Videos/<itemId>/），把可代理的
-  // 路径收口到该视频自己的媒体端点。Codex 主文档 CSP 会阻止 loopback：HLS
-  // 回退到有界 RPC loader，原生 MP4 经 CDP 媒体拦截（media-intercept.mjs）访问；
-  // 拦截不可用时回退 MP4Box/MSE。RPC 响应使用 callFunctionOn 参数，不生成动态脚本。
+  // 路径收口到该视频自己的媒体端点。
   async #registerMediaProxySession(client, mediaUrl) {
     if (!this.hlsProxy) return null;
     try {
@@ -1893,6 +2028,23 @@ export class EmbyService {
     }
   }
 
+  // 为 LocalHlsSession 注册本地只读 HLS 路由（CSP 允许 loopback 的宿主可零 CDP 流量直拉分片）。
+  async #registerLocalHlsProxySession(localHlsSession) {
+    if (!this.hlsProxy || typeof this.hlsProxy.registerLocal !== "function") return null;
+    try {
+      await this.hlsProxy.start();
+      return this.hlsProxy.registerLocal({
+        readResource: (resource, options) => localHlsSession.readResource(resource, options)
+      });
+    } catch (error) {
+      this.#log("warn", "本地 HLS 回环代理不可用，回退到有界 RPC 加载通道", {
+        code: error?.code,
+        message: error?.message
+      });
+      return null;
+    }
+  }
+
   #releaseHlsProxySession(session) {
     const hlsProxySession = session.hlsProxySession;
     session.hlsProxySession = null;
@@ -1900,17 +2052,64 @@ export class EmbyService {
   }
 
   // 媒体代理的上游实现：同源走当前 client 的 fetch（附带同源流超时 dispatcher），
-  // 跨源走带 DNS 校验的外网传输；重定向逐跳校验，token 绝不泄露到跨源。
-  async #mediaUpstream({ url, method = "GET", headers, signal }) {
+  // 跨源走带 DNS 校验的外网传输；重定向逐跳校验，token 绝不泄露到跨源；
+  // 会话级缓存已校验的 302 CDN 目标，避免原生直放每次 Range 请求都重复绕路 Emby 源站。
+  async #mediaUpstream({ url, method = "GET", headers, signal, proxySession = null }) {
     const client = this.client;
     if (!client) throw new EmbyError("NOT_CONNECTED", "请先连接 Emby 服务器");
     const baseOrigin = new URL(client.baseUrl).origin;
+    const wrapResponse = (response, idleGuard) => {
+      if (!idleGuard) return response;
+      if (!response.body || typeof response.body[Symbol.asyncIterator] !== "function") {
+        idleGuard.release();
+        return response;
+      }
+      return {
+        ok: response.ok,
+        status: response.status,
+        statusText: response.statusText,
+        headers: response.headers,
+        url: response.url,
+        body: idleGuard.wrapBody(response.body)
+      };
+    };
+
+    const cachedTarget = proxySession?.redirectCache?.get(url);
+    if (cachedTarget) {
+      const externalHeaders = { ...headers, "User-Agent": EMBY_USER_AGENT };
+      delete externalHeaders["X-Emby-Token"];
+      delete externalHeaders["X-Emby-Authorization"];
+      const requestImpl = client.directStreamFetchImpl ?? client.fetchImpl;
+      const idleGuard = client.streamIdleTimeoutMs ? createStreamIdleGuard(signal, client.streamIdleTimeoutMs) : null;
+      try {
+        const pending = requestImpl(new URL(cachedTarget), {
+          method,
+          headers: externalHeaders,
+          signal: idleGuard?.signal ?? signal,
+          redirect: "manual"
+        });
+        const response = await (idleGuard ? idleGuard.wait(pending) : pending);
+        if (![301, 302, 303, 307, 308, 401, 403, 404, 410].includes(response.status)) {
+          return wrapResponse(response, idleGuard);
+        }
+        idleGuard?.release();
+        if (typeof response.body?.cancel === "function") await response.body.cancel().catch(() => {});
+        else response.body?.destroy?.();
+        proxySession.redirectCache.delete(url);
+      } catch (error) {
+        idleGuard?.release();
+        proxySession.redirectCache.delete(url);
+        if (signal?.aborted) throw error;
+      }
+    }
+
     const requestHeaders = {
       ...headers,
       "User-Agent": EMBY_USER_AGENT,
       "X-Emby-Authorization": embyAuthorizationHeader(client.deviceId)
     };
     let current = new URL(url);
+    let redirectedExternal = false;
     for (let redirectCount = 0; redirectCount <= 3; redirectCount += 1) {
       const external = current.origin !== baseOrigin;
       if (external) {
@@ -1935,20 +2134,13 @@ export class EmbyService {
         throw error;
       }
       if (![301, 302, 303, 307, 308].includes(response.status)) {
-        if (!idleGuard) return response;
-        if (!response.body || typeof response.body[Symbol.asyncIterator] !== "function") {
-          idleGuard.release();
-          return response;
+        if (redirectedExternal && external && response.status >= 200 && response.status < 400 && proxySession?.redirectCache) {
+          if (proxySession.redirectCache.size >= 64) {
+            proxySession.redirectCache.delete(proxySession.redirectCache.keys().next().value);
+          }
+          proxySession.redirectCache.set(url, current.href);
         }
-        // 本地代理只用到 status / headers / url / body；body 换成带空闲超时的包装流。
-        return {
-          ok: response.ok,
-          status: response.status,
-          statusText: response.statusText,
-          headers: response.headers,
-          url: response.url,
-          body: idleGuard.wrapBody(response.body)
-        };
+        return wrapResponse(response, idleGuard);
       }
       idleGuard?.release();
       const location = response.headers.get("location");
@@ -1958,19 +2150,16 @@ export class EmbyService {
         throw new EmbyError("UNSAFE_MEDIA_REDIRECT", "媒体资源重定向无效或次数过多");
       }
       const next = new URL(location, current);
-      current = next.origin === baseOrigin
-        ? validateSameOriginResource(client.baseUrl, next)
-        : await validateExternalMediaUrl(next, { dnsLookup: client.dnsLookup });
+      if (next.origin === baseOrigin) {
+        current = validateSameOriginResource(client.baseUrl, next);
+      } else {
+        current = typeof client.validateExternalUrlOnce === "function"
+          ? await client.validateExternalUrlOnce(next)
+          : await validateExternalMediaUrl(next, { dnsLookup: client.dnsLookup });
+        redirectedExternal = true;
+      }
     }
     throw new EmbyError("UNSAFE_MEDIA_REDIRECT", "媒体资源重定向次数过多");
-  }
-
-  #directPlayback(params) {
-    const session = this.#playback(params);
-    if (!["direct-mp4", "ffmpeg-fmp4"].includes(session.streamMode) || !session.directSession) {
-      throw new EmbyError("PLAYBACK_MODE_MISMATCH", "当前播放会话不是 Node 媒体桥模式");
-    }
-    return session;
   }
 
   #log(level, message, detail) {

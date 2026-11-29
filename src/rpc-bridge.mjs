@@ -61,7 +61,76 @@ export function sanitizeRpcError(error) {
   };
 }
 
+const LARGE_STRING_FAST_PATH_BYTES = 64 * 1024;
+
+function jsonStringLength(text) {
+  // 纯 ASCII Base64/URL 字符串占绝大多数；只对需要转义的控制符、引号与反斜杠累加额外字节。
+  let length = text.length + 2;
+  for (let index = 0; index < text.length; index += 1) {
+    const code = text.charCodeAt(index);
+    if (code === 34 || code === 92 || code === 8 || code === 9 || code === 10 || code === 12 || code === 13) length += 1;
+    else if (code < 32) length += 5;
+  }
+  return length;
+}
+
+// 媒体分片（{ data: "<多 MB base64>", encoding, contentType, url }）如果走 JSON.stringify → JSON.parse，
+// 每片要多做一次数 MB 序列化与反序列化，紧接着 CdpConnection.send 又要再 stringify 一遍。
+// 对仅含原始值（且存在大字符串）的扁平普通对象走免拷贝校验路径，语义与 JSON 往返完全等价。
+function tryFastSerializeFlatRecord(value) {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return null;
+  const proto = Object.getPrototypeOf(value);
+  if (proto !== Object.prototype && proto !== null) return null;
+  if (typeof value.toJSON === "function") return null;
+  let hasLargeString = false;
+  let length = 2;
+  let count = 0;
+  let needsClone = false;
+  const entries = Object.entries(value);
+  for (const [key, entry] of entries) {
+    if (entry === undefined) {
+      needsClone = true;
+      continue;
+    }
+    const type = typeof entry;
+    if (type === "string") {
+      if (entry.length >= LARGE_STRING_FAST_PATH_BYTES) hasLargeString = true;
+      length += (count > 0 ? 1 : 0) + jsonStringLength(key) + 1 + jsonStringLength(entry);
+    } else if (type === "boolean") {
+      length += (count > 0 ? 1 : 0) + jsonStringLength(key) + 1 + (entry ? 4 : 5);
+    } else if (entry === null) {
+      length += (count > 0 ? 1 : 0) + jsonStringLength(key) + 1 + 4;
+    } else if (type === "number") {
+      if (!Number.isFinite(entry)) {
+        needsClone = true;
+        length += (count > 0 ? 1 : 0) + jsonStringLength(key) + 1 + 4;
+      } else {
+        length += (count > 0 ? 1 : 0) + jsonStringLength(key) + 1 + String(entry).length;
+      }
+    } else {
+      return null;
+    }
+    count += 1;
+  }
+  if (!hasLargeString) return null;
+  if (length > MAX_RESPONSE_LENGTH) {
+    const error = new RpcBridgeError("RPC_RESPONSE_TOO_LARGE", "RPC 返回值超过大小限制");
+    error.responseLength = length;
+    throw error;
+  }
+  if (!needsClone) return { value, serializedLength: length };
+  const cleaned = {};
+  for (const [key, entry] of entries) {
+    if (entry === undefined) continue;
+    cleaned[key] = typeof entry === "number" && !Number.isFinite(entry) ? null : entry;
+  }
+  return { value: cleaned, serializedLength: length };
+}
+
 function serializeResult(value) {
+  const fast = tryFastSerializeFlatRecord(value);
+  if (fast) return fast;
+
   let serialized;
   try {
     serialized = JSON.stringify(value === undefined ? null : value);
@@ -182,6 +251,7 @@ export class CdpRpcBridge {
   #rendererGarbageBytes = 0;
   #rendererGcTimer = null;
   #rendererGcInFlight = false;
+  #deliveryCount = 0;
 
   constructor(connection, {
     handler,
@@ -219,6 +289,14 @@ export class CdpRpcBridge {
 
   get isAttached() {
     return this.#attached;
+  }
+
+  get deliveryCount() {
+    return this.#deliveryCount;
+  }
+
+  get isGcInFlight() {
+    return this.#rendererGcInFlight;
   }
 
   async attach() {
@@ -484,6 +562,7 @@ export class CdpRpcBridge {
     if (evaluation?.exceptionDetails || evaluation?.result?.value !== true) {
       throw new RpcBridgeError("RPC_DELIVERY_FAILED", "RPC 响应无法投递到 Renderer", { retryable: true });
     }
+    this.#deliveryCount += 1;
   }
 
   #warn(message) {

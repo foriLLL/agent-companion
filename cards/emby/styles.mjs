@@ -860,6 +860,7 @@ export const cardStyles = `
         }
         .emby-playback-heading {
           display: grid;
+          grid-template-columns: minmax(0, 1fr);
           gap: 3px;
           min-width: 0;
         }
@@ -878,6 +879,7 @@ export const cardStyles = `
           font-size: 14px;
           font-weight: 600;
           line-height: 19px;
+          overflow-wrap: anywhere;
           -webkit-box-orient: vertical;
           -webkit-line-clamp: 2;
         }
@@ -885,9 +887,12 @@ export const cardStyles = `
           display: flex;
           flex-wrap: wrap;
           gap: 4px;
+          min-width: 0;
           margin-top: 3px;
         }
         .emby-playback-tag {
+          max-width: 100%;
+          overflow: hidden;
           padding: 1px 6px;
           border-radius: 5px;
           color: var(--hg-header-color, var(--color-token-text-tertiary, rgba(26,28,31,.55)));
@@ -895,6 +900,7 @@ export const cardStyles = `
           font-size: 10px;
           font-variant-numeric: tabular-nums;
           line-height: 16px;
+          text-overflow: ellipsis;
           white-space: nowrap;
         }
         /* 上一集/下一集：Codex 分段控件样式的等宽双按钮。 */
@@ -1108,11 +1114,16 @@ export const cardStyles = `
           overscroll-behavior: contain;
           scrollbar-width: none;
         }
+        .emby-episode-picker-grid[data-layout="list"] {
+          grid-template-columns: minmax(0, 1fr);
+          gap: 4px;
+        }
         .emby-episode-picker-grid::-webkit-scrollbar { display: none; }
         .emby-episode-picker-item {
           position: relative;
           min-width: 0;
           height: 32px;
+          overflow: hidden;
           padding: 0 4px;
           border-radius: 9px;
           color: var(--hg-panel-color, currentColor);
@@ -1120,7 +1131,34 @@ export const cardStyles = `
           font: inherit;
           font-size: 12px;
           font-variant-numeric: tabular-nums;
+          text-overflow: ellipsis;
+          white-space: nowrap;
           transition: background-color 120ms ease-out;
+        }
+        .emby-episode-picker-grid[data-layout="list"] .emby-episode-picker-item {
+          display: flex;
+          align-items: center;
+          gap: 8px;
+          padding: 0 10px;
+          text-align: left;
+        }
+        .emby-episode-picker-index {
+          flex: 0 0 auto;
+          min-width: 18px;
+          color: var(--hg-header-color, var(--color-token-text-tertiary, rgba(26,28,31,.55)));
+          font-size: 11px;
+          font-variant-numeric: tabular-nums;
+        }
+        .emby-episode-picker-item[aria-current="true"] .emby-episode-picker-index {
+          color: inherit;
+          opacity: .72;
+        }
+        .emby-episode-picker-name {
+          min-width: 0;
+          flex: 1;
+          overflow: hidden;
+          text-overflow: ellipsis;
+          white-space: nowrap;
         }
         .emby-episode-picker-item[data-played="true"] {
           color: var(--hg-header-color, var(--color-token-text-tertiary, rgba(26,28,31,.55)));

@@ -1,4 +1,4 @@
-import { createDirectMp4Stream, createMediaScope, createMediaUi } from "../../sdk/renderer-media.mjs";
+import { createHlsPlayer, createMediaScope, createMediaUi } from "../../sdk/renderer-media.mjs";
 import { cardStyles } from "./styles.mjs";
 
 // 「我的片单」超过这个数时折叠，只列最近打开的几部。
@@ -18,7 +18,7 @@ export function mount(ctx) {
   const { rpc, requestRpc, cancelRpc, listen, unlisten, setTimeout, clearTimeout, requestAnimationFrame, queueMicrotask, createObjectURL, revokeObjectURL, isDisposed } = scope;
   const ui = createMediaUi(scope);
   const { makeElement, makeToolbarIcon, makeFullscreenButton, rpcError, toRpcError, decodeBase64, responseBytes } = ui;
-  const configureDirectMp4Stream = createDirectMp4Stream(scope, ui);
+  const hlsPlayer = createHlsPlayer(scope, ui);
   const shadow = ctx.root;
   shadow.innerHTML = `<style>${cardStyles}</style><section class="panel hg-panel" data-card="hongguo" aria-label="红果短剧播放器"><div class="hg-app" aria-live="polite"></div></section>`;
   const hongguoApp = shadow.querySelector(".hg-app");
@@ -59,7 +59,7 @@ export function mount(ctx) {
     errorReturnView: "home",
     scrollPositions: new Map()
   };
-  let hongguoDirectPlayer = null;
+  let hongguoHlsPlayer = null;
   let hongguoPlaybackStopping = false;
   let hongguoFeedRequestId = null;
   let hongguoSearchRequest = null;
@@ -537,8 +537,8 @@ export function mount(ctx) {
     if (request) cancelRpc(request.id);
     const playbackId = hongguoState.playback?.playbackId;
     hongguoPlaybackStopping = true;
-    scope.release(() => hongguoDirectPlayer?.destroy?.());
-    hongguoDirectPlayer = null;
+    scope.release(() => hongguoHlsPlayer?.destroy?.());
+    hongguoHlsPlayer = null;
     const video = hongguoApp.querySelector(".hg-video");
     if (video) {
       scope.release(() => video.pause());
@@ -564,13 +564,20 @@ export function mount(ctx) {
     renderHongguo();
   };
 
-  const configureHongguoDirectMp4 = async (video, playback, status) => {
+  const configureHongguoHls = (video, playback, status) => {
     listen(video, "canplay", () => { status.hidden = true; }, { once: true });
-    await configureDirectMp4Stream(video, playback, {
-      rpcPrefix: "hongguo.playback.direct",
-      setActivePlayer: (player) => { hongguoDirectPlayer = player; },
-      clearActivePlayer: (player) => { if (hongguoDirectPlayer === player) hongguoDirectPlayer = null; },
+    scope.release(() => hongguoHlsPlayer?.destroy?.());
+    hongguoHlsPlayer = hlsPlayer.attachHlsPlayer(video, {
+      proxyUrl: playback.hlsProxyUrl || null,
+      sourceUrl: playback.hlsUrl,
+      isLocalFmp4: true,
+      rpcMethod: "hongguo.playback.hls.fetch",
+      playbackId: playback.playbackId,
       isStopping: () => hongguoPlaybackStopping,
+      onManifestParsed: () => {
+        if (isDisposed() || hongguoState.playback !== playback) return;
+        void video.play().catch(() => {});
+      },
       onFailure: (errorObject) => {
         if (hongguoState.playback) hongguoState.playback.lastError = errorObject.message;
         const drama = hongguoState.selectedDrama;
@@ -721,7 +728,7 @@ export function mount(ctx) {
       back.click();
     });
     view.append(video, chrome, status, autoplay);
-    setTimeout(async () => {
+    setTimeout(() => {
       if (!view.isConnected) return;
       view.focus({ preventScroll: true });
       try {
@@ -729,12 +736,11 @@ export function mount(ctx) {
           video.src = playback.externalSource;
           status.hidden = true;
           video.load();
-        } else await configureHongguoDirectMp4(video, playback, status);
-        // 自动起播：此前红果播放视图从头到尾没有 play() 调用——首次打开和自动
-        // 连播都停在首帧等用户手点（Emby 侧有 activatePlaybackState 自动起播）。
-        // 若浏览器按自动播放策略拒绝则静默兜底，用户仍可手动点播。
-        if (isDisposed() || hongguoState.playback !== playback) return;
-        void video.play().catch(() => {});
+          if (isDisposed() || hongguoState.playback !== playback) return;
+          void video.play().catch(() => {});
+        } else {
+          configureHongguoHls(video, playback, status);
+        }
       } catch (errorValue) {
         if (hongguoState.playback !== playback || hongguoState.view !== "playback") return;
         const drama = hongguoState.selectedDrama;

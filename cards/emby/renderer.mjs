@@ -1,5 +1,10 @@
-import Hls from "hls.js";
-import { createDirectMp4Stream, createMediaScope, createMediaUi } from "../../sdk/renderer-media.mjs";
+import {
+  createHlsPlayer,
+  createMediaScope,
+  createMediaUi,
+  probeMediaCapabilities,
+  requireInterceptMediaUrl
+} from "../../sdk/renderer-media.mjs";
 import { cardStyles } from "./styles.mjs";
 
 // <video> 回到应有位置之前 currentTime 不可信（还是 0）：首次续播的 seek 要等 MANIFEST_PARSED /
@@ -19,7 +24,7 @@ export function mount(ctx) {
   const { rpc, requestRpc, cancelRpc, listen, unlisten, setTimeout, clearTimeout, setInterval, clearInterval, requestAnimationFrame, queueMicrotask, createObjectURL, revokeObjectURL, isDisposed } = scope;
   const ui = createMediaUi(scope);
   const { makeElement, makeToolbarIcon, makeFullscreenButton, rpcError, toRpcError, decodeBase64, responseBytes } = ui;
-  const configureDirectMp4Stream = createDirectMp4Stream(scope, ui);
+  const hlsPlayer = createHlsPlayer(scope, ui);
   const shadow = ctx.root;
   shadow.innerHTML = `<style>${cardStyles}</style><section class="panel emby-card" data-card="emby" aria-label="Emby 媒体库"><div class="emby-app" aria-live="polite"></div></section>`;
   const embyApp = shadow.querySelector(".emby-app");
@@ -63,15 +68,15 @@ export function mount(ctx) {
   let searchRequestId = null;
   let progressTimer = null;
   let volumeReportTimer = null;
-  let activeHls = null;
-  let activeDirectPlayer = null;
-  let lastMseDiagnostics = null;
+  let activeHlsPlayer = null;
+  let lastPlaybackDiagnostics = null;
   let playbackStopping = false;
   // 播完界面的自动下一集倒计时；播放页重建（字幕切换重启等）或拆掉媒体时一并取消。
   let cancelAutoNextCountdown = null;
-  let workerFallbackReported = false;
   let subtitleRequestId = null;
   let subtitleObjectUrl = null;
+  let fallbackSubtitleTrack = null;
+  let fallbackSubtitleVideo = null;
   const subtitleObjectUrls = new Set();
   let subtitlePreference = null;
   let subtitleSwitching = false;
@@ -1072,7 +1077,11 @@ export function mount(ctx) {
     embyState.view = "loading";
     renderEmby();
     try {
-      const result = await rpc("series.get", { seriesId: item.id, seasonId });
+      const result = await rpc("series.get", {
+        seriesId: item.id,
+        seasonId,
+        clientCapabilities: probeMediaCapabilities()
+      });
       if (isDisposed()) return;
       embyState.seriesItem = item;
       embyState.seasons = Array.isArray(result?.seasons) ? result.seasons : [];
@@ -1167,107 +1176,6 @@ export function mount(ctx) {
   };
 
   // Codex 的 app:// 主页面通过 CSP 禁止连接 127.0.0.1。HLS 数据因此由
-  // Companion 代拉，再以 Runtime.callFunctionOn arguments 返回；Base64 不会
-  // 被编译成匿名脚本，避免旧 Runtime.evaluate 路径的 ScriptStore 泄漏。
-  class EmbyHlsLoader {
-    constructor() {
-      this.context = null;
-      this.callbacks = null;
-      this.requestId = null;
-      this.aborted = false;
-      this.stats = {
-        aborted: false,
-        loaded: 0,
-        total: 0,
-        retry: 0,
-        chunkCount: 0,
-        bwEstimate: 0,
-        loading: { start: 0, first: 0, end: 0 },
-        parsing: { start: 0, end: 0 },
-        buffering: { start: 0, first: 0, end: 0 }
-      };
-      this.settled = false;
-    }
-
-    load(context, loaderConfig, callbacks) {
-      this.context = context;
-      this.callbacks = callbacks;
-      this.aborted = false;
-      this.settled = false;
-      const now = performance.now();
-      Object.assign(this.stats, {
-        aborted: false,
-        loaded: 0,
-        total: 0,
-        retry: 0,
-        chunkCount: 0,
-        bwEstimate: 0,
-        loading: { start: now, first: 0, end: 0 },
-        parsing: { start: 0, end: 0 },
-        buffering: { start: 0, first: 0, end: 0 }
-      });
-      const request = requestRpc("resource.load", {
-        url: context.url,
-        responseType: context.responseType === "arraybuffer" ? "arraybuffer" : "text",
-        resourceType: "hls"
-      }, { timeoutMs: Math.max(30_000, Number(loaderConfig?.timeout || 0)) });
-      this.requestId = request.id;
-      request.promise.then((result) => {
-        if (this.aborted) return;
-        const bytes = responseBytes(result);
-        const isArrayBuffer = context.responseType === "arraybuffer";
-        const data = isArrayBuffer
-          ? bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength)
-          : result?.encoding === "base64"
-            ? new TextDecoder().decode(bytes)
-            : String(result?.data ?? "");
-        const end = performance.now();
-        this.stats.loaded = isArrayBuffer ? bytes.byteLength : new TextEncoder().encode(data).byteLength;
-        this.stats.total = this.stats.loaded;
-        this.stats.chunkCount = 1;
-        this.stats.loading.first = end;
-        this.stats.loading.end = end;
-        this.settled = true;
-        this.requestId = null;
-        callbacks.onSuccess(
-          { url: result?.url || context.url, data },
-          this.stats,
-          context,
-          { code: 200, text: "OK" }
-        );
-      }).catch((errorValue) => {
-        if (this.aborted) return;
-        this.settled = true;
-        this.requestId = null;
-        callbacks.onError(
-          { code: 0, text: toRpcError(errorValue).message },
-          context,
-          null,
-          this.stats
-        );
-      });
-    }
-
-    abort() {
-      if (this.aborted || this.settled) return;
-      this.aborted = true;
-      this.settled = true;
-      this.stats.aborted = true;
-      if (this.requestId) cancelRpc(this.requestId, true);
-      this.callbacks?.onAbort?.(this.stats, this.context, null);
-    }
-
-    destroy() {
-      this.abort();
-      this.context = null;
-      this.callbacks = null;
-    }
-
-    getCacheAge() {
-      return null;
-    }
-  }
-
   const currentEmbyVideo = () => embyApp.querySelector(".emby-video");
 
   const playbackPayload = (eventName) => {
@@ -1308,9 +1216,78 @@ export function mount(ctx) {
     }
   };
 
+  const clearTextTrackCues = (textTrack) => {
+    if (!textTrack) return;
+    const prevMode = textTrack.mode;
+    if (prevMode === "disabled") textTrack.mode = "hidden";
+    const cues = textTrack.cues;
+    if (cues) {
+      for (let index = cues.length - 1; index >= 0; index -= 1) {
+        try { textTrack.removeCue(cues[index]); } catch {}
+      }
+    }
+    textTrack.mode = "disabled";
+  };
+
+  const parseWebVttTimestamp = (raw) => {
+    const parts = String(raw || "").trim().split(":");
+    if (parts.length < 2 || parts.length > 3) return NaN;
+    const numbers = parts.map(Number);
+    if (numbers.some((value) => !Number.isFinite(value) || value < 0)) return NaN;
+    return numbers.length === 3
+      ? numbers[0] * 3600 + numbers[1] * 60 + numbers[2]
+      : numbers[0] * 60 + numbers[1];
+  };
+
+  const parseWebVttCues = (vttText) => {
+    const cues = [];
+    const blocks = String(vttText || "").replace(/\r\n?/g, "\n").split(/\n\s*\n/);
+    for (const block of blocks) {
+      const lines = block.split("\n");
+      const timeIndex = lines.findIndex((line) => /^(?:\d{2,}:)?\d{2}:\d{2}\.\d{3}\s+-->\s+(?:\d{2,}:)?\d{2}:\d{2}\.\d{3}/.test(line.trim()));
+      if (timeIndex < 0) continue;
+      const match = /^((?:\d{2,}:)?\d{2}:\d{2}\.\d{3})\s+-->\s+((?:\d{2,}:)?\d{2}:\d{2}\.\d{3})/.exec(lines[timeIndex].trim());
+      if (!match) continue;
+      const start = parseWebVttTimestamp(match[1]);
+      const end = parseWebVttTimestamp(match[2]);
+      const body = lines.slice(timeIndex + 1).join("\n").trim();
+      if (Number.isFinite(start) && Number.isFinite(end) && end > start && body) {
+        cues.push({ start, end, body });
+      }
+    }
+    return cues;
+  };
+
+  const applyInlineTextTrackFallback = (video, subtitle, text) => {
+    if (typeof video?.addTextTrack !== "function" || typeof globalThis.VTTCue !== "function") return false;
+    const cues = parseWebVttCues(text);
+    const textTrack = (fallbackSubtitleVideo === video && fallbackSubtitleTrack)
+      ? fallbackSubtitleTrack
+      : video.addTextTrack("subtitles", subtitle.label, subtitle.language || "und");
+    fallbackSubtitleTrack = textTrack;
+    fallbackSubtitleVideo = video;
+    clearTextTrackCues(textTrack);
+    textTrack.mode = "showing";
+    for (const cue of cues) {
+      try {
+        textTrack.addCue(new globalThis.VTTCue(cue.start, cue.end, cue.body));
+      } catch {}
+    }
+    return true;
+  };
+
+  const hasActiveSubtitleTrack = (video) => Boolean(
+    video && (video.querySelector("track[data-emby-subtitle]") || (fallbackSubtitleVideo === video && fallbackSubtitleTrack?.mode === "showing"))
+  );
+
   const releaseSubtitleTrack = (video = currentEmbyVideo()) => {
     if (subtitleRequestId) cancelRpc(subtitleRequestId, true);
     subtitleRequestId = null;
+    if (fallbackSubtitleTrack) {
+      clearTextTrackCues(fallbackSubtitleTrack);
+      fallbackSubtitleTrack = null;
+      fallbackSubtitleVideo = null;
+    }
     if (video) {
       for (const textTrack of video.textTracks || []) textTrack.mode = "disabled";
       for (const track of video.querySelectorAll("track[data-emby-subtitle]")) track.remove();
@@ -1394,7 +1371,7 @@ export function mount(ctx) {
       playback.subtitleFull = false;
       playback.subtitleLoadedIndex = subtitle.index;
     }
-    if (!video.querySelector("track[data-emby-subtitle]")) setSubtitleStatus("正在加载字幕，视频可继续播放…");
+    if (!hasActiveSubtitleTrack(video)) setSubtitleStatus("正在加载字幕…");
     const request = requestRpc("playback.subtitle.load", {
       playbackId: playback.playbackId,
       subtitleStreamIndex: subtitle.index,
@@ -1419,6 +1396,12 @@ export function mount(ctx) {
         }
         text = `WEBVTT\n\n${[...cues].join("\n\n")}\n`;
       } else playback.subtitleFull = true;
+      if (fallbackSubtitleVideo === video && fallbackSubtitleTrack) {
+        applyInlineTextTrackFallback(video, subtitle, text);
+        setSubtitleStatus("");
+        syncSubtitleControls(playback);
+        return;
+      }
       const blob = new Blob([text], { type: "text/vtt;charset=utf-8" });
       const nextUrl = createObjectURL(blob);
       subtitleObjectUrls.add(nextUrl);
@@ -1433,14 +1416,35 @@ export function mount(ctx) {
       const previousTracks = [...video.querySelectorAll("track[data-emby-subtitle]")];
       const previousUrl = subtitleObjectUrl;
       subtitleObjectUrl = nextUrl;
-      listen(track, "load", () => {
+      const activateTrack = () => {
         if (!video.contains(track)) return;
         for (const previous of previousTracks) { previous.track.mode = "disabled"; previous.remove(); }
         if (previousUrl) { revokeObjectURL(previousUrl); subtitleObjectUrls.delete(previousUrl); }
         track.track.mode = "showing";
+      };
+      listen(track, "load", activateTrack, { once: true });
+      listen(track, "error", () => {
+        if (isDisposed() || embyState.playback !== playback || !video.contains(track)) return;
+        track.track.mode = "disabled";
+        track.remove();
+        for (const previous of previousTracks) { previous.track.mode = "disabled"; previous.remove(); }
+        if (previousUrl) { revokeObjectURL(previousUrl); subtitleObjectUrls.delete(previousUrl); }
+        revokeObjectURL(nextUrl);
+        subtitleObjectUrls.delete(nextUrl);
+        if (subtitleObjectUrl === nextUrl) subtitleObjectUrl = null;
+        if (applyInlineTextTrackFallback(video, subtitle, text)) {
+          setSubtitleStatus("");
+          syncSubtitleControls(playback);
+          return;
+        }
+        setSubtitleStatus("字幕轨道加载失败", () => {
+          playback.subtitleRetryAfter = 0;
+          void applyExternalSubtitle(video, playback);
+        });
       }, { once: true });
       video.append(track);
-      track.track.mode = "hidden";
+      track.track.mode = previousTracks.length > 0 ? "hidden" : "showing";
+      if (track.readyState === 2) activateTrack();
       setSubtitleStatus("");
       syncSubtitleControls(playback);
     } catch (errorValue) {
@@ -1455,13 +1459,15 @@ export function mount(ctx) {
     }
   };
 
+  let detachNativeError = null;
+
   const teardownPlaybackMedia = () => {
     cancelAutoNextCountdown?.();
     cancelAutoNextCountdown = null;
-    scope.release(() => activeHls?.destroy?.());
-    activeHls = null;
-    scope.release(() => activeDirectPlayer?.destroy?.());
-    activeDirectPlayer = null;
+    scope.release(() => detachNativeError?.());
+    detachNativeError = null;
+    scope.release(() => activeHlsPlayer?.destroy?.());
+    activeHlsPlayer = null;
     const video = currentEmbyVideo();
     releaseSubtitleTrack(video);
     if (video) {
@@ -1537,35 +1543,16 @@ export function mount(ctx) {
     }
   };
 
-  const canCreateBlobWorker = () => {
-    if (typeof Worker !== "function") return false;
-    let workerUrl = null;
-    let worker = null;
-    try {
-      workerUrl = createObjectURL(new Blob(["self.close();"], { type: "text/javascript" }));
-      worker = new Worker(workerUrl);
-      return true;
-    } catch {
-      return false;
-    } finally {
-      worker?.terminate?.();
-      if (workerUrl) revokeObjectURL(workerUrl);
-    }
-  };
-
-  const reportWorkerFallback = () => {
-    if (workerFallbackReported) return;
-    workerFallbackReported = true;
-    console.warn("[agent-companion] HLS Blob Worker 不可用，已降级到主线程解码");
-  };
-
   const activatePlaybackState = (video, playback) => {
     if (isDisposed() || embyState.playback !== playback) return;
+    let cancelPendingInitialSubtitle = null;
     if (!video.dataset.subtitleWindowListener) {
       video.dataset.subtitleWindowListener = "true";
       const refresh = (seeking = false) => {
         if (isDisposed() || embyState.playback !== playback || playback.subtitleMode !== "external-vtt" || playback.subtitleFull) return;
         if (!seeking && (subtitleRequestId || Date.now() < (playback.subtitleRetryAfter || 0))) return;
+        // 若由播放/跳转提前触发字幕加载，立刻取消尚未触发的首帧延迟回调，避免后到回调取消在途字幕 RPC。
+        cancelPendingInitialSubtitle?.();
         const position = Number(video.currentTime || 0);
         const windows = [...(playback.subtitleWindows?.values() ?? [])];
         const current = windows.find((part) => part.window.from <= position && position < part.window.until);
@@ -1599,49 +1586,33 @@ export function mount(ctx) {
       return;
     }
     if (playback.subtitleMode === "external-vtt") {
-      void applyExternalSubtitle(video, playback);
+      // 等首帧出画（loadeddata）后再拉外挂字幕，避免与起播视频分片争抢带宽；
+      // 若期间已被 timeupdate/seeking 启动，不再重复取消重发。
+      if (video.readyState >= 2) {
+        void applyExternalSubtitle(video, playback);
+      } else {
+        let triggered = false;
+        const cleanupTrigger = () => {
+          triggered = true;
+          clearTimeout(fallbackTimer);
+          unlisten(video, "loadeddata", triggerSubtitleLoad);
+          cancelPendingInitialSubtitle = null;
+        };
+        const triggerSubtitleLoad = () => {
+          if (triggered) return;
+          cleanupTrigger();
+          if (isDisposed() || embyState.playback !== playback || playback.subtitleMode !== "external-vtt") return;
+          if (subtitleRequestId || playback.subtitleFull || hasActiveSubtitleTrack(video)) return;
+          void applyExternalSubtitle(video, playback);
+        };
+        const fallbackTimer = setTimeout(triggerSubtitleLoad, 1_500);
+        cancelPendingInitialSubtitle = cleanupTrigger;
+        listen(video, "loadeddata", triggerSubtitleLoad, { once: true });
+      }
     } else {
       releaseSubtitleTrack(video);
       syncSubtitleControls(playback);
       setSubtitleStatus("");
-    }
-  };
-
-  const requireLoopbackMediaUrl = (value) => {
-    try {
-      const url = new URL(String(value ?? ""));
-      const uuid = "[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}";
-      const safePath = new RegExp(`^/hls/${uuid}/.+`, "i").test(url.pathname);
-      if (
-        url.protocol !== "http:"
-        || url.hostname !== "127.0.0.1"
-        || !url.port
-        || url.username
-        || url.password
-        || url.hash
-        || !safePath
-      ) throw new Error("unsafe loopback URL");
-      return url.href;
-    } catch {
-      return null;
-    }
-  };
-
-  // CDP 媒体拦截地址（见 src/media-intercept.mjs）：保留域名 + 代理端口 + 秘密路径。
-  const requireInterceptMediaUrl = (value) => {
-    try {
-      const url = new URL(String(value ?? ""));
-      const uuid = "[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}";
-      if (
-        url.origin !== "https://agent-companion.invalid"
-        || url.username
-        || url.password
-        || url.hash
-        || !new RegExp(`^/\\d{1,5}/hls/${uuid}/.+`, "i").test(url.pathname)
-      ) return null;
-      return url.href;
-    } catch {
-      return null;
     }
   };
 
@@ -1671,139 +1642,77 @@ export function mount(ctx) {
       listen(video, "error", onError, { once: true });
     });
     if (isDisposed() || embyState.playback !== playback) throw rpcError("ABORTED", "播放器已经关闭");
-    const startTime = Number(playback.startPositionTicks || 0) / 10_000_000;
+    const restoreTime = Number(playback.restorePlaybackState?.currentTime);
+    const startTime = Number.isFinite(restoreTime) && restoreTime > 0
+      ? restoreTime
+      : Number(playback.startPositionTicks || 0) / 10_000_000;
     if (Number.isFinite(startTime) && startTime > 0) video.currentTime = startTime;
     return video;
   };
 
   const configureHls = (embyVideo, playback) => {
-    if (typeof Hls !== "function" || (typeof Hls.isSupported === "function" && !Hls.isSupported())) {
-      throw rpcError("HLS_UNAVAILABLE", "当前 Renderer 无法启动 HLS 播放器");
-    }
-    const startSeconds = Number(playback.startPositionTicks || 0) / 10_000_000;
-    const enableWorker = canCreateBlobWorker();
-    if (!enableWorker) reportWorkerFallback();
-    // app:// 页面 CSP 明确禁止 connect-src 127.0.0.1；在 Codex 内直接走有界 RPC
-    // loader。其他宿主若允许 loopback，可继续使用本地代理并保留一次降级能力。
-    const hlsProxyUrl = location.protocol === "app:"
-      ? null
-      : requireLoopbackMediaUrl(playback.hlsProxyUrl);
-    const useHlsProxy = Boolean(hlsProxyUrl) && playback.hlsProxyFallback !== true;
-    const hlsOptions = {
-      enableWorker,
-      maxBufferLength: 30,
-      maxMaxBufferLength: 30,
-      backBufferLength: 15,
-      maxBufferSize: 24 * 1024 * 1024,
-      capLevelToPlayerSize: true,
-      startPosition: startSeconds > 0 && Number.isFinite(startSeconds) ? startSeconds : -1
-    };
-    if (!useHlsProxy) {
-      hlsOptions.loader = EmbyHlsLoader;
-      hlsOptions.pLoader = EmbyHlsLoader;
-      hlsOptions.fLoader = EmbyHlsLoader;
-    }
-    try {
-      activeHls = new Hls(hlsOptions);
-    } catch {
-      reportWorkerFallback();
-      activeHls = new Hls({ ...hlsOptions, enableWorker: false });
-    }
-    if (typeof activeHls.on === "function" && Hls.Events?.MANIFEST_PARSED) {
-      activeHls.on(Hls.Events.MANIFEST_PARSED, () => {
-        if (isDisposed() || embyState.playback !== playback || !activeHls) return;
-        const cappedIndex = Array.isArray(activeHls.levels)
-          ? activeHls.levels.reduce((best, level, index) => Number(level?.height || 0) <= 720 ? index : best, -1)
-          : -1;
-        if (cappedIndex >= 0) activeHls.autoLevelCapping = cappedIndex;
-        if (startSeconds > 0 && Number.isFinite(startSeconds)) embyVideo.currentTime = startSeconds;
+    scope.release(() => activeHlsPlayer?.destroy?.());
+    activeHlsPlayer = null;
+    lastPlaybackDiagnostics = null;
+    const isLocalFmp4 = playback.streamMode === "local-hls";
+    const restoreTime = Number(playback.restorePlaybackState?.currentTime);
+    const startSeconds = Number.isFinite(restoreTime) && restoreTime > 0
+      ? restoreTime
+      : Number(playback.startPositionTicks || 0) / 10_000_000;
+    activeHlsPlayer = hlsPlayer.attachHlsPlayer(embyVideo, {
+      proxyUrl: playback.hlsProxyUrl || null,
+      sourceUrl: playback.hlsUrl,
+      isLocalFmp4,
+      startSeconds,
+      maxLevelHeight: isLocalFmp4 ? null : 720,
+      rpcMethod: isLocalFmp4 ? "playback.hls.fetch" : "resource.load",
+      playbackId: playback.playbackId,
+      isStopping: () => playbackStopping || subtitleSwitching,
+      onManifestParsed: () => {
+        if (isDisposed() || embyState.playback !== playback) return;
         activatePlaybackState(embyVideo, playback);
-      });
-    }
-    if (typeof activeHls.on === "function" && Hls.Events?.ERROR) {
-      // 致命错误优先尝试 hls.js 的原地恢复，而不是直接拆毁播放器：瞬时 CDN/分片抖动
-      // 用 startLoad() 续流、解码卡顿用 recoverMediaError() 通常能无缝恢复。每种恢复
-      // 各有次数预算，耗尽或遇到不可恢复错误才回退到全屏错误 + 手动重试。
-      let networkRecoveries = 0;
-      let mediaRecoveries = 0;
-      const MAX_NETWORK_RECOVERIES = 4;
-      const MAX_MEDIA_RECOVERIES = 2;
-      const hls = activeHls;
-      activeHls.on(Hls.Events.ERROR, (_event, data) => {
-        if (data?.event === "demuxerWorker") reportWorkerFallback();
-        const ErrorTypes = Hls.ErrorTypes || {};
-        if (
-          useHlsProxy
-          && !playback.hlsProxyFallback
-          && data?.type === ErrorTypes.NETWORK_ERROR
-          && !data?.frag
-          && !playbackStopping
-          && !subtitleSwitching
-          && activeHls === hls
-        ) {
-          playback.hlsProxyFallback = true;
-          const resumeSeconds = Number(embyVideo.currentTime || 0);
-          if (Number.isFinite(resumeSeconds) && resumeSeconds > 0) {
-            playback.startPositionTicks = Math.round(resumeSeconds * 10_000_000);
-          }
-          try { hls.destroy(); } catch { /* 忽略销毁异常 */ }
-          if (activeHls === hls) activeHls = null;
-          configureHls(embyVideo, playback);
-          return;
-        }
-        if (!data?.fatal || playbackStopping || subtitleSwitching || activeHls !== hls) return;
-        if (data.type === ErrorTypes.NETWORK_ERROR && networkRecoveries < MAX_NETWORK_RECOVERIES) {
-          networkRecoveries += 1;
-          try { hls.startLoad(); return; } catch { /* 落到下方全屏错误 */ }
-        } else if (data.type === ErrorTypes.MEDIA_ERROR && mediaRecoveries < MAX_MEDIA_RECOVERIES) {
-          mediaRecoveries += 1;
-          try { hls.recoverMediaError(); return; } catch { /* 落到下方全屏错误 */ }
-        }
-        showError(
-          rpcError("HLS_FATAL", "视频流播放失败，请返回后重试", true),
-          () => beginPlayback(playback.item, true),
-          embyState.previousRoute?.view || "home"
-        );
-      });
-    }
-    activeHls.attachMedia(embyVideo);
-    activeHls.loadSource(useHlsProxy ? hlsProxyUrl : playback.hlsUrl);
+      },
+      onDiagnostics: (diagnostics) => {
+        lastPlaybackDiagnostics = diagnostics;
+      },
+      onFailure: (errorObject) => showError(
+        errorObject,
+        () => beginPlayback(playback.item, true),
+        embyState.previousRoute?.view || "home"
+      )
+    });
   };
-  const configureDirectMp4 = (embyVideo, playback) => configureDirectMp4Stream(embyVideo, playback, {
-    rpcPrefix: "playback.direct",
-    setActivePlayer: (player) => {
-      lastMseDiagnostics = null;
-      activeDirectPlayer = player;
-    },
-    clearActivePlayer: (player) => { if (activeDirectPlayer === player) activeDirectPlayer = null; },
-    isStopping: () => playbackStopping || subtitleSwitching,
-    onDiagnostics: (diagnostics) => { lastMseDiagnostics = diagnostics; },
-    onFailure: (errorObject) => showError(
-      errorObject,
-      () => beginPlayback(playback.item, true),
-      embyState.previousRoute?.view || "home"
-    ),
-    onQuotaExceeded: async (recoveryState) => {
-      if (isDisposed() || playbackStopping || embyState.playback !== playback || embyState.view !== "playback") return;
-      playback.mseQuotaRestarts = Math.max(0, Number(playback.mseQuotaRestarts) || 0) + 1;
+
+  // 原生直放加载或解码失败时，将同一播放会话无感升级为本地 FFmpeg fMP4-HLS。
+  const fallbackNativeToLocalHls = async (embyVideo, playback, { preserveState = false } = {}) => {
+    scope.release(() => detachNativeError?.());
+    detachNativeError = null;
+    playback.nativeFallback = true;
+    const currentSeconds = Number(embyVideo.currentTime || 0);
+    const positionTicks = Number.isFinite(currentSeconds) && currentSeconds > 0
+      ? Math.round(currentSeconds * 10_000_000)
+      : Number(playback.startPositionTicks || 0);
+    if (preserveState) {
+      playback.restorePlaybackState = {
+        paused: embyVideo.paused,
+        volume: embyVideo.volume,
+        muted: embyVideo.muted,
+        currentTime: currentSeconds
+      };
       playback.mediaReady = false;
-      setSubtitleStatus("正在释放媒体缓存并恢复播放…");
-      const seekResult = await rpc("playback.direct.seek", {
-        playbackId: playback.playbackId,
-        timeSeconds: recoveryState.currentTime
-      }, { timeoutMs: 45_000 });
-      if (isDisposed() || playbackStopping || embyState.playback !== playback || embyState.view !== "playback") return;
-      const actualStart = Number(seekResult?.timeSeconds);
-      if (Number.isFinite(actualStart) && actualStart >= 0) {
-        playback.startPositionTicks = Math.round(actualStart * 10_000_000);
-      }
-      playback.restorePlaybackState = recoveryState;
-      await configureDirectMp4(embyVideo, playback);
-      if (isDisposed() || playbackStopping || embyState.playback !== playback || embyState.view !== "playback") return;
-      activatePlaybackState(embyVideo, playback);
-      setSubtitleStatus("");
     }
-  });
+    embyVideo.removeAttribute("src");
+    scope.release(() => embyVideo.load());
+    const fallback = await rpc("playback.fallback", {
+      playbackId: playback.playbackId,
+      positionTicks
+    }, { timeoutMs: 30_000 });
+    if (isDisposed() || embyState.playback !== playback || embyState.view !== "playback") return;
+    Object.assign(playback, fallback);
+    const qualityEl = embyApp.querySelector(".emby-playback-quality");
+    if (qualityEl && playback.qualityLabel) qualityEl.textContent = playback.qualityLabel;
+    configureHls(embyVideo, playback);
+  };
 
   const episodeContextMatches = (item) => (
     item?.type === "Episode"
@@ -1861,7 +1770,7 @@ export function mount(ctx) {
     const episodeNumber = Number(item?.indexNumber);
     if (seasonNumber > 0 && episodeNumber > 0) return `S${seasonNumber} · E${episodeNumber}`;
     if (episodeNumber > 0) return `第 ${episodeNumber} 集`;
-    return item?.name || "选集";
+    return "";
   };
 
   const syncPlaybackEpisodeNavigation = (view = embyApp.querySelector(".emby-playback")) => {
@@ -1919,6 +1828,7 @@ export function mount(ctx) {
 
     pickerGrid.replaceChildren();
     if (!sameSeries || !embyState.episodes.length) {
+      delete pickerGrid.dataset.layout;
       pickerGrid.append(makeElement(
         "div",
         "emby-episode-picker-empty",
@@ -1926,15 +1836,28 @@ export function mount(ctx) {
       ));
       return;
     }
+    // 全有集号时用紧凑数字网格；缺少集号（如按标题命名的教学/合集）时自动切单列标题列表，避免长文本挤爆小格子。
+    const useListLayout = embyState.episodes.some((episode) => !(Number(episode.indexNumber) > 0));
+    pickerGrid.dataset.layout = useListLayout ? "list" : "grid";
     let current = null;
-    for (const episode of embyState.episodes) {
+    for (let index = 0; index < embyState.episodes.length; index += 1) {
+      const episode = embyState.episodes[index];
+      const hasIndex = Number(episode.indexNumber) > 0;
       const button = makeElement(
         "button",
         "emby-episode-picker-item",
-        episode.indexNumber ? String(episode.indexNumber) : episode.name || "播放"
+        useListLayout ? "" : String(episode.indexNumber)
       );
+      if (useListLayout) {
+        const displayIndex = hasIndex ? String(episode.indexNumber) : String(index + 1);
+        const displayName = episode.name || `第 ${displayIndex} 集`;
+        button.append(
+          makeElement("span", "emby-episode-picker-index", displayIndex),
+          makeElement("span", "emby-episode-picker-name", displayName)
+        );
+      }
       button.type = "button";
-      button.title = [episode.indexNumber ? `第 ${episode.indexNumber} 集` : "", episode.name].filter(Boolean).join(" · ");
+      button.title = [hasIndex ? `第 ${episode.indexNumber} 集` : "", episode.name].filter(Boolean).join(" · ");
       button.setAttribute("aria-label", button.title || "播放");
       button.setAttribute("aria-current", String(episode.id === playback.itemId));
       if (episode.played) button.dataset.played = "true";
@@ -2214,7 +2137,7 @@ export function mount(ctx) {
       const canAdvance = !endedNext.hidden && !endedNext.disabled;
       ended.dataset.hasNext = String(canAdvance);
       endedCopy.querySelector(".emby-ended-name").textContent = nextEpisode
-        ? [playbackEpisodeLabel(nextEpisode), /^第\s*\d+\s*集$/.test(nextEpisode.name || "") ? "" : nextEpisode.name].filter(Boolean).join(" · ")
+        ? ([playbackEpisodeLabel(nextEpisode), /^第\s*\d+\s*集$/.test(nextEpisode.name || "") ? "" : nextEpisode.name].filter(Boolean).join(" · ") || "下一集")
         : adjacentSeason(1) && playback?.item && episodeContextMatches(playback.item) ? "下一季第一集" : "下一集";
       ended.hidden = false;
       if (!canAdvance) return;
@@ -2339,31 +2262,38 @@ export function mount(ctx) {
         const playback = embyState.playback;
         const start = async () => {
           let nativeReady = false;
-          if (directMediaUrl && !playback.nativeFallback) {
+          if (playback.streamMode === "direct-mp4" && directMediaUrl && !playback.nativeFallback) {
             try {
               await configureNativeVideo(embyVideo, playback, directMediaUrl);
               nativeReady = true;
             } catch (errorValue) {
               if (toRpcError(errorValue).code === "ABORTED") throw errorValue;
-              // 原生解码不了（容器/编码不支持）或拦截通道失效：同一会话改走 MSE。
-              playback.nativeFallback = true;
-              embyVideo.removeAttribute("src");
-              embyVideo.load();
+              // 原生解码失败或拦截通道失效：同一会话无感降级到本地 HLS。
+              await fallbackNativeToLocalHls(embyVideo, playback);
             }
-          }
-          if (nativeReady) {
-            if (embyState.playback !== playback || embyState.view !== "playback") return;
-            activatePlaybackState(embyVideo, playback);
-          } else if (["direct-mp4", "ffmpeg-fmp4"].includes(playback.streamMode)) {
-            await configureDirectMp4(embyVideo, playback);
-            // await 期间用户可能已退出或另开了新视频：迟到完成不能激活旧 playback，
-            // 更不能覆盖新播放的 progressTimer 句柄（旧 interval 会永远清不掉，
-            // 变成双重上报）。与下方 catch 用同一代际判断。
-            if (embyState.playback !== playback || embyState.view !== "playback") return;
-            activatePlaybackState(embyVideo, playback);
+          } else if (playback.streamMode === "direct-mp4") {
+            await fallbackNativeToLocalHls(embyVideo, playback);
           } else {
             configureHls(embyVideo, playback);
           }
+          if (nativeReady) {
+            if (embyState.playback !== playback || embyState.view !== "playback") return;
+            const onNativeError = () => {
+              if (isDisposed() || playbackStopping || subtitleSwitching || playback.nativeFallback || embyState.playback !== playback) return;
+              fallbackNativeToLocalHls(embyVideo, playback, { preserveState: true }).catch((errorValue) => {
+                if (embyState.playback !== playback || embyState.view !== "playback") return;
+                showError(
+                  errorValue,
+                  () => beginPlayback(playback.item, true),
+                  embyState.previousRoute?.view || "home"
+                );
+              });
+            };
+            listen(embyVideo, "error", onNativeError);
+            detachNativeError = () => unlisten(embyVideo, "error", onNativeError);
+            activatePlaybackState(embyVideo, playback);
+          }
+          if (embyState.playback !== playback || embyState.view !== "playback") return;
           clearInterval(progressTimer);
           progressTimer = setInterval(() => reportProgress("progress"), 10_000);
         };
@@ -2433,6 +2363,7 @@ export function mount(ctx) {
       const result = await rpc("playback.open", {
         itemId: item.id,
         startPositionTicks: Number(item.positionTicks || 0),
+        clientCapabilities: probeMediaCapabilities(),
         ...(item.seriesId && preferredSourceKey(item.seriesId)
           ? { preferredSourceKey: preferredSourceKey(item.seriesId) }
           : {}),
@@ -2443,10 +2374,10 @@ export function mount(ctx) {
       }, { timeoutMs: 30_000 });
       if (isDisposed()) return;
       const streamMode = result?.streamMode || (result?.hlsUrl ? "hls" : null);
-      if (streamMode === "hls" && !result.hlsUrl) {
+      if ((streamMode === "hls" || streamMode === "local-hls") && !result.hlsUrl) {
         throw rpcError("PLAYBACK_SOURCE_MISSING", "服务器没有返回可播放的 HLS 视频流");
       }
-      if (!["hls", "direct-mp4", "ffmpeg-fmp4"].includes(streamMode)) {
+      if (!["hls", "local-hls", "direct-mp4"].includes(streamMode)) {
         throw rpcError("PLAYBACK_SOURCE_MISSING", "服务器没有返回受支持的视频流");
       }
       const playback = {
@@ -2672,17 +2603,9 @@ export function mount(ctx) {
     imageCacheBytes,
     activeImageLoads,
     queuedImageLoads: imageLoadQueue.length,
-    mseDiagnostics: activeDirectPlayer ? {
-      keyframeCount: activeDirectPlayer.keyframeTimes.length,
-      quotaRetries: activeDirectPlayer.quotaRetries,
-      quotaKeyframeRecoveries: activeDirectPlayer.quotaKeyframeRecoveries,
-      quotaRestarts: activeDirectPlayer.quotaRestarts,
-      lastQuotaRecovery: activeDirectPlayer.lastQuotaRecovery,
-      seekInFlight: activeDirectPlayer.seekInFlight,
-      pendingSeekTime: activeDirectPlayer.pendingSeekTime,
-      pointerActive: activeDirectPlayer.pointerActive,
-      pointerSawSeek: activeDirectPlayer.pointerSawSeek
-    } : lastMseDiagnostics
+    streamMode: embyState.playback?.streamMode || null,
+    playbackDiagnostics: activeHlsPlayer?.getDiagnostics?.() ?? lastPlaybackDiagnostics,
+    mseDiagnostics: activeHlsPlayer?.getDiagnostics?.() ?? lastPlaybackDiagnostics
   });
 
   const dispatchEmby = (actionValue, payload = {}) => {

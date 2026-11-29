@@ -382,3 +382,39 @@ test("未 start 时 register 抛错", async () => {
     { code: "HLS_PROXY_NOT_STARTED" }
   );
 });
+
+test("registerLocal 提供本地 HLS 资源读取、路径安全校验与 unregister 清理", async (t) => {
+  const proxy = new HlsProxy({ upstream: null, randomUUIDImpl: () => "local-secret-1" });
+  await proxy.start();
+  t.after(() => proxy.close());
+
+  const session = proxy.registerLocal({
+    async readResource(resource) {
+      if (resource === "index.m3u8") {
+        return { encoding: "utf8", text: "#EXTM3U\nseg_0.m4s\n", contentType: "application/vnd.apple.mpegurl" };
+      }
+      if (resource === "seg_0.m4s") {
+        return { encoding: "base64", bytes: Uint8Array.of(0x6d, 0x6f, 0x6f, 0x66), contentType: "video/mp4" };
+      }
+      throw Object.assign(new Error("not found"), { status: 404 });
+    }
+  });
+
+  const manifest = await fetch(session.urlFor("index.m3u8"));
+  assert.equal(manifest.status, 200);
+  assert.equal(manifest.headers.get("access-control-allow-origin"), "*");
+  assert.equal(await manifest.text(), "#EXTM3U\nseg_0.m4s\n");
+
+  const seg = await fetch(session.urlFor("seg_0.m4s"));
+  assert.equal(seg.status, 200);
+  assert.deepEqual(new Uint8Array(await seg.arrayBuffer()), Uint8Array.of(0x6d, 0x6f, 0x6f, 0x66));
+
+  const traversal = await fetch(`http://127.0.0.1:${proxy.port}/hls/local-secret-1/local/sub/seg_0.m4s`);
+  assert.equal(traversal.status, 404);
+  await traversal.body?.cancel();
+
+  proxy.unregister(session.secret);
+  const afterUnregister = await fetch(session.urlFor("index.m3u8"));
+  assert.equal(afterUnregister.status, 404);
+  await afterUnregister.body?.cancel();
+});

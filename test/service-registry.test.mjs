@@ -82,11 +82,11 @@ test("旧 generation 不能清理或操作新 generation；卡片、target 和 c
   await assert.rejects(service.handleRpc("emby.lifecycle.dispose", {}, ctx("emby", 1)), { code: "RPC_STALE_GENERATION" });
   await assert.rejects(service.handleRpc("emby.playback.stop", { playbackId: newest.playbackId }, ctx("emby", 1)), { code: "RPC_STALE_GENERATION" });
   assert.equal(calls.length, before);
-  await assert.rejects(service.handleRpc("emby.playback.direct.next", { playbackId: newest.playbackId }, ctx("emby", 1, "target-a", 8)), { code: "PLAYBACK_NOT_FOUND" });
-  await assert.rejects(service.handleRpc("emby.playback.direct.next", { playbackId: newest.playbackId }, ctx("emby", 1, "target-b", 7)), { code: "PLAYBACK_NOT_FOUND" });
-  await service.handleRpc("emby.playback.direct.next", { playbackId: newest.playbackId }, ctx("emby", 2));
+  await assert.rejects(service.handleRpc("emby.playback.hls.fetch", { playbackId: newest.playbackId, resource: "index.m3u8" }, ctx("emby", 1, "target-a", 8)), { code: "PLAYBACK_NOT_FOUND" });
+  await assert.rejects(service.handleRpc("emby.playback.hls.fetch", { playbackId: newest.playbackId, resource: "index.m3u8" }, ctx("emby", 1, "target-b", 7)), { code: "PLAYBACK_NOT_FOUND" });
+  await service.handleRpc("emby.playback.hls.fetch", { playbackId: newest.playbackId, resource: "index.m3u8" }, ctx("emby", 2));
   await service.handleRpc("emby.lifecycle.dispose", {}, ctx("emby", 1, "target-a", 8));
-  await service.handleRpc("emby.playback.direct.next", { playbackId: newest.playbackId }, ctx("emby", 2));
+  await service.handleRpc("emby.playback.hls.fetch", { playbackId: newest.playbackId, resource: "index.m3u8" }, ctx("emby", 2));
   assert.ok(old.playbackId && other.playbackId);
   assert.equal(calls.filter(call => call.name === "clips" && call.disposedTarget).length, 0);
 });
@@ -125,7 +125,7 @@ test("迟到打开会话在旧 scope 再次清理；新 generation 与其他卡�
   await rejected;
   assert.ok(disposed.length >= 2);
   assert.ok(disposed.every(key => JSON.parse(key).at(-1) === 1));
-  await service.handleRpc("emby.playback.direct.next", { playbackId: "new-playback" }, ctx("emby", 2));
+  await service.handleRpc("emby.playback.hls.fetch", { playbackId: "new-playback", resource: "index.m3u8" }, ctx("emby", 2));
 });
 
 

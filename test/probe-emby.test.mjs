@@ -129,32 +129,22 @@ test("mock 探针在禁止转码时验证 MP4 Range/fMP4，而不是请求 HLS",
           return { ServerId: "server", AccessToken: "token", User: { Id: "user", Name: "alice" } };
         }
       };
-  let destroyed = false;
   const result = await runProbe({
     options: { server: "https://emby.example", username: "alice", search: "", itemId: "" },
     password: "password",
     output: { write() {} },
     clientFactory,
-    directSessionFactory: ({ readRange }) => ({
-      async initialize() {
-        await readRange({ start: 0, end: 0 });
-        return { tracks: [{ id: 0 }] };
-      },
-      async next() { return { segments: [{ trackId: 0, data: "AQ==" }] }; },
-      destroy() { destroyed = true; }
-    }),
     deviceId: "probe"
   });
 
   assert.equal(result.checkedMode, "direct-mp4");
   assert.equal(result.checkedDirect, true);
   assert.equal(result.checkedHls, false);
-  assert.equal(destroyed, true);
   assert.match(calls[0][1], /stream\.mp4/);
   assert.doesNotMatch(calls[0][1], /api_key|secret/);
 });
 
-test("mock 探针把非 MP4 直连媒体交给 FFmpeg", async () => {
+test("mock 探针把非 MP4 直连媒体交给本地 HLS FFmpeg", async () => {
   const clientFactory = ({ token }) => token
     ? {
         async getViews() { return { Items: [{ Id: "view" }] }; },
@@ -198,18 +188,20 @@ test("mock 探针把非 MP4 直连媒体交给 FFmpeg", async () => {
     password: "password",
     output: { write() {} },
     clientFactory,
-    ffmpegSessionFactory: ({ readRange, mediaSource }) => ({
-      async initialize() {
+    localHlsSessionFactory: ({ readRange, mediaSource }) => ({
+      async readResource(name) {
         assert.equal(mediaSource.Container, "mkv");
-        await readRange({ start: 0, end: 0 });
-        return { tracks: [{ id: 0 }] };
+        if (name === "index.m3u8") {
+          await readRange({ start: 0, end: 0 });
+          return { encoding: "utf8", text: "#EXTM3U\nseg_0.m4s\n", contentType: "application/vnd.apple.mpegurl" };
+        }
+        return { encoding: "base64", bytes: Uint8Array.of(1, 2, 3), contentType: "video/mp4" };
       },
-      async next() { return { segments: [{ trackId: 0, data: "AQ==" }] }; },
       destroy() { destroyed = true; }
     }),
     deviceId: "probe"
   });
-  assert.equal(result.checkedMode, "ffmpeg-fmp4");
+  assert.equal(result.checkedMode, "local-hls");
   assert.equal(result.checkedFfmpeg, true);
   assert.equal(destroyed, true);
 });

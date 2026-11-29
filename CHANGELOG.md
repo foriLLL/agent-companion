@@ -4,6 +4,8 @@
 
 ## Unreleased
 
+- 媒体播放（Emby / 红果短剧）：彻底移除自研 MSE 与 `mp4box`，统一升级为原生直放（`<video src>` 经 CDP 媒体拦截零转码）+ 本地按需动态 VOD fMP4-HLS（`LocalHlsSession` 3 秒 Closed GOP、VBV 码率上限、`SIGSTOP/SIGCONT` 背压与滑动清理）+ 统一 `hls.js` 播放器（loopback 直连与单次 RPC 降级、缓冲上限与 `QuotaExceededError` 自愈、RPC 扁平大字符串快速序列化与并发池隔离）；修复 `hls.js` 接管原生字幕轨导致字幕丢失、首帧加载竞态取消与图形烧录字幕探测不足的问题，并支持 `<track>` 失败时自动降级 `VTTCue`；精简字幕加载提示，修复无集号剧集选集网格错乱与长标题/标签溢出。
+
 ## 0.5.5 - 2026-11-29
 
 - 代理状态：支持 Codex 与 Antigravity 两个宿主，当检测到宿主未通过代理启动且本机代理可用时提供内联确认的「以代理重启」按钮（开启全局代理并正常退出重开宿主，绝不强杀）；CLI `agent-companion antigravity` 同步遵循全局代理配置。

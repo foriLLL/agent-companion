@@ -242,7 +242,7 @@ EOF
 
 # ---------------------------------------------------------------- Linux（预览）
 
-LINUX_FILES=(agent-companion LICENSE THIRD_PARTY_NOTICES.md hls.js.LICENSE mp4box.LICENSE undici.LICENSE openhongguo.LICENSE BUN-LICENSE.md)
+LINUX_FILES=(agent-companion LICENSE THIRD_PARTY_NOTICES.md hls.js.LICENSE undici.LICENSE openhongguo.LICENSE BUN-LICENSE.md)
 # 红果 SDK 运行时（wasm 无法编进单文件后端）放在同级目录；文件清单与 scripts/build-linux.mjs 一致。
 LINUX_RUNTIME_DIR="openhongguo"
 LINUX_RUNTIME_FILES=(index.js package.json LICENSE GO_LICENSE dist/openhongguo.wasm dist/wasm_exec.js)

@@ -37,7 +37,31 @@ async function handle(method, params) {
   if (method === "emby.servers.list") return { servers: [{ key: "fixture", name: "夹具" }] };
   if (method === "emby.home.get") return { views: [], resume: [], latest: [movie] };
   if (method === "emby.search") return { items: [movie] };
-  if (method === "emby.playback.open") return { playbackId: "emby-play", itemId: params.itemId, streamMode: mode.startsWith("native") ? "direct-mp4" : mode, directMediaUrl: mode.startsWith("native") ? `https://agent-companion.invalid/${location.port}/hls/11111111-1111-4111-8111-111111111111/${mode === "native" ? "clip.mp4" : "missing.mp4"}` : undefined, hlsUrl: `${base}/stream.m3u8`, subtitles: [{ index: 0, language: "chi", label: "中文", isExternal: true }], selectedSubtitleIndex: 0, subtitleMode: "external-vtt", initialBufferSeconds: 0.5 };
+  if (method === "emby.playback.open") {
+    const streamMode = mode.startsWith("native") ? "direct-mp4" : mode;
+    return {
+      playbackId: "emby-play",
+      itemId: params.itemId,
+      streamMode,
+      directMediaUrl: mode.startsWith("native")
+        ? `https://agent-companion.invalid/${location.port}/hls/11111111-1111-4111-8111-111111111111/${mode === "native" ? "clip.mp4" : "missing.mp4"}`
+        : undefined,
+      hlsUrl: streamMode === "local-hls"
+        ? "https://agent-companion.local/hls/emby-play/index.m3u8"
+        : `${base}/stream.m3u8`,
+      subtitles: [{ index: 0, language: "chi", label: "中文", isExternal: true }],
+      selectedSubtitleIndex: 0,
+      subtitleMode: "external-vtt"
+    };
+  }
+  if (method === "emby.playback.fallback") {
+    return {
+      playbackId: params.playbackId,
+      streamMode: "local-hls",
+      hlsUrl: "https://agent-companion.local/hls/emby-play/index.m3u8",
+      qualityLabel: "1080p MP4 H264"
+    };
+  }
   if (method === "emby.playback.subtitle.load") return { data: "WEBVTT\n\n00:00:00.000 --> 00:00:10.000\n字幕夹具\n" };
   if (method === "emby.playback.subtitle.select") return { selectedSubtitleIndex: params.subtitleStreamIndex, subtitleMode: params.subtitleStreamIndex === null ? "off" : "external-vtt" };
   if (method === "emby.resource.load") {
@@ -61,11 +85,21 @@ async function handle(method, params) {
   }
   if (method === "hongguo.playback.open") {
     if (holdHongguoPlayback) return new Promise(resolve => { pendingHongguoPlayback = resolve; });
-    return { playbackId: "hg-play", episode: params.episode, streamMode: "ffmpeg-fmp4" };
+    return {
+      playbackId: "hg-play",
+      episode: params.episode,
+      streamMode: "local-hls",
+      hlsUrl: "https://agent-companion.local/hls/hg-play/index.m3u8"
+    };
   }
-  if (method.endsWith("playback.direct.init")) return { tracks: [{ id: 1, mime: 'video/mp4; codecs="avc1.42c01e"', codec: "avc1.42c01e", initData: fixture.init }], durationSeconds: 8, keyframeTimesSeconds: [0, 1, 2, 3, 4, 5, 6, 7], keyframeIntervalSeconds: 1 };
-  if (method.endsWith("playback.direct.next")) return { segments: [{ trackId: 1, data: fixture.media }], end: true };
-  if (method.endsWith("playback.direct.seek")) return { timestampOffsetSeconds: 0 };
+  if (method.endsWith("playback.hls.fetch")) {
+    const resource = String(params.resource || "");
+    const payload = fixture.localHls?.[resource];
+    if (!payload) throw Object.assign(new Error(`未知资源 ${resource}`), { code: "HLS_SEGMENT_OUT_OF_RANGE" });
+    return resource.endsWith(".m3u8")
+      ? { data: payload, encoding: "utf8", contentType: "application/vnd.apple.mpegurl" }
+      : { data: payload, encoding: "base64", contentType: "video/mp4" };
+  }
   if (method.endsWith("playback.progress") || method.endsWith("playback.stop")) return {};
   throw new Error(`未实现夹具方法 ${method}`);
 }
@@ -115,9 +149,9 @@ async function run() {
   await wait(() => embyContext.root.querySelector("video")?.readyState >= 2, "HLS 首帧");
   const video = embyContext.root.querySelector("video");
   video.pause();
-  await wait(() => video.querySelector("track")?.track?.cues?.length > 0, "字幕");
+  await wait(() => video.querySelector("track")?.track?.cues?.length > 0 && video.querySelector("track").track.mode === "showing", "字幕");
   assert(video.readyState >= 2 && emby.api.getState().playing, "Emby 本地 hls.js 实际解码 RPC 媒体");
-  assert(video.querySelector("track").track.cues[0].text === "字幕夹具", "外挂 VTT 字幕保持可用");
+  assert(video.querySelector("track").track.cues[0].text === "字幕夹具" && video.querySelector("track").track.mode === "showing", "外挂 VTT 字幕保持可用且处于显示状态");
   const time = video.currentTime;
   const stopCount = calls.filter((call) => call.method.endsWith("playback.stop")).length;
   embyContext.host.hidden = true;
@@ -208,19 +242,24 @@ async function run() {
   holdHongguoPlayback = true;
   const cancelledPlayback = hg.api.playEpisode(1);
   await wait(() => pendingHongguoPlayback, "在途播放请求");
-  const beforeCancelledInit = calls.filter(call => call.method === "hongguo.playback.direct.init").length;
+  const beforeCancelledFetch = calls.filter(call => call.method === "hongguo.playback.hls.fetch").length;
   hg.api.clearVideo();
-  pendingHongguoPlayback({ playbackId: "cancelled-hg", episode: 1, streamMode: "ffmpeg-fmp4" });
+  pendingHongguoPlayback({
+    playbackId: "cancelled-hg",
+    episode: 1,
+    streamMode: "local-hls",
+    hlsUrl: "https://agent-companion.local/hls/cancelled-hg/index.m3u8"
+  });
   await cancelledPlayback;
   await delay(50);
   assert(hg.api.getState().view === "detail" && !hg.api.getState().playing
-    && calls.filter(call => call.method === "hongguo.playback.direct.init").length === beforeCancelledInit, "红果取消的迟到播放不复活视图或启动 MSE");
+    && calls.filter(call => call.method === "hongguo.playback.hls.fetch").length === beforeCancelledFetch, "红果取消的迟到播放不复活视图或启动本地 HLS");
   holdHongguoPlayback = false;
   await hg.api.playEpisode(1);
-  await wait(() => hgContext.root.querySelector("video")?.readyState >= 2, "红果 MSE 首帧");
+  await wait(() => hgContext.root.querySelector("video")?.readyState >= 2, "红果本地 HLS 首帧");
   const hgVideo = hgContext.root.querySelector("video");
   hgVideo.pause();
-  assert(hg.api.getState().diagnostics.streamMode === "ffmpeg-fmp4", "红果 MSE 播放保留原管线");
+  assert(hg.api.getState().diagnostics.streamMode === "local-hls", "红果使用统一本地 HLS 播放管线");
   hgContext.host.hidden = true;
   hg.visibilityChanged({ visible: false, reason: "inline-collapse" });
   await delay(80);
@@ -239,8 +278,13 @@ async function run() {
   hgContext.root.querySelector("video").dispatchEvent(new Event("ended"));
   assert(hgContext.root.querySelector(".hg-autoplay").textContent.includes("已经是最后一集")
     && calls.filter(call => call.method === "hongguo.playback.open").length === beforeLastEpisode, "最后一集不续播不存在的选集");
+  // 单次 error 触发原地自愈；耗尽恢复预算后进入错误页且不依赖 Emby 状态。
   hgContext.root.querySelector("video").dispatchEvent(new Event("error"));
-  assert(hg.api.getState().view === "error", "红果 MSE 失败不依赖 Emby 状态");
+  assert(hg.api.getState().view === "playback", "红果单次解码异常原地自愈不直接摔错误页");
+  for (let attempt = 0; attempt < 4 && hg.api.getState().view === "playback"; attempt += 1) {
+    hgContext.root.querySelector("video")?.dispatchEvent(new Event("error"));
+  }
+  assert(hg.api.getState().view === "error", "红果恢复预算耗尽后展示独立错误页");
 
   hongguoHomeMode = "fail";
   const failedHomeContext = context("hongguo");
@@ -304,25 +348,27 @@ async function run() {
   hongguoListOverride = null;
 
   emby.api.dispatch("back");
-  mode = "direct-mp4";
+  mode = "local-hls";
   emby.api.dispatch("showSearch", { query: "媒体", items: [movie] });
   embyContext.root.querySelector(".emby-list-button").click();
-  await wait(() => embyContext.root.querySelector("video")?.readyState >= 2, "Emby MSE 首帧");
-  assert(calls.some((call) => call.method === "emby.playback.direct.init"), "Emby MSE 播放保留原管线");
+  await wait(() => embyContext.root.querySelector("video")?.readyState >= 2, "Emby 本地 HLS 首帧");
+  await wait(() => embyContext.root.querySelector("video track")?.track?.mode === "showing" && embyContext.root.querySelector("video track").track.cues?.length > 0, "Emby 本地 HLS 字幕显示");
+  assert(calls.some((call) => call.method === "emby.playback.hls.fetch"), "Emby 本地 HLS 走统一分片通道");
   const secondContext = context("emby");
   const second = mountEmby(secondContext);
   await wait(() => second.api.getState().view === "home", "第二个 Emby");
   assert(second.api.getState().playing === false && emby.api.getState().playing, "同一卡片两个实例状态独立");
 
-  embyContext.root.querySelector("video").dispatchEvent(new Event("error"));
-  assert(emby.api.getState().view === "error" && emby.api.getState().mseDiagnostics !== null, "Emby MSE 失败保留诊断并显示重试界面");
+  // 耗尽 hls-player 媒体自愈预算后进入错误页并保留诊断。
+  for (let attempt = 0; attempt < 5 && emby.api.getState().view === "playback"; attempt += 1) {
+    embyContext.root.querySelector("video")?.dispatchEvent(new Event("error"));
+  }
+  assert(
+    emby.api.getState().view === "error"
+      && emby.api.getState().playbackDiagnostics?.mediaRecoveries === 3,
+    "Emby HLS 失败保留诊断并显示重试界面"
+  );
 
-  mode = "ffmpeg-fmp4";
-  emby.api.dispatch("showSearch", { query: "媒体", items: [movie] });
-  embyContext.root.querySelector(".emby-list-button").click();
-  await wait(() => embyContext.root.querySelector("video")?.readyState >= 2, "FFmpeg fMP4 首帧");
-  assert(emby.api.getState().playing, "FFmpeg fMP4 模式仍走完整 MSE 管线");
-  emby.api.dispatch("back");
   mode = "native";
   emby.api.dispatch("showSearch", { query: "媒体", items: [movie] });
   embyContext.root.querySelector(".emby-list-button").click();
@@ -336,7 +382,8 @@ async function run() {
   mode = "native-missing";
   emby.api.dispatch("showSearch", { query: "媒体", items: [movie] });
   embyContext.root.querySelector(".emby-list-button").click();
-  await wait(() => embyContext.root.querySelector("video")?.currentSrc.startsWith("blob:") && embyContext.root.querySelector("video").readyState >= 2, "原生加载失败回退 MSE");
+  await wait(() => embyContext.root.querySelector("video")?.currentSrc.startsWith("blob:") && embyContext.root.querySelector("video").readyState >= 2, "原生加载失败自动降级本地 HLS");
+  assert(calls.some((call) => call.method === "emby.playback.fallback"), "原生直放失败触发 playback.fallback");
 
   embyContext.controller.abort();
   hgContext.controller.abort();

@@ -60,11 +60,11 @@ function stripRelativeSecretQuery(value) {
 // api.media.interceptor.register——卡片打包了自己的一份本模块，缺省值登记不到平台那里。
 export class HlsProxy {
   constructor({
-    upstream, randomUUIDImpl = randomUUID, dnsLookup = undefined,
+    upstream = null, randomUUIDImpl = randomUUID, dnsLookup = undefined,
     tokenHeader = "X-Emby-Token", registerInterceptPort = registerMediaInterceptPort
   } = {}) {
-    if (typeof upstream !== "function") {
-      throw new TypeError("upstream 回调是必须的");
+    if (upstream !== null && typeof upstream !== "function") {
+      throw new TypeError("upstream 必须是函数或 null");
     }
     this.upstream = upstream;
     this.tokenHeader = tokenHeader;
@@ -100,6 +100,7 @@ export class HlsProxy {
     const server = createServer((request, response) => {
       void this.#handle(request, response);
     });
+    server.requestTimeout = 0;
     server.on("clientError", (_error, socket) => socket.destroy());
     await new Promise((resolve, reject) => {
       server.once("error", reject);
@@ -146,18 +147,43 @@ export class HlsProxy {
     if (!this.server || this.port === null) {
       throw new MediaError("HLS_PROXY_NOT_STARTED", "HLS 本地代理尚未启动");
     }
+    if (typeof this.upstream !== "function") {
+      throw new TypeError("远程代理会话需要提供 upstream 回调");
+    }
     const parsedBase = new URL(baseUrl);
     const secret = this.randomUUIDImpl();
     const session = {
+      kind: "remote",
       secret,
       token: token ?? null,
       baseUrl: parsedBase.href,
       origin: parsedBase.origin,
-      pathPrefix: String(pathPrefix)
+      pathPrefix: String(pathPrefix),
+      redirectCache: new Map()
     };
     this.sessions.set(secret, session);
     const urlFor = (targetUrl) => this.#mapUrl(session, targetUrl);
     return { secret, urlFor };
+  }
+
+  // 注册一个本地动态 HLS 会话（LocalHlsSession）：直接经 127.0.0.1 提供
+  // index.m3u8 / init.mp4 / seg_N.m4s，零 Base64、零 CDP 传输。
+  registerLocal({ readResource }) {
+    if (!this.server || this.port === null) {
+      throw new MediaError("HLS_PROXY_NOT_STARTED", "HLS 本地代理尚未启动");
+    }
+    if (typeof readResource !== "function") {
+      throw new TypeError("本地 HLS 会话必须提供 readResource 回调");
+    }
+    const secret = this.randomUUIDImpl();
+    this.sessions.set(secret, {
+      kind: "local",
+      secret,
+      readResource
+    });
+    const origin = `http://127.0.0.1:${this.port}`;
+    const urlFor = (resourceName) => `${origin}/hls/${secret}/local/${String(resourceName).replace(/^\/+/, "")}`;
+    return { secret, playlistUrl: urlFor("index.m3u8"), urlFor };
   }
 
   unregister(secret) {
@@ -217,6 +243,11 @@ export class HlsProxy {
         return;
       }
 
+      if (session.kind === "local") {
+        await this.#handleLocal({ session, remainder, method, response, signal: controller.signal });
+        return;
+      }
+
       let target;
       let external = false;
       if (remainder.startsWith("/@ext/")) {
@@ -247,7 +278,8 @@ export class HlsProxy {
           url: target.href,
           method,
           headers,
-          signal: controller.signal
+          signal: controller.signal,
+          proxySession: session
         });
       } catch (error) {
         if (controller.signal.aborted || response.destroyed) return;
@@ -265,6 +297,47 @@ export class HlsProxy {
     } finally {
       this.controllers.delete(controller);
     }
+  }
+
+  async #handleLocal({ session, remainder, method, response, signal }) {
+    if (!remainder.startsWith("/local/")) {
+      this.#sendError(response, 404, "not found");
+      return;
+    }
+    const resourceName = remainder.slice("/local/".length);
+    if (!resourceName || resourceName.includes("/") || resourceName.includes("\\")) {
+      this.#sendError(response, 404, "not found");
+      return;
+    }
+    let resource;
+    try {
+      resource = await session.readResource(resourceName, { signal });
+    } catch (error) {
+      if (signal.aborted || response.destroyed) return;
+      const status = Number.isSafeInteger(error?.status) && error.status >= 400 && error.status < 600
+        ? error.status
+        : error?.code === "INVALID_HLS_RESOURCE" || error?.code === "HLS_SEGMENT_OUT_OF_RANGE" || error?.code === "HLS_SEGMENT_EOF"
+          ? 404
+          : 502;
+      this.#sendError(response, status, status === 404 ? "not found" : "bad gateway");
+      return;
+    }
+    if (signal.aborted || response.destroyed) return;
+    const body = resource.bytes !== undefined
+      ? Buffer.from(resource.bytes)
+      : Buffer.from(String(resource.text ?? ""), "utf8");
+    const headers = {
+      "Access-Control-Allow-Origin": "*",
+      "Cache-Control": "no-store",
+      "Content-Type": resource.contentType || "application/octet-stream",
+      "Content-Length": String(body.byteLength)
+    };
+    response.writeHead(200, headers);
+    if (method === "HEAD") {
+      response.end();
+      return;
+    }
+    response.end(body);
   }
 
   async #forward({ upstream, session, method, response, target, external }) {

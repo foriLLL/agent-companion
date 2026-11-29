@@ -11,9 +11,8 @@ import {
   redactSensitive,
   sanitizeDirectStreamUrl
 } from "../cards/emby/emby-client.mjs";
-import { DirectMp4Session } from "../src/platform/media/direct-mp4-session.mjs";
 import { mapSubtitleStreams } from "../cards/emby/emby-service.mjs";
-import { FfmpegFmp4Session } from "../src/platform/media/ffmpeg-fmp4-session.mjs";
+import { LocalHlsSession } from "../src/platform/media/local-hls-session.mjs";
 
 export function parseProbeArgs(argv) {
   const options = { server: "", username: "", search: "", itemId: "", help: false };
@@ -94,10 +93,11 @@ export async function runProbe({
   input = process.stdin,
   output = process.stdout,
   clientFactory = (settings) => new EmbyClient(settings),
-  directSessionFactory = (settings) => new DirectMp4Session(settings),
-  ffmpegSessionFactory = (settings) => new FfmpegFmp4Session(settings),
+  localHlsSessionFactory,
+  ffmpegSessionFactory = (settings) => new LocalHlsSession(settings),
   deviceId = `agent-companion-probe-${randomUUID()}`
 }) {
+  const createLocalHls = localHlsSessionFactory ?? ffmpegSessionFactory;
   const server = normalizeServerUrl(options.server || await promptText("Emby 服务器", { input, output }));
   const username = options.username || await promptText("用户名", { input, output });
   const secret = password ?? await promptSecret("密码（不会回显）：", { input, output });
@@ -157,7 +157,7 @@ export async function runProbe({
   const directSource = mediaSources.find((source) => {
     return !transcodingSource
       && (source?.SupportsDirectPlay || source?.SupportsDirectStream)
-      && ["mp4", "m4v", "mov"].includes(String(source?.Container ?? "").toLowerCase())
+      && ["mp4", "m4v", "mov", "webm"].includes(String(source?.Container ?? "").toLowerCase())
       && source?.DirectStreamUrl;
   });
   const ffmpegSource = mediaSources.find((source) => {
@@ -235,50 +235,56 @@ export async function runProbe({
       return result;
     };
     const localBurnInSubtitle = burnInSubtitle ?? null;
-    let subtitleData = null;
-    if (localBurnInSubtitle && (
-      localBurnInSubtitle.isExternal
-      || ["ass", "ssa"].includes(localBurnInSubtitle.codec)
-    )) {
-      const format = ["ass", "ssa"].includes(localBurnInSubtitle.codec)
-        ? "ass"
-        : ["hdmv_pgs_subtitle", "pgs", "pgssub"].includes(localBurnInSubtitle.codec)
-          ? "sup"
-          : "sub";
-      const result = await client.loadResource(
-        client.subtitleUrl(playable.Id, mediaSource.Id, localBurnInSubtitle.index, { format }),
-        { responseType: "bytes", maxBytes: 32 * 1024 * 1024 }
-      );
-      subtitleData = result.bytes;
-    }
-    const directSession = directSource && !localBurnInSubtitle
-      ? directSessionFactory({ readRange })
-      : ffmpegSessionFactory({
+    if (directSource && !localBurnInSubtitle) {
+      const probeRange = await readRange({ start: 0, end: 16 * 1024 - 1 });
+      if (!probeRange?.bytes?.byteLength) {
+        throw new EmbyError("MEDIA_BRIDGE_INVALID", "MP4 Range 探测没有返回媒体数据");
+      }
+    } else {
+      let subtitleData = null;
+      if (localBurnInSubtitle && (
+        localBurnInSubtitle.isExternal
+        || ["ass", "ssa"].includes(localBurnInSubtitle.codec)
+      )) {
+        const format = ["ass", "ssa"].includes(localBurnInSubtitle.codec)
+          ? "ass"
+          : ["hdmv_pgs_subtitle", "pgs", "pgssub"].includes(localBurnInSubtitle.codec)
+            ? "sup"
+            : "sub";
+        const result = await client.loadResource(
+          client.subtitleUrl(playable.Id, mediaSource.Id, localBurnInSubtitle.index, { format }),
+          { responseType: "bytes", maxBytes: 32 * 1024 * 1024 }
+        );
+        subtitleData = result.bytes;
+      }
+      const localSession = createLocalHls({
         readRange,
         mediaSource: localSource,
         durationSeconds: Number(localSource?.RunTimeTicks) / 10_000_000,
         subtitleTrack: localBurnInSubtitle,
         subtitleData
       });
-    try {
-      const initialization = await directSession.initialize();
-      const first = await directSession.next();
-      if (!initialization.tracks?.length || !first.segments?.length) {
-        throw new EmbyError("MEDIA_BRIDGE_INVALID", "Node 媒体桥没有产生可播放分片");
+      try {
+        const playlist = await localSession.readResource("index.m3u8");
+        const init = await localSession.readResource("init.mp4");
+        const first = await localSession.readResource("seg_0.m4s");
+        if (!playlist?.text?.includes("#EXTM3U") || !init?.bytes?.byteLength || !first?.bytes?.byteLength) {
+          throw new EmbyError("MEDIA_BRIDGE_INVALID", "本地 FFmpeg HLS 没有产生可播放分片");
+        }
+        checkedBurnInSubtitle = Boolean(localBurnInSubtitle);
+      } finally {
+        localSession.destroy();
       }
-      checkedBurnInSubtitle = Boolean(localBurnInSubtitle);
-    } finally {
-      directSession.destroy();
     }
   }
   checkedMode = transcodingSource
     ? "hls"
-    : (directSource && !burnInSubtitle ? "direct-mp4" : "ffmpeg-fmp4");
+    : (directSource && !burnInSubtitle ? "direct-mp4" : "local-hls");
   write(checkedMode === "hls"
     ? "      成功：HLS 主清单、媒体清单和首分片可读"
     : (checkedMode === "direct-mp4"
-      ? "      成功：MP4 Range、元数据和首批 fMP4 分片可读"
-      : "      成功：FFmpeg 已按需生成首批 fMP4 分片"));
+      ? "      成功：直连 MP4 Range 探测可读"
+      : "      成功：FFmpeg 已按需生成本地 HLS 清单与首分片"));
   write(`      字幕：发现 ${subtitles.length} 条${checkedTextSubtitle ? "，WebVTT 可读" : ""}${checkedBurnInSubtitle ? "，烧录首分片可读" : ""}`);
 
   write("[4/4] 安全约束");
@@ -295,7 +301,7 @@ export async function runProbe({
     checkedMode,
     checkedHls: checkedMode === "hls",
     checkedDirect: checkedMode === "direct-mp4",
-    checkedFfmpeg: checkedMode === "ffmpeg-fmp4",
+    checkedFfmpeg: checkedMode === "local-hls",
     subtitleCount: subtitles.length,
     checkedTextSubtitle,
     checkedBurnInSubtitle

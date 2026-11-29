@@ -606,6 +606,37 @@ test("媒体桥最多并发四个资源请求", async () => {
   assert.equal(maximum, 4);
 });
 
+test("图片并发池与 HLS 播放并发池相互隔离，海报拉取不会饿死分片请求", async () => {
+  const releases = [];
+  let hlsResolved = false;
+  const client = new EmbyClient({
+    baseUrl: "https://emby.example",
+    deviceId: "device",
+    token: "token",
+    resourceConcurrency: 2,
+    fetchImpl: async (url) => {
+      if (String(url).includes("/Images/")) {
+        return new Promise((resolve) => {
+          releases.push(() => resolve(new Response(Uint8Array.of(1), { status: 200 })));
+        });
+      }
+      return new Response(Uint8Array.of(9), { status: 200 });
+    }
+  });
+  const img1 = client.loadResource("https://emby.example/Items/1/Images/Primary", { resourceType: "image" });
+  const img2 = client.loadResource("https://emby.example/Items/2/Images/Primary", { resourceType: "image" });
+  while (releases.length < 2) await new Promise((resolve) => setImmediate(resolve));
+
+  const hls = client.loadResource("https://emby.example/Videos/1/seg.ts", { resourceType: "hls" }).then((res) => {
+    hlsResolved = true;
+    return res;
+  });
+  await hls;
+  assert.equal(hlsResolved, true, "图片池打满时 HLS 分片仍立即放行");
+  releases.forEach((release) => release());
+  await Promise.all([img1, img2]);
+});
+
 test("日志脱敏覆盖 Header、URL、JSON 密码和显式秘密", () => {
   const redacted = redactSensitive(
     'X-Emby-Token: abc https://x.test/a?api_key=def {"Password":"ghi"} hidden',

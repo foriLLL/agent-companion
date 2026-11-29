@@ -1,6 +1,6 @@
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
-import { RangeProxy } from "./ffmpeg-fmp4-session.mjs";
+import { RangeProxy } from "./range-proxy.mjs";
 import { resolveFfmpegPath } from "./ffmpeg-path.mjs";
 import { MediaError } from "./errors.mjs";
 

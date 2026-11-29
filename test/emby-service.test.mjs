@@ -1195,35 +1195,22 @@ test("仅直连媒体只为 PGS 启动 FFmpeg，ASS 切为 WebVTT 后恢复 MP4 
       });
       return client;
     },
-    directSessionFactory: (options) => {
-      created.push({ kind: "direct", options });
+    localHlsSessionFactory: (options) => {
+      created.push({ kind: "local-hls", options });
       return {
-        async initialize({ startTimeSeconds }) {
-          return { startTimeSeconds, tracks: [{ id: 0, mime: "video/mp4", initData: "AQ==" }] };
-        },
-        async next() { return { segments: [], end: true }; },
-        async seek(timeSeconds) { return { timeSeconds }; },
-        destroy() {}
-      };
-    },
-    ffmpegSessionFactory: (options) => {
-      created.push({ kind: "ffmpeg", options });
-      return {
-        async initialize({ startTimeSeconds }) {
-          return { startTimeSeconds, tracks: [{ id: 0, mime: "video/mp4", initData: "AQ==" }] };
-        },
-        async next() { return { segments: [], end: true }; },
-        async seek(timeSeconds) { return { timeSeconds }; },
+        async warm({ startTimeSeconds }) { return { startSegmentIndex: 0, startTimeSeconds }; },
+        async readResource() { return { encoding: "utf8", text: "#EXTM3U\n", contentType: "application/vnd.apple.mpegurl" }; },
         destroy() { ffmpegDestroyed = true; }
       };
     },
+    interceptor: { register: registerMediaInterceptPort, toUrl: toMediaInterceptUrl },
     randomUUIDImpl: () => "pgs-playback"
   });
 
-  const opened = await service.handleRpc("playback.open", { itemId: "movie" });
-  assert.equal(opened.streamMode, "ffmpeg-fmp4");
+  const opened = await service.handleRpc("playback.open", { itemId: "movie" }, { mediaTransport: "intercept" });
+  assert.equal(opened.streamMode, "local-hls");
   assert.equal(opened.subtitleMode, "burn-in");
-  assert.equal(created[0].kind, "ffmpeg");
+  assert.equal(created[0].kind, "local-hls");
   assert.equal(created[0].options.subtitleTrack.index, 2);
 
   const selectedAss = await service.handleRpc("playback.subtitle.select", {
@@ -1232,9 +1219,9 @@ test("仅直连媒体只为 PGS 启动 FFmpeg，ASS 切为 WebVTT 后恢复 MP4 
     positionTicks: 40_000_000
   });
   assert.equal(selectedAss.streamMode, "direct-mp4");
+  assert.match(selectedAss.directMediaUrl, /^https:\/\/agent-companion\.invalid\//);
   assert.equal(selectedAss.subtitleMode, "external-vtt");
   assert.equal(selectedAss.restartRequired, true);
-  assert.equal(created[1].kind, "direct");
   assert.equal(ffmpegDestroyed, true);
   const loadedAss = await service.handleRpc("playback.subtitle.load", {
     playbackId: opened.playbackId,
@@ -1250,7 +1237,8 @@ test("仅直连媒体只为 PGS 启动 FFmpeg，ASS 切为 WebVTT 后恢复 MP4 
   });
   assert.equal(switched.streamMode, "direct-mp4");
   assert.equal(switched.restartRequired, false);
-  assert.equal(created.length, 2);
+  assert.equal(created.length, 1);
+  await service.dispose();
 });
 
 test("外挂 ASS 在 Node 内转换为 WebVTT，DeliveryUrl 不暴露给 Renderer", async () => {
@@ -1308,15 +1296,12 @@ Dialogue: 0,0:00:00.00,0:00:01.00,Default,,0,0,0,,私有 ASS 字幕`)
       };
       return client;
     },
-    directSessionFactory: () => ({
-      async initialize() { return { tracks: [{ id: 0, mime: "video/mp4", initData: "AQ==" }] }; },
-      destroy() {}
-    }),
-    ffmpegSessionFactory: () => { throw new Error("ASS 不应启动 FFmpeg"); },
+    localHlsSessionFactory: () => { throw new Error("原生直放 + ASS 不应启动 FFmpeg"); },
+    interceptor: { register: registerMediaInterceptPort, toUrl: toMediaInterceptUrl },
     randomUUIDImpl: () => "external-ass-playback"
   });
 
-  const opened = await service.handleRpc("playback.open", { itemId: "movie" });
+  const opened = await service.handleRpc("playback.open", { itemId: "movie" }, { mediaTransport: "intercept" });
   assert.doesNotMatch(JSON.stringify(opened), /DeliveryUrl|private\/subtitle/);
   const selected = await service.handleRpc("playback.subtitle.select", {
     playbackId: opened.playbackId,
@@ -1335,9 +1320,10 @@ Dialogue: 0,0:00:00.00,0:00:01.00,Default,,0,0,0,,私有 ASS 字幕`)
   ]);
   assert.match(loaded.data, /^WEBVTT/);
   assert.match(loaded.data, /私有 ASS 字幕/);
+  await service.dispose();
 });
 
-test("仅支持直连的 MP4 优先返回本机 Range 代理并保留 MSE 会话，不调用 HLS 转码", async () => {
+test("仅支持直连的 MP4 优先返回原生拦截直放地址，失败时支持无感降级本地 HLS", async () => {
   const config = {
     baseUrl: "https://emby.example/emby",
     serverId: "server",
@@ -1347,7 +1333,7 @@ test("仅支持直连的 MP4 优先返回本机 Range 代理并保留 MSE 会话
   };
   const calls = [];
   let destroyed = false;
-  const directCalls = [];
+  const hlsFetches = [];
   const proxyRequests = [];
   const service = new EmbyService({
     storage: new FakeStorage(config, "token"),
@@ -1405,23 +1391,17 @@ test("仅支持直连的 MP4 优先返回本机 Range 代理并保留 MSE 会话
       };
       return client;
     },
-    directSessionFactory: ({ readRange, openRangeStream }) => ({
-      async initialize(options) {
-        directCalls.push({ method: "init", options });
-        await readRange({ start: 0, end: 0, signal: options.signal });
-        return {
-          durationSeconds: 60,
-          startTimeSeconds: 0,
-          tracks: [{ id: 1, type: "video", codec: "avc1.64001f", mime: "video/mp4", initData: "AQ==" }]
-        };
-      },
-      async next(options) {
-        directCalls.push({ method: "next", options });
+    localHlsSessionFactory: ({ readRange, openRangeStream }) => ({
+      async readResource(resource, options) {
+        hlsFetches.push({ resource, options });
+        if (resource === "index.m3u8") {
+          await readRange({ start: 0, end: 0, signal: options.signal });
+          return { encoding: "utf8", text: "#EXTM3U\nseg_0.m4s\n", contentType: "application/vnd.apple.mpegurl" };
+        }
         const stream = await openRangeStream({ start: 0, end: null, signal: options.signal });
         for await (const _chunk of stream.body) break;
-        return { segments: [], end: true };
+        return { encoding: "base64", bytes: Uint8Array.of(1, 2, 3), contentType: "video/mp4" };
       },
-      seek(timeSeconds) { directCalls.push({ method: "seek", timeSeconds }); return { timeSeconds, offset: 10 }; },
       destroy() { destroyed = true; }
     }),
     randomUUIDImpl: () => "direct-playback",
@@ -1461,29 +1441,41 @@ test("仅支持直连的 MP4 优先返回本机 Range 代理并保留 MSE 会话
   assert.equal(proxyRequests[0].options.headers["X-Emby-Token"], "token");
   assert.match(proxyRequests[0].options.headers["X-Emby-Authorization"], /DeviceId="device"/);
 
+  // 原生直放失败时调用 playback.fallback 升级到本地 HLS，同一 playbackId 无感续播。
+  const fallback = await service.handleRpc("playback.fallback", {
+    playbackId: "direct-playback",
+    positionTicks: 200_000_000
+  });
+  assert.equal(fallback.streamMode, "local-hls");
+  assert.equal(fallback.startPositionTicks, 200_000_000);
+  assert.match(fallback.hlsUrl, /^https:\/\/agent-companion\.local\/hls\/direct-playback\/index\.m3u8$/);
+  assert.match(fallback.hlsProxyUrl, /^http:\/\/127\.0\.0\.1:\d+\/hls\/direct-playback\/local\/index\.m3u8$/);
+
   const controller = new AbortController();
-  const init = await service.handleRpc("playback.direct.init", { playbackId: "direct-playback" }, { signal: controller.signal });
-  assert.equal(init.durationSeconds, 60);
+  const manifest = await service.handleRpc("playback.hls.fetch", {
+    playbackId: "direct-playback",
+    resource: "index.m3u8"
+  }, { signal: controller.signal });
+  assert.equal(manifest.encoding, "utf8");
+  assert.match(manifest.data, /#EXTM3U/);
   const rangeCalls = calls.filter((call) => call.method === "directRange");
   assert.equal(rangeCalls.length, 2);
   assert.ok(rangeCalls.every((call) => call.options.signal === controller.signal));
   assert.ok(rangeCalls.every((call) => call.options.resolvedUrl === null));
-  assert.deepEqual(await service.handleRpc("playback.direct.next", {
-    playbackId: "direct-playback"
-  }, { signal: controller.signal }), { segments: [], end: true });
-  assert.equal(calls.find((call) => call.method === "directStream").options.signal, controller.signal);
-  assert.deepEqual(await service.handleRpc("playback.direct.seek", {
+  const seg = await service.handleRpc("playback.hls.fetch", {
     playbackId: "direct-playback",
-    timeSeconds: 20
-  }), { timeSeconds: 20, offset: 10 });
-  await service.handleRpc("playback.direct.init", { playbackId: "direct-playback" });
-  assert.equal(directCalls.filter((call) => call.method === "init").at(-1).options.startTimeSeconds, 20);
+    resource: "seg_0.m4s"
+  }, { signal: controller.signal });
+  assert.equal(seg.encoding, "base64");
+  assert.deepEqual([...Buffer.from(seg.data, "base64")], [1, 2, 3]);
+  assert.equal(calls.find((call) => call.method === "directStream").options.signal, controller.signal);
   await service.handleRpc("playback.stop", { playbackId: "direct-playback" });
   assert.equal(destroyed, true);
   assert.equal(calls.some((call) => call.method === "stopEncoding"), false);
+  await service.dispose();
 });
 
-test("仅支持直连的 MKV 交给本机 FFmpeg 媒体桥，不调用 Emby 转码", async () => {
+test("仅支持直连的 MKV 交给本机 LocalHlsSession，不调用 Emby 转码", async () => {
   const config = {
     baseUrl: "https://emby.example/emby",
     serverId: "server",
@@ -1496,6 +1488,7 @@ test("仅支持直连的 MKV 交给本机 FFmpeg 媒体桥，不调用 Emby 转�
   let destroyed = false;
   const service = new EmbyService({
     storage: new FakeStorage(config, "token"),
+    hlsProxyFactory: null,
     clientFactory: (settings) => {
       const client = makeClient(settings, calls);
       client.getPlaybackInfo = async () => ({
@@ -1537,27 +1530,20 @@ test("仅支持直连的 MKV 交给本机 FFmpeg 媒体桥，不调用 Emby 转�
       };
       return client;
     },
-    ffmpegSessionFactory: (options) => {
+    localHlsSessionFactory: (options) => {
       ffmpegCalls.push({ method: "create", options });
       return {
-        async initialize(initOptions) {
-          ffmpegCalls.push({ method: "init", options: initOptions });
+        async readResource(resource, readOptions) {
+          ffmpegCalls.push({ method: "readResource", resource, options: readOptions });
           const stream = await options.openRangeStream({
             start: 0,
             end: null,
-            signal: initOptions.signal
+            signal: readOptions.signal
           });
           for await (const _chunk of stream.body) break;
-          return {
-            durationSeconds: options.durationSeconds,
-            startTimeSeconds: 0,
-            timestampOffsetSeconds: 0,
-            tracks: [{ id: 0, codec: "avc1.640028,mp4a.40.2", mime: "video/mp4", initData: "AQ==" }]
-          };
-        },
-        async next() { return { segments: [], end: true }; },
-        async seek(timeSeconds) {
-          return { timeSeconds, offset: 0, timestampOffsetSeconds: timeSeconds };
+          return resource === "index.m3u8"
+            ? { encoding: "utf8", text: "#EXTM3U\nseg_0.m4s\n", contentType: "application/vnd.apple.mpegurl" }
+            : { encoding: "base64", bytes: Uint8Array.of(1, 2), contentType: "video/mp4" };
         },
         destroy() { destroyed = true; }
       };
@@ -1571,7 +1557,8 @@ test("仅支持直连的 MKV 交给本机 FFmpeg 媒体桥，不调用 Emby 转�
     itemId: "movie",
     mediaSourceId: "mkv-source",
     playSessionId: "ffmpeg-session",
-    streamMode: "ffmpeg-fmp4",
+    streamMode: "local-hls",
+    hlsUrl: "https://agent-companion.local/hls/ffmpeg-playback/index.m3u8",
     startPositionTicks: 0,
     subtitles: [],
     selectedSubtitleIndex: null,
@@ -1582,17 +1569,14 @@ test("仅支持直连的 MKV 交给本机 FFmpeg 媒体桥，不调用 Emby 转�
   assert.equal(ffmpegCalls[0].options.durationSeconds, 9);
   assert.equal(ffmpegCalls[0].options.mediaSource.Container, "mkv");
   const controller = new AbortController();
-  assert.equal((await service.handleRpc(
-    "playback.direct.init",
-    { playbackId: opened.playbackId },
+  const playlist = await service.handleRpc(
+    "playback.hls.fetch",
+    { playbackId: opened.playbackId, resource: "index.m3u8" },
     { signal: controller.signal }
-  )).durationSeconds, 9);
+  );
+  assert.match(playlist.data, /#EXTM3U/);
   assert.equal(calls.find((call) => call.method === "directStream").options.signal, controller.signal);
   assert.equal(calls.some((call) => call.method === "directRange"), false);
-  assert.deepEqual(await service.handleRpc("playback.direct.seek", {
-    playbackId: opened.playbackId,
-    timeSeconds: 4
-  }), { timeSeconds: 4, offset: 0, timestampOffsetSeconds: 4 });
   await service.handleRpc("playback.stop", { playbackId: opened.playbackId });
   assert.equal(destroyed, true);
   assert.equal(calls.some((call) => call.method === "stopEncoding"), false);
@@ -1611,7 +1595,7 @@ test("图形字幕新长流被 CDN 持续拒绝时刷新地址并降级分块 Ra
   const rangeAttempts = [];
   const streamAttempts = [];
   let failedReplacementDestroyed = 0;
-  let ffmpegInitializeCalls = 0;
+  let warmCalls = 0;
   const mediaStreams = [
     { Type: "Video", Index: 0, Codec: "h264" },
     { Type: "Audio", Index: 1, Codec: "aac" },
@@ -1630,6 +1614,7 @@ test("图形字幕新长流被 CDN 持续拒绝时刷新地址并降级分块 Ra
   let playbackInfoCalls = 0;
   const service = new EmbyService({
     storage: new FakeStorage(config, "token"),
+    hlsProxyFactory: null,
     clientFactory: (settings) => {
       const client = makeClient(settings, calls);
       client.getPlaybackInfo = async (itemId, userId, options) => {
@@ -1660,33 +1645,26 @@ test("图形字幕新长流被 CDN 持续拒绝时刷新地址并降级分块 Ra
       };
       return client;
     },
-    directSessionFactory: (options) => {
-      created.push({ kind: "direct", options });
+    localHlsSessionFactory: (options) => {
+      const entry = { options };
+      created.push(entry);
       return {
-        async initialize({ startTimeSeconds, signal }) {
-          await options.readRange({ start: 0, end: 0, signal });
-          return { startTimeSeconds, tracks: [{ id: 0, mime: "video/mp4", initData: "AQ==" }] };
+        async readResource(resource, readOptions) {
+          await options.readRange({ start: 0, end: 0, signal: readOptions.signal });
+          return resource === "index.m3u8"
+            ? { encoding: "utf8", text: "#EXTM3U\n", contentType: "application/vnd.apple.mpegurl" }
+            : { encoding: "base64", bytes: Uint8Array.of(1), contentType: "video/mp4" };
         },
-        async next() { return { segments: [], end: true }; },
-        async seek(timeSeconds) { return { timeSeconds }; },
-        destroy() {}
-      };
-    },
-    ffmpegSessionFactory: (options) => {
-      created.push({ kind: "ffmpeg", options });
-      return {
-        async initialize(initOptions) {
-          ffmpegInitializeCalls += 1;
+        async warm(warmOptions) {
+          warmCalls += 1;
           if (options.openRangeStream) {
-            const stream = await options.openRangeStream({ start: 0, end: null, signal: initOptions.signal });
+            const stream = await options.openRangeStream({ start: 0, end: null, signal: warmOptions.signal });
             for await (const _chunk of stream.body) break;
           } else {
-            await options.readRange({ start: 0, end: 0, signal: initOptions.signal });
+            await options.readRange({ start: 0, end: 0, signal: warmOptions.signal });
           }
-          return { startTimeSeconds: initOptions.startTimeSeconds, tracks: [{ id: 0, mime: "video/mp4", initData: "AQ==" }] };
+          return { startSegmentIndex: 0, startTimeSeconds: warmOptions.startTimeSeconds };
         },
-        async next() { return { segments: [], end: true }; },
-        async seek(timeSeconds) { return { timeSeconds }; },
         destroy() { failedReplacementDestroyed += 1; }
       };
     },
@@ -1694,9 +1672,9 @@ test("图形字幕新长流被 CDN 持续拒绝时刷新地址并降级分块 Ra
   });
 
   const opened = await service.handleRpc("playback.open", { itemId: "movie" });
-  assert.equal(opened.streamMode, "direct-mp4");
+  assert.equal(opened.streamMode, "local-hls");
   assert.equal(opened.playSessionId, "session-v1");
-  await service.handleRpc("playback.direct.init", { playbackId: opened.playbackId });
+  await service.handleRpc("playback.hls.fetch", { playbackId: opened.playbackId, resource: "index.m3u8" });
   assert.equal(rangeAttempts.length, 1);
   assert.equal(rangeAttempts[0].resolvedUrl, null);
 
@@ -1706,7 +1684,7 @@ test("图形字幕新长流被 CDN 持续拒绝时刷新地址并降级分块 Ra
     subtitleStreamIndex: 2,
     positionTicks: 4_040_000_000
   });
-  assert.equal(selected.streamMode, "ffmpeg-fmp4");
+  assert.equal(selected.streamMode, "local-hls");
   assert.equal(selected.selectedSubtitleIndex, 2);
 
   // 长流依次尝试缓存 CDN、旧入口和刷新后的入口；都被拒绝后才降级有限分块读取。
@@ -1722,17 +1700,13 @@ test("图形字幕新长流被 CDN 持续拒绝时刷新地址并降级分块 Ra
   assert.equal(playbackInfoCalls, 2);
   const refreshCall = calls.filter((call) => call.method === "playbackInfo")[1];
   assert.equal(refreshCall.options.startTimeTicks, 4_040_000_000);
-  const ffmpegCreations = created.filter((entry) => entry.kind === "ffmpeg");
-  assert.equal(ffmpegCreations.length, 2);
-  assert.equal(typeof ffmpegCreations[0].options.openRangeStream, "function");
-  assert.equal(ffmpegCreations[1].options.openRangeStream, null);
-  assert.equal(failedReplacementDestroyed, 1);
-  assert.equal(ffmpegInitializeCalls, 2);
-
-  // Renderer 重建 MSE 时直接消费字幕切换阶段的初始化结果，不重复启动 FFmpeg。
-  const initialization = await service.handleRpc("playback.direct.init", { playbackId: opened.playbackId });
-  assert.equal(initialization.startTimeSeconds, 404);
-  assert.equal(ffmpegInitializeCalls, 2);
+  // 第 0 个是初始会话，第 1 个（长流失败）和第 2 个（分块成功）是字幕替换尝试。
+  assert.equal(created.length, 3);
+  assert.equal(typeof created[1].options.openRangeStream, "function");
+  assert.equal(created[2].options.openRangeStream, null);
+  // 失败的替换会话 + 被替换掉的初始会话均被销毁。
+  assert.equal(failedReplacementDestroyed, 2);
+  assert.equal(warmCalls, 2);
 
   // 进度上报仍走开播时的 PlaySession，时间轴不因刷新而切换。
   await service.handleRpc("playback.progress", {
@@ -1755,6 +1729,7 @@ test("CDN 拒绝新旧媒体流共存时，停止旧流后重试图形字幕流�
   };
   let oldStreamAlive = false;
   let oldDestroyed = false;
+  let createdCount = 0;
   const mediaStreams = [
     { Type: "Video", Index: 0, Codec: "h264" },
     { Type: "Audio", Index: 1, Codec: "aac" },
@@ -1762,6 +1737,7 @@ test("CDN 拒绝新旧媒体流共存时，停止旧流后重试图形字幕流�
   ];
   const service = new EmbyService({
     storage: new FakeStorage(config, "token"),
+    hlsProxyFactory: null,
     clientFactory: (settings) => {
       const client = makeClient(settings, []);
       client.getPlaybackInfo = async () => ({
@@ -1777,7 +1753,7 @@ test("CDN 拒绝新旧媒体流共存时，停止旧流后重试图形字幕流�
           MediaStreams: mediaStreams
         }]
       });
-      client.loadDirectRange = async (url, options) => {
+      client.loadDirectRange = async (_url, options) => {
         // 旧流还活着时，任何第二个读者（无论长流还是分块）都被 403；旧流销毁后放行。
         if (oldStreamAlive) {
           throw new EmbyError("DIRECT_URL_EXPIRED", "媒体 CDN 地址已失效", { status: 403, retryable: true });
@@ -1796,35 +1772,33 @@ test("CDN 拒绝新旧媒体流共存时，停止旧流后重试图形字幕流�
       };
       return client;
     },
-    directSessionFactory: (options) => ({
-      async initialize({ startTimeSeconds, signal }) {
-        await options.readRange({ start: 0, end: 0, signal });
-        return { startTimeSeconds, tracks: [{ id: 0, mime: "video/mp4", initData: "AQ==" }] };
-      },
-      async next() { return { segments: [], end: true }; },
-      async seek(timeSeconds) { return { timeSeconds }; },
-      destroy() { oldStreamAlive = false; oldDestroyed = true; }
-    }),
-    ffmpegSessionFactory: (options) => ({
-      async initialize(initOptions) {
-        if (options.openRangeStream) {
-          const stream = await options.openRangeStream({ start: 0, end: null, signal: initOptions.signal });
-          for await (const _chunk of stream.body) break;
-        } else {
-          await options.readRange({ start: 0, end: 0, signal: initOptions.signal });
+    localHlsSessionFactory: (options) => {
+      const isInitial = createdCount === 0;
+      createdCount += 1;
+      return {
+        async warm(warmOptions) {
+          if (options.openRangeStream) {
+            const stream = await options.openRangeStream({ start: 0, end: null, signal: warmOptions.signal });
+            for await (const _chunk of stream.body) break;
+          } else {
+            await options.readRange({ start: 0, end: 0, signal: warmOptions.signal });
+          }
+          return { startSegmentIndex: 0, startTimeSeconds: warmOptions.startTimeSeconds };
+        },
+        destroy() {
+          if (isInitial) {
+            oldStreamAlive = false;
+            oldDestroyed = true;
+          }
         }
-        return { startTimeSeconds: initOptions.startTimeSeconds, tracks: [{ id: 0, mime: "video/mp4", initData: "AQ==" }] };
-      },
-      async next() { return { segments: [], end: true }; },
-      async seek(timeSeconds) { return { timeSeconds }; },
-      destroy() {}
-    }),
+      };
+    },
     randomUUIDImpl: () => "coexist-playback"
   });
 
   const opened = await service.handleRpc("playback.open", { itemId: "movie" });
-  assert.equal(opened.streamMode, "direct-mp4");
-  oldStreamAlive = true; // 旧 direct 会话已初始化，正占用第一位读者
+  assert.equal(opened.streamMode, "local-hls");
+  oldStreamAlive = true; // 旧本地 HLS 会话正占用第一位读者
 
   const selected = await service.handleRpc("playback.subtitle.select", {
     playbackId: opened.playbackId,
@@ -1833,7 +1807,7 @@ test("CDN 拒绝新旧媒体流共存时，停止旧流后重试图形字幕流�
   });
   // 长流与分块都被拒后，第三级「停旧流再试」成功，字幕切换完成。
   assert.equal(oldDestroyed, true);
-  assert.equal(selected.streamMode, "ffmpeg-fmp4");
+  assert.equal(selected.streamMode, "local-hls");
   assert.equal(selected.selectedSubtitleIndex, 2);
 });
 
@@ -1952,42 +1926,62 @@ test("DTO 与进度换算处理缺失字段和边界", () => {
   });
 });
 
-test("MP4 只在单路 H.264/AAC 时直连 Renderer", () => {
+test("原生直放按容器和运行时能力探测判断，高码率直放不再被 40 Mbps 拦截", () => {
   assert.equal(mediaSourceSupportsRendererFmp4({
+    Container: "mp4",
     MediaStreams: [
       { Type: "Video", Codec: "h264" },
       { Type: "Audio", Codec: "aac" }
     ]
   }), true);
   assert.equal(mediaSourceSupportsRendererFmp4({
+    Container: "mkv",
+    MediaStreams: [
+      { Type: "Video", Codec: "h264" },
+      { Type: "Audio", Codec: "aac" }
+    ]
+  }), false);
+  assert.equal(mediaSourceSupportsRendererFmp4({
+    Container: "mp4",
     MediaStreams: [
       { Type: "Video", Codec: "hevc" },
       { Type: "Audio", Codec: "aac" }
     ]
   }), false);
   assert.equal(mediaSourceSupportsRendererFmp4({
+    Container: "mp4",
+    MediaStreams: [
+      { Type: "Video", Codec: "hevc" },
+      { Type: "Audio", Codec: "aac" }
+    ]
+  }, { hevcMp4: true, aac: true }), true);
+  assert.equal(mediaSourceSupportsRendererFmp4({
+    Container: "mp4",
     MediaStreams: [
       { Type: "Video", Codec: "h264", BitDepth: 10 },
       { Type: "Audio", Codec: "aac" }
     ]
   }), false);
   assert.equal(mediaSourceSupportsRendererFmp4({
+    Container: "mp4",
     MediaStreams: [
       { Type: "Video", Codec: "h264" },
       { Type: "Audio", Codec: "aac" },
       { Type: "Audio", Codec: "eac3" }
     ]
   }), false);
+  // 原生直放不经 CDP Base64，95 Mbps H.264 MP4 可直接放行直放。
   assert.equal(mediaSourceSupportsRendererFmp4({
+    Container: "mp4",
     Bitrate: 95_400_000,
     MediaStreams: [
       { Type: "Video", Codec: "h264", BitDepth: 8, BitRate: 94_998_420 },
       { Type: "Audio", Codec: "aac", BitRate: 317_000 }
     ]
-  }), false);
+  }), true);
 });
 
-test("不兼容 MP4 在进入 Renderer 前自动切换到 FFmpeg", async () => {
+test("不兼容 MP4 在进入 Renderer 前自动切换到本地 HLS", async () => {
   const config = {
     baseUrl: "https://emby.example/emby",
     serverId: "server",
@@ -1998,6 +1992,7 @@ test("不兼容 MP4 在进入 Renderer 前自动切换到 FFmpeg", async () => {
   const calls = [];
   const service = new EmbyService({
     storage: new FakeStorage(config, "token"),
+    hlsProxyFactory: null,
     clientFactory: (settings) => {
       const client = makeClient(settings, calls);
       client.getPlaybackInfo = async () => ({
@@ -2019,16 +2014,16 @@ test("不兼容 MP4 在进入 Renderer 前自动切换到 FFmpeg", async () => {
       });
       return client;
     },
-    ffmpegSessionFactory: () => ({ destroy() {} }),
+    localHlsSessionFactory: () => ({ destroy() {} }),
     randomUUIDImpl: () => "hevc-playback"
   });
 
   const opened = await service.handleRpc("playback.open", { itemId: "movie" });
-  assert.equal(opened.streamMode, "ffmpeg-fmp4");
+  assert.equal(opened.streamMode, "local-hls");
   await service.handleRpc("playback.stop", { playbackId: opened.playbackId });
 });
 
-test("95 Mbps H.264 MP4 自动交给本机 FFmpeg 降码率，不进入直连 MSE", async () => {
+test("95 Mbps H.264 MP4 在支持媒体拦截时原生直放；无拦截时交本地 HLS 限码率转码", async () => {
   const config = {
     baseUrl: "https://emby.example/emby",
     serverId: "server",
@@ -2037,7 +2032,7 @@ test("95 Mbps H.264 MP4 自动交给本机 FFmpeg 降码率，不进入直连 MS
     deviceId: "device"
   };
   const calls = [];
-  let ffmpegOptions = null;
+  let localHlsOptions = null;
   const service = new EmbyService({
     storage: new FakeStorage(config, "token"),
     clientFactory: (settings) => {
@@ -2070,20 +2065,27 @@ test("95 Mbps H.264 MP4 自动交给本机 FFmpeg 降码率，不进入直连 MS
       });
       return client;
     },
-    directSessionFactory: () => { throw new Error("95 Mbps 源不应进入 DirectMp4Session"); },
-    ffmpegSessionFactory: (options) => {
-      ffmpegOptions = options;
+    localHlsSessionFactory: (options) => {
+      localHlsOptions = options;
       return { destroy() {} };
     },
+    interceptor: { register: registerMediaInterceptPort, toUrl: toMediaInterceptUrl },
     randomUUIDImpl: () => "concert-playback"
   });
 
-  const opened = await service.handleRpc("playback.open", { itemId: "concert" });
-  assert.equal(opened.streamMode, "ffmpeg-fmp4");
-  assert.equal(opened.mediaBitrate, 40_000_000);
-  assert.equal(ffmpegOptions.mediaSource.Id, "concert-4k");
-  assert.equal(typeof ffmpegOptions.openRangeStream, "function");
-  await service.handleRpc("playback.stop", { playbackId: opened.playbackId });
+  const directOpened = await service.handleRpc("playback.open", { itemId: "concert" }, { mediaTransport: "intercept" });
+  assert.equal(directOpened.streamMode, "direct-mp4");
+  assert.match(directOpened.directMediaUrl, /^https:\/\/agent-companion\.invalid\//);
+  assert.equal(localHlsOptions, null, "原生直放时不启动本机 FFmpeg");
+  await service.handleRpc("playback.stop", { playbackId: directOpened.playbackId });
+
+  const localOpened = await service.handleRpc("playback.open", { itemId: "concert" });
+  assert.equal(localOpened.streamMode, "local-hls");
+  assert.equal(localHlsOptions.mediaSource.Id, "concert-4k");
+  assert.equal(localHlsOptions.maxHeight, 1080);
+  assert.equal(typeof localHlsOptions.openRangeStream, "function");
+  await service.handleRpc("playback.stop", { playbackId: localOpened.playbackId });
+  await service.dispose();
 });
 
 // ===== 多源选择（选源）=====
@@ -2143,7 +2145,7 @@ test("pickMediaSource：无字幕时仍直接选出最高画质的可播放源",
   assert.equal(mediaSource?.Id, "x");
 });
 
-test("pickMediaSource：同为 4K 时选择端到端成本更低的 HEVC 源", () => {
+test("pickMediaSource：优先零转码直放；同等可直放或同等转码时选更低成本源", () => {
   const sources = [
     {
       Id: "h264-high", Container: "mp4", SupportsDirectStream: true,
@@ -2162,14 +2164,19 @@ test("pickMediaSource：同为 4K 时选择端到端成本更低的 HEVC 源", (
       ]
     }
   ];
-  assert.equal(pickMediaSource(sources).mediaSource?.Id, "hevc-efficient");
+  // 未探测到硬件 HEVC 解码时优先免转码 H.264 直放；支持 HEVC 直放时选码率更低的 HEVC。
+  assert.equal(pickMediaSource(sources).mediaSource?.Id, "h264-high");
+  assert.equal(
+    pickMediaSource(sources, { capabilities: { hevcMp4: true, h264Mp4: true, aac: true } }).mediaSource?.Id,
+    "hevc-efficient"
+  );
   assert.equal(
     pickMediaSource(sources, { localFfmpegAvailable: false }).mediaSource?.Id,
     "h264-high",
     "没有 FFmpeg 时必须保留可直放版本"
   );
   assert.deepEqual(
-    mapMediaSourceOptions(sources).map((option) => option.recommended),
+    mapMediaSourceOptions(sources, { capabilities: { hevcMp4: true, h264Mp4: true, aac: true } }).map((option) => option.recommended),
     [false, true]
   );
 });
@@ -2209,6 +2216,7 @@ function multiSourceService() {
   const ffmpegCreations = [];
   const service = new EmbyService({
     storage: new FakeStorage(config, "token"),
+    hlsProxyFactory: null,
     clientFactory: (settings) => {
       const client = makeClient(settings, calls);
       client.getPlaybackInfo = async (itemId, userId, options) => {
@@ -2243,21 +2251,31 @@ test("playback.open 默认选中带字幕的 4K 源，字幕轨随之带出", as
   assert.equal(opened.subtitles.length, 1, "4K 源应带出 1 条字幕，字幕按钮才会显示");
 });
 
-test("4K HEVC + ASS 只转码音视频，文字字幕独立转换为 WebVTT", async () => {
+test("4K HEVC + ASS 只转码音视频，文字字幕独立转换为 WebVTT，显式切 4K 放行原分辨率", async () => {
   const { service, ffmpegCreations } = multiSourceService();
   const opened = await service.handleRpc("playback.open", {
     itemId: "ep1",
     subtitlePreference: { off: false, language: "chi" }
   });
-  assert.equal(opened.streamMode, "ffmpeg-fmp4");
+  assert.equal(opened.streamMode, "local-hls");
   assert.equal(opened.subtitleMode, "external-vtt");
   assert.equal(opened.selectedSubtitleIndex, 2);
   assert.equal(ffmpegCreations.length, 1);
+  assert.equal(ffmpegCreations[0].maxHeight, 1080, "自动选中 4K 默认封顶 1080p 保流畅");
+  assert.match(opened.qualityLabel, /→ 1080p/);
   assert.equal(ffmpegCreations[0].subtitleTrack, null);
   assert.equal(ffmpegCreations[0].subtitleData, null);
 
+  const explicit4k = await service.handleRpc("playback.open", {
+    itemId: "ep1",
+    preferredSourceKey: "4k|mkv#0",
+    subtitlePreference: { off: false, language: "chi" }
+  });
+  assert.equal(ffmpegCreations[1].maxHeight, null, "显式选择 4K 放行原分辨率");
+  assert.doesNotMatch(explicit4k.qualityLabel, /→ 1080p/);
+
   const subtitle = await service.handleRpc("playback.subtitle.load", {
-    playbackId: opened.playbackId,
+    playbackId: explicit4k.playbackId,
     subtitleStreamIndex: 2
   });
   assert.match(subtitle.data, /^WEBVTT/);
@@ -2392,4 +2410,90 @@ test("移除当前服务器时清空它的首页缓存（内存与磁盘），�
   assert.equal(storage.clearedHomeCache, 1, "移除当前服务器应清空磁盘首页缓存");
   assert.equal(service.homeCache, null);
   assert.equal(service.homeCacheKey, null);
+});
+
+test("本地媒体代理会话级缓存 302 CDN 重定向，跨源剥离认证头且 403 时自动重解析", async () => {
+  const config = {
+    baseUrl: "https://emby.example/emby",
+    serverId: "server",
+    userId: "user",
+    username: "alice",
+    deviceId: "device"
+  };
+  const originCalls = [];
+  const cdnCalls = [];
+  let cdnTokenVersion = 1;
+  let expireFirstCachedHit = false;
+  const service = new EmbyService({
+    storage: new FakeStorage(config, "secret-token"),
+    clientFactory: (settings) => {
+      const client = makeClient(settings, []);
+      client.token = settings.token;
+      client.deviceId = settings.deviceId;
+      client.dnsLookup = async () => [{ address: "93.184.216.34", family: 4 }];
+      client.getPlaybackInfo = async () => ({
+        PlaySessionId: "cdn-session",
+        MediaSources: [{
+          Id: "cdn-mp4",
+          Container: "mp4",
+          SupportsDirectPlay: true,
+          SupportsDirectStream: true,
+          SupportsTranscoding: false,
+          DirectStreamUrl: "/Videos/movie/stream.mp4",
+          MediaStreams: [
+            { Type: "Video", Index: 0, Codec: "h264" },
+            { Type: "Audio", Index: 1, Codec: "aac" }
+          ]
+        }]
+      });
+      client.fetchImpl = async (url, options) => {
+        originCalls.push({ url: String(url), headers: { ...options.headers } });
+        return new Response(null, {
+          status: 302,
+          headers: { Location: `https://cdn.example/video.mp4?sig=v${cdnTokenVersion}` }
+        });
+      };
+      client.directStreamFetchImpl = async (url, options) => {
+        cdnCalls.push({ url: String(url), headers: { ...options.headers } });
+        if (expireFirstCachedHit && String(url).includes("sig=v1")) {
+          cdnTokenVersion = 2;
+          return new Response("expired", { status: 403 });
+        }
+        return new Response(Uint8Array.of(1, 2, 3, 4), {
+          status: 206,
+          headers: { "Content-Type": "video/mp4", "Content-Length": "4", "Content-Range": "bytes 0-3/100" }
+        });
+      };
+      return client;
+    },
+    interceptor: { register: registerMediaInterceptPort, toUrl: toMediaInterceptUrl },
+    randomUUIDImpl: () => "cdn-cache-playback"
+  });
+  try {
+    const opened = await service.handleRpc("playback.open", { itemId: "movie" }, { mediaTransport: "intercept" });
+    const proxyUrl = resolveMediaInterceptUrl(opened.directMediaUrl);
+
+    // 第 1 次 Range 请求：Emby 源站返回 302 → CDN 206，且 CDN 请求不带任何 Emby Token。
+    const r1 = await fetch(proxyUrl, { headers: { Range: "bytes=0-3" } });
+    assert.equal(r1.status, 206);
+    assert.equal(originCalls.length, 1);
+    assert.equal(cdnCalls.length, 1);
+    assert.equal(cdnCalls[0].headers["X-Emby-Token"], undefined);
+    assert.equal(cdnCalls[0].headers["X-Emby-Authorization"], undefined);
+
+    // 第 2 次 Range 请求：直接命中会话级 302 缓存，不再绕路 Emby 源站。
+    const r2 = await fetch(proxyUrl, { headers: { Range: "bytes=4-7" } });
+    assert.equal(r2.status, 206);
+    assert.equal(originCalls.length, 1, "第二次 Range 命中 302 缓存，跳过 Emby 源站");
+    assert.equal(cdnCalls.length, 2);
+
+    // 第 3 次 Range 请求：模拟缓存签名过期返回 403 → 自动淘汰缓存并重走源站拿到 sig=v2。
+    expireFirstCachedHit = true;
+    const r3 = await fetch(proxyUrl, { headers: { Range: "bytes=8-11" } });
+    assert.equal(r3.status, 206);
+    assert.equal(originCalls.length, 2, "403 后重走 Emby 源站换新签名");
+    assert.match(cdnCalls.at(-1).url, /sig=v2/);
+  } finally {
+    await service.dispose();
+  }
 });
