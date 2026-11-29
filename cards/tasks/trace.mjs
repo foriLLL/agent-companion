@@ -255,12 +255,13 @@ export const TRACE_STYLE = `
   .tl-track{position:relative;display:grid;grid-auto-rows:34px;grid-template-rows:28px;min-width:100%}
   .tl-axis{position:relative;font-size:10.5px;color:var(--muted);font-variant-numeric:tabular-nums;white-space:nowrap;
     background:color-mix(in srgb,currentColor 2.2%,transparent);box-shadow:inset 0 -1px 0 var(--line)}
-  .tl-axis span{position:absolute;top:7px;transform:translateX(-50%)}
+  .tl-axis>span{position:absolute;top:7px;transform:translateX(-50%)}
   .tl-axis .gap-label{transform:translateX(-50%);color:color-mix(in srgb,currentColor 38%,transparent)}
   .tl-axis .now{top:5px;transform:translateX(-100%);padding:1px 7px;border-radius:999px;font-weight:500;color:var(--running);background:color-mix(in srgb,var(--running) 12%,transparent)}
-  .tl-axis .wave-pill{position:absolute;top:4px;transform:translateX(-50%);display:inline-flex;align-items:center;gap:3px;height:20px;padding:0 6px;
-    border-radius:999px;font:inherit;font-size:10.5px;font-weight:500;color:var(--muted);background:var(--cc-card-bg,Canvas);
+  .tl-axis .wave-pill{position:absolute;z-index:1;top:4px;transform:translateX(-50%);display:inline-flex;align-items:center;gap:4px;height:20px;padding:0 7px;
+    border:0;border-radius:999px;font:inherit;font-size:10.5px;font-weight:500;line-height:1;color:var(--muted);background:var(--cc-card-bg,Canvas);
     box-shadow:inset 0 0 0 1px var(--line),0 1px 2px rgba(0,0,0,.04);cursor:pointer;transition:color .12s ease,box-shadow .12s ease,background-color .12s ease}
+  .tl-axis .wave-pill svg{flex:none}
   .tl-axis .wave-pill:hover{color:inherit;background:color-mix(in srgb,var(--running) 7%,var(--cc-card-bg,Canvas));
     box-shadow:inset 0 0 0 1px color-mix(in srgb,var(--running) 42%,transparent)}
   .tl-row{position:relative;box-shadow:inset 0 1px 0 color-mix(in srgb,currentColor 6%,transparent)}
@@ -737,8 +738,8 @@ export function createTraceView({ rpc, effects, signal, threads, element, fail, 
         const ms = block.start + offset * 1000;
         if (blockBreaks.some((brk) => ms >= brk.t0 - 1500 && ms <= brk.t1 + 1500)) continue;
         const tickX = layout.toX(ms);
-        if (tickX - lastTickX < 52) continue;
-        if (blockBreaks.some((brk) => Math.abs(tickX - brk.centerX) < 42)) continue;
+        if (tickX - lastTickX < 54) continue;
+        if (blockBreaks.some((brk) => Math.abs(tickX - brk.centerX) < 58)) continue;
         lastTickX = tickX;
         const tick = element("span", "", `+${seconds(offset * 1000)}`);
         tick.style.left = `${tickX}px`;
