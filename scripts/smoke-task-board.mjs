@@ -334,12 +334,19 @@ try {
   assert.deepEqual(reducedMotion, { beforeAnim: "none", ringAnim: "none", running: 0 }, "prefers-reduced-motion 应关闭含伪元素在内的全部动画");
   assert.equal(await evaluate(`${task("a10")}.querySelector('.meta').textContent`), "已升级到 1.6.2，播放冒烟通过", "第二行是最后一句回复");
   assert.equal(await evaluate(`(() => { const row = ${task("a10")}; return row.querySelector('.meta').offsetLeft - row.querySelector('.name').offsetLeft; })()`), 0, "第二行与标题左对齐");
-  // 右侧状态列纵向对齐：待确认 / 新回复 / 已中断 / 进行中的右边缘应一致。
-  const alignedRight = await evaluate(`(() => {
-    const rights = [${task("bHidden")}, ${task("a10")}, ${task("s1")}, ${task("a24")}].map((row) => Math.round(row.querySelector('.state').getBoundingClientRect().right));
-    return Math.max(...rights) - Math.min(...rights);
+  // 右侧列纵向对齐：带时间的行（待确认 / 新回复 / 已中断）状态列右边缘一致；无时间的行（进行中）状态贴齐最右时间列边缘，不留悬空留白。
+  const alignment = await evaluate(`(() => {
+    const timed = [${task("bHidden")}, ${task("a10")}, ${task("s1")}];
+    const stateRights = timed.map((row) => Math.round(row.querySelector('.state').getBoundingClientRect().right));
+    const whenRights = timed.map((row) => Math.round(row.querySelector('.when').getBoundingClientRect().right));
+    const runningRight = Math.round(${task("a24")}.querySelector('.state').getBoundingClientRect().right);
+    return {
+      stateDiff: Math.max(...stateRights) - Math.min(...stateRights),
+      flushRightDiff: Math.max(...whenRights, runningRight) - Math.min(...whenRights, runningRight)
+    };
   })()`);
-  assert.ok(alignedRight <= 1, `状态列右边缘应对齐，实际偏差 ${alignedRight}px`);
+  assert.ok(alignment.stateDiff <= 1, `带时间行的状态列右边缘应对齐，实际偏差 ${alignment.stateDiff}px`);
+  assert.ok(alignment.flushRightDiff <= 1, `无时间行的状态右边缘应与时间列右边缘对齐，实际偏差 ${alignment.flushRightDiff}px`);
   assert.equal(await evaluate(`card.querySelector('h2').children.length`), 0, "标题前没有图标");
   assert.equal(await evaluate(`${task("a24")}.querySelector('.meta .live')?.textContent`), "运行 npm test", "进行中显示当前动作");
   assert.equal(await evaluate(`${task("bHidden")}.querySelector('.state-text')?.textContent`), "待确认");

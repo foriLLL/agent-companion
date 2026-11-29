@@ -82,17 +82,8 @@ const clipName = (name) => {
 };
 // 细线单色状态图标（主要用于 Option+Tab 切换面板与行内编辑器），去掉渐变填充与投影以贴合宿主原生风格。
 const SPINNER_THIN = '<svg viewBox="0 0 16 16" width="12.5" height="12.5" fill="none" aria-hidden="true"><circle cx="8" cy="8" r="5.5" stroke="currentColor" stroke-opacity=".2" stroke-width="1.5"/><path class="arc" d="M8 2.5A5.5 5.5 0 0 1 13.5 8" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>';
-const BUBBLE_OUTLINE = '<path d="M3.6 6.4A2.8 2.8 0 0 1 6.4 3.6h7.2a2.8 2.8 0 0 1 2.8 2.8v4.2a2.8 2.8 0 0 1-2.8 2.8H9.8l-3.3 2.5V13.4h-.1a2.8 2.8 0 0 1-2.8-2.8z"/>';
-const STATUS_ICONS = {
-  ask: '<circle cx="10" cy="10" r="6.8"/><path d="M8.3 8.1a1.9 1.9 0 1 1 2.7 1.7c-.55.28-.95.68-.95 1.25"/><circle cx="10" cy="13.8" r=".85" fill="currentColor" stroke="none"/>',
-  alert: '<circle cx="10" cy="10" r="6.8"/><path d="M10 6.5v4.2"/><circle cx="10" cy="13.7" r=".85" fill="currentColor" stroke="none"/>',
-  spin: '<circle cx="10" cy="10" r="6.6" stroke="currentColor" stroke-opacity=".2" stroke-width="1.9"/><path class="arc" d="M10 3.4a6.6 6.6 0 0 1 6.6 6.6" stroke="currentColor" stroke-width="1.9"/>',
-  reply: `<g opacity=".62">${BUBBLE_OUTLINE}</g>`,
-  unread: `${BUBBLE_OUTLINE}<circle cx="15.8" cy="4.4" r="2.4" fill="var(--running)" stroke="var(--cc-card-bg,#fff)" stroke-width="1.2"/>`,
-  gone: '<circle cx="10" cy="10" r="6.6" stroke-dasharray="2.2 2.5" opacity=".48"/>',
-  stopped: '<circle cx="10" cy="10" r="6.6" opacity=".52"/><rect x="7.5" y="7.5" width="5" height="5" rx="1" fill="currentColor" stroke="none" opacity=".62"/>',
-  outside: `<g opacity=".48">${BUBBLE_OUTLINE}</g>`
-};
+// 标准 Lucide circle-alert（24×24 线框，14px），供卡片内联错误提示使用。
+const NOTE_ALERT_ICON = '<svg class="note-ico" viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"/><line x1="12" x2="12" y1="8" y2="12"/><line x1="12" x2="12.01" y1="16" y2="16"/></svg>';
 const icon = (name) => `<svg viewBox="0 0 16 16" width="13.5" height="13.5" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${ICONS[name]}</svg>`;
 
 // 看板与 Option+Tab 切换面板共用：颜色变量，以及条目的状态图标、名字、标签、第二行与计划进度条。
@@ -134,8 +125,18 @@ const ROW_STYLE = `
     .progress-bar i[data-status=completed],.progress-bar i[data-status=in_progress]{background:var(--bar-fill)}
     .progress-bar i[data-status=in_progress]{animation:breathe 1.8s ease-in-out infinite}
     .progress-count{flex:none;font-size:10.5px;line-height:1;color:var(--muted);font-variant-numeric:tabular-nums}
+    .beacon{position:relative;display:inline-flex;align-items:center;justify-content:center;width:6px;height:6px;flex:none}
+    .beacon-core{width:5.5px;height:5.5px;border-radius:999px;background:currentColor}
+    .beacon-ring{position:absolute;inset:0;border-radius:999px;background:currentColor;pointer-events:none;
+      animation:ripple-urgent var(--urgent-dur) cubic-bezier(0,0,.2,1) infinite;will-change:transform,opacity}
+    .unread-dot{width:5.5px;height:5.5px;border-radius:999px;background:currentColor;flex:none;
+      animation:unread-breathe 2.4s ease-in-out infinite;will-change:transform,opacity}
+    .spin-glyph{display:inline-flex;align-items:center;flex:none}
+    .spin-glyph .arc{transform-origin:8px 8px;animation:turn .95s linear infinite}
     @keyframes breathe{0%,100%{opacity:.35}50%{opacity:1}}
     @keyframes turn{to{transform:rotate(360deg)}}
+    @keyframes ripple-urgent{0%{transform:scale(1);opacity:.72}60%,100%{transform:scale(2.9);opacity:0}}
+    @keyframes unread-breathe{0%,100%{opacity:.48;transform:scale(.92)}50%{opacity:1;transform:scale(1.08)}}
     @keyframes sweep{from{-webkit-mask-position:100% 0;mask-position:100% 0}to{-webkit-mask-position:0 0;mask-position:0 0}}
     @keyframes roll-in{from{opacity:0;transform:translateY(70%);filter:blur(3px)}to{opacity:1;transform:none;filter:none}}
     @keyframes roll-out{from{opacity:1;transform:none;filter:none}to{opacity:0;transform:translateY(-70%);filter:blur(3px)}}`;
@@ -212,8 +213,10 @@ export function mount({ root, rpc, effects, signal, threads, isVisible, overlay,
     .main{flex:1;min-width:0;display:flex;flex-direction:column;padding:var(--row-pad-y) 9px var(--row-pad-y) 13px;text-align:left;border-radius:var(--cc-card-row-radius,8px)}
     .main:focus-visible{outline:2px solid var(--cc-card-focus,color-mix(in srgb,currentColor 35%,transparent));outline-offset:-2px}
 ${ROW_STYLE}
-    /* 第一行严格三列网格：[标题] [右对齐 3 字状态] [固定 34px 右对齐时间]，纵向严丝合缝对齐且悬停不隐藏时间。 */
+    /* 第一行三列网格：[标题] [右对齐 3 字状态] [固定 34px 右对齐时间]；无时间（如进行中）时状态跨到最右边缘，避免右侧悬空留白。 */
     .line1{display:grid;grid-template-columns:minmax(0,1fr) auto 34px;align-items:center;column-gap:7px;height:var(--line1-h)}
+    .line1:has(.when:empty) .state{grid-column:2/-1}
+    .when:empty{display:none}
     .main .name{font-size:12.5px;font-weight:450}
     .task[data-unread] .main .name,.task[data-tone] .main .name{font-weight:550}
     .state{display:inline-flex;align-items:center;justify-content:flex-end;gap:5px;font-size:11px;font-weight:500;line-height:1;white-space:nowrap}
@@ -223,14 +226,6 @@ ${ROW_STYLE}
     .state[data-tone=accent]{color:var(--running)}
     .state[data-tone=muted]{color:var(--muted)}
     .state[data-tone=quiet]{color:var(--muted);font-weight:400}
-    .beacon{position:relative;display:inline-flex;align-items:center;justify-content:center;width:6px;height:6px;flex:none}
-    .beacon-core{width:5.5px;height:5.5px;border-radius:999px;background:currentColor}
-    .beacon-ring{position:absolute;inset:0;border-radius:999px;background:currentColor;pointer-events:none;
-      animation:ripple-urgent var(--urgent-dur) cubic-bezier(0,0,.2,1) infinite;will-change:transform,opacity}
-    .unread-dot{width:5.5px;height:5.5px;border-radius:999px;background:currentColor;flex:none;
-      animation:unread-breathe 2.4s ease-in-out infinite;will-change:transform,opacity}
-    .spin-glyph{display:inline-flex;align-items:center}
-    .spin-glyph .arc{transform-origin:8px 8px;animation:turn .95s linear infinite}
     .when{text-align:right;font-size:11px;color:var(--muted);white-space:nowrap;font-variant-numeric:tabular-nums}
     .task[data-tone=danger] .meta .label{color:var(--danger)}
     .main .progress{margin-top:5px}
@@ -252,8 +247,10 @@ ${ROW_STYLE}
       border-radius:6px;padding:3px 7px;outline:none}
     input:focus{border-color:var(--cc-card-focus,currentColor)}
     .empty{margin:6px 10px;font-size:12px;line-height:1.55;color:var(--muted)}
-    .note{margin:6px 8px 2px;padding:7px 9px;border-radius:8px;font-size:11.5px;line-height:1.4;
-      color:var(--danger);background:color-mix(in srgb,var(--danger) 10%,transparent);border:1px solid color-mix(in srgb,var(--danger) 24%,transparent)}
+    .note{display:flex;align-items:flex-start;gap:7px;margin:6px 8px 2px;padding:7px 9px;border-radius:9px;font-size:11.5px;line-height:1.45;
+      color:var(--cc-card-fg,currentColor);background:color-mix(in srgb,currentColor 3.2%,transparent);border:1px solid var(--line)}
+    .note-ico{flex:none;margin-top:1px;color:var(--danger)}
+    .note-text{min-width:0;flex:1;overflow-wrap:anywhere}
     /* 撤销提示：与条目同一套浅底细边，底边细线随倒计时缩短。 */
     .toast{position:relative;display:flex;align-items:center;gap:8px;margin:8px 4px 0;padding:5px 6px 5px 10px;border-radius:8px;
       overflow:hidden;font-size:12px;color:var(--text);background:var(--hover);box-shadow:inset 0 0 0 1px var(--line);
@@ -277,9 +274,7 @@ ${ROW_STYLE}
     @starting-style{.peek:popover-open{opacity:0;transform:translateX(6px)}}
 ${TRACE_STYLE}
     @keyframes ray{0%{opacity:1}100%{opacity:.18}}
-    @keyframes ripple-urgent{0%{transform:scale(1);opacity:.72}60%,100%{transform:scale(2.9);opacity:0}}
     @keyframes edge-urgent{0%,100%{opacity:.42;transform:scaleY(.8)}14%{opacity:1;transform:scaleY(1.22)}28%{opacity:.45;transform:scaleY(.84)}44%{opacity:1;transform:scaleY(1.22)}60%{opacity:.42;transform:scaleY(.8)}}
-    @keyframes unread-breathe{0%,100%{opacity:.48;transform:scale(.92)}50%{opacity:1;transform:scale(1.08)}}
     @media (prefers-reduced-motion:reduce){*,*::before,*::after{animation:none!important;transition:none!important}}
   </style><section class="board" aria-label="任务看板">
     <header><h2>任务看板</h2><span class="count"></span><span class="chips"></span></header>
@@ -287,7 +282,7 @@ ${TRACE_STYLE}
     <ul></ul>
     <div class="peek" popover="manual" aria-label="会话 Trace"></div>
     <p class="empty" hidden></p>
-    <p class="note" hidden></p>
+    <p class="note" hidden>${NOTE_ALERT_ICON}<span class="note-text"></span></p>
     <div class="toast" role="status" hidden><i class="glyph"></i><span></span><button type="button">撤销</button></div>
   </section>`;
   const count = root.querySelector(".count");
@@ -301,6 +296,7 @@ ${TRACE_STYLE}
   let peekItem = null;
   const empty = root.querySelector(".empty");
   const note = root.querySelector(".note");
+  const noteText = note.querySelector(".note-text");
   const toast = root.querySelector(".toast");
   const toastGlyph = toast.querySelector(".glyph");
   const toastText = toast.querySelector("span");
@@ -330,7 +326,7 @@ ${TRACE_STYLE}
   let alertsArmed = false;
 
   function showNote(message) {
-    note.textContent = message || "";
+    noteText.textContent = message || "";
     note.hidden = !message;
   }
   function fail(error) {
@@ -505,17 +501,6 @@ ${TRACE_STYLE}
     return node;
   }
 
-  function statusIcon(task) {
-    const node = element("span", "status");
-    node.dataset.icon = iconOf(task);
-    node.title = statusLabel(task);
-    node.setAttribute("role", "img");
-    node.setAttribute("aria-label", statusLabel(task));
-    const glyph = STATUS_ICONS[node.dataset.icon];
-    node.innerHTML = `<svg viewBox="0 0 20 20" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${glyph}</svg>`;
-    return node;
-  }
-
   function renderPalette(task) {
     const palette = element("div", "palette");
     palette.setAttribute("role", "radiogroup");
@@ -576,23 +561,6 @@ ${TRACE_STYLE}
     if (current && next) current.replaceWith(next);
     else if (current) current.remove();
     else if (next) main.append(next);
-  }
-
-  // 名字、标签与第二行；看板条目和切换面板共用，metaOptions 交给 metaOf。
-  function taskText(task, metaOptions) {
-    const text = element("span", "text");
-    const title = element("span", "title");
-    title.append(element("span", "name", displayName(task)));
-    const tag = tagOf(task);
-    if (tag) {
-      const badge = element("span", "tag", tag.text);
-      if (tag.tone) badge.dataset.tone = tag.tone;
-      title.append(badge);
-    }
-    const meta = element("span", "meta");
-    setLabel(meta, metaOf(task, metaOptions));
-    text.append(title, meta);
-    return text;
   }
 
   function renderTask(task) {
@@ -963,12 +931,32 @@ ${TRACE_STYLE}
     }
     return items;
   }
+  function switcherState(task) {
+    const node = boardState(task);
+    if (!node.classList.replace("state", "sw-state")) node.classList.add("sw-state");
+    if (!node.childNodes.length) {
+      node.dataset.tone = "quiet";
+      node.append(element("span", "state-text", "已回复"));
+    }
+    return node;
+  }
+  function switcherText(task) {
+    const text = element("span", "text");
+    const title = element("span", "title");
+    title.append(element("span", "name", displayName(task)));
+    const stamp = whenOf(task);
+    if (stamp) title.append(element("span", "when", stamp));
+    const meta = element("span", "meta");
+    setLabel(meta, metaOf(task, BOARD_META));
+    text.append(title, meta);
+    if (task.plan?.total) text.append(progressStrip(task.plan));
+    return text;
+  }
   function outsideRow(task, item) {
     item.dataset.outside = "";
-    const status = element("span", "status");
-    status.dataset.icon = "outside";
-    status.setAttribute("aria-hidden", "true");
-    status.innerHTML = `<svg viewBox="0 0 20 20" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round" aria-hidden="true">${STATUS_ICONS.outside}</svg>`;
+    const status = element("span", "sw-state");
+    status.dataset.tone = "quiet";
+    status.append(element("span", "state-text", "看板外"));
     const text = element("span", "text");
     const title = element("span", "title");
     title.append(element("span", "name", task.title));
@@ -1025,9 +1013,7 @@ ${TRACE_STYLE}
       renderItem: (task, item) => {
         if (task.outside) { outsideRow(task, item); return; }
         if (colors[task.color]) item.style.setProperty("--task", colors[task.color]);
-        const text = taskText(task);
-        if (task.plan?.total) text.append(progressStrip(task.plan));
-        item.append(statusIcon(task), text);
+        item.append(switcherState(task), switcherText(task));
       },
       // Trace 浮层在页面顶层，开着会盖住切换面板，先收起。
       prepare: () => { closePeek(); void refresh(); },

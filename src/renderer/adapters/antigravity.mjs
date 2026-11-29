@@ -16,16 +16,35 @@ export function createAntigravityAdapter({ host, placement = "standalone-button"
   const ROUTE_ID = /\/c\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})(?:[/?#]|$)/i;
   const CLIP_OVERFLOW = new Set(["hidden", "clip", "scroll", "auto"]);
   const REPLACED_TAGS = new Set(["IFRAME", "WEBVIEW", "CANVAS", "VIDEO", "IMG", "OBJECT", "EMBED"]);
-  const LAYOUT_TRANSITIONS = new Set([
-    "width", "min-width", "max-width", "height", "min-height", "max-height",
-    "flex", "flex-basis", "flex-grow", "flex-shrink", "grid-template-columns", "grid-template-rows",
-    "left", "right", "top", "bottom", "inset", "margin-left", "margin-right", "padding-left", "padding-right",
-    "transform", "translate", "opacity", "visibility", "clip-path"
+  // 纯涂色/装饰过渡不影响几何布局，忽略它们避免悬停变色或圆角微调反复唤醒帧追踪；
+  // 其它过渡（含 width / flex / grid / transform / inline-size / margin-inline-* / --* 自定义属性）一律跟踪。
+  const PAINT_ONLY_TRANSITIONS = new Set([
+    "color", "background-color", "border-color", "border-top-color", "border-right-color",
+    "border-bottom-color", "border-left-color", "border-block-start-color", "border-block-end-color",
+    "border-inline-start-color", "border-inline-end-color", "border-radius",
+    "outline-color", "outline-width", "outline-offset", "text-decoration-color", "text-underline-offset",
+    "letter-spacing", "caret-color", "fill", "stroke", "box-shadow", "text-shadow", "filter", "backdrop-filter"
   ]);
-  const OPEN_MUTATION_OPTIONS = { childList: true, subtree: true, attributes: true, attributeFilter: ["class", "style", "hidden", "data-state", "aria-hidden"] };
+  // 弹层打开时只监听常见结构与分栏状态属性白名单，避免任意无关 data-*/aria-* 写入唤醒全页重排。
+  const OPEN_MUTATION_OPTIONS = {
+    childList: true,
+    subtree: true,
+    attributes: true,
+    attributeFilter: [
+      "class", "style", "hidden", "inert",
+      "data-state", "data-open", "data-closed", "data-collapsed",
+      "data-panel-size", "data-panel-group-direction", "data-orientation", "data-side",
+      "aria-hidden", "aria-expanded"
+    ]
+  };
   // 弹层关闭时无需监听全页属性变化，避免流式输出期间频繁触发重检。
   const IDLE_MUTATION_OPTIONS = { childList: true, subtree: true };
   const IDLE_CHECK_MS = 120;
+  const MOTION_BURST_MS = 450;
+  const MOTION_SETTLE_MS = 240;
+  const MAX_TRACK_MS = 2500;
+  const MAX_LAYOUT_OBSERVED = 64;
+  const CAPTURE_PASSIVE = { capture: true, passive: true };
   const PANEL_WIDTH = 380;
   // 标题栏按钮正常态与选中态的 class（Antigravity 的 HeaderButtonIcon：选中时换成 secondary 底色）。
   const NORMAL_CLASSES = ["bg-transparent", "text-secondary-foreground"];
@@ -239,8 +258,10 @@ export function createAntigravityAdapter({ host, placement = "standalone-button"
       const parentStyle = window.getComputedStyle(parent);
       if (parentStyle.display === "none" || Number.parseFloat(parentStyle.opacity) <= 0.01) return null;
       if (!fixed) {
-        const clipX = CLIP_OVERFLOW.has(parentStyle.overflowX);
-        const clipY = CLIP_OVERFLOW.has(parentStyle.overflowY);
+        const containClip = /\b(?:paint|strict|content)\b/.test(parentStyle.contain || "")
+          || parentStyle.contentVisibility === "auto" || parentStyle.contentVisibility === "hidden";
+        const clipX = containClip || CLIP_OVERFLOW.has(parentStyle.overflowX);
+        const clipY = containClip || CLIP_OVERFLOW.has(parentStyle.overflowY);
         if (clipX || clipY) {
           const parentRect = parent.getBoundingClientRect();
           if (clipX) {
@@ -442,39 +463,51 @@ export function createAntigravityAdapter({ host, placement = "standalone-button"
     setStyle(backdrop, "height", `${Math.max(0, bottom - top)}px`);
   };
 
+  let trackedPane = null;
   let layoutObserved = [];
   let layoutResizeObserver = null;
   const syncLayoutObservation = (pane, target) => {
+    trackedPane = pane?.isConnected ? pane : null;
     if (!layoutResizeObserver) return;
     const next = [];
+    const seen = new Set();
     const add = (node) => {
-      if (!node || node === document.documentElement || isOwnNode(node) || next.includes(node)) return;
+      if (!node || node.nodeType !== 1 || node === document.documentElement || isOwnNode(node) || seen.has(node) || next.length >= MAX_LAYOUT_OBSERVED) return;
+      seen.add(node);
       next.push(node);
     };
     if (!disposed && !rail.hidden) {
-      // 盯住对话容器、它的祖先链（含可能做 width:0 + overflow:hidden 折叠的外层）以及同级分栏，
-      // 侧栏展开、拖拽、动画关闭或全屏切换期间每帧都能同步更新弹层位置。
+      // 沿对话容器与标题栏入口一路向上观察到 body（不在浅层截断），再补充每层分栏容器的直接兄弟节点
+      // （左右侧栏、拖拽分隔区），确保深层 React 树里任意分栏尺寸变动都在当帧同步驱动弹层位置。
       const trackedPanes = pane ? [pane] : [...document.querySelectorAll("[data-cascade-id]")].filter((node) => !node.closest("[data-sidebar-row-id]")).slice(0, 3);
+      const chains = [];
       for (const node of trackedPanes) {
         add(node);
         let ancestor = node.parentElement;
-        for (let depth = 0; ancestor && ancestor !== document.documentElement && depth < 12; depth += 1) {
+        for (let depth = 0; ancestor && ancestor !== document.documentElement && depth < 64; depth += 1) {
           add(ancestor);
-          if (depth < 2) {
-            let siblings = 0;
-            for (const child of ancestor.children) {
-              if (siblings >= 8) break;
-              if (!isOwnNode(child)) { add(child); siblings += 1; }
-            }
-          }
+          chains.push(ancestor);
           ancestor = ancestor.parentElement;
         }
       }
       if (target?.isConnected) {
         add(target);
-        add(target.parentElement);
+        let ancestor = target.parentElement;
+        for (let depth = 0; ancestor && ancestor !== document.documentElement && depth < 64; depth += 1) {
+          add(ancestor);
+          ancestor = ancestor.parentElement;
+        }
       }
       add(document.body);
+      for (const ancestor of chains) {
+        if (next.length >= MAX_LAYOUT_OBSERVED) break;
+        const count = ancestor.children.length;
+        if (count < 2 || count > 12) continue;
+        for (const child of ancestor.children) {
+          add(child);
+          if (next.length >= MAX_LAYOUT_OBSERVED) break;
+        }
+      }
     }
     if (next.length === layoutObserved.length && next.every((el, index) => el === layoutObserved[index])) return;
     for (const el of layoutObserved) layoutResizeObserver.unobserve(el);
@@ -482,32 +515,89 @@ export function createAntigravityAdapter({ host, placement = "standalone-button"
     for (const el of layoutObserved) layoutResizeObserver.observe(el);
   };
 
-  const position = () => {
-    if (rail.hidden) { syncLayoutObservation(null, null); syncBackdrop(); return; }
-    const target = (anchor?.isConnected && isAnchorVisible(anchor)) ? anchor : entries().find(isAnchorVisible) ?? null;
-    const targetRect = target ? visibleRect(target) : null;
-    const width = Math.min(PANEL_WIDTH, window.innerWidth - 16);
-    // 卡片右边贴着对话区的右边框留 16px（rail 自身右内边距 10px，再让 6px），而不是跟着标题栏按钮：
-    // 按钮离对话区右边框还有一段，跟着它右边会空出一大块。对话区取当前可见且未被全屏侧栏盖住的正文容器
-    // （带 data-cascade-id、不在侧栏条目里）；没有可见对话区（如首页或侧栏全屏）时退到窗口右边。
-    const pane = findVisiblePane(Math.min(200, Math.floor(width * 0.6)));
-    syncLayoutObservation(pane?.node ?? null, target);
-    if (targetRect) {
-      const paneRight = pane?.rect.right;
-      const edge = Number.isFinite(paneRight) && paneRight > width ? Math.min(paneRight, window.innerWidth) : Math.max(targetRect.right, window.innerWidth - 8);
-      setStyle(rail, "left", `${Math.max(8, Math.min(edge - 6 - width, window.innerWidth - width - 8))}px`);
-      setStyle(rail, "right", "auto");
-      setStyle(rail, "top", `${Math.round(targetRect.bottom + 6)}px`);
-      setStyle(rail, "bottom", "auto");
-      setStyle(rail, "maxHeight", `calc(100vh - ${Math.round(targetRect.bottom + 18)}px)`);
-    } else {
-      setStyle(rail, "left", "auto");
-      setStyle(rail, "right", "16px");
-      setStyle(rail, "top", "94px");
-      setStyle(rail, "bottom", "auto");
-      setStyle(rail, "maxHeight", "calc(100vh - 110px)");
+  let repositioning = false;
+  const position = ({ observe = true } = {}) => {
+    if (rail.hidden) {
+      if (observe) syncLayoutObservation(null, null);
+      syncBackdrop();
+      return false;
     }
-    syncBackdrop();
+    if (repositioning) return false;
+    repositioning = true;
+    try {
+      const prevLeft = rail.style.left;
+      const prevRight = rail.style.right;
+      const prevTop = rail.style.top;
+      const target = (anchor?.isConnected && isAnchorVisible(anchor)) ? anchor : entries().find(isAnchorVisible) ?? null;
+      const targetRect = target ? visibleRect(target) : null;
+      const width = Math.min(PANEL_WIDTH, window.innerWidth - 16);
+      // 卡片右边贴着对话区的右边框留 16px（rail 自身右内边距 10px，再让 6px），而不是跟着标题栏按钮：
+      // 按钮离对话区右边框还有一段，跟着它右边会空出一大块。对话区取当前可见且未被全屏侧栏盖住的正文容器
+      // （带 data-cascade-id、不在侧栏条目里）；没有可见对话区（如首页或侧栏全屏）时退到窗口右边。
+      const pane = findVisiblePane(Math.min(200, Math.floor(width * 0.6)));
+      if (observe) syncLayoutObservation(pane?.node ?? null, target);
+      else if (pane?.node?.isConnected) trackedPane = pane.node;
+      if (targetRect) {
+        const paneRight = pane?.rect.right;
+        const edge = Number.isFinite(paneRight) && paneRight > width ? Math.min(paneRight, window.innerWidth) : Math.max(targetRect.right, window.innerWidth - 8);
+        setStyle(rail, "left", `${Math.max(8, Math.min(edge - 6 - width, window.innerWidth - width - 8))}px`);
+        setStyle(rail, "right", "auto");
+        setStyle(rail, "top", `${Math.round(targetRect.bottom + 6)}px`);
+        setStyle(rail, "bottom", "auto");
+        setStyle(rail, "maxHeight", `calc(100vh - ${Math.round(targetRect.bottom + 18)}px)`);
+      } else {
+        setStyle(rail, "left", "auto");
+        setStyle(rail, "right", "16px");
+        setStyle(rail, "top", "94px");
+        setStyle(rail, "bottom", "auto");
+        setStyle(rail, "maxHeight", "calc(100vh - 110px)");
+      }
+      syncBackdrop();
+      return rail.style.left !== prevLeft || rail.style.right !== prevRight || rail.style.top !== prevTop;
+    } finally {
+      repositioning = false;
+    }
+  };
+
+  let motionFrame = 0;
+  let motionUntil = 0;
+  let motionHardStop = 0;
+  let motionCooldownUntil = 0;
+  const stopMotionTrack = () => {
+    if (motionFrame) { window.cancelAnimationFrame(motionFrame); motionFrame = 0; }
+    motionUntil = 0;
+    motionHardStop = 0;
+    motionCooldownUntil = 0;
+  };
+  const stepMotionTrack = () => {
+    motionFrame = 0;
+    if (disposed || rail.hidden) { stopMotionTrack(); return; }
+    const now = Date.now();
+    let moved = false;
+    try { moved = position({ observe: false }); } catch (error) { reportError(error); }
+    // 只要目标边界仍在移动（CSS 过渡、弹簧动画、WAAPI、拖拽分栏线），就顺延帧追踪直到彻底停稳。
+    if (moved) motionUntil = Math.max(motionUntil, now + MOTION_SETTLE_MS);
+    if (now < motionUntil && now < motionHardStop) {
+      motionFrame = window.requestAnimationFrame(stepMotionTrack);
+    } else {
+      // 若是因为触达硬上限而强制停表，进入短冷却，阻止内部 flush/RO 在震荡场景下立刻重新拉满 2.5s。
+      if (now >= motionHardStop && now < motionUntil) motionCooldownUntil = now + 1000;
+      motionUntil = 0;
+      motionHardStop = 0;
+      schedule({ immediate: true });
+    }
+  };
+  const trackMotion = (duration = MOTION_BURST_MS, { extendHardStop = true } = {}) => {
+    if (disposed || rail.hidden) return;
+    const now = Date.now();
+    if (!extendHardStop && now < motionCooldownUntil) return;
+    if (extendHardStop) motionCooldownUntil = 0;
+    motionUntil = Math.max(motionUntil, now + duration);
+    // 只有外部触发（交互/过渡/分栏 DOM 变动）顺延硬上限；内部“检测到移动”只补齐初次上限，防止震荡永不停表。
+    if (extendHardStop || !motionHardStop) {
+      motionHardStop = Math.max(motionHardStop, now + Math.max(duration, MAX_TRACK_MS));
+    }
+    if (!motionFrame) motionFrame = window.requestAnimationFrame(stepMotionTrack);
   };
 
   let observer = null;
@@ -530,7 +620,7 @@ export function createAntigravityAdapter({ host, placement = "standalone-button"
     withObserverPaused(() => {
       rail.hidden = !visible;
       if (visible) { syncStyles(); ensureEntries(); lastEntryCheck = Date.now(); position(); }
-      else { syncLayoutObservation(null, null); syncBackdrop(); }
+      else { stopMotionTrack(); syncLayoutObservation(null, null); syncBackdrop(); }
       setEntriesExpanded();
     });
     notifyVisibility(visible, visible ? "popover" : available ? "closed" : "no-cards");
@@ -577,7 +667,9 @@ export function createAntigravityAdapter({ host, placement = "standalone-button"
     frame = 0;
     if (disposed) return;
     lastEntryCheck = Date.now();
-    try { withObserverPaused(() => { ensureEntries(); position(); }); } catch (error) { reportError(error); }
+    let moved = false;
+    try { withObserverPaused(() => { ensureEntries(); moved = position(); }); } catch (error) { reportError(error); }
+    if (moved && !rail.hidden) trackMotion(MOTION_SETTLE_MS, { extendHardStop: false });
   };
   const schedule = ({ immediate = false } = {}) => {
     if (frame || disposed) return;
@@ -596,18 +688,108 @@ export function createAntigravityAdapter({ host, placement = "standalone-button"
     if (throttleTimer) { window.clearTimeout(throttleTimer); throttleTimer = 0; }
     frame = window.requestAnimationFrame(flush);
   };
-  const onResize = () => schedule({ immediate: true });
+  const onResize = () => {
+    if (disposed) return;
+    if (!rail.hidden) {
+      try { position({ observe: false }); } catch (error) { reportError(error); }
+      trackMotion(MOTION_SETTLE_MS);
+    }
+    schedule({ immediate: true });
+  };
   const onThemeChange = () => { if (!disposed) withObserverPaused(syncStyles); };
+  const isLayoutTarget = (raw) => {
+    const node = raw?.nodeType === 1 ? raw : raw?.parentElement;
+    if (!node || isOwnNode(node)) return false;
+    // 忽略 SVG 图标/加载动画与单条侧栏会话行内部变动，避免无关刷新唤醒帧追踪。
+    if (node.namespaceURI === "http://www.w3.org/2000/svg" || node.closest?.("[data-sidebar-row-id]")) return false;
+    if (!trackedPane || !trackedPane.isConnected) return true;
+    // 流式输出只修改对话容器内部子孙节点（含新消息淡入、骨架屏），不唤醒连续帧追踪；
+    // 对话容器本身、祖先链、左右侧栏与顶栏的变动一律唤醒帧追踪。
+    return node === trackedPane || !trackedPane.contains(node);
+  };
+  const isInfiniteAnimation = (el, animationName) => {
+    if (!el || el.nodeType !== 1) return false;
+    const style = window.getComputedStyle(el);
+    const counts = (style.animationIterationCount || "").split(",").map((item) => item.trim()).filter(Boolean);
+    if (!counts.length) return false;
+    const names = (style.animationName || "").split(",").map((item) => item.trim());
+    const idx = animationName ? names.indexOf(animationName) : 0;
+    return counts[(idx >= 0 ? idx : 0) % counts.length] === "infinite";
+  };
+  const isLayoutTransition = (event) => {
+    const prop = event.propertyName;
+    return !prop || !PAINT_ONLY_TRANSITIONS.has(prop);
+  };
+  const onMotionStart = (event) => {
+    if (disposed || rail.hidden || ownsEvent(event) || !isLayoutTarget(event.target)) return;
+    if (event.type === "animationstart") {
+      if (isInfiniteAnimation(event.target, event.animationName)) return;
+    } else if (!isLayoutTransition(event) || event.propertyName === "opacity") {
+      return;
+    }
+    trackMotion(MOTION_BURST_MS);
+  };
   const onMotionEnd = (event) => {
-    if (disposed || ownsEvent(event)) return;
-    if (event.type !== "animationend" && event.propertyName && !LAYOUT_TRANSITIONS.has(event.propertyName)) return;
+    if (disposed || ownsEvent(event) || !isLayoutTarget(event.target)) return;
+    const isTransition = event.type.startsWith("transition");
+    if (isTransition && !isLayoutTransition(event)) return;
+    if (!isTransition && isInfiniteAnimation(event.target, event.animationName)) return;
+    if (!rail.hidden && isTransition && event.propertyName !== "opacity") trackMotion(MOTION_SETTLE_MS);
     schedule();
   };
+  const onPointerActivity = (event) => {
+    if (disposed || rail.hidden || ownsEvent(event)) return;
+    trackMotion(MOTION_BURST_MS);
+  };
+  const onPointerMove = (event) => {
+    if (disposed || rail.hidden || !event.buttons || ownsEvent(event)) return;
+    trackMotion(MOTION_SETTLE_MS);
+  };
+  const onShortcutActivity = (event) => {
+    if (disposed || rail.hidden || ownsEvent(event)) return;
+    if (!(event.metaKey || event.ctrlKey || event.altKey)) return;
+    if (event.code === "KeyJ" && event.metaKey && event.altKey && !event.shiftKey && !event.ctrlKey) return;
+    trackMotion(MOTION_BURST_MS);
+  };
+  const isOwnMutation = (record) => isOwnNode(record.target)
+    || (record.type === "attributes" && typeof record.attributeName === "string"
+      && (record.attributeName.startsWith("data-agent-companion") || record.attributeName.startsWith("data-companion-")));
+  const isLayoutMutation = (record) => {
+    if (isOwnMutation(record)) return false;
+    const node = record.target?.nodeType === 1 ? record.target : record.target?.parentElement;
+    if (!node || isOwnNode(node)) return false;
+    if (node.namespaceURI === "http://www.w3.org/2000/svg" || node.closest?.("[data-sidebar-row-id]")) return false;
+    if (!trackedPane || !trackedPane.isConnected) return true;
+    // 直接挂在对话容器下的消息流增删（childList）属于正文内容更新，不唤醒帧追踪；
+    // 只有对话容器自身的属性变动，或对话容器之外节点（祖先链、左右侧栏、顶栏）的变动才唤醒帧追踪。
+    if (node === trackedPane) return record.type === "attributes";
+    return !trackedPane.contains(node);
+  };
   observer = new MutationObserver((records) => {
-    if (records.some((record) => !isOwnNode(record.target))) schedule();
+    let external = false;
+    let layoutChanged = false;
+    for (const record of records) {
+      if (isOwnMutation(record)) continue;
+      external = true;
+      if (open && !rail.hidden && isLayoutMutation(record)) {
+        layoutChanged = true;
+        break;
+      }
+    }
+    if (!external) return;
+    if (layoutChanged) trackMotion(MOTION_BURST_MS);
+    schedule();
   });
   observeDom();
-  layoutResizeObserver = window.ResizeObserver ? new window.ResizeObserver(() => schedule({ immediate: true })) : null;
+  layoutResizeObserver = window.ResizeObserver ? new window.ResizeObserver(() => {
+    if (disposed || rail.hidden) return;
+    // ResizeObserver 在当前帧布局完成后、绘制前触发：同步更新 fixed 坐标实现零帧滞后。
+    try {
+      const moved = position({ observe: false });
+      if (moved) trackMotion(MOTION_SETTLE_MS, { extendHardStop: false });
+    } catch (error) { reportError(error); }
+    schedule({ immediate: true });
+  }) : null;
   const resizeObserver = window.ResizeObserver ? new window.ResizeObserver(syncBackdrop) : null;
   resizeObserver?.observe(rail);
   const themeObserver = new MutationObserver(onThemeChange);
@@ -615,11 +797,18 @@ export function createAntigravityAdapter({ host, placement = "standalone-button"
   const colorScheme = window.matchMedia?.("(prefers-color-scheme: dark)");
   colorScheme?.addEventListener?.("change", onThemeChange);
   window.addEventListener("keydown", onToggleKeyDown, true);
+  window.addEventListener("keydown", onShortcutActivity, CAPTURE_PASSIVE);
+  window.addEventListener("pointerdown", onPointerActivity, CAPTURE_PASSIVE);
+  window.addEventListener("pointerup", onPointerActivity, CAPTURE_PASSIVE);
+  window.addEventListener("pointermove", onPointerMove, CAPTURE_PASSIVE);
   keyRoot.addEventListener("keydown", onEscapeKeyDown);
   window.addEventListener("resize", onResize);
-  document.addEventListener("transitionend", onMotionEnd, true);
-  document.addEventListener("transitioncancel", onMotionEnd, true);
-  document.addEventListener("animationend", onMotionEnd, true);
+  document.addEventListener("transitionrun", onMotionStart, CAPTURE_PASSIVE);
+  document.addEventListener("transitionend", onMotionEnd, CAPTURE_PASSIVE);
+  document.addEventListener("transitioncancel", onMotionEnd, CAPTURE_PASSIVE);
+  document.addEventListener("animationstart", onMotionStart, CAPTURE_PASSIVE);
+  document.addEventListener("animationend", onMotionEnd, CAPTURE_PASSIVE);
+  document.addEventListener("animationcancel", onMotionEnd, CAPTURE_PASSIVE);
 
   withObserverPaused(() => { syncStyles(); ensureEntries(); lastEntryCheck = Date.now(); });
   render();
@@ -641,7 +830,8 @@ export function createAntigravityAdapter({ host, placement = "standalone-button"
     isPlaced: () => !disposed && (hasCards || hasSettings) && host.isConnected,
     getDiagnostics: () => ({
       placement, mode: !disposed && !rail.hidden ? "popover" : "hidden", visible: !disposed && !rail.hidden,
-      hasCards, hasSettings, disposed, entry: entries().length > 0 ? entryTier : "floating",
+      hasCards, hasSettings, disposed, tracking: Boolean(motionFrame),
+      entry: entries().length > 0 ? entryTier : "floating",
       page: ROUTE_ID.test(window.location.pathname) ? "conversation" : "other"
     }),
     dispose() {
@@ -650,6 +840,8 @@ export function createAntigravityAdapter({ host, placement = "standalone-button"
       if (frame) window.cancelAnimationFrame(frame);
       if (throttleTimer) window.clearTimeout(throttleTimer);
       throttleTimer = 0;
+      stopMotionTrack();
+      trackedPane = null;
       observer.disconnect();
       layoutResizeObserver?.disconnect();
       layoutObserved = [];
@@ -657,11 +849,18 @@ export function createAntigravityAdapter({ host, placement = "standalone-button"
       themeObserver.disconnect();
       colorScheme?.removeEventListener?.("change", onThemeChange);
       window.removeEventListener("keydown", onToggleKeyDown, true);
+      window.removeEventListener("keydown", onShortcutActivity, true);
+      window.removeEventListener("pointerdown", onPointerActivity, true);
+      window.removeEventListener("pointerup", onPointerActivity, true);
+      window.removeEventListener("pointermove", onPointerMove, true);
       keyRoot.removeEventListener("keydown", onEscapeKeyDown);
       window.removeEventListener("resize", onResize);
+      document.removeEventListener("transitionrun", onMotionStart, true);
       document.removeEventListener("transitionend", onMotionEnd, true);
       document.removeEventListener("transitioncancel", onMotionEnd, true);
+      document.removeEventListener("animationstart", onMotionStart, true);
       document.removeEventListener("animationend", onMotionEnd, true);
+      document.removeEventListener("animationcancel", onMotionEnd, true);
       floatingButton.removeEventListener("click", onEntryClick);
       for (const entry of entries()) entry.remove();
       for (const [property, { value, priority }] of hostStyles) {

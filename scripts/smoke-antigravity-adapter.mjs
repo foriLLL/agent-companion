@@ -132,6 +132,142 @@ try {
     assert.ok(Math.abs(await evaluate("document.getElementById('agent-companion-rail').getBoundingClientRect().right") - 694) <= 1, "半透明遮罩不改变弹层对齐");
     await evaluate("document.getElementById('scrim').remove(); document.getElementById('split').remove()");
     await evaluate("new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)))");
+
+    // 深层 React DOM（16 层嵌套 > 原 12 层截断）：对话容器保持固定 min-width（自身不触发 ResizeObserver），
+    // 外层裁剪容器无 transition 直接改宽度（经深层 RO 同步落位）与 CSS transition 展开（中段逐帧跟随）都要贴紧右边缘。
+    const deepFollow = await evaluate(`(async () => {
+      const outer = document.createElement('div');
+      outer.id = 'deep-split';
+      outer.style.cssText = 'position:fixed;left:0;top:40px;right:0;bottom:0;display:flex';
+      const clip = document.createElement('div');
+      clip.id = 'deep-clip';
+      clip.style.cssText = 'width:640px;overflow:hidden';
+      let cursor = clip;
+      for (let i = 0; i < 16; i += 1) {
+        const layer = document.createElement('div');
+        layer.style.cssText = 'width:100%;height:100%';
+        cursor.append(layer);
+        cursor = layer;
+      }
+      const chat = document.createElement('main');
+      chat.setAttribute('data-cascade-id', '5f13e99e-f461-4309-9796-ce99e2b141ef');
+      chat.style.cssText = 'min-width:1200px;width:1200px;height:100%';
+      chat.textContent = 'deep chat';
+      cursor.append(chat);
+      const side = document.createElement('aside');
+      side.style.cssText = 'flex:1;background:#fff';
+      outer.append(clip, side);
+      document.body.append(outer);
+      await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+      const startRight = document.getElementById('agent-companion-rail').getBoundingClientRect().right;
+      // 1) 无 CSS transition，通过 CSS 规则（不改节点属性、无 MutationObserver）改变 16 层外裁剪宽度，专门验证深层 ResizeObserver。
+      const dynStyle = document.createElement('style');
+      dynStyle.textContent = '#deep-clip { width: 820px !important; }';
+      document.head.append(dynStyle);
+      await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+      const roRight = document.getElementById('agent-companion-rail').getBoundingClientRect().right;
+      dynStyle.remove();
+      await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+      // 2) CSS transition 展开，校验过渡中段逐帧紧跟。
+      clip.style.transition = 'width 180ms linear';
+      clip.style.width = innerWidth + 'px';
+      let midSamples = 0;
+      let maxMidLag = 0;
+      const t0 = performance.now();
+      await new Promise((resolve) => {
+        const sample = () => {
+          const clipRight = clip.getBoundingClientRect().right;
+          const railRight = document.getElementById('agent-companion-rail').getBoundingClientRect().right;
+          if (clipRight > 720 && clipRight < innerWidth - 80) {
+            midSamples += 1;
+            const expected = Math.min(clipRight - 6, innerWidth - 8);
+            maxMidLag = Math.max(maxMidLag, Math.abs(railRight - expected));
+          }
+          if (performance.now() - t0 < 260) requestAnimationFrame(sample);
+          else resolve();
+        };
+        requestAnimationFrame(sample);
+      });
+      const endRight = document.getElementById('agent-companion-rail').getBoundingClientRect().right;
+      // 3) 对话正文内部新消息有限次淡入动画不应唤醒适配器的帧追踪。
+      await new Promise((resolve) => setTimeout(resolve, 420));
+      const msgStyle = document.createElement('style');
+      msgStyle.textContent = '@keyframes msg-fade { from { opacity: 0; } to { opacity: 1; } }';
+      document.head.append(msgStyle);
+      await new Promise((resolve) => setTimeout(resolve, 480));
+      const bubble = document.createElement('div');
+      bubble.style.cssText = 'animation:msg-fade 80ms ease-out 1';
+      bubble.textContent = 'streaming chunk';
+      chat.append(bubble);
+      await new Promise((resolve) => setTimeout(resolve, 40));
+      const trackingDuringStream = adapter.getDiagnostics().tracking;
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      const trackingAfterStream = adapter.getDiagnostics().tracking;
+      msgStyle.remove();
+      outer.remove();
+      return { startRight, roRight, midSamples, maxMidLag, endRight, trackingDuringStream, trackingAfterStream };
+    })()`);
+    assert.ok(Math.abs(deepFollow.startRight - 634) <= 1, `深层分栏初始应贴 634px，实际 ${deepFollow.startRight}`);
+    assert.ok(Math.abs(deepFollow.roRight - 814) <= 1, `无过渡深层分栏改宽应经 RO 对齐 814px，实际 ${deepFollow.roRight}`);
+    assert.ok(deepFollow.midSamples >= 2, `过渡中段应采样到移动帧，实际 ${deepFollow.midSamples}`);
+    assert.ok(deepFollow.maxMidLag <= 25, `过渡中段弹层应紧跟主对话流，最大偏差 ${deepFollow.maxMidLag}px`);
+    assert.ok(Math.abs(deepFollow.endRight - (layout.width - 8)) <= 1, `深层分栏展开后应贴窗口右边，实际 ${deepFollow.endRight}`);
+    assert.equal(deepFollow.trackingDuringStream, false, "对话正文内部流式动画不应唤醒连续帧追踪");
+    assert.equal(deepFollow.trackingAfterStream, false, "对话正文内部动画结束后不应唤醒连续帧追踪");
+
+    // 纯 transform 位移过渡 + WAAPI 动画（盒模型宽高不变、且无 transitionend）：弹层应实时跟随并落位，不卡在旧位置。
+    const transformFollow = await evaluate(`(async () => {
+      const wrap = document.createElement('div');
+      wrap.id = 'xform-split';
+      wrap.style.cssText = 'position:fixed;left:0;top:40px;right:0;bottom:0;overflow:hidden';
+      const chat = document.createElement('main');
+      chat.setAttribute('data-cascade-id', '5f13e99e-f461-4309-9796-ce99e2b141ef');
+      chat.style.cssText = 'width:100%;height:100%;transform:translateX(-400px)';
+      chat.textContent = 'xform chat';
+      wrap.append(chat);
+      document.body.append(wrap);
+      await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+      const startRight = document.getElementById('agent-companion-rail').getBoundingClientRect().right;
+      // 模拟点击切换按钮触发纯 WAAPI 动画（无 CSS transitionend、无 ResizeObserver 尺寸变化）。
+      document.getElementById('overview').dispatchEvent(new PointerEvent('pointerdown', { bubbles: true }));
+      document.getElementById('overview').dispatchEvent(new PointerEvent('pointerup', { bubbles: true }));
+      const anim = chat.animate(
+        [{ transform: 'translateX(-400px)' }, { transform: 'translateX(0px)' }],
+        { duration: 160, fill: 'forwards' }
+      );
+      await anim.finished;
+      await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+      const endRight = document.getElementById('agent-companion-rail').getBoundingClientRect().right;
+      wrap.remove();
+      return { startRight, endRight };
+    })()`);
+    assert.ok(Math.abs(transformFollow.startRight - (layout.width - 400 - 6)) <= 1, `transform 偏移初始应贴对话区右边，实际 ${transformFollow.startRight}`);
+    assert.ok(Math.abs(transformFollow.endRight - (layout.width - 8)) <= 1, `WAAPI 位移结束后弹层应直接归位，实际 ${transformFollow.endRight}`);
+
+    // 静默后自动停止帧追踪，且宿主无限旋转（含多动画叠加）CSS 动画不导致空转。
+    const idleCheck = await evaluate(`(async () => {
+      const style = document.createElement('style');
+      style.id = 'spin-style';
+      style.textContent = '@keyframes host-spin { from { transform: rotate(0deg); } to { transform: rotate(360deg); } } @keyframes host-fade { from { opacity: .6; } to { opacity: 1; } }';
+      const spinner = document.createElement('div');
+      spinner.id = 'host-spinner';
+      spinner.style.cssText = 'width:16px;height:16px;animation:host-fade 50ms linear 1, host-spin 80ms linear infinite';
+      document.head.append(style);
+      document.body.append(spinner);
+      await new Promise((resolve) => setTimeout(resolve, 650));
+      const tracking = adapter.getDiagnostics().tracking;
+      const origRaf = window.requestAnimationFrame;
+      let calls = 0;
+      window.requestAnimationFrame = (cb) => { calls += 1; return origRaf.call(window, cb); };
+      await new Promise((resolve) => setTimeout(resolve, 160));
+      window.requestAnimationFrame = origRaf;
+      spinner.remove();
+      style.remove();
+      return { tracking, calls };
+    })()`);
+    assert.equal(idleCheck.tracking, false, "静默后适配器 tracking 状态应为 false");
+    assert.equal(idleCheck.calls, 0, `静默后不应有残留 rAF 空转，实际 ${idleCheck.calls}`);
+    await evaluate("new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)))");
     assert.equal(await evaluate("host.style.getPropertyValue('--hg-panel-bg')"), "rgb(250, 250, 250)");
     assert.equal(await evaluate("host.style.getPropertyValue('--cc-card-border')"), "rgb(200, 200, 200)");
     assert.equal(await evaluate("host.style.getPropertyValue('--cc-card-fg-muted')"), "rgb(120, 120, 120)");
