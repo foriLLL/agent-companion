@@ -912,7 +912,8 @@ test("更新：Homebrew 有新版本时可一键更新并显示进度，自动�
   const section = updateFieldset(root);
   assert.equal(section.hidden, false);
   assert.ok(section.textContent.includes("发现新版本 0.2.1"));
-  assert.ok(section.textContent.includes("- 修复看板提醒"));
+  assert.ok(section.textContent.includes("修复看板提醒"));
+  assert.ok(descendants(section).some(child => child.tagName === "li" && child.textContent.includes("修复看板提醒")), "更新日志渲染为结构化列表");
   const apply = byText(root, "立即更新");
   assert.equal(apply.hidden, false);
   assert.equal(apply.disabled, false);
@@ -929,12 +930,54 @@ test("更新：Homebrew 有新版本时可一键更新并显示进度，自动�
   f.panel.destroy();
 });
 
-test("更新：源码安装只给命令；刚更新完打开即确认提示；不支持时整组隐藏", async () => {
-  const source = fixture(null, { updates: () => updateStatus({ channel: "source", canApply: false,
-    command: 'cd "/Users/me/agent-companion" && git pull && npm ci && npm start' }) });
+test("更新：源码安装主推 Homebrew 迁移并折叠源码命令；无 brewCommand 时直接给终端命令；复制回退不碰宿主 body 且恢复焦点；刚更新完打开即确认提示；不支持时整组隐藏", async () => {
+  const brewCmd = "brew tap foriLLL/agent-companion https://github.com/foriLLL/agent-companion && brew trust --formula foriLLL/agent-companion/agent-companion && (brew uninstall agent-companion 2>/dev/null || true) && brew install foriLLL/agent-companion/agent-companion && agent-companion agent install";
+  const srcCmd = 'cd "/Users/me/agent-companion" && git pull && npm ci && npm start';
+  const copied = [];
+  const macSource = fixture(null, { updates: () => updateStatus({ channel: "source", canApply: false,
+    command: srcCmd, brewCommand: brewCmd, latest: { version: "0.2.1", notes: "## 0.2.1\n- 界面：支持 `data-surface` 切换\n  并合并折行" } }) });
+  macSource.document.defaultView = { navigator: { clipboard: { writeText: async text => copied.push(text) } } };
+  await macSource.panel.open();
+  const macRoot = macSource.panel.element;
+  assert.ok(macRoot.textContent.includes("改用 Homebrew 安装"));
+  assert.ok(macRoot.textContent.includes(brewCmd));
+  assert.ok(macRoot.textContent.includes("仍从源码手动更新"));
+  assert.ok(macRoot.textContent.includes(srcCmd));
+  assert.ok(descendants(macRoot).some(child => child.tagName === "code" && child.textContent === "data-surface"), "行内反引号渲染成代码胶囊");
+  assert.equal(byText(macRoot, "立即更新").hidden, true);
+  assert.equal(bySetting(macRoot, "auto-update").parentNode.hidden, true);
+  byText(macRoot, "复制命令").click();
+  byText(macRoot, "复制源码命令").click();
+  await turn();
+  assert.deepEqual(copied, [brewCmd, srcCmd]);
+  assert.equal(message(macRoot).textContent, "已复制命令到剪贴板", "经 aria-live 区域播报复制成功");
+  macSource.panel.destroy();
+
+  // 回退复制（execCommand）：绝不往宿主 document.body 插入临时节点，并在复制后把焦点还给复制按钮。
+  const fallback = fixture(null, { updates: () => updateStatus({ channel: "source", canApply: false, command: srcCmd }) });
+  const bodyBefore = fallback.document.body.children.length;
+  let execSawAreaInPanel = false;
+  fallback.document.execCommand = (cmd) => {
+    assert.equal(cmd, "copy");
+    assert.equal(fallback.document.body.children.length, bodyBefore, "临时 textarea 不能插进宿主 body");
+    execSawAreaInPanel = descendants(fallback.panel.element).some(child => child.tagName === "textarea" && child.value === srcCmd);
+    return true;
+  };
+  await fallback.panel.open();
+  const copyBtn = byText(fallback.panel.element, "复制命令");
+  copyBtn.click();
+  await turn();
+  assert.equal(execSawAreaInPanel, true, "临时 textarea 应留在设置面板子树内");
+  assert.equal(fallback.document.activeElement, copyBtn, "复制结束后焦点回到按钮");
+  assert.equal(descendants(fallback.panel.element).some(child => child.tagName === "textarea"), false, "复制结束后移除临时节点");
+  fallback.panel.destroy();
+
+  const source = fixture(null, { updates: () => updateStatus({ channel: "source", canApply: false, command: srcCmd }) });
   await source.panel.open();
   const root = source.panel.element;
-  assert.ok(root.textContent.includes("在终端执行：\ncd \"/Users/me/agent-companion\" && git pull && npm ci && npm start"));
+  assert.ok(root.textContent.includes("在终端执行"));
+  assert.ok(root.textContent.includes(srcCmd));
+  assert.equal(descendants(root).find(child => child.className?.includes("cc-source-fallback")).hidden, true);
   assert.equal(byText(root, "立即更新").hidden, true);
   assert.equal(bySetting(root, "auto-update").parentNode.hidden, true);
   source.panel.destroy();
@@ -946,7 +989,7 @@ test("更新：源码安装只给命令；刚更新完打开即确认提示；�
   await updated.panel.open();
   await turn();
   assert.ok(updateFieldset(updated.panel.element).textContent.includes("已更新到 0.2.1"));
-  assert.ok(updated.panel.element.textContent.includes("- 新增自动更新"));
+  assert.ok(updated.panel.element.textContent.includes("新增自动更新"));
   assert.deepEqual(updated.updateCalls.map(item => item.method), ["companion.update.status", "companion.update.acknowledge"]);
   assert.deepEqual(seen, [{ from: "0.2.0", to: "0.2.1", notes: "- 新增自动更新" }, null], "确认后通知外框去掉红点");
   updated.panel.destroy();
@@ -1088,14 +1131,16 @@ test("卡片首次打开存档时复制改名前 codex-companion.card.* 下的�
 });
 
 test("Antigravity 宿主：隐藏只作用于 Codex 的设置，状态显示 Antigravity 连接", async () => {
-  const agent = { available: true, version: "0.4.0", nativeHelper: "ok", codex: { attached: false }, antigravity: { attached: true, port: 9339, lastEvent: { event: "reopened", at: 1795421974560 } } };
+  const agent = { available: true, version: "0.4.0", nativeHelper: "ok", codex: { attached: false }, antigravity: { attached: true, port: 9339, proxyPort: 7890, lastEvent: { event: "reopened", at: 1795421974560 } } };
   const withTasks = [...catalog, { id: "tasks", title: "任务看板", defaultEnabled: true, defaultOrder: 5 }];
   const f = fixture(method => method === "companion.settings.get" ? { config: initialConfig(), catalog: withTasks, host: "antigravity" } : agent, { platform: "MacIntel" });
   await f.panel.open();
   const root = f.panel.element;
   const fieldset = (title) => descendants(root).find(item => item.tagName === "legend" && item.textContent === title)?.parentNode;
   assert.equal(fieldset("显示方式").hidden, true);
-  assert.equal(fieldset("启动").hidden, true);
+  assert.equal(fieldset("启动").hidden, false, "启动代理两个宿主共用");
+  assert.ok(byText(root, "立即重启 Antigravity"), "重启的是当前宿主");
+  assert.ok(fieldset("启动").textContent.includes("修改代理后需重启 Antigravity 生效"));
   assert.equal(fieldset("自动加载").hidden, false);
   assert.ok(bySetting(root, "auto-relaunch").parentNode.textContent.includes("刚打开的 Antigravity"));
   assert.equal(bySetting(root, "tasks-plan-hint").parentNode.hidden, true, "计划提示改的是 Codex 的指令文件");
@@ -1104,6 +1149,7 @@ test("Antigravity 宿主：隐藏只作用于 Codex 的设置，状态显示 Ant
   assert.ok(root.textContent.includes("后台服务运行中"));
   assert.ok(root.textContent.includes("已连接"));
   assert.ok(root.textContent.includes("9339"));
+  assert.ok(root.textContent.includes("7890"), "状态里显示 Antigravity 的代理端口");
   assert.ok(root.textContent.includes("原生助手"));
   assert.ok(root.textContent.includes("reopened"));
   f.panel.destroy();

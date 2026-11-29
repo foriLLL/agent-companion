@@ -134,8 +134,9 @@ export const TRACE_STYLE = `
   .seg-bar[data-lane=you]{--tone:var(--attention);color:var(--attention)}
   .seg-bar[data-failed]{--tone:var(--danger);color:var(--danger)}
   .seg-bar[data-live]{box-shadow:inset 0 0 0 1px color-mix(in srgb,var(--tone) 34%,transparent),inset -2.5px 0 0 var(--tone)}
-  .needs{position:absolute;top:8px;display:inline-flex;align-items:center;gap:3px;padding:2px 7px;border-radius:6px;font-size:11px;font-weight:600;white-space:nowrap;
-    color:#fff;background:var(--attention);box-shadow:0 1px 3px color-mix(in srgb,var(--attention) 45%,transparent)}
+  .needs{position:absolute;top:8px;display:inline-flex;align-items:center;gap:4px;padding:2px 8px;border-radius:999px;font-size:11px;font-weight:550;white-space:nowrap;
+    color:color-mix(in srgb,var(--attention) 72%,currentColor);background:color-mix(in srgb,var(--attention) 11%,var(--cc-card-bg,Canvas));
+    box-shadow:inset 0 0 0 1px color-mix(in srgb,var(--attention) 26%,transparent)}
   .turn-end{position:absolute;top:9px;display:grid;place-items:center;width:18px;height:18px;border-radius:50%;color:var(--muted);
     background:color-mix(in srgb,currentColor 6%,transparent);box-shadow:inset 0 0 0 1px var(--line)}
   .turn-end[data-status=interrupted],.turn-end[data-status=stalled]{color:var(--danger);background:color-mix(in srgb,var(--danger) 10%,transparent)}

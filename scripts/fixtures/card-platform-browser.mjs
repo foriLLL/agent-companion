@@ -583,13 +583,14 @@ export async function settingsLayout() {
       const update = [...panel.element.querySelectorAll("legend")].find(legend => legend.textContent === "更新").parentElement;
       const apply = [...update.querySelectorAll("button")].find(button => button.textContent === "立即更新");
       assert(!update.hidden && update.textContent.includes("发现新版本 0.2.1") && apply && !apply.hidden, `${scheme} 更新区块未显示新版本与立即更新`);
-      assert(update.querySelector("details").open === false && update.querySelector("details summary").textContent === "更新内容", `${scheme} 更新内容默认应收起`);
-      update.querySelector("details summary").click();
+      const notes = update.querySelector(".cc-update-notes");
+      assert(notes?.open === false && notes.querySelector("summary").textContent === "更新内容", `${scheme} 更新内容默认应收起`);
+      notes.querySelector("summary").click();
       assert(update.scrollWidth <= update.clientWidth && panel.element.scrollWidth <= panel.element.clientWidth, `${scheme} 更新说明导致横向滚动`);
       // 切换主题会触发按钮背景色过渡，等过渡结束再取色。
       for (const animation of apply.getAnimations()) animation.finish();
       assert(buttonContrast(apply) >= 4.5, `${scheme} 立即更新按钮文字对比度不足：${getComputedStyle(apply).color} / ${getComputedStyle(apply).backgroundColor}`);
-      update.querySelector("details summary").click();
+      notes.querySelector("summary").click();
       const plugins = [...panel.element.querySelectorAll("legend")].find(legend => legend.textContent === "插件").parentElement;
       const removeButton = plugins.querySelector('[data-plugin="long-plugin"] button');
       assert(!plugins.hidden && removeButton?.textContent === "卸载", `${scheme} 插件一节未显示卸载`);

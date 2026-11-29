@@ -156,11 +156,13 @@ export function mount({ root, rpc, effects, signal, host }) {
     .bar-pct{flex:none;margin-left:auto;font-size:11.5px;font-weight:500;font-variant-numeric:tabular-nums;color:var(--pct-color)}
     .bar-track{height:3px;border-radius:999px;background:var(--bar-track);overflow:hidden}
     .bar-fill{height:100%;border-radius:inherit;background:var(--tone);transition:width .26s ease}
-    .note{font-size:11px;line-height:1.45;color:var(--text);overflow-wrap:anywhere}
-    .note[data-tone=warn]{padding:6px 8px;border-radius:8px;color:var(--warn);background:color-mix(in srgb,var(--warn) 10%,transparent);
-      border:1px solid color-mix(in srgb,var(--warn) 24%,transparent)}
-    .note[data-tone=bad]{padding:6px 8px;border-radius:8px;color:var(--danger);background:color-mix(in srgb,var(--danger) 10%,transparent);
-      border:1px solid color-mix(in srgb,var(--danger) 24%,transparent)}
+    .note{font-size:11.5px;line-height:1.45;color:var(--text);overflow-wrap:anywhere}
+    .note[data-tone=warn],.note[data-tone=bad]{display:flex;align-items:flex-start;gap:7px;padding:7px 9px;border-radius:9px;
+      color:var(--cc-card-fg,currentColor);background:color-mix(in srgb,currentColor 3.2%,transparent);border:1px solid var(--line)}
+    .note-ico{flex:none;width:14px;height:14px;margin-top:1px;fill:none;stroke:currentColor;stroke-width:1.85;stroke-linecap:round;stroke-linejoin:round}
+    .note[data-tone=warn] .note-ico{color:var(--warn)}
+    .note[data-tone=bad] .note-ico{color:var(--danger)}
+    .note-text{min-width:0;flex:1}
     .note:empty{display:none}
     @media (prefers-reduced-motion:reduce){*,*::before,*::after{animation:none!important;transition:none!important}}
   </style><div class="wrap">
@@ -228,8 +230,21 @@ export function mount({ root, rpc, effects, signal, host }) {
     if (data.credits !== null && data.credits !== undefined) notes.push(`积分余额 ${Math.floor(data.credits).toLocaleString()}`);
     if (!data.ok || data.stale) { notes.push(data.stale ? `刷新失败，显示的是上次结果：${data.error}` : data.error); tone ||= "warn"; }
     if (data.ok && !sections.length && !notes.length) notes.push("这个账号没有返回额度窗口");
-    note.textContent = notes.join(" · ");
+    const message = notes.join(" · ");
     note.dataset.tone = tone;
+    note.replaceChildren();
+    if (message) {
+      if (tone === "warn" || tone === "bad") {
+        const iconWrap = el("span", "note-ico-wrap");
+        iconWrap.setAttribute("aria-hidden", "true");
+        iconWrap.innerHTML = tone === "bad"
+          ? '<svg class="note-ico" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><line x1="12" x2="12" y1="8" y2="12"/><line x1="12" x2="12.01" y1="16" y2="16"/></svg>'
+          : '<svg class="note-ico" viewBox="0 0 24 24"><path d="m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3"/><path d="M12 9v4"/><path d="M12 17h.01"/></svg>';
+        note.append(iconWrap, el("span", "note-text", message));
+      } else {
+        note.textContent = message;
+      }
+    }
   }
 
   function refresh(force = false) {

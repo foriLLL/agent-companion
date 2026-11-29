@@ -1009,8 +1009,8 @@ export const cardStyles = `
           border-radius: 12px;
           color: var(--hg-panel-color, currentColor);
           background: var(--hg-panel-bg, var(--color-token-main-surface-primary, #fff));
-          border: .5px solid var(--hg-divider, rgba(127,127,127,.16));
-          box-shadow: 0 3px 7.5px #0000000a, 0 6px 20px rgba(0,0,0,.08);
+          border: 0;
+          box-shadow: 0 0 0 .5px var(--cc-card-border-strong, var(--hg-divider, rgba(127,127,127,.18))), 0 12px 32px rgba(0,0,0,.16), 0 2px 8px rgba(0,0,0,.06);
           animation: emby-menu-in 120ms ease-out;
         }
         @keyframes emby-menu-in {

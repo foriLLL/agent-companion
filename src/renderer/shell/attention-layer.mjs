@@ -15,37 +15,42 @@ const MEDIA_EVENTS = ["play", "playing", "pause", "ended", "emptied"];
 const SEP = "\u0000";
 
 const STYLE = `
-  .panel{position:fixed;inset:auto;top:52px;right:16px;margin:0;box-sizing:border-box;width:320px;max-width:calc(100vw - 32px);
-    padding:6px;border:0;border-radius:min(var(--cc-card-radius,var(--hg-panel-radius,16px)),16px);overflow:hidden;pointer-events:auto;
+  .panel{position:fixed;inset:auto;top:52px;right:16px;margin:0;box-sizing:border-box;width:332px;max-width:calc(100vw - 32px);
+    padding:0;border:0;border-radius:min(var(--cc-card-radius,var(--hg-panel-radius,16px)),16px);overflow:hidden;pointer-events:auto;
     color:var(--cc-card-fg,var(--color-token-text-primary,CanvasText));
     background:var(--cc-card-bg,var(--color-token-dropdown-background,Canvas));
-    box-shadow:0 0 0 .5px var(--cc-card-border,var(--color-token-border-heavy,color-mix(in srgb,currentColor 14%,transparent))),0 12px 32px rgba(0,0,0,.18),0 2px 8px rgba(0,0,0,.08);
+    box-shadow:0 0 0 .5px var(--cc-card-border,var(--color-token-border-heavy,color-mix(in srgb,currentColor 14%,transparent))),0 14px 36px rgba(0,0,0,.18),0 2px 8px rgba(0,0,0,.08);
     font:13px/1.4 var(--cc-card-font,var(--hg-font-family,-apple-system,BlinkMacSystemFont,"PingFang SC","Segoe UI",sans-serif));-webkit-font-smoothing:antialiased;letter-spacing:-.006em}
   .panel[data-fullscreen="true"]{top:16px}
   .panel:popover-open{animation:in .18s cubic-bezier(.2,.8,.2,1) both}
   @keyframes in{from{opacity:0;transform:translateY(-6px) scale(.98)}}
   .panel *{box-sizing:border-box}
-  ul{list-style:none;margin:0;padding:0;display:grid;gap:2px}
-  li{--task:#8b8d98;display:grid;grid-template-columns:2.5px minmax(0,1fr) auto;column-gap:9px;align-items:center;
-    padding:7px 8px 7px 6px;border-radius:var(--cc-card-row-radius,8px)}
-  li[data-tone="attention"]{background:color-mix(in srgb,var(--task) 6.5%,transparent)}
-  .bar{align-self:stretch;border-radius:2px;background:var(--task)}
+  ul{list-style:none;margin:0;padding:6px;display:grid;gap:2px}
+  li{--task:#8b8d98;display:grid;grid-template-columns:8px minmax(0,1fr) auto;column-gap:9px;align-items:start;
+    padding:8px 8px 8px 10px;border-radius:var(--cc-card-row-radius,8px);transition:background-color .12s ease}
+  li:hover{background:var(--cc-card-hover,var(--color-token-list-hover-background,color-mix(in srgb,currentColor 4.5%,transparent)))}
+  .bar{width:7px;height:7px;margin-top:5px;border-radius:50%;background:var(--task)}
   .body{min-width:0}
-  strong{display:block;font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-  .text{display:block;margin-top:1px;font-size:12px;color:var(--color-token-text-secondary,color-mix(in srgb,currentColor 65%,transparent))}
-  .detail{display:-webkit-box;margin-top:2px;font-size:12px;overflow:hidden;-webkit-line-clamp:2;-webkit-box-orient:vertical;
-    color:var(--cc-card-fg-muted,var(--color-token-text-tertiary,color-mix(in srgb,currentColor 55%,transparent)))}
+  strong{display:block;font-size:12.5px;font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .text{display:block;margin-top:1px;font-size:11.5px;color:var(--color-token-text-secondary,color-mix(in srgb,currentColor 65%,transparent))}
+  .detail{display:-webkit-box;margin-top:2px;font-size:11px;overflow:hidden;-webkit-line-clamp:2;-webkit-box-orient:vertical;
+    color:var(--cc-card-fg-muted,var(--color-token-text-tertiary,color-mix(in srgb,currentColor 52%,transparent)))}
   .detail:empty{display:none}
-  .more{margin:4px 8px 0;font-size:12px;color:var(--cc-card-fg-muted,var(--color-token-text-tertiary,color-mix(in srgb,currentColor 55%,transparent)))}
-  footer{display:flex;align-items:center;gap:6px;padding:6px 2px 2px 8px}
-  .state{margin-right:auto;font-size:12px;color:var(--cc-card-fg-muted,var(--color-token-text-tertiary,color-mix(in srgb,currentColor 55%,transparent)))}
-  button{display:inline-flex;align-items:center;justify-content:center;flex:none;height:26px;padding:0 10px;
-    border:1px solid var(--cc-card-border,var(--color-token-border-heavy,color-mix(in srgb,currentColor 14%,transparent)));border-radius:8px;
-    background:transparent;color:inherit;font:inherit;font-size:12px;font-weight:500;cursor:pointer}
+  .more{margin:0 12px 6px;font-size:11.5px;color:var(--cc-card-fg-muted,var(--color-token-text-tertiary,color-mix(in srgb,currentColor 52%,transparent)))}
+  footer{display:flex;align-items:center;gap:6px;padding:7px 8px 7px 12px;
+    border-top:1px solid var(--cc-card-border,color-mix(in srgb,currentColor 9%,transparent));
+    background:color-mix(in srgb,currentColor 2.8%,transparent)}
+  .state{margin-right:auto;font-size:11.5px;color:var(--cc-card-fg-muted,var(--color-token-text-tertiary,color-mix(in srgb,currentColor 52%,transparent)))}
+  button{display:inline-flex;align-items:center;justify-content:center;flex:none;height:24px;padding:0 9px;
+    border:1px solid var(--cc-card-border-strong,var(--color-token-border-heavy,color-mix(in srgb,currentColor 15%,transparent)));border-radius:7px;
+    background:transparent;color:inherit;font:inherit;font-size:11.5px;font-weight:500;cursor:pointer;transition:background-color .12s ease,opacity .12s ease}
   button:hover{background:var(--cc-card-hover,var(--color-token-list-hover-background,color-mix(in srgb,currentColor 6%,transparent)))}
-  button.primary{border-color:transparent;background:var(--cc-card-fg,var(--color-token-text-primary,CanvasText));
+  button.go,button.primary{border-color:transparent;background:var(--cc-card-fg,var(--color-token-text-primary,CanvasText));
     color:var(--cc-card-bg,var(--color-token-dropdown-background,Canvas))}
-  button.primary:hover{opacity:.86}
+  button.go:hover,button.primary:hover{opacity:.86}
+  button.resume{background:var(--cc-card-bg,var(--color-token-dropdown-background,Canvas))}
+  button.close{border-color:transparent;color:var(--color-token-text-secondary,color-mix(in srgb,currentColor 65%,transparent))}
+  button.close:hover{color:inherit}
   button:focus-visible{outline:2px solid var(--cc-card-focus,var(--color-token-focus-border,#3a83f7));outline-offset:1px}
   [hidden]{display:none!important}
   @media (prefers-reduced-motion:reduce){*,*::before,*::after{animation:none!important;transition:none!important}}
@@ -94,7 +99,7 @@ export function createAttentionLayer({ document: doc, source = null, onError = (
     const rect = !fullscreen && anchor?.isConnected ? anchor.getBoundingClientRect() : null;
     if (!rect?.width || !rect.height) return;
     const viewport = win.innerWidth;
-    const width = Math.min(320, viewport - 32);
+    const width = Math.min(332, viewport - 32);
     if (rect.left >= width + 24) {
       panel.style.top = `${Math.round(Math.max(52, rect.top))}px`;
       panel.style.right = `${Math.round(viewport - rect.left + 12)}px`;
@@ -128,7 +133,7 @@ export function createAttentionLayer({ document: doc, source = null, onError = (
     const shadow = host.attachShadow({ mode: "open" });
     shadow.innerHTML = `<style>${STYLE}</style>`
       + '<section class="panel" popover="manual" aria-label="Companion 提醒"><ul aria-live="polite"></ul><p class="more" hidden></p>'
-      + '<footer><span class="state"></span><button type="button" class="resume primary" hidden>继续播放</button>'
+      + '<footer><span class="state"></span><button type="button" class="resume" hidden>继续播放</button>'
       + '<button type="button" class="close">知道了</button></footer></section>';
     panel = shadow.querySelector(".panel");
     panel.addEventListener("click", onPanelClick);

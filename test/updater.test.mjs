@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { posixOnlyTest as test } from "./helpers/platform.mjs";
 import { clock, flush, logger } from "./helpers/agent.mjs";
 import {
-  compareVersions, createUpdater, detectInstall, fetchLatestRelease, parseVersion, RELEASE_API, RELEASES_PAGE
+  BREW_INSTALL_COMMAND, compareVersions, createUpdater, detectInstall, fetchLatestRelease, parseVersion, RELEASE_API, RELEASES_PAGE
 } from "../src/updater.mjs";
 
 const release = (version, extra = {}) => ({ version, notes: `## ${version}\n- 新功能`, url: `${RELEASES_PAGE}/tag/v${version}`, publishedAt: 1, ...extra });
@@ -20,7 +20,7 @@ async function until(predicate, message = "条件超时") {
 }
 
 async function fixture(t, { install = brewInstall(), current = "0.2.0", latest = release("0.2.1"), installed = "0.2.1",
-  config = {}, playing = [], state, execFail } = {}) {
+  config = {}, playing = [], state, execFail, hostPlatform = "darwin" } = {}) {
   const home = await mkdtemp(join(tmpdir(), "companion-updater-test-"));
   const statePath = join(home, "update-state.json");
   if (state) await writeFile(statePath, JSON.stringify(state));
@@ -31,7 +31,7 @@ async function fixture(t, { install = brewInstall(), current = "0.2.0", latest =
   const holder = { latest, config };
   const updater = createUpdater({
     currentVersion: current, install, statePath, getConfig: () => holder.config, logger, now: timer.now,
-    env: { HOME: home, PATH: "/usr/bin" }, hostPlatform: "darwin",
+    env: { HOME: home, PATH: "/usr/bin" }, hostPlatform,
     fetchRelease: async ({ config: seen }) => {
       holder.seenConfig = seen;
       if (holder.latest instanceof Error) throw holder.latest;
@@ -245,6 +245,13 @@ test("源码安装只提醒并给出命令；不支持的安装方式拒绝 appl
   assert.equal(status.available, true);
   assert.equal(status.canApply, false);
   assert.equal(status.command, 'cd "/Users/me/codex companion" && git pull && npm ci && npm start');
+  assert.equal(status.brewCommand, BREW_INSTALL_COMMAND, "macOS 源码安装附带 Homebrew 迁移命令");
+  const linux = await fixture(t, { install: { channel: "source", root: "/repo" }, hostPlatform: "linux" });
+  await linux.updater.start();
+  assert.equal(linux.updater.status().brewCommand, null, "Linux 源码安装不给 Homebrew 命令");
+  const brew = await fixture(t, { install: brewInstall() });
+  await brew.updater.start();
+  assert.equal(brew.updater.status().brewCommand, null, "Homebrew 安装不需要迁移命令");
   await flush();
   assert.deepEqual(f.execCalls, []);
   assert.throws(() => f.updater.apply(), { code: "UPDATE_UNSUPPORTED" });

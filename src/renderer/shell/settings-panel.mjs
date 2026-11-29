@@ -1,17 +1,17 @@
 import { completeCardOrder } from "../../platform/config/runtime-config.mjs";
 import { PLAN_HINT_BODY, PLAN_TOOL_SNIPPET } from "../../codex-plan-hint-text.mjs";
 
-// agent 拒绝重启时返回机器原因码，这里只展示对用户有意义的说明。
+// agent 拒绝重启时返回机器原因码，这里只展示对用户有意义的说明；{app} 换成当前宿主名。
 const RESTART_REFUSALS = {
   busy: "后台正在处理其他操作，请稍后再试",
   "rate-limited": "操作过于频繁，请稍后再试",
-  "not-running": "Codex 未运行",
-  "multiple-instances": "检测到多个 Codex 实例",
-  "foreign-debug": "当前 Codex 由其他工具以调试模式启动",
-  unknown: "无法确认当前 Codex 进程",
+  "not-running": "{app} 未运行",
+  "multiple-instances": "检测到多个 {app} 实例",
+  "foreign-debug": "当前 {app} 由其他工具以调试模式启动",
+  unknown: "无法确认当前 {app} 进程",
   stopped: "后台服务正在停止",
   error: "后台服务出错",
-  "native-helper-missing": "缺少原生助手，请手动退出并重新打开 Codex"
+  "native-helper-missing": "缺少原生助手，请手动退出并重新打开 {app}"
 };
 
 // 宿主集成的说明文字，供卡片设置展示：「长任务先列计划」写进 Codex 的规则全文与 config.toml 片段，
@@ -22,11 +22,15 @@ const DISCONNECTED_MESSAGE = "后台连接已断开，正在自动恢复…";
 // 这些错误表示请求根本没有得到后台回音，可能是连接断了。
 const NO_REPLY_CODES = new Set(["BRIDGE_UNAVAILABLE", "RPC_TIMEOUT", "TIMEOUT"]);
 
-// 图标沿用 Codex 顶栏的 16px 线框规格，颜色全部继承 currentColor。
+// 图标沿用 Codex 顶栏规格，确认槽与折叠指示采用标准 Lucide 24×24 线框路径，颜色继承 currentColor。
 const ICONS = {
   close: '<svg viewBox="0 0 16 16" aria-hidden="true"><path d="m4.5 4.5 7 7m0-7-7 7"/></svg>',
   grip: '<svg viewBox="0 0 16 16" aria-hidden="true"><g class="dots"><circle cx="6" cy="4" r="1.05"/><circle cx="10" cy="4" r="1.05"/><circle cx="6" cy="8" r="1.05"/><circle cx="10" cy="8" r="1.05"/><circle cx="6" cy="12" r="1.05"/><circle cx="10" cy="12" r="1.05"/></g></svg>',
-  refresh: '<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M13 8a5 5 0 1 1-1.46-3.54M13 3v2.5h-2.5"/></svg>'
+  refresh: '<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M13 8a5 5 0 1 1-1.46-3.54M13 3v2.5h-2.5"/></svg>',
+  restart: '<svg class="cc-lucide" viewBox="0 0 24 24" aria-hidden="true"><path d="M21 12a9 9 0 1 1-9-9c2.52 0 4.93 1 6.74 2.74L21 8"/><path d="M21 3v5h-5"/></svg>',
+  file: '<svg class="cc-lucide" viewBox="0 0 24 24" aria-hidden="true"><path d="M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z"/><path d="M14 2v4a2 2 0 0 0 2 2h4"/><path d="M10 13h4"/><path d="M10 17h4"/></svg>',
+  trash: '<svg class="cc-lucide" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 6h18"/><path d="M19 6v14c0 1-1 2-2 2H7c-1 0-2-1-2-2V6"/><path d="M8 6V4c0-1 1-2 2-2h4c1 0 2 1 2 2v2"/><line x1="10" x2="10" y1="11" y2="17"/><line x1="14" x2="14" y1="11" y2="17"/></svg>',
+  chevron: '<svg class="cc-lucide cc-chev" viewBox="0 0 24 24" aria-hidden="true"><path d="m9 18 6-6-6-6"/></svg>'
 };
 
 // 平台设置只读写 RPC；运行时配置仍由 watcher 推送，不能在这里直接改卡片。
@@ -138,6 +142,135 @@ export function createSettingsPanel({ document: doc, call, connection, onClose =
     return inputs;
   }
 
+  const copyTimers = new Set();
+  function iconSpan(name, tone = "") {
+    const span = node("span", null, "cc-confirm-ico");
+    if (tone) span.dataset.tone = tone;
+    span.setAttribute("aria-hidden", "true");
+    span.innerHTML = ICONS[name] ?? "";
+    return span;
+  }
+  function confirmHead(iconName, titleText, tone = "") {
+    const head = node("div", null, "cc-confirm-head");
+    head.append(iconSpan(iconName, tone), node("strong", titleText));
+    return head;
+  }
+  function summaryRow(text) {
+    const summary = node("summary");
+    const arrow = node("span", null, "cc-chev-wrap");
+    arrow.setAttribute("aria-hidden", "true");
+    arrow.innerHTML = ICONS.chevron;
+    summary.append(node("span", text), arrow);
+    return summary;
+  }
+  async function copyCommandText(text, btn, defaultLabel) {
+    if (!text || destroyed) return;
+    let copied = false;
+    try {
+      const writeText = doc.defaultView?.navigator?.clipboard?.writeText;
+      if (typeof writeText === "function") {
+        await writeText.call(doc.defaultView.navigator.clipboard, text);
+        copied = true;
+      }
+    } catch {}
+    if (!copied && typeof doc.execCommand === "function") {
+      // 临时 textarea 留在设置面板自身子树内，绝不向宿主 document.body 插入节点或抢走宿主焦点。
+      const area = node("textarea");
+      area.value = text;
+      area.setAttribute("readonly", "");
+      area.setAttribute("tabindex", "-1");
+      area.style.position = "fixed";
+      area.style.opacity = "0";
+      area.style.pointerEvents = "none";
+      element.append(area);
+      try {
+        area.focus?.({ preventScroll: true });
+        area.select?.();
+        copied = doc.execCommand("copy") === true;
+      } catch {}
+      area.remove();
+      btn.focus?.({ preventScroll: true });
+    }
+    if (destroyed) return;
+    if (!copied) {
+      showMessage("无法访问剪贴板，请手动选中命令复制", true);
+      return;
+    }
+    btn.textContent = "已复制";
+    btn.dataset.copied = "true";
+    showMessage("已复制命令到剪贴板");
+    const timer = setTimeout(() => {
+      copyTimers.delete(timer);
+      if (destroyed) return;
+      btn.textContent = defaultLabel;
+      delete btn.dataset.copied;
+    }, 1600);
+    copyTimers.add(timer);
+  }
+  function appendFormattedText(parent, text) {
+    // 仅支持行内 `code` 与 **粗体**，全部用 textContent 写入，绝不拼 innerHTML。
+    const pattern = /(`[^`]+`|\*\*[^*]+\*\*)/g;
+    let cursor = 0;
+    let match;
+    while ((match = pattern.exec(text)) !== null) {
+      if (match.index > cursor) parent.append(node("span", text.slice(cursor, match.index)));
+      const token = match[0];
+      if (token.startsWith("`")) parent.append(node("code", token.slice(1, -1), "cc-inline-code"));
+      else parent.append(node("strong", token.slice(2, -2)));
+      cursor = pattern.lastIndex;
+    }
+    if (cursor < text.length) parent.append(node("span", text.slice(cursor)));
+  }
+  function renderReleaseNotes(container, raw) {
+    container.replaceChildren();
+    if (!raw) return;
+    const entries = [];
+    let currentItem = null;
+    for (const rawLine of raw.split(/\r?\n/)) {
+      const trimmed = rawLine.trim();
+      if (!trimmed) { currentItem = null; continue; }
+      if (/^#{1,3}\s+/.test(trimmed)) {
+        currentItem = null;
+        const heading = trimmed.replace(/^#{1,3}\s+/, "").trim();
+        // 跳过单纯版本号标题（如 ## 0.5.4 或 ## 0.5.4 - 2026-11-29），避免和卡片头部重复。
+        if (/^v?\d+\.\d+\.\d+(?:\s*[-–—]\s*\d{4}-\d{2}-\d{2})?$/.test(heading)) continue;
+        entries.push({ type: "heading", text: heading });
+        continue;
+      }
+      const bullet = /^[-*•]\s+(.*)$/.exec(trimmed);
+      if (bullet) {
+        currentItem = { type: "bullet", text: bullet[1].trim() };
+        entries.push(currentItem);
+      } else if (currentItem?.type === "bullet") {
+        // 合并 CHANGELOG 折行：中文接中文不额外插空格，ASCII 词间补空格。
+        const joiner = /[A-Za-z0-9`)]$/.test(currentItem.text) && /^[A-Za-z0-9`(]/.test(trimmed) ? " " : "";
+        currentItem.text += joiner + trimmed;
+      } else {
+        entries.push({ type: "text", text: trimmed });
+      }
+    }
+    let list = null;
+    for (const entry of entries) {
+      if (entry.type === "bullet") {
+        if (!list) { list = node("ul", null, "cc-notes-list"); container.append(list); }
+        const li = node("li");
+        const prefix = /^([^`：:]{1,16}：)(.*)$/.exec(entry.text);
+        if (prefix) {
+          li.append(node("strong", prefix[1].slice(0, -1)), node("span", "："));
+          appendFormattedText(li, prefix[2].trimStart());
+        } else {
+          appendFormattedText(li, entry.text);
+        }
+        list.append(li);
+      } else {
+        list = null;
+        const p = node("p", null, entry.type === "heading" ? "cc-notes-heading" : "cc-notes-p");
+        appendFormattedText(p, entry.text);
+        container.append(p);
+      }
+    }
+  }
+
   // 需要用户确认才能保存的改动（例如改写宿主的全局文件）用的确认框。同一时间只开一个：
   // 打开时收起其它确认框；Esc、关闭面板、任何一次保存或配置刷新都会取消它。
   function confirmationBox({ label, className, onCancel = () => {} } = {}) {
@@ -198,6 +331,7 @@ export function createSettingsPanel({ document: doc, call, connection, onClose =
       choice: (parent, label, hint, key, options, patch, disabled) => choice(parent, label, hint, `${id}-${key}`, options, guarded(patch), disabled),
       button: (text, callback, { label, className, disabled } = {}) => control(button(text, callback, label, className), disabled),
       control,
+      confirmHead,
       confirmation: confirmationBox
     });
     let contribution = null;
@@ -228,17 +362,21 @@ export function createSettingsPanel({ document: doc, call, connection, onClose =
   }
 
   const style = node("style");
-  // 颜色优先取 Codex 设计变量（随宿主明暗切换），缺失时回退到 currentColor 混色。
-  // Codex 的开关选中色和焦点色是黑白的，「更新」提醒要醒目，单独用 Codex 调色板里的蓝 / 绿。
+  // 颜色优先取宿主设计变量（随明暗切换），缺失时回退到 currentColor 混色；更新与确认槽一律使用纯中性细边。
   style.textContent = `
     .cc-settings { --fg:var(--cc-card-fg,var(--color-token-text-primary,currentColor));
       --fg2:var(--color-token-text-secondary,color-mix(in srgb,currentColor 65%,transparent));
       --fg3:var(--cc-card-fg-muted,var(--color-token-text-tertiary,color-mix(in srgb,currentColor 50%,transparent)));
       --line:var(--color-token-border,var(--cc-card-border,color-mix(in srgb,currentColor 9%,transparent)));
-      --line2:var(--color-token-border-heavy,var(--cc-card-border,color-mix(in srgb,currentColor 14%,transparent)));
+      --line2:var(--color-token-border-heavy,var(--cc-card-border-strong,color-mix(in srgb,currentColor 15%,transparent)));
+      --inset:color-mix(in srgb,currentColor 2.8%,transparent);
+      --inset-strong:color-mix(in srgb,currentColor 5.5%,transparent);
       --hover:var(--cc-card-hover,var(--color-token-list-hover-background,color-mix(in srgb,currentColor 6%,transparent)));
       --surface:var(--color-token-main-surface-primary,var(--cc-card-bg,Canvas));
       --accent:var(--cc-card-accent,var(--switch-track-color-checked,#3a83f7));
+      --ok:var(--cc-ok,#238559);
+      --warn:var(--cc-warn,#c76916);
+      --danger:var(--cc-danger,#cf3832);
       --focus:var(--cc-card-focus,var(--color-token-focus-border,#3a83f7));
       --ease:var(--cubic-move,cubic-bezier(.65,0,.35,1));
       box-sizing:border-box;min-width:0;width:100%;margin:0 0 var(--cc-card-gap,12px);padding:14px 14px 12px;
@@ -250,6 +388,7 @@ export function createSettingsPanel({ document: doc, call, connection, onClose =
     .cc-settings [hidden], .cc-settings[hidden] { display:none !important; }
     .cc-settings svg { width:16px;height:16px;flex:none;fill:none;stroke:currentColor;stroke-width:1.15;
       stroke-linecap:round;stroke-linejoin:round; }
+    .cc-settings svg.cc-lucide { width:14px;height:14px;stroke-width:1.85; }
     .cc-settings svg .dots { fill:currentColor;stroke:none; }
     .cc-settings header { display:flex;align-items:center;justify-content:space-between;gap:8px;margin:0 0 2px 2px; }
     .cc-settings h2 { margin:0;font-size:var(--cc-section-title-size,13px);font-weight:var(--cc-section-title-weight,600);
@@ -327,29 +466,33 @@ export function createSettingsPanel({ document: doc, call, connection, onClose =
     .cc-settings-message { min-height:18px;margin:10px 2px 0 !important;color:var(--fg3) !important; }
     .cc-settings-message[role="alert"] { color:#e5484d !important; }
     .cc-retry { margin:6px 2px 0; }
-    .cc-settings-confirm { margin:0 12px 10px;padding:10px 12px;border-radius:10px;
-      background:color-mix(in srgb,#f5a623 10%,transparent);border:1px solid color-mix(in srgb,#f5a623 30%,transparent); }
-    .cc-settings-confirm p { color:var(--fg); }
+    .cc-settings-confirm { margin:0;padding:10px 12px 11px;border:0;border-top:1px solid var(--line);border-radius:0;
+      background:var(--inset); }
+    .cc-confirm-head { display:flex;align-items:center;gap:7px;margin:0 0 5px; }
+    .cc-confirm-head strong { font-size:12.5px;font-weight:600;color:var(--fg);line-height:1.35; }
+    .cc-confirm-ico { display:inline-flex;align-items:center;flex:none;color:var(--fg3); }
+    .cc-confirm-ico[data-tone="warn"] { color:var(--warn); }
+    .cc-confirm-ico[data-tone="danger"] { color:var(--danger); }
+    .cc-settings-confirm p { font-size:12px;line-height:1.5;color:var(--fg2); }
     .cc-settings-confirm .cc-settings-actions { padding:8px 0 0; }
-    .cc-settings-confirm p + p { margin-top:8px; }
-    .cc-settings-confirm details { margin-top:8px; }
-    .cc-settings-confirm summary { cursor:pointer;font-size:12px; }
-    .cc-settings-confirm pre { margin:8px 0 0;padding:10px;border-radius:8px;background:var(--surface);
-      white-space:pre-wrap;overflow-wrap:anywhere;font:11px/1.6 ui-monospace,SFMono-Regular,Consolas,monospace; }
+    .cc-settings-confirm button { height:24px;padding:0 9px;border-radius:7px;font-size:12px; }
+    .cc-settings-confirm p + p { margin-top:7px; }
+    .cc-settings-confirm details { margin-top:8px;border:1px solid var(--line);border-radius:8px;background:var(--surface);overflow:hidden; }
+    .cc-settings-confirm summary { cursor:pointer;padding:6px 10px;font-size:11.5px;color:var(--fg2); }
+    .cc-settings-confirm summary:hover { background:var(--hover);color:var(--fg); }
+    .cc-settings-confirm pre { margin:0;padding:8px 10px;border-top:1px solid var(--line);background:transparent;
+      white-space:pre-wrap;overflow-wrap:anywhere;font:11px/1.55 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;color:var(--fg2); }
     .cc-plugin-row { min-height:36px;padding:7px 12px;gap:10px; }
     .cc-plugin-row > span { display:flex;flex-direction:column;min-width:0; }
     .cc-plugin-row > span > span { font-size:13px;line-height:1.35;white-space:nowrap;overflow:hidden;text-overflow:ellipsis; }
     .cc-plugin-row small { margin-top:1px;font-size:11px;line-height:1.35;white-space:nowrap;overflow:hidden;text-overflow:ellipsis; }
     .cc-plugin-row button { height:24px;padding:0 9px;border-radius:7px;font-size:12px;color:var(--fg2); }
-    .cc-plugin-row button[data-danger]:hover:not(:disabled) { color:#cf222e;border-color:color-mix(in srgb,#cf222e 32%,transparent);
-      background:color-mix(in srgb,#cf222e 7%,transparent); }
+    .cc-plugin-row button[data-danger]:hover:not(:disabled) { color:var(--danger);border-color:color-mix(in srgb,var(--danger) 32%,transparent);
+      background:color-mix(in srgb,var(--danger) 7%,transparent); }
     .cc-plugin-row[data-confirming] button { opacity:0;pointer-events:none; }
-    .cc-plugin-confirm { margin:0;padding:8px 12px 9px;border:0;border-top:1px solid var(--line);border-radius:0;
-      background:color-mix(in srgb,currentColor 3%,transparent); }
-    .cc-plugin-confirm p { font-size:12px;line-height:1.45;color:var(--fg2); }
-    .cc-plugin-confirm-bar { display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:6px 8px;margin-top:7px; }
+    .cc-plugin-confirm .cc-confirm-head { margin-bottom:4px; }
+    .cc-plugin-confirm-bar { display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:6px 8px;margin-top:8px; }
     .cc-plugin-confirm-actions { display:flex;align-items:center;gap:6px;margin-left:auto; }
-    .cc-plugin-confirm button { height:24px;padding:0 9px;border-radius:7px;font-size:12px; }
     .cc-plugin-confirm button.cc-primary[data-danger] { background:#cf222e;color:#fff; }
     .cc-plugin-confirm button.cc-primary[data-danger]:hover:not(:disabled) { background:#cf222e;opacity:.88; }
     .cc-settings-purge { display:inline-flex;align-items:center;gap:5px;margin:0;font-size:11.5px;color:var(--fg3);cursor:pointer;user-select:none; }
@@ -360,30 +503,47 @@ export function createSettingsPanel({ document: doc, call, connection, onClose =
     .cc-settings-purge input:checked::after { content:"";position:absolute;left:3.5px;top:1px;width:3.5px;height:6.5px;
       border:solid var(--surface);border-width:0 1.5px 1.5px 0;transform:rotate(45deg); }
     .cc-status { display:flex;align-items:center;gap:8px;padding:8px 8px 8px 12px;min-height:40px; }
-    .cc-status p { flex:1;color:var(--fg);font-size:13px; }
-    .cc-status p::before { content:"";display:inline-block;width:6px;height:6px;margin:0 7px 1px 0;border-radius:50%;
+    .cc-status p { flex:1;min-width:0;color:var(--fg);font-size:13px; }
+    .cc-status p::before { content:"";display:inline-block;width:6.5px;height:6.5px;margin:0 7px 1px 0;border-radius:50%;
       background:var(--fg3);vertical-align:middle; }
-    .cc-status[data-state="ok"] p::before { background:var(--cc-ok,#238559); }
-    .cc-status[data-state="bad"] p::before { background:var(--cc-danger,#c42b25); }
+    .cc-status[data-state="ok"] p::before { background:var(--ok); }
+    .cc-status[data-state="bad"] p::before { background:var(--danger); }
+    .cc-status[data-state="new"] p::before { background:var(--accent); }
+    .cc-status[data-state="busy"] p::before { background:var(--accent);animation:cc-pulse 1.8s ease-in-out infinite; }
+    @keyframes cc-pulse { 0%,100% { opacity:.38; } 50% { opacity:1; } }
+    .cc-ver-pill { display:inline-flex;align-items:center;margin-left:5px;padding:0 6px;border-radius:999px;font-size:11px;font-weight:500;
+      line-height:17px;vertical-align:1px;background:var(--inset-strong);color:var(--fg2);font-variant-numeric:tabular-nums; }
     .cc-settings dl { display:grid;grid-template-columns:auto minmax(0,1fr);gap:6px 12px;margin:0;padding:10px 12px;font-size:12px; }
     .cc-settings dl:empty { display:none; }
     .cc-settings dt { color:var(--fg3); } .cc-settings dd { margin:0;text-align:right;overflow-wrap:anywhere;font-variant-numeric:tabular-nums; }
-    .cc-status[data-state="new"] p::before { background:var(--accent);box-shadow:0 0 0 3px color-mix(in srgb,var(--accent) 18%,transparent); }
-    .cc-update-notes summary { padding:8px 12px;font-size:12px;color:var(--fg2);cursor:pointer; }
-    .cc-update-notes pre, .cc-update-command { margin:0;padding:0 12px 10px;max-height:200px;overflow:auto;white-space:pre-wrap;
-      overflow-wrap:anywhere;font:12px/1.6 -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;color:var(--fg2); }
-    .cc-update-command { padding-top:8px;font-family:ui-monospace,SFMono-Regular,Consolas,monospace;font-size:11px;user-select:text; }
-    .cc-settings fieldset[data-attention] { --attn:var(--color-blue-400,#0285ff); }
-    .cc-settings fieldset[data-attention="updated"] { --attn:var(--color-green-500,#00a240); }
-    .cc-settings fieldset[data-attention] legend { color:color-mix(in srgb,var(--attn) 75%,var(--fg));font-weight:600; }
-    .cc-settings fieldset[data-attention] .cc-status[data-state="new"] p::before { background:var(--attn);
-      box-shadow:0 0 0 3px color-mix(in srgb,var(--attn) 22%,transparent); }
-    .cc-settings fieldset[data-attention] .cc-group { border-color:color-mix(in srgb,var(--attn) 40%,transparent);
-      background:color-mix(in srgb,var(--attn) 9%,var(--surface)); }
-    .cc-settings fieldset[data-attention] .cc-group > * + * { border-top-color:color-mix(in srgb,var(--attn) 20%,transparent); }
+    .cc-cmd-card { padding:10px 12px;display:grid;gap:7px;background:var(--inset); }
+    .cc-cmd-head { display:flex;align-items:center;justify-content:space-between;gap:8px; }
+    .cc-cmd-title { display:inline-flex;align-items:center;gap:6px;min-width:0;font-size:12px;font-weight:600;color:var(--fg); }
+    .cc-mini-badge { padding:1px 6px;border-radius:999px;font-size:10.5px;font-weight:500;background:var(--inset-strong);color:var(--fg2);white-space:nowrap; }
+    .cc-code-box { margin:0;padding:8px 10px;border:1px solid var(--line);border-radius:9px;background:var(--surface);
+      font:11px/1.55 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;color:var(--fg);white-space:pre-wrap;overflow-wrap:anywhere;user-select:text; }
+    .cc-cmd-desc { margin:0;font-size:11.5px;line-height:1.45;color:var(--fg2); }
+    .cc-settings button.cc-copy { height:22px;padding:0 8px;border-radius:6px;font-size:11px; }
+    .cc-settings button.cc-copy[data-copied="true"] { color:var(--ok);border-color:color-mix(in srgb,var(--ok) 35%,transparent); }
+    .cc-clean-details summary { list-style:none;display:flex;align-items:center;justify-content:space-between;gap:8px;
+      padding:8px 12px;font-size:12px;font-weight:500;color:var(--fg2);cursor:pointer;user-select:none; }
+    .cc-clean-details summary::-webkit-details-marker { display:none; }
+    .cc-clean-details summary:hover { background:var(--hover);color:var(--fg); }
+    .cc-chev-wrap { display:inline-flex;align-items:center;color:var(--fg3); }
+    .cc-chev { transition:transform .16s ease; }
+    .cc-clean-details[open] > summary .cc-chev { transform:rotate(90deg); }
+    .cc-source-fallback-body { padding:2px 12px 10px;display:grid;gap:6px; }
+    .cc-source-fallback-actions { display:flex;justify-content:flex-end; }
+    .cc-update-notes-body { max-height:200px;overflow:auto;scrollbar-width:thin;padding:2px 12px 11px;display:grid;gap:6px; }
+    .cc-notes-list { list-style:none;margin:0;padding:0;display:grid;gap:6px; }
+    .cc-notes-list li { position:relative;padding-left:11px;font-size:12px;line-height:1.5;color:var(--fg2); }
+    .cc-notes-list li::before { content:"";position:absolute;left:0;top:7px;width:4px;height:4px;border-radius:50%;background:var(--fg3);opacity:.7; }
+    .cc-notes-list strong { color:var(--fg);font-weight:600; }
+    .cc-notes-heading { margin:2px 0 0;font-size:12px;font-weight:600;color:var(--fg); }
+    .cc-notes-p { margin:0;font-size:12px;line-height:1.5;color:var(--fg2); }
+    .cc-inline-code { font:11px/1.3 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;padding:1px 4px;border-radius:4px;background:var(--inset-strong);color:var(--fg); }
+    .cc-settings fieldset[data-attention] .cc-group { border-color:var(--line2); }
     .cc-settings fieldset[data-attention] .cc-status p { font-weight:600; }
-    .cc-settings fieldset[data-attention] button.cc-primary,
-    .cc-settings fieldset[data-attention] button.cc-primary:hover:not(:disabled) { background:color-mix(in srgb,var(--attn) 78%,#000);color:#fff; }
     @media (prefers-reduced-motion:reduce) { .cc-settings *, .cc-settings *::before, .cc-settings *::after { transition:none !important; animation:none !important; } }
   `;
   const header = node("header");
@@ -409,6 +569,10 @@ export function createSettingsPanel({ document: doc, call, connection, onClose =
     if (target) pluginRows.get(target.id)?.element.removeAttribute("data-confirming");
     if (restoreFocus) pluginRows.get(target?.id)?.button.focus();
   } });
+  const removalIcon = iconSpan("trash", "danger");
+  const removalTitle = node("strong");
+  const removalHead = node("div", null, "cc-confirm-head");
+  removalHead.append(removalIcon, removalTitle);
   const removalText = node("p");
   const purgeLabel = node("label", null, "cc-settings-purge");
   const purgeInput = control(node("input"));
@@ -421,7 +585,7 @@ export function createSettingsPanel({ document: doc, call, connection, onClose =
   const removalActions = node("div", null, "cc-plugin-confirm-actions");
   removalActions.append(cancelRemoval, confirmRemoval);
   removalBar.append(purgeLabel, removalActions);
-  removal.element.append(removalText, removalBar);
+  removal.element.append(removalHead, removalText, removalBar);
   pluginSection.append(removal.element);
   const placementSection = section("显示方式");
   placementSection.parentNode.className = "cc-fieldset-seg";
@@ -478,7 +642,7 @@ export function createSettingsPanel({ document: doc, call, connection, onClose =
     }
     void save({ launch: { proxy: { port } } });
   });
-  const restartButton = control(button("立即重启 Codex", () => {
+  const restartButton = control(button(`立即重启 ${hostName()}`, () => {
     if (busy || !config || destroyed) return;
     activeConfirmation?.cancel(false);
     if (menuReopen) {
@@ -492,20 +656,25 @@ export function createSettingsPanel({ document: doc, call, connection, onClose =
   const confirmation = node("div", null, "cc-settings-confirm");
   confirmation.hidden = true;
   confirmation.setAttribute("role", "group");
-  confirmation.setAttribute("aria-label", "确认重启 Codex");
+  confirmation.setAttribute("aria-label", `确认重启 ${hostName()}`);
+  const confirmationTitle = node("strong", `确认重启 ${hostName()}？`);
+  const confirmationHead = node("div", null, "cc-confirm-head");
+  confirmationHead.append(iconSpan("restart", "warn"), confirmationTitle);
   const confirmRestart = control(button("确认重启", () => { void restart(); }, null, "cc-primary"));
   const cancelRestart = control(button("取消", cancelConfirmation));
   const restartActions = node("div", null, "cc-settings-actions");
   restartActions.append(cancelRestart, confirmRestart);
-  confirmation.append(node("p", "将正常退出并重新打开 Codex，未保存的输入可能丢失"), restartActions);
+  const confirmationText = node("p", `将正常退出并重新打开 ${hostName()}，未保存的输入可能丢失`);
+  confirmation.append(confirmationHead, confirmationText, restartActions);
   const restartRow = node("div", null, "cc-settings-actions");
-  restartRow.append(node("p", "修改代理后需重启 Codex 生效"), restartButton);
+  const restartHint = node("p", `修改代理后需重启 ${hostName()} 生效`);
+  restartRow.append(restartHint, restartButton);
   proxySection.append(portForm, portError, restartRow, confirmation);
   const autoSection = section("自动加载");
   const autoRelaunchHint = node("small", "刚打开的 Codex 会自动重开一次以加载卡片");
   const autoRelaunch = checkbox(autoSection, "打开应用时自动加载", "auto-relaunch", value => ({ agent: { autoRelaunch: value } }),
     autoRelaunchHint);
-  // 更新：Homebrew 安装可以自动或一键更新；源码与其它安装方式只提醒，给出命令或 Release 地址。
+  // 更新：Homebrew 安装可以自动或一键更新；macOS 源码安装主推 Homebrew 迁移命令，原源码命令折叠在下方；其它方式给命令或 Release 地址。
   const updateSection = section("更新");
   const updateRow = node("div", null, "cc-status");
   const updateText = node("p");
@@ -520,11 +689,29 @@ export function createSettingsPanel({ document: doc, call, connection, onClose =
   const applyUpdateButton = control(button("立即更新", () => { void startUpdate(); }, null, "cc-primary"),
     () => !updateStatus?.canApply || !updateStatus.available || updateStatus.phase !== "idle" || Boolean(updateStatus.pending));
   updateActions.append(updateHint, applyUpdateButton);
-  const updateCommand = node("pre", null, "cc-update-command");
-  const updateNotes = node("details", null, "cc-update-notes");
-  const updateNotesBody = node("pre");
-  updateNotes.append(node("summary", "更新内容"), updateNotesBody);
-  updateSection.append(updateActions, updateCommand, updateNotes);
+  let primaryCopyText = "";
+  let sourceCopyText = "";
+  const updateCommandCard = node("div", null, "cc-cmd-card cc-update-command");
+  const updateCommandHead = node("div", null, "cc-cmd-head");
+  const updateCommandTitle = node("span", null, "cc-cmd-title");
+  const updateCommandBadge = node("span", "后续自动更新", "cc-mini-badge");
+  const updateCommandCopy = button("复制命令", () => { void copyCommandText(primaryCopyText, updateCommandCopy, "复制命令"); }, null, "cc-copy");
+  updateCommandHead.append(updateCommandTitle, updateCommandCopy);
+  const updateCommandCode = node("pre", null, "cc-code-box");
+  const updateCommandDesc = node("p", null, "cc-cmd-desc");
+  updateCommandCard.append(updateCommandHead, updateCommandCode, updateCommandDesc);
+  const sourceFallback = node("details", null, "cc-clean-details cc-source-fallback");
+  const sourceFallbackBody = node("div", null, "cc-source-fallback-body");
+  const sourceFallbackCode = node("pre", null, "cc-code-box");
+  const sourceFallbackCopy = button("复制源码命令", () => { void copyCommandText(sourceCopyText, sourceFallbackCopy, "复制源码命令"); }, null, "cc-copy");
+  const sourceFallbackActions = node("div", null, "cc-source-fallback-actions");
+  sourceFallbackActions.append(sourceFallbackCopy);
+  sourceFallbackBody.append(sourceFallbackCode, sourceFallbackActions);
+  sourceFallback.append(summaryRow("仍从源码手动更新"), sourceFallbackBody);
+  const updateNotes = node("details", null, "cc-clean-details cc-update-notes");
+  const updateNotesBody = node("div", null, "cc-update-notes-body");
+  updateNotes.append(summaryRow("更新内容"), updateNotesBody);
+  updateSection.append(updateActions, updateCommandCard, sourceFallback, updateNotes);
   const statusSection = section("状态");
   const statusRow = node("div", null, "cc-status");
   const statusText = node("p");
@@ -639,10 +826,14 @@ export function createSettingsPanel({ document: doc, call, connection, onClose =
     else cardList.setAttribute("data-off", "");
     for (const [value, input] of placements) input.checked = value === config.placement;
     proxyEnabled.checked = config.launch?.proxy?.enabled ?? false;
-    // 显示方式、启动代理、自动加载都只作用于 Codex。
+    // 显示方式只作用于 Codex；启动代理两个宿主共用，重启的是当前宿主。
     const codexHost = host === "codex";
     placementSection.parentNode.hidden = !codexHost;
-    proxySection.parentNode.hidden = !codexHost;
+    restartButton.textContent = `立即重启 ${hostName()}`;
+    confirmation.setAttribute("aria-label", `确认重启 ${hostName()}`);
+    confirmationTitle.textContent = `确认重启 ${hostName()}？`;
+    confirmationText.textContent = `将正常退出并重新打开 ${hostName()}，未保存的输入可能丢失`;
+    restartHint.textContent = `修改代理后需重启 ${hostName()} 生效`;
     autoSection.parentElement.hidden = menuReopen;
     autoRelaunchHint.textContent = `刚打开的 ${hostName()} 会自动重开一次以加载卡片`;
     for (const item of cardSections.values()) item.render();
@@ -755,6 +946,9 @@ export function createSettingsPanel({ document: doc, call, connection, onClose =
     removalTarget = card;
     const restores = card.plugin?.overridesBuiltin === true;
     const linked = card.plugin?.kind === "link";
+    removalIcon.innerHTML = restores ? ICONS.restart : ICONS.trash;
+    removalIcon.dataset.tone = restores ? "warn" : "danger";
+    removalTitle.textContent = restores ? `恢复内置「${card.title}」` : linked ? `删除「${card.title}」开发链接` : `卸载「${card.title}」`;
     removalText.textContent = restores ? `删除你安装的「${card.title}」，恢复使用内置版本？`
       : linked ? `删除「${card.title}」的开发链接？源码目录不会被删除。`
         : `卸载「${card.title}」？会删除它的插件目录。`;
@@ -800,6 +994,7 @@ export function createSettingsPanel({ document: doc, call, connection, onClose =
         ["版本", agent.version],
         ["Antigravity", antigravity.attached ? "已连接" : "未连接"],
         ["调试端口", antigravity.port],
+        ["代理端口", antigravity.proxyPort],
         ["原生助手", agent.nativeHelper ? (agent.nativeHelper === "ok" ? "正常" : "缺失") : null],
         ["最近事件", antigravity.lastEvent ? `${antigravity.lastEvent.event} · ${new Date(antigravity.lastEvent.at).toLocaleTimeString()}` : null]
       ];
@@ -835,39 +1030,78 @@ export function createSettingsPanel({ document: doc, call, connection, onClose =
     element.insertBefore(fieldset, anchor);
     refocus?.focus({ preventScroll: true });
   }
+  function setUpdateHeading(label, version = "", suffix = "") {
+    updateText.replaceChildren();
+    updateText.append(node("span", version ? `${label} ` : label));
+    if (version) updateText.append(node("span", version, "cc-ver-pill"));
+    if (suffix) updateText.append(node("span", suffix));
+  }
   function renderUpdate(status) {
     updateStatus = status && status.supported !== false && typeof status.current === "string" ? status : null;
     updateSection.parentElement.hidden = !updateStatus;
     onUpdateStatus(updateStatus);
     if (!updateStatus) { placeUpdate(""); return; }
-    const { current, latest, notice, pending, phase, error, canApply, available, command, releasesUrl, lastCheckAt } = updateStatus;
+    const { current, latest, notice, pending, phase, error, canApply, available, command, brewCommand, releasesUrl, lastCheckAt } = updateStatus;
     const installing = Boolean(pending) || (phase !== "checking" && UPDATE_BUSY.includes(phase));
     placeUpdate(notice ? "updated" : available || installing ? "new" : "");
-    let text = `已是最新版本 ${current}`;
+    let label = `已是最新版本 ${current}`;
+    let versionPill = "";
     let state = "ok";
-    if (notice) text = `已更新到 ${notice.to}`;
-    else if (phase === "restarting") { text = "正在重启后台服务…"; state = "new"; }
-    else if (pending) { text = `${pending.version} 已装好，卡片里的视频播放结束后自动生效`; state = "new"; }
-    else if (phase === "updating") { text = `正在更新到 ${latest?.version ?? "新版本"}…`; state = "new"; }
-    else if (phase === "checking") { text = "正在检查更新…"; state = ""; }
-    else if (available) { text = `发现新版本 ${latest.version}`; state = "new"; }
-    else if (error) { text = error.message; state = "bad"; }
-    else if (!lastCheckAt) { text = `当前版本 ${current}`; state = ""; }
-    if (error && (available || notice)) text += `（${error.message}）`;
-    updateText.textContent = text;
+    if (notice) { label = "已更新到"; versionPill = notice.to; }
+    else if (phase === "restarting") { label = "正在重启后台服务…"; state = "busy"; }
+    else if (pending) { label = `${pending.version} 已装好，卡片里的视频播放结束后自动生效`; state = "busy"; }
+    else if (phase === "updating") { label = `正在更新到 ${latest?.version ?? "新版本"}…`; state = "busy"; }
+    else if (phase === "checking") { label = "正在检查更新…"; state = ""; }
+    else if (available) { label = "发现新版本"; versionPill = latest.version; state = "new"; }
+    else if (error) { label = error.message; state = "bad"; }
+    else if (!lastCheckAt) { label = `当前版本 ${current}`; state = ""; }
+    const suffix = error && (available || notice) ? `（${error.message}）` : "";
+    setUpdateHeading(label, versionPill, suffix);
     if (state) updateRow.dataset.state = state; else delete updateRow.dataset.state;
     autoUpdate.parentNode.hidden = !canApply;
     autoUpdate.checked = config?.updates?.auto !== false;
     const checked = lastCheckAt ? `上次检查 ${new Date(lastCheckAt).toLocaleString([], { month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit" })}` : "";
     const showApply = canApply && available && phase === "idle" && !pending;
     applyUpdateButton.hidden = !showApply;
-    updateHint.textContent = [canApply ? "通过 Homebrew 更新" : available ? "这种安装方式需要手动更新" : "", checked].filter(Boolean).join(" · ");
+    const channelHint = canApply ? "通过 Homebrew 更新"
+      : available ? (brewCommand ? `当前 ${current} · 源码安装` : "这种安装方式需要手动更新") : "";
+    updateHint.textContent = [channelHint, checked].filter(Boolean).join(" · ");
     updateActions.hidden = !updateHint.textContent && !showApply;
-    const manual = !canApply && available ? (command ? `在终端执行：\n${command}` : `到 Release 页面下载：\n${releasesUrl}`) : "";
-    updateCommand.textContent = manual;
-    updateCommand.hidden = !manual;
+    const showManual = !canApply && available;
+    updateCommandCard.hidden = !showManual;
+    sourceFallback.hidden = !(showManual && brewCommand && command);
+    if (showManual) {
+      updateCommandTitle.replaceChildren();
+      if (brewCommand) {
+        updateCommandTitle.append(node("span", "改用 Homebrew 安装"), updateCommandBadge);
+        primaryCopyText = brewCommand;
+        updateCommandCode.textContent = brewCommand;
+        updateCommandCopy.hidden = false;
+        updateCommandDesc.textContent = "粘贴到终端执行即可切换并自动接管后台服务，现有设置与数据完整保留。";
+        updateCommandDesc.hidden = false;
+        if (command) {
+          sourceCopyText = command;
+          sourceFallbackCode.textContent = command;
+        }
+      } else if (command) {
+        updateCommandTitle.append(node("span", "在终端执行"));
+        primaryCopyText = command;
+        updateCommandCode.textContent = command;
+        updateCommandCopy.hidden = false;
+        updateCommandDesc.hidden = true;
+      } else {
+        updateCommandTitle.append(node("span", "到 Release 页面下载"));
+        primaryCopyText = releasesUrl ?? "";
+        updateCommandCode.textContent = releasesUrl ?? "";
+        updateCommandCopy.hidden = !primaryCopyText;
+        updateCommandDesc.hidden = true;
+      }
+    } else {
+      primaryCopyText = "";
+      sourceCopyText = "";
+    }
     const notes = (notice?.notes || (available ? latest?.notes : "") || "").trim();
-    updateNotesBody.textContent = notes;
+    renderReleaseNotes(updateNotesBody, notes);
     updateNotes.hidden = !notes;
     if (notice && notes) updateNotes.open = true;
     for (const item of controls) item.value.disabled = busy || !config || item.disabled();
@@ -1016,8 +1250,10 @@ export function createSettingsPanel({ document: doc, call, connection, onClose =
     try {
       const result = await call("companion.codex.restart", { reason: "settings" });
       if (destroyed) return;
-      if (!result.accepted) throw new Error(`无法重启 Codex：${RESTART_REFUSALS[result.reason] ?? "请求未接受"}`);
-      showMessage("已请求重启 Codex");
+      if (!result.accepted) {
+        throw new Error(`无法重启 ${hostName()}：${(RESTART_REFUSALS[result.reason] ?? "请求未接受").replaceAll("{app}", hostName())}`);
+      }
+      showMessage(`已请求重启 ${hostName()}`);
     } catch (error) { if (!destroyed) showMessage(errorMessage(error), true); }
     finally {
       if (!destroyed) {
@@ -1075,6 +1311,8 @@ export function createSettingsPanel({ document: doc, call, connection, onClose =
       if (destroyed) return;
       destroyed = true;
       clearTimeout(updatePoll);
+      for (const timer of copyTimers) clearTimeout(timer);
+      copyTimers.clear();
       for (const cleanup of listeners) cleanup();
       element.remove();
     }

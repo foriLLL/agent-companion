@@ -18,6 +18,11 @@ export const REPOSITORY = "foriLLL/agent-companion";
 export const RELEASE_API = `https://api.github.com/repos/${REPOSITORY}/releases/latest`;
 export const RELEASES_PAGE = `https://github.com/${REPOSITORY}/releases`;
 export const FORMULA = "agent-companion";
+export const BREW_INSTALL_COMMAND = `brew tap ${REPOSITORY} https://github.com/${REPOSITORY}`
+  + ` && brew trust --formula ${REPOSITORY}/${FORMULA}`
+  + ` && (brew uninstall ${FORMULA} 2>/dev/null || true)`
+  + ` && brew install ${REPOSITORY}/${FORMULA}`
+  + ` && ${FORMULA} agent install`;
 // launchd 只在非零退出时重新拉起 agent；75 即 EX_TEMPFAIL，日志里能和崩溃区分开。
 export const RESTART_EXIT_CODE = 75;
 export const CHECK_DELAY_MS = 2 * 60_000;
@@ -210,6 +215,10 @@ export function createUpdater({
     return null;
   }
 
+  function brewCommand() {
+    return install?.channel === "source" && hostPlatform === "darwin" ? BREW_INSTALL_COMMAND : null;
+  }
+
   function status() {
     const latest = available() ? state.latest : null;
     const notice = state.installed && !state.installed.seen
@@ -218,7 +227,7 @@ export function createUpdater({
       current: currentVersion, channel: install?.channel ?? "release", canApply, auto: autoEnabled(),
       phase, available: Boolean(latest), latest, lastCheckAt: state.lastCheckAt, error: state.error,
       pending: state.pending ? { version: state.pending.to } : null, notice,
-      command: manualCommand(), releasesUrl: latest?.url ?? RELEASES_PAGE
+      command: manualCommand(), brewCommand: brewCommand(), releasesUrl: latest?.url ?? RELEASES_PAGE
     };
   }
 

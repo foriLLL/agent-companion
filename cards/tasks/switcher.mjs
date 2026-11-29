@@ -169,28 +169,50 @@ export function createSwitchController({
 const PANEL_STYLE = `
   .backdrop{position:fixed;inset:0;pointer-events:auto}
   .backdrop[hidden]{display:none}
-  .panel{position:fixed;left:50%;top:46%;width:min(460px,calc(100vw - 48px));max-height:min(560px,calc(100vh - 96px));
-    display:flex;flex-direction:column;padding:6px;border-radius:min(var(--cc-card-radius,var(--hg-panel-radius,16px)),16px);overflow:hidden;transform:translate(-50%,-50%);
+  .panel{position:fixed;left:50%;top:46%;width:min(468px,calc(100vw - 48px));max-height:min(560px,calc(100vh - 96px));
+    display:flex;flex-direction:column;padding:0;border-radius:min(var(--cc-card-radius,var(--hg-panel-radius,16px)),16px);overflow:hidden;transform:translate(-50%,-50%);
     color:var(--cc-card-fg,var(--color-token-text-primary,CanvasText));
     background:var(--cc-card-bg,var(--color-token-dropdown-background,Canvas));
     box-shadow:0 0 0 .5px var(--cc-card-border,var(--color-token-border-heavy,color-mix(in srgb,currentColor 14%,transparent))),0 18px 50px rgba(0,0,0,.22),0 3px 10px rgba(0,0,0,.08);
-    font-family:var(--cc-card-font,var(--hg-font-family,-apple-system,BlinkMacSystemFont,"PingFang SC","Segoe UI",sans-serif));font-size:13.5px;line-height:1.4;
+    font-family:var(--cc-card-font,var(--hg-font-family,-apple-system,BlinkMacSystemFont,"PingFang SC","Segoe UI",sans-serif));font-size:13px;line-height:1.4;
     letter-spacing:-.006em;-webkit-font-smoothing:antialiased;-webkit-app-region:no-drag;animation:pop .16s var(--ease) both}
   .panel *,.flash{box-sizing:border-box}
-  ul{position:relative;min-height:0;list-style:none;margin:0;padding:0;display:grid;gap:2px;overflow:auto;overscroll-behavior:contain;scrollbar-width:thin}
-  .item{--task:#8b8d98;display:grid;grid-template-columns:28px minmax(0,1fr) auto;column-gap:10px;align-items:center;padding:8px;border-radius:var(--cc-card-row-radius,8px);cursor:default}
-  .item[aria-selected=true]{background:color-mix(in srgb,var(--task) 14%,transparent);box-shadow:inset 0 0 0 1.5px var(--cc-card-focus,color-mix(in srgb,var(--task) 65%,currentColor))}
+  ul{position:relative;min-height:0;list-style:none;margin:0;padding:6px;display:grid;gap:2px;overflow:auto;overscroll-behavior:contain;scrollbar-width:thin}
+  /* 方案 3（看板同源）：内缩居中圆头色条不碰圆角 + 左侧固定宽度状态列 + 纯中性选中底 + 右侧键帽反白。 */
+  .item{--task:#8b8d98;position:relative;display:grid;grid-template-columns:66px minmax(0,1fr) auto;column-gap:10px;align-items:start;
+    padding:8px 9px 8px 14px;border-radius:var(--cc-card-row-radius,8px);cursor:default}
+  .item::before{content:"";position:absolute;left:5px;top:50%;width:2.5px;height:16px;transform:translateY(-50%);border-radius:99px;
+    background:var(--task);opacity:.62;pointer-events:none;transition:opacity .12s ease,height .12s ease}
+  .item[data-outside]::before{opacity:.28}
+  .item:hover:not([aria-selected=true]){background:var(--hover)}
+  .item[aria-selected=true]{background:var(--active)}
+  .item[aria-selected=true]::before{opacity:1;height:22px}
+  .item[aria-selected=true] .name{font-weight:600}
+  .sw-state{margin-top:2px;min-height:17px;max-width:100%;min-width:0;display:inline-flex;align-items:center;gap:5px;font-size:11px;font-weight:500;line-height:1;white-space:nowrap;color:var(--muted)}
+  .sw-state .state-text{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .sw-state[data-tone=warn]{color:var(--attention)}
+  .sw-state[data-tone=warn-read]{color:var(--attention);font-weight:400}
+  .sw-state[data-tone=danger]{color:var(--danger)}
+  .sw-state[data-tone=accent]{color:var(--running)}
+  .sw-state[data-tone=quiet]{color:var(--muted);font-weight:400}
+  .item .title{display:flex;align-items:center;gap:8px;min-width:0}
+  .item .name{flex:1;min-width:0}
+  .item .when{flex:none;font-size:11px;color:var(--muted);white-space:nowrap;font-variant-numeric:tabular-nums}
   .item .progress{margin-top:6px}
-  .key{align-self:start;margin-top:5px;min-width:18px;padding:0 4px;border-radius:5px;font:500 11px/18px ui-monospace,SFMono-Regular,Menlo,monospace;
+  .key{align-self:center;min-width:20px;height:20px;padding:0 5px;border-radius:5.5px;font:500 10.5px/20px ui-monospace,SFMono-Regular,Menlo,monospace;
     text-align:center;color:var(--muted);box-shadow:inset 0 0 0 1px var(--line)}
-  footer{display:flex;flex-wrap:wrap;justify-content:center;column-gap:14px;row-gap:2px;padding:8px 8px 4px;font-size:11.5px;color:var(--muted);white-space:nowrap}
+  .item[aria-selected=true] .key{background:var(--cc-card-fg,var(--color-token-text-primary,CanvasText));
+    color:var(--cc-card-bg,var(--color-token-dropdown-background,Canvas));box-shadow:none}
+  footer{display:flex;flex-wrap:wrap;justify-content:center;column-gap:14px;row-gap:2px;padding:7px 10px;border-top:1px solid var(--line);
+    background:color-mix(in srgb,currentColor 2.8%,transparent);font-size:11.5px;color:var(--muted);white-space:nowrap}
   footer .notice{color:var(--text);white-space:normal;text-align:center}
-  kbd{font:inherit;font-weight:600;color:var(--text)}
-  .flash{position:fixed;left:50%;top:18%;max-width:calc(100vw - 48px);padding:9px 16px;border-radius:min(var(--cc-card-radius,var(--hg-panel-radius,12px)),12px);transform:translateX(-50%);
+  kbd{font:inherit;font-weight:600;color:var(--cc-card-fg,var(--color-token-text-primary,CanvasText))}
+  .flash{position:fixed;left:50%;top:18%;max-width:calc(100vw - 48px);display:inline-flex;align-items:center;gap:7px;padding:7px 14px;border-radius:999px;transform:translateX(-50%);
     color:var(--cc-card-fg,var(--color-token-text-primary,CanvasText));
     background:var(--cc-card-bg,var(--color-token-dropdown-background,Canvas));
-    box-shadow:0 0 0 .5px var(--cc-card-border,var(--color-token-border-heavy,color-mix(in srgb,currentColor 14%,transparent))),0 10px 30px rgba(0,0,0,.18);
-    font:13px/1.4 var(--cc-card-font,var(--hg-font-family,-apple-system,BlinkMacSystemFont,"PingFang SC","Segoe UI",sans-serif));pointer-events:none;animation:drop .18s var(--ease,cubic-bezier(.22,1,.36,1)) both}
+    box-shadow:0 0 0 .5px var(--cc-card-border,var(--color-token-border-heavy,color-mix(in srgb,currentColor 14%,transparent))),0 12px 32px rgba(0,0,0,.18),0 2px 8px rgba(0,0,0,.06);
+    font:500 12.5px/1.4 var(--cc-card-font,var(--hg-font-family,-apple-system,BlinkMacSystemFont,"PingFang SC","Segoe UI",sans-serif));pointer-events:none;animation:drop .18s var(--ease,cubic-bezier(.22,1,.36,1)) both}
+  .flash::before{content:"";width:6px;height:6px;border-radius:50%;flex:none;background:var(--muted,color-mix(in srgb,currentColor 45%,transparent))}
   .flash[hidden]{display:none}
   @keyframes pop{from{opacity:0;transform:translate(-50%,-50%) scale(.97)}}
   @keyframes drop{from{opacity:0;transform:translate(-50%,-6px)}}

@@ -28,8 +28,11 @@ export function settings(kit) {
     className: "cc-plan-hint-confirm",
     onCancel(restoreFocus) { if (restoreFocus && kit.isOpen()) planHint.focus({ preventScroll: true }); }
   });
-  const title = node("p");
-  title.append(node("strong", "开启将修改 Codex 全局指令"));
+  const title = kit.confirmHead ? kit.confirmHead("file", "开启将修改 Codex 全局指令") : (() => {
+    const heading = node("p");
+    heading.append(node("strong", "开启将修改 Codex 全局指令"));
+    return heading;
+  })();
   const preview = node("details");
   preview.append(node("summary", "查看将追加的完整规则与配置"),
     node("pre", kit.codex.planHint.body), node("pre", kit.codex.planHint.toolSnippet));
