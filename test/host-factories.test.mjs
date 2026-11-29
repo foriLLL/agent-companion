@@ -95,5 +95,5 @@ test("manifest 可选 hosts：限定卡片出现的宿主", async () => {
   assert.throws(() => validateManifest({ ...base, hosts: [] }), /非空数组/);
   assert.throws(() => validateManifest({ ...base, hosts: ["vscode"] }), /codex \/ antigravity/);
   assert.throws(() => validateManifest({ ...base, hosts: ["codex", "codex"] }), /重复/);
-  assert.deepEqual(CARD_MANIFESTS.find((manifest) => manifest.id === "proxy").hosts, ["codex"], "代理状态只对 Codex 有意义");
+  assert.equal(CARD_MANIFESTS.find((manifest) => manifest.id === "proxy").hosts, undefined, "代理状态两个宿主都有");
 });

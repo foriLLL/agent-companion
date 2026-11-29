@@ -1,6 +1,8 @@
 import net from "node:net";
 
 const PROBE_TIMEOUT_MS = 1500;
+const DEFAULT_PROXY_PORT = 7890;
+const APP_NAMES = { codex: "Codex", antigravity: "Antigravity" };
 
 // 只探测 loopback 端口能否建立 TCP 连接，不发送任何数据，也不经代理访问外网。
 export function probeLoopbackPort(port, { timeoutMs = PROBE_TIMEOUT_MS } = {}) {
@@ -16,18 +18,43 @@ export function probeLoopbackPort(port, { timeoutMs = PROBE_TIMEOUT_MS } = {}) {
   });
 }
 
-// 正在运行的 Codex 用的启动代理由平台提供（api.codex.inspectProxy）。
-export function createService({ codex, inspectCodexProxy = codex?.inspectProxy ?? (async () => ({ supported: false })), probePortImpl = probeLoopbackPort } = {}) {
+function rejectParams(params) {
+  if (params !== undefined && params !== null && (typeof params !== "object" || Array.isArray(params) || Object.keys(params).length)) {
+    throw Object.assign(new Error("restart 不接受参数"), { code: "RPC_INVALID_PARAMS" });
+  }
+}
+
+/**
+ * 当前宿主应用（Codex 或 Antigravity）是否经本机代理启动，以及一键以代理重启。
+ * 检测与重启都由平台提供（api.app）：平台只正常退出宿主，绝不强杀。
+ */
+export function createService({
+  host = "codex", app, codex, config,
+  inspectProxy = app?.inspectProxy ?? codex?.inspectProxy ?? (async () => ({ supported: false })),
+  restartWithProxy = app?.restartWithProxy ?? (async () => ({ accepted: false, reason: "unsupported" })),
+  loadConfig = config?.load ?? (async () => null),
+  probePortImpl = probeLoopbackPort
+} = {}) {
+  const appName = APP_NAMES[host] ?? "宿主应用";
   return {
     methods: {
       async status(_params, context) {
-        const { running, proxyPort, supported = true } = await inspectCodexProxy();
+        const { running, proxyPort, supported = true, canRestart = false } = await inspectProxy();
         if (context.signal?.aborted) throw context.signal.reason;
-        if (!supported) return { supported: false, running: null, proxyPort: null, reachable: null };
-        if (proxyPort === null) return { running, proxyPort: null, reachable: null };
+        if (!supported) return { supported: false, app: appName, running: null, proxyPort: null, reachable: null, canRestart: false };
+        if (proxyPort === null) return { app: appName, running, proxyPort: null, reachable: null, canRestart };
         const reachable = await probePortImpl(proxyPort);
         if (context.signal?.aborted) throw context.signal.reason;
-        return { running, proxyPort, reachable };
+        return { app: appName, running, proxyPort, reachable, canRestart };
+      },
+      // 先确认配置里的代理端口有响应，再请平台打开「通过代理启动」并重启宿主：代理没开就重启只会让宿主彻底断网。
+      async restart(params, context) {
+        rejectParams(params);
+        const proxyPort = (await loadConfig())?.launch?.proxy?.port ?? DEFAULT_PROXY_PORT;
+        if (context.signal?.aborted) throw context.signal.reason;
+        if (!await probePortImpl(proxyPort)) return { accepted: false, reason: "proxy-unreachable", proxyPort };
+        if (context.signal?.aborted) throw context.signal.reason;
+        return { ...await restartWithProxy({ proxyPort }), proxyPort };
       }
     }
   };

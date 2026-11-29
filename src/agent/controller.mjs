@@ -329,6 +329,10 @@ export class AgentController {
       }
       return;
     }
+    // 退出被接受后立即异步发桌面提醒，解释开启调试端口重开的原因，绝不阻塞退出等待与重新拉起。
+    try {
+      Promise.resolve(this.#adapter.notify?.(wasFrontmost ? "reopening" : "reopening-background", { processKey: app.key })).catch(() => {});
+    } catch {}
     if (!await this.#waitForExit(app, "fresh")) return;
     await this.#pause(250);
     const snapshot = await this.#call("snapshot");
@@ -349,7 +353,8 @@ export class AgentController {
     await this.#record("reopened", { processKey: app.key, key: launched.key, shown });
   }
 
-  requestUserRestart({ reason } = {}) {
+  // proxyPort：「以代理重启」时由平台给出，原样交给 adapter.launch；不给时按配置启动。
+  requestUserRestart({ reason, proxyPort } = {}) {
     if (this.#stopped) return Promise.resolve({ accepted: false, reason: "stopped" });
     if (this.#work) return Promise.resolve({ accepted: false, reason: "busy" });
     if (this.#lastUserRestartAt !== null
@@ -387,7 +392,8 @@ export class AgentController {
           return;
         }
         if (!await this.#waitForExit(app, "user")) return;
-        const launched = await this.#launch({ hidden: false }, app.key);
+        const validProxyPort = Number.isInteger(proxyPort) && proxyPort >= 1 && proxyPort <= 65_535;
+        const launched = await this.#launch({ hidden: false, ...(validProxyPort ? { proxyPort } : {}) }, app.key);
         if (launched) await this.#record("user-restarted", { processKey: app.key, key: launched.key, reason });
       } catch (error) {
         await this.#reportError(error);

@@ -45,10 +45,17 @@ function validateParams(params, allowed) {
 // - cards（platform/cards/catalog.mjs 的 CardCatalog）：常驻 agent 用。内置卡片的服务随启动加载；用户安装的卡片
 //   只在启用后才 import 它的 service.mjs（关闭的插件不运行任何代码），之后保持加载，换代码或卸载时撤下。
 // - modules + manifests：测试与一次性命令直接给出模块，构造时全部登记。
+// 平台对象里给卡片服务用的宿主应用控制（api.app）：代理检测、能否重启、以代理重启。缺哪项就不提供哪项。
+function hostControl(platform) {
+  const bind = (name) => (typeof platform?.[name] === "function" ? (...args) => platform[name](...args) : null);
+  return { inspectProxy: bind("inspectHostProxy"), canRestart: bind("canRestartHost"), restartWithProxy: bind("restartHostWithProxy") };
+}
+
 export class AgentCompanionService {
   constructor({
     configStore = new CompanionConfig(), inspectCodexProxy, logger = console, modules, manifests = CARD_MANIFESTS,
-    cards = null, platform = {}, host = "codex", hostApi = createHostApi({ host, inspectCodexProxy }), packageDirs = {}, dependencies = {},
+    cards = null, platform = {}, host = "codex", hostApi = createHostApi({ host, inspectCodexProxy, control: hostControl(platform) }),
+    packageDirs = {}, dependencies = {},
     dataRoot = null
   } = {}) {
     this.host = host;
@@ -247,10 +254,11 @@ export class AgentCompanionService {
         if (Object.hasOwn(params, "reason") && (typeof params.reason !== "string" || params.reason.length > 64)) {
           throw rpcError("RPC_INVALID_PARAMS", "reason 必须是不超过 64 字符的字符串");
         }
-        if (typeof this.platform.requestCodexRestart !== "function") {
+        // 名字沿用 codex，实际重启的是本会话所在的宿主（Antigravity 会话里就是 Antigravity）。
+        if (typeof this.platform.requestHostRestart !== "function") {
           throw rpcError("AGENT_UNAVAILABLE", "后台服务未运行");
         }
-        return this.platform.requestCodexRestart(params);
+        return this.platform.requestHostRestart(params);
       case "companion.agent.status":
         validateParams(params, []);
         return typeof this.platform.getAgentStatus === "function" ? this.platform.getAgentStatus() : { available: false };

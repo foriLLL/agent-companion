@@ -121,7 +121,7 @@ test("scoped companion settings.patch 原样调用配置存储并返回完整结
 test("scoped companion codex.restart 透传可选 reason 及接受或拒绝结果", async t => {
   const calls = [];
   let result = { accepted: true };
-  const platform = { requestCodexRestart(params) { assert.equal(this, platform); calls.push(params); return Promise.resolve(result); } };
+  const platform = { requestHostRestart(params) { assert.equal(this, platform); calls.push(params); return Promise.resolve(result); } };
   const { call } = await connect(t, createService(t, { platform }));
   for (const params of [{}, { reason: "" }, { reason: "设置页修改代理" }, { reason: "r".repeat(64) }]) {
     assert.deepEqual(await call("companion.codex.restart", params), result);
@@ -153,7 +153,7 @@ test("平台回调缺失时设置仍可读写、状态不可用、重启返回 A
 test("单独提供一个平台回调时，另一个仍遵循缺省行为", async t => {
   const statusOnly = createService(t, { platform: { getAgentStatus: () => AGENT } });
   await assert.rejects(statusOnly.handleRpc("companion.codex.restart"), { code: "AGENT_UNAVAILABLE" });
-  const restartOnly = createService(t, { platform: { requestCodexRestart: async () => ({ accepted: true }) } });
+  const restartOnly = createService(t, { platform: { requestHostRestart: async () => ({ accepted: true }) } });
   assert.equal((await restartOnly.handleRpc("companion.settings.get")).agent, null);
   assert.deepEqual(await restartOnly.handleRpc("companion.agent.status"), { available: false });
 });
@@ -162,7 +162,7 @@ test("平台严格拒绝参数类型、多余字段、缺失或非法 revision/p
   const unexpected = () => assert.fail("非法参数不能调用后端");
   const service = createService(t, {
     configStore: { loadV2: unexpected, patch: unexpected },
-    platform: { getAgentStatus: unexpected, requestCodexRestart: unexpected }
+    platform: { getAgentStatus: unexpected, requestHostRestart: unexpected }
   });
   const invalid = METHODS.flatMap(method => [null, [], "", 1, false, new Date(), { extra: true }].map(params => [method, params]));
   for (const expectedRevision of [undefined, null, "7", true, -1, 1.5, NaN, Infinity, Number.MAX_SAFE_INTEGER + 1]) {
@@ -184,7 +184,7 @@ test("页面收到的非法平台参数统一返回 RPC_INVALID_PARAMS，旧卡�
   const unexpected = () => assert.fail("非法参数不能调用后端");
   const service = createService(t, {
     configStore: { loadV2: unexpected, patch: unexpected },
-    platform: { getAgentStatus: unexpected, requestCodexRestart: unexpected }
+    platform: { getAgentStatus: unexpected, requestHostRestart: unexpected }
   });
   const { call, client } = await connect(t, service);
   for (const method of METHODS) {
@@ -301,7 +301,7 @@ test("平台 generation 升级取消旧请求并拒绝旧写入，原有卡片 R
 
 test("已取消或已关闭的平台服务不执行配置写入或重启回调", async t => {
   const unexpected = () => assert.fail("已失效请求不能执行操作");
-  const service = createService(t, { configStore: { patch: unexpected }, platform: { requestCodexRestart: unexpected } });
+  const service = createService(t, { configStore: { patch: unexpected }, platform: { requestHostRestart: unexpected } });
   const controller = new AbortController();
   const canceled = Object.assign(new Error("已取消"), { code: "RPC_CANCELLED" });
   controller.abort(canceled);
@@ -339,6 +339,6 @@ test("Antigravity 宿主的设置只列这个宿主会出现的卡片", async t 
   const { call } = await connect(t, service);
   const settings = await call("companion.settings.get", {});
   assert.equal(settings.host, "antigravity");
-  assert.ok(!settings.catalog.some(card => card.id === "proxy"), "代理状态只对 Codex 有意义");
+  assert.ok(settings.catalog.some(card => card.id === "proxy"), "代理状态两个宿主都有");
   assert.ok(settings.catalog.some(card => card.id === "tasks"));
 });

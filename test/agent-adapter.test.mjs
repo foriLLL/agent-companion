@@ -27,6 +27,10 @@ test("adapter launch 使用随机 loopback 端口，正确覆盖/删除全部代
   assert.deepEqual(bridge.calls.at(-1)[1], { hidden: false,
     args: ["--remote-debugging-address=127.0.0.1", "--remote-debugging-port=51232"], env: {},
     unsetEnv: ["HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy", "ALL_PROXY", "all_proxy"] });
+  // 显式 proxyPort 优先于配置里的禁用或旧端口（消除以代理重启时 watcher 尚未送达的竞态）。
+  await instance.launch({ hidden: false, proxyPort: 7892 });
+  assert.ok(bridge.calls.at(-1)[1].args.includes("--proxy-server=http://127.0.0.1:7892"));
+  assert.equal(bridge.calls.at(-1)[1].env.HTTPS_PROXY, "http://127.0.0.1:7892");
   await instance.close();
 });
 
@@ -134,6 +138,13 @@ test("中文通知各自限频十分钟，失败也限频，不调用真实 osas
   now = 600_000;
   await instance.notify("needs-restart");
   assert.equal(calls.length, kinds.length + 1);
+  // 重开提醒单独采用 15 秒短去重窗口，避免隔几分钟再次正常打开宿主时静默无提示。
+  now = 14_999;
+  await instance.notify("reopening");
+  assert.equal(calls.length, kinds.length + 1);
+  now = 615_000;
+  await instance.notify("reopening");
+  assert.equal(calls.length, kinds.length + 2);
   await instance.close();
 });
 

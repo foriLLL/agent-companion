@@ -3,8 +3,9 @@ import path from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { promisify } from "node:util";
 import { notifyDesktop } from "../daemon.mjs";
-import { reserveLoopbackPort } from "../launcher.mjs";
+import { buildProxyLaunchEnv, buildProxyServerArgs, configuredProxyPort, reserveLoopbackPort } from "../launcher.mjs";
 import { waitForCodexTargets } from "../targets.mjs";
+import { parseCodexDebugArgs } from "./codex-args.mjs";
 import { AgentController } from "./controller.mjs";
 import { createNativeBridge } from "./native-bridge.mjs";
 import { createCodexSession } from "./session.mjs";
@@ -12,6 +13,8 @@ import { createCodexSession } from "./session.mjs";
 // Antigravity 宿主：在 macOS 有原生助手时监听 Antigravity，刚启动且未带调试端口的单实例（含后台启动
 // 与自动更新重启）在启动完成后被正常退出、以本机随机调试端口重开并注入卡片；已在运行的基线旧实例只提醒不退出，绝不强杀。
 // 原生助手缺失时退回定时轮询，只接上带本机调试端口启动的实例。
+// 开了「通过代理启动」（launch.proxy，与 Codex 共用）时，重开带 --proxy-server 与 HTTP(S)_PROXY：
+// 前者管界面层，后者管内置的语言服务（Go，只认环境变量）。
 // 与 Codex 的会话互不影响：各自一个 injector + 服务注册表，看板文件也分开。
 
 const execFileAsync = promisify(execFile);
@@ -22,8 +25,11 @@ export const ANTIGRAVITY_NOTIFICATIONS = Object.freeze({
   "needs-restart": "Companion 未加载：退出并重新打开 Antigravity 即可显示卡片。",
   skipped: "本次未自动加载 Companion，下次打开 Antigravity 时生效。",
   cooldown: "Companion 刚刚尝试过自动重开，本次已跳过；请稍等两分钟后再重启 Antigravity 以加载卡片。",
-  "relaunch-failed": "Antigravity 自动重开失败，请手动打开 Antigravity。"
+  "relaunch-failed": "Antigravity 自动重开失败，请手动打开 Antigravity。",
+  reopening: "正在为 Antigravity 开启调试端口并重开，请稍候…",
+  "reopening-background": "正在后台为 Antigravity 开启调试端口并重开，不打断当前窗口…"
 });
+const NOTIFICATION_COOLDOWN_MS = Object.freeze({ reopening: 15_000, "reopening-background": 15_000 });
 
 export function resolveAntigravityAppPath({ env = process.env, platform = process.platform } = {}) {
   const paths = platform === "win32" ? path.win32 : path.posix;
@@ -37,7 +43,10 @@ export function isAntigravityDebugInstance(parsed) {
     && (parsed.debugAddress === null || LOOPBACK.has(parsed.debugAddress));
 }
 
-/** 从主进程参数里读调试端口与监听地址；没带端口为 null。地址缺省时 Chromium 只监听 127.0.0.1。 */
+/**
+ * 从主进程参数里读调试端口、监听地址与本机代理端口；没带端口为 null。地址缺省时 Chromium 只监听 127.0.0.1。
+ * 代理只认 Companion 写入的 loopback 形式（--proxy-server=http://127.0.0.1:<port>）。
+ */
 export function parseAntigravityDebugArgs(args = []) {
   let port = null;
   let address = null;
@@ -48,7 +57,12 @@ export function parseAntigravityDebugArgs(args = []) {
     if (addressMatch) address = addressMatch[1];
   }
   if (!Number.isInteger(port) || port < 1 || port > 65_535) port = null;
-  return { port, address, loopback: address === null || LOOPBACK.has(address) };
+  return { port, address, loopback: address === null || LOOPBACK.has(address), proxyPort: parseCodexDebugArgs(args).proxyPort };
+}
+
+/** 启动 Antigravity 的参数：本机随机调试端口，开了代理时再加 --proxy-server。 */
+export function buildAntigravityLaunchArgs(port, proxyPort = null) {
+  return [`--remote-debugging-port=${port}`, "--remote-debugging-address=127.0.0.1", ...buildProxyServerArgs(proxyPort)];
 }
 
 /** 列出正在运行的 Antigravity 主进程（不含 Helper 子进程）。 */
@@ -151,7 +165,7 @@ export function createAntigravityHost({
     const key = app.key ?? `${app.pid}:${app.port}`;
     if (current?.key === key) return;
     void detach("replaced");
-    const entry = { key, pid: app.pid, port: app.port, abort: new AbortController(), session: null, ready: false };
+    const entry = { key, pid: app.pid, port: app.port, proxyPort: app.proxyPort ?? null, abort: new AbortController(), session: null, ready: false };
     current = entry;
     work = work.then(() => (entry.abort.signal.aborted ? null : connect(entry))).catch((error) => log(error?.message ?? error));
   }
@@ -171,11 +185,14 @@ export function createAntigravityHost({
       },
       quit: (options) => bridge.quit(options),
       show: (options) => bridge.show(options),
-      async launch(options = {}) {
+      // proxyPort 由「以代理重启」显式给出时优先于配置；没开代理时不动环境变量，照旧继承。
+      async launch({ proxyPort: requestedProxyPort, ...options } = {}) {
         if (!running) return { launched: false, reason: "stopped" };
         const port = await reservePort();
         if (!running) return { launched: false, reason: "stopped" };
-        return bridge.launch({ ...options, args: [`--remote-debugging-port=${port}`, "--remote-debugging-address=127.0.0.1"] });
+        const proxyPort = requestedProxyPort !== undefined ? requestedProxyPort : configuredProxyPort(config);
+        return bridge.launch({ ...options, args: buildAntigravityLaunchArgs(port, proxyPort),
+          ...(proxyPort === null ? {} : buildProxyLaunchEnv(proxyPort)) });
       },
       attach: ({ pid, key, port }) => { attach({ pid, key, port }); },
       detach: ({ key, reason } = {}) => detach({ key, reason }),
@@ -194,7 +211,8 @@ export function createAntigravityHost({
         }
         const message = ANTIGRAVITY_NOTIFICATIONS[kind];
         const previous = notifications.get(kind);
-        if (!running || !message || (previous !== undefined && now() - previous < 600_000)) return;
+        const cooldownMs = NOTIFICATION_COOLDOWN_MS[kind] ?? 600_000;
+        if (!running || !message || (previous !== undefined && now() - previous < cooldownMs)) return;
         notifications.set(kind, now());
         try { await notifyImpl("Agent Companion", message); }
         catch (error) { log(`通知失败：${error?.message ?? error}`); }
@@ -284,8 +302,37 @@ export function createAntigravityHost({
     return polling;
   }
 
+  // 已接上实例的代理端口：原生助手模式看最近一帧快照里它的启动参数，轮询模式在 attach 时记下。
+  function attachedProxyPort() {
+    if (!current?.ready) return null;
+    if (!bridge) return current.proxyPort;
+    const app = latestSnapshot?.apps?.find((entry) => entry.key === current.key);
+    return app ? parseCodexDebugArgs(app.arguments).proxyPort : null;
+  }
+
   return {
     get attachment() { return current?.ready ? { pid: current.pid, port: current.port } : null; },
+    get proxyPort() { return attachedProxyPort(); },
+    // 能否替用户重启：要有原生助手（正常退出与带参数启动都靠它）。
+    get canRestart() { return Boolean(controller); },
+    /** 用户主动重启（设置页、代理卡）：交给状态机，只正常退出、不强杀；proxyPort 见 adapter.launch。 */
+    requestRestart(params = {}) {
+      if (!controller) return Promise.resolve({ accepted: false, reason: "native-helper-missing" });
+      if (!running) return Promise.resolve({ accepted: false, reason: "stopped" });
+      return controller.requestUserRestart(params);
+    },
+    /** 正在运行的 Antigravity 是否带本机代理启动：{ supported, running, proxyPort }。只读进程参数，不碰状态机。 */
+    async inspectProxy() {
+      if (hostPlatform !== "darwin") return { supported: false, running: null, proxyPort: null };
+      if (bridge) {
+        const apps = (await bridge.snapshot())?.apps ?? [];
+        const app = apps.find((entry) => entry.key === current?.key) ?? apps[0];
+        return { supported: true, running: apps.length > 0, proxyPort: app ? parseCodexDebugArgs(app.arguments).proxyPort : null };
+      }
+      const apps = await fallbackSnapshot();
+      const app = apps.find((entry) => entry.pid === current?.pid) ?? apps.find((entry) => entry.port !== null && entry.loopback) ?? apps[0];
+      return { supported: true, running: apps.length > 0, proxyPort: app?.proxyPort ?? null };
+    },
     get lastEvent() { return lastEvent ? { ...lastEvent } : null; },
     get controller() { return controller; },
     async start() {

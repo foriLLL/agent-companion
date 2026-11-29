@@ -337,7 +337,7 @@ test("C2.6：刚启动的后台无 CDP 实例照常退出，且在后台重开�
   assert.deepEqual(h.args("launch"), [[{ background: true }]]);
   assert.equal(h.count("show"), 0);
   assert.deepEqual(h.args("record").at(-1), ["reopened", { processKey: app.key, key: "22:1000500", shown: false }]);
-  assert.equal(h.count("notify"), 0);
+  assert.deepEqual(h.args("notify"), [["reopening-background", { processKey: app.key }]]);
 
   // 竞态：启动快照先到（尚未成为前台），激活快照在 attempt 落盘期间排队到达 → 按前台恢复显示，不留在后台。
   const race = harness();
@@ -370,7 +370,22 @@ test("C2.6：刚打开就点击或输入也照常重开，退出与重开期间�
   assert.deepEqual(h.events(), ["attempt", "reopened"]);
   assert.deepEqual(h.args("launch"), [[{ hidden: true }]]);
   assert.deepEqual(h.args("show"), [[{ pid: 22, key: "22:1000500" }]]);
-  assert.equal(h.count("notify"), 0);
+  assert.deepEqual(h.args("notify"), [["reopening", { processKey: app.key }]]);
+
+  // 提醒异步发送且容错：osascript 卡住或失败都绝不能拖慢或打断重开流程。
+  const slow = harness();
+  await slow.feed(slow.snapshot());
+  const stuck = deferred();
+  slow.impl.notify = () => stuck.promise;
+  const app2 = slow.app();
+  const slowDone = slow.feed(slow.snapshot([app2]));
+  await flush();
+  assert.deepEqual(slow.args("notify"), [["reopening", { processKey: app2.key }]]);
+  await exitFresh(slow);
+  await slowDone;
+  assert.deepEqual(slow.events(), ["attempt", "reopened"]);
+  stuck.reject(new Error("osascript timeout"));
+  await flush();
 });
 
 test("C2.6：未完成启动在 30s 窗口内等待，完成即重开；超窗或中途退出即结束等待", async () => {
@@ -976,6 +991,26 @@ test("C2.9：已见 key 超过 256 后收缩到当前快照，当前 key 保持�
   assert.equal(h.events().length, 257, "当前 key 不会在收缩时丢失");
   await h.feed(h.snapshot([original]));
   assert.equal(h.events().length, 258, "被收缩掉的旧 key 可以重新观察");
+});
+
+test("C2.7：用户重启透传合法 proxyPort 给 launch，非法或越界值一律丢弃", async () => {
+  const valid = harness();
+  valid.set(valid.snapshot([valid.app()]));
+  assert.deepEqual(await valid.controller.requestUserRestart({ reason: "proxy", proxyPort: 7891 }), { accepted: true });
+  await valid.tick(300);
+  valid.set(valid.snapshot([]));
+  await valid.tick(200);
+  assert.deepEqual(valid.args("launch"), [[{ hidden: false, proxyPort: 7891 }]]);
+
+  for (const badPort of [0, -1, 65_536, 7890.5, "7891", NaN, null]) {
+    const h = harness();
+    h.set(h.snapshot([h.app()]));
+    assert.deepEqual(await h.controller.requestUserRestart({ reason: "proxy", proxyPort: badPort }), { accepted: true });
+    await h.tick(300);
+    h.set(h.snapshot([]));
+    await h.tick(200);
+    assert.deepEqual(h.args("launch"), [[{ hidden: false }]], `非法端口 ${String(badPort)} 不能传入 launch`);
+  }
 });
 
 test("C2.9：foreign/unknown 去重记录也随已见集合收缩", async () => {

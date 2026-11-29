@@ -1,7 +1,7 @@
 {
   "id": "proxy",
   "title": "代理状态",
-  "version": 1,
+  "version": 2,
   "defaultEnabled": true,
   "defaultOrder": 0,
   "layout": {
@@ -19,8 +19,5 @@
   },
   "capabilities": [
     "rpc"
-  ],
-  "hosts": [
-    "codex"
   ]
 }

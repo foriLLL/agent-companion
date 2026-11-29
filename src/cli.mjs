@@ -156,12 +156,14 @@ export async function runCli(argv = process.argv.slice(2), dependencies = {}) {
 
   if (options.command === "antigravity") {
     const { openAntigravity } = await import("./agent/open-antigravity.mjs");
-    const result = await (dependencies.openAntigravityImpl ?? openAntigravity)({ restart: options.restart === true });
+    const result = await (dependencies.openAntigravityImpl ?? openAntigravity)({ restart: options.restart === true,
+      configStore: new CompanionConfig({ path: options.configPath }) });
     const messages = {
       "already-running": `Antigravity 已带调试端口 ${result.port} 运行，后台服务会自动加载卡片。`,
       "needs-restart": "Antigravity 正在运行但没有调试端口。保存好手头的工作后，用 --restart 让它退出并重新打开。"
     };
-    console.log(result.launched ? `已打开 Antigravity（调试端口 ${result.port}，只监听本机）；后台服务运行中时卡片会自动加载。` : messages[result.reason]);
+    const proxy = result.proxyPort ? `，经本机代理 127.0.0.1:${result.proxyPort}` : "";
+    console.log(result.launched ? `已打开 Antigravity（调试端口 ${result.port}，只监听本机${proxy}）；后台服务运行中时卡片会自动加载。` : messages[result.reason]);
     return result;
   }
 

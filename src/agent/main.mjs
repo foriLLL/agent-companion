@@ -195,17 +195,54 @@ export async function runAgent(options = {}) {
   let antigravity = null;
   const waits = new Map();
   const report = error => logger.warn?.(`[agent-companion] agent：${error.message ?? error}`);
+  // 「以代理重启」：先请求宿主重启，接受后再把「通过代理启动」与实际使用的端口持久化；拒绝时不改动配置。
+  // 端口优先沿用调用方刚刚探测通过的端口（消除探测与读取之间的竞态），并显式交给 launch。
+  async function persistProxyLaunch(current, proxyPort) {
+    if (current.launch?.proxy?.enabled === true && current.launch?.proxy?.port === proxyPort) return;
+    const patch = { launch: { proxy: { enabled: true, port: proxyPort } } };
+    try {
+      await deps.configStore.patch(patch, { expectedRevision: current.revision });
+    } catch (error) {
+      if (error?.code !== "CONFIG_CONFLICT") { report(error); return; }
+      try {
+        const latest = await deps.configStore.loadV2();
+        if (latest.launch?.proxy?.enabled === true && latest.launch?.proxy?.port === proxyPort) return;
+        await deps.configStore.patch(patch, { expectedRevision: latest.revision });
+      } catch (retryError) { report(retryError); }
+    }
+  }
+  async function restartWithProxy(target, { proxyPort: requestedPort } = {}) {
+    if (!target.canRestartHost()) return { accepted: false, reason: "native-helper-missing" };
+    const current = await deps.configStore.loadV2();
+    const proxyPort = Number.isInteger(requestedPort) && requestedPort >= 1 && requestedPort <= 65_535
+      ? requestedPort : current.launch.proxy.port;
+    const result = await target.requestHostRestart({ reason: "proxy", proxyPort });
+    if (!result?.accepted) return result;
+    await persistProxyLaunch(current, proxyPort);
+    return result;
+  }
+  // 每个宿主会话拿到自己的平台对象：重启、代理检测都只作用于这个宿主。
   const platform = {
     getAgentStatus: () => ({ ...getAgentStatus({ available: !stopped, pid: processRef.pid, config,
       snapshot: adapter.snapshotValue, attachment: adapter.attachment, lastEvent: adapter.state.lastEvent,
       nativeHelper: deps.nativeBridge ? "ok" : "missing", hostPlatform: deps.hostPlatform }),
-      ...(antigravity ? { antigravity: { attached: Boolean(antigravity.attachment), port: antigravity.attachment?.port ?? null, lastEvent: antigravity.lastEvent ?? null } } : {}) }),
-    requestCodexRestart: params => deps.nativeBridge ? controller.requestUserRestart(params)
+      ...(antigravity ? { antigravity: { attached: Boolean(antigravity.attachment), port: antigravity.attachment?.port ?? null,
+        proxyPort: antigravity.proxyPort ?? null, lastEvent: antigravity.lastEvent ?? null } } : {}) }),
+    canRestartHost: () => Boolean(deps.nativeBridge),
+    requestHostRestart: params => deps.nativeBridge ? controller.requestUserRestart(params)
       : Promise.resolve({ accepted: false, reason: "native-helper-missing" }),
+    restartHostWithProxy: options => restartWithProxy(platform, options),
     getUpdateStatus: () => updater?.status() ?? null,
     checkForUpdates: () => updater ? updater.check({ manual: true }) : null,
     applyUpdate: () => updater ? updater.apply() : null,
     acknowledgeUpdate: () => updater ? updater.acknowledge() : null
+  };
+  const antigravityPlatform = {
+    ...platform,
+    canRestartHost: () => Boolean(antigravity?.canRestart),
+    requestHostRestart: params => antigravity ? antigravity.requestRestart(params) : Promise.resolve({ accepted: false, reason: "stopped" }),
+    inspectHostProxy: () => antigravity ? antigravity.inspectProxy() : Promise.resolve({ supported: true, running: false, proxyPort: null }),
+    restartHostWithProxy: options => restartWithProxy(antigravityPlatform, options)
   };
   const pause = ms => new Promise(resolvePause => {
     if (stopped) return resolvePause();
@@ -380,7 +417,7 @@ export async function runAgent(options = {}) {
     if (options.antigravity && !stopped) {
       try {
         antigravity = (options.antigravityHostFactory ?? createAntigravityHost)({
-          configStore: deps.configStore, initialConfig: config, logger, platform, cards: deps.cards,
+          configStore: deps.configStore, initialConfig: config, logger, platform: antigravityPlatform, cards: deps.cards,
           hostPlatform: deps.hostPlatform, helperPath: deps.helperPath, env: options.env,
           execFileImpl: options.execFileImpl, spawnImpl: options.spawnImpl,
           ...(options.notifyImpl ? { notifyImpl: options.notifyImpl } : {}),

@@ -8,8 +8,10 @@ import { app, clock, flush, nativeBridge, snapshot } from "./helpers/agent.mjs";
 const EXE = "/Applications/Antigravity.app/Contents/MacOS/Antigravity";
 
 test("调试参数：端口、地址与是否只监听本机", () => {
-  assert.deepEqual(parseAntigravityDebugArgs(["--remote-debugging-port=9339", "--remote-debugging-address=127.0.0.1"]), { port: 9339, address: "127.0.0.1", loopback: true });
-  assert.deepEqual(parseAntigravityDebugArgs(["--remote-debugging-port=9339"]), { port: 9339, address: null, loopback: true });
+  assert.deepEqual(parseAntigravityDebugArgs(["--remote-debugging-port=9339", "--remote-debugging-address=127.0.0.1"]), { port: 9339, address: "127.0.0.1", loopback: true, proxyPort: null });
+  assert.deepEqual(parseAntigravityDebugArgs(["--remote-debugging-port=9339"]), { port: 9339, address: null, loopback: true, proxyPort: null });
+  assert.equal(parseAntigravityDebugArgs(["--remote-debugging-port=9339", "--proxy-server=http://127.0.0.1:7890"]).proxyPort, 7890);
+  assert.equal(parseAntigravityDebugArgs(["--remote-debugging-port=9339", "--proxy-server=http://10.0.0.2:7890"]).proxyPort, null, "只认本机代理");
   assert.equal(parseAntigravityDebugArgs(["--remote-debugging-port=9339", "--remote-debugging-address=0.0.0.0"]).loopback, false);
   assert.equal(parseAntigravityDebugArgs(["--remote-debugging-port=70000"]).port, null);
   assert.equal(parseAntigravityDebugArgs([]).port, null);
@@ -23,7 +25,7 @@ test("进程快照只认主进程，不含 Helper 与语言服务器", async () 
     `  104 ${EXE}Other`
   ].join("\n");
   const snapshot = createAntigravitySnapshot({ execFileImpl: async () => ({ stdout }) });
-  assert.deepEqual(await snapshot(), [{ pid: 101, port: 9339, address: "127.0.0.1", loopback: true }]);
+  assert.deepEqual(await snapshot(), [{ pid: 101, port: 9339, address: "127.0.0.1", loopback: true, proxyPort: null }]);
 });
 
 function harness(initialApps) {
@@ -140,7 +142,30 @@ test("命令行：antigravity [--restart]", async () => {
   try {
     await runCli(["antigravity", "--restart"], { openAntigravityImpl: async (options) => { seen.push(options); return { launched: true, port: 1 }; } });
   } finally { console.log = original; }
-  assert.deepEqual(seen, [{ restart: true }]);
+  assert.equal(seen.length, 1);
+  assert.equal(seen[0].restart, true);
+  assert.equal(typeof seen[0].configStore?.loadV2, "function", "按设置决定是否带代理");
+});
+
+test("打开 Antigravity：开了「通过代理启动」时带 --proxy-server 与 HTTP(S)_PROXY", async () => {
+  const calls = [];
+  const execFileImpl = async (file, args) => { calls.push([file, ...args]); return { stdout: "" }; };
+  const configStore = (enabled) => ({ loadV2: async () => ({ launch: { proxy: { enabled, port: 7890 } } }) });
+  const base = { execFileImpl, reservePort: async () => 9555, platform: "darwin", sleepImpl: async () => {}, snapshot: async () => [] };
+  assert.deepEqual(await openAntigravity({ ...base, configStore: configStore(true) }), { launched: true, port: 9555, restarted: false, proxyPort: 7890 });
+  const proxy = "http://127.0.0.1:7890";
+  assert.deepEqual(calls.at(-1), ["/usr/bin/open", "-a", "/Applications/Antigravity.app",
+    "--env", `HTTP_PROXY=${proxy}`, "--env", `HTTPS_PROXY=${proxy}`, "--env", `http_proxy=${proxy}`, "--env", `https_proxy=${proxy}`,
+    "--args", "--remote-debugging-port=9555", "--remote-debugging-address=127.0.0.1",
+    `--proxy-server=${proxy}`, "--proxy-bypass-list=<local>;10.0.0.0/8;172.16.0.0/12;192.168.0.0/16"]);
+  assert.deepEqual(await openAntigravity({ ...base, configStore: configStore(false) }), { launched: true, port: 9555, restarted: false });
+  assert.deepEqual(calls.at(-1), ["/usr/bin/open", "-a", "/Applications/Antigravity.app", "--args", "--remote-debugging-port=9555", "--remote-debugging-address=127.0.0.1"]);
+
+  // 配置文件损坏时降级为直连启动，不阻断 `agent-companion antigravity` 命令。
+  const warnings = [];
+  const broken = { loadV2: async () => { throw new Error("corrupt json"); } };
+  assert.deepEqual(await openAntigravity({ ...base, configStore: broken, logger: { warn: msg => warnings.push(msg) } }), { launched: true, port: 9555, restarted: false });
+  assert.equal(warnings.length, 1);
 });
 
 test("原生助手模式：刚打开且未带调试参数的 Antigravity 自动退出并以本机端口重开并注入", async () => {
@@ -250,6 +275,7 @@ test("原生助手模式：已在运行的基线旧实例只提醒不退出；�
   const bgLaunch = bridge.calls.find(([name]) => name === "launch");
   assert.equal(bgLaunch[1].background, true, "后台重开不抢前台焦点");
   assert.equal(bridge.calls.filter(([name]) => name === "show").length, 0);
+  assert.equal(notices.at(-1).message, ANTIGRAVITY_NOTIFICATIONS["reopening-background"], "后台自动重开也发系统提醒");
 
   // 关闭 autoRelaunch 后新开的普通实例不自动重开。
   await host.applyConfig({ revision: 2, agent: { autoRelaunch: false } });
@@ -284,4 +310,75 @@ test("原生助手模式：已在运行的基线旧实例只提醒不退出；�
   assert.equal(resolveAntigravityAppPath({ env: { AGENT_COMPANION_ANTIGRAVITY_APP: "/test/AGY.app" }, platform: "darwin" }), "/test/AGY.app");
   assert.ok(ANTIGRAVITY_NOTIFICATIONS["needs-restart"]);
   assert.ok(ANTIGRAVITY_NOTIFICATIONS.cooldown);
+});
+
+test("Antigravity 宿主：inspectProxy（原生助手与轮询模式）、proxyPort、canRestart 与 requestRestart 代理端口覆盖", async () => {
+  // 轮询模式（无原生助手）：可检测代理、canRestart=false、requestRestart 返回 native-helper-missing。
+  const pollingHost = createAntigravityHost({
+    snapshot: async () => [{ pid: 7, port: 9339, address: "127.0.0.1", loopback: true, proxyPort: 7893 }],
+    waitForTargets: async () => [{ port: 9339 }],
+    sessionFactory: () => ({ async start() {}, async stop() {}, async applyConfig() {} }),
+    hostPlatform: "darwin", logger: { info() {}, warn() {} }, setTimer: () => 0, clearTimer() {}, sleepImpl: async () => {}
+  });
+  await pollingHost.start();
+  await settle();
+  assert.equal(pollingHost.canRestart, false);
+  assert.equal(pollingHost.proxyPort, 7893);
+  assert.deepEqual(await pollingHost.inspectProxy(), { supported: true, running: true, proxyPort: 7893 });
+  assert.deepEqual(await pollingHost.requestRestart({ reason: "proxy", proxyPort: 7890 }), { accepted: false, reason: "native-helper-missing" });
+  await pollingHost.stop();
+
+  // 非 macOS：inspectProxy 返回 supported: false。
+  const linuxHost = createAntigravityHost({
+    snapshot: async () => [], hostPlatform: "linux", logger: { info() {}, warn() {} }, setTimer: () => 0, clearTimer() {}
+  });
+  assert.deepEqual(await linuxHost.inspectProxy(), { supported: false, running: null, proxyPort: null });
+
+  // 原生助手模式：requestRestart({ proxyPort }) 覆盖配置里关着的代理并带代理重开；停止后返回 stopped。
+  const timer = clock();
+  const running = app(50, timer.now() - 50_000, ["--remote-debugging-port=9339", "--remote-debugging-address=127.0.0.1"]);
+  const bridge = nativeBridge(snapshot([running], timer.now()));
+  bridge.quit = async (options) => {
+    bridge.calls.push(["quit", options]);
+    bridge.value = snapshot([], timer.now() + 200);
+    return { accepted: true };
+  };
+  const nativeHost = createAntigravityHost({
+    nativeBridge: bridge, hostPlatform: "darwin", reservePort: async () => 9557,
+    waitForTargets: async () => [{ port: 9339 }],
+    sessionFactory: () => ({ async start() {}, async stop() {}, async applyConfig() {} }),
+    initialConfig: { revision: 1, agent: { autoRelaunch: true }, launch: { proxy: { enabled: false, port: 7890 } } },
+    logger: { info() {}, warn() {} }, notifyImpl: async () => {},
+    now: timer.now, setTimer: timer.setTimeoutImpl, clearTimer: timer.clearTimeoutImpl, sleepImpl: async () => {}
+  });
+  await nativeHost.start();
+  await flush();
+  assert.equal(nativeHost.canRestart, true);
+  assert.equal(nativeHost.proxyPort, null);
+  assert.deepEqual(await nativeHost.inspectProxy(), { supported: true, running: true, proxyPort: null });
+
+  assert.deepEqual(await nativeHost.requestRestart({ reason: "proxy", proxyPort: 7894 }), { accepted: true });
+  await timer.advance(300);
+  await timer.advance(200);
+  const launched = bridge.calls.find(([name]) => name === "launch");
+  assert.ok(launched);
+  assert.ok(launched[1].args.includes("--proxy-server=http://127.0.0.1:7894"));
+  assert.equal(launched[1].env.HTTPS_PROXY, "http://127.0.0.1:7894");
+  assert.equal(nativeHost.lastEvent?.event, "user-restarted");
+
+  // 重开后带代理上线，proxyPort 与 inspectProxy 同步读出 7894。
+  const withProxy = app(60, timer.now(), ["--remote-debugging-port=9557", "--remote-debugging-address=127.0.0.1", "--proxy-server=http://127.0.0.1:7894"]);
+  bridge.value = snapshot([withProxy], timer.now() + 1);
+  bridge.watches[0].onSnapshot(bridge.value);
+  await flush();
+  assert.equal(nativeHost.proxyPort, 7894);
+  assert.deepEqual(await nativeHost.inspectProxy(), { supported: true, running: true, proxyPort: 7894 });
+
+  // 外部调试实例拒绝重启。
+  bridge.value = snapshot([app(70, timer.now(), ["--remote-debugging-port=9557", "--remote-debugging-address=0.0.0.0"])], timer.now() + 20_000);
+  await timer.advance(20_000);
+  assert.deepEqual(await nativeHost.requestRestart({ reason: "proxy", proxyPort: 7894 }), { accepted: false, reason: "foreign-debug" });
+
+  await nativeHost.stop();
+  assert.deepEqual(await nativeHost.requestRestart({ reason: "proxy", proxyPort: 7894 }), { accepted: false, reason: "stopped" });
 });

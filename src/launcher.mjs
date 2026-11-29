@@ -139,12 +139,33 @@ export function buildCodexLaunchEnvironment(proxyPort, baseEnvironment = process
   return environment;
 }
 
+/** 配置里「通过代理启动」对应的本机代理端口；没开时为 null。Codex 与 Antigravity 共用这一项。 */
+export function configuredProxyPort(config) {
+  const proxy = config?.launch?.proxy;
+  return proxy?.enabled ? proxy.port : null;
+}
+
+/** 让 Chromium 界面层（含 Electron 主进程）走本机代理的启动参数；没有代理时为空。 */
+export function buildProxyServerArgs(proxyPort) {
+  return hasProxyPort(proxyPort)
+    ? [`${PROXY_SERVER_FLAG}=http://127.0.0.1:${proxyPort}`, `--proxy-bypass-list=${PROXY_BYPASS_LIST}`]
+    : [];
+}
+
+const PROXY_ENV_KEYS = ["HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy", "ALL_PROXY", "all_proxy"];
+
+/**
+ * 交给原生助手启动宿主应用时的代理环境变量（宿主内置的 CLI / 语言服务读这些）。
+ * 开了代理只设 HTTP(S)_PROXY 的大小写两份并清掉 ALL_PROXY；没开时全部清掉，不继承旧值。
+ */
+export function buildProxyLaunchEnv(proxyPort) {
+  if (!hasProxyPort(proxyPort)) return { env: {}, unsetEnv: [...PROXY_ENV_KEYS] };
+  const proxy = `http://127.0.0.1:${proxyPort}`;
+  return { env: Object.fromEntries(PROXY_ENV_KEYS.slice(0, 4).map((key) => [key, proxy])), unsetEnv: PROXY_ENV_KEYS.slice(4) };
+}
+
 export function buildCodexLaunchArgs(port, proxyPort = null) {
-  const args = ["--remote-debugging-address=127.0.0.1", `${CDP_PORT_FLAG}=${port}`];
-  if (hasProxyPort(proxyPort)) {
-    args.push(`${PROXY_SERVER_FLAG}=http://127.0.0.1:${proxyPort}`, `--proxy-bypass-list=${PROXY_BYPASS_LIST}`);
-  }
-  return args;
+  return ["--remote-debugging-address=127.0.0.1", `${CDP_PORT_FLAG}=${port}`, ...buildProxyServerArgs(proxyPort)];
 }
 
 export function launchCodex({ executable = DEFAULT_CODEX_EXECUTABLE, port, proxyPort = null, spawnImpl = spawn }) {

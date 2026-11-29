@@ -80,7 +80,7 @@ test("配置热更新先应用 session，然后改变 autoRelaunch；RPC 重启�
   await flush();
   assert.equal(f.bridge.calls.filter(call => call[0] === "quit").length, 1);
   assert.equal(f.runtimeState.value.lastEvent.event, "quit-refused");
-  assert.deepEqual(await f.instance.requestCodexRestart({ reason: "settings" }), { accepted: true });
+  assert.deepEqual(await f.instance.requestHostRestart({ reason: "settings" }), { accepted: true });
   await f.timer.advance(300);
   assert.equal(f.bridge.calls.filter(call => call[0] === "quit").at(-1)[1].mode, "user");
 });
@@ -116,7 +116,7 @@ test("助手缺失时每两秒轮询，只 attach ours，不退出/启动普通�
   await f.timer.advance(2000);
   assert.equal(f.sessions[0].stopped, true);
   assert.equal(f.runtimeState.value.lastEvent.event, "foreign-debug");
-  assert.deepEqual(await f.instance.requestCodexRestart({}), { accepted: false, reason: "native-helper-missing" });
+  assert.deepEqual(await f.instance.requestHostRestart({}), { accepted: false, reason: "native-helper-missing" });
   assert.equal(f.bridge.calls.length, 0);
 });
 
@@ -406,4 +406,81 @@ test("agent 重启后记住已处理/受保护的实例 key，不重复退出也
   const fourth = await fixture(t, { nativeBridge: fourthBridge, runtimeState: freshState });
   assert.equal(fourthBridge.calls.filter(call => call[0] === "quit").length, 0, "窗口内已处理实例在重启后不再重复退出");
   await fourth.instance.stop();
+});
+
+test("以代理重启：拒绝时不改写配置；接受后持久化开启并透传探测端口；Antigravity 平台接线完整", async t => {
+  const patches = [];
+  const baseConfig = configStore();
+  baseConfig.patch = async (patch, options) => {
+    patches.push({ patch, options });
+    if (baseConfig.failPatch) throw Object.assign(new Error("conflict"), { code: "CONFIG_CONFLICT" });
+    baseConfig.value = { ...baseConfig.value, revision: baseConfig.value.revision + 1,
+      launch: { ...baseConfig.value.launch, proxy: { ...baseConfig.value.launch.proxy, ...patch.launch?.proxy } } };
+    return baseConfig.value;
+  };
+  const bridge = nativeBridge(snapshot([]));
+  bridge.quit = async (options) => {
+    bridge.calls.push(["quit", options]);
+    bridge.value = snapshot([], 1_000_600);
+    return { accepted: true };
+  };
+  const agyCreated = [];
+  const f = await fixture(t, {
+    nativeBridge: bridge, configStore: baseConfig, antigravity: {},
+    antigravityHostFactory: (options) => {
+      const host = {
+        options, canRestart: true, proxyPort: 7895, attachment: { pid: 88, port: 9339 }, lastEvent: { event: "reopened", at: 1 },
+        restarts: [],
+        async start() {}, async stop() {}, async applyConfig() {}, isMediaPlaying: async () => false,
+        async inspectProxy() { return { supported: true, running: true, proxyPort: null }; },
+        async requestRestart(params) { host.restarts.push(params); return host.nextResult ?? { accepted: true }; }
+      };
+      agyCreated.push(host);
+      return host;
+    }
+  });
+  // 让 Codex attach 以拿到注入给 session 的 platform 对象。
+  bridge.watches[0].onSnapshot(snapshot([ours()], f.timer.now()));
+  await flush();
+  const codexPlatform = f.sessions[0].options.platform;
+  assert.equal(codexPlatform.canRestartHost(), true);
+
+  // 场景 1：宿主未运行被拒绝 -> 绝不能提前改写 launch.proxy.enabled。
+  bridge.value = snapshot([], f.timer.now() + 1);
+  assert.deepEqual(await codexPlatform.restartHostWithProxy({ proxyPort: 7891 }), { accepted: false, reason: "not-running" });
+  assert.equal(patches.length, 0, "重启被拒时不能残留打开通过代理启动的配置副作用");
+  assert.equal(baseConfig.value.launch.proxy.enabled, false);
+
+  // 场景 2：接受重启 -> 透传探测过的 7891 给 launch，且持久化开启 proxy.enabled 与 port。
+  bridge.value = snapshot([app(42, 999_000, ["--remote-debugging-address=127.0.0.1", "--remote-debugging-port=51234"])], f.timer.now() + 2);
+  assert.deepEqual(await codexPlatform.restartHostWithProxy({ proxyPort: 7891 }), { accepted: true });
+  assert.equal(patches.length, 1);
+  assert.deepEqual(patches[0], { patch: { launch: { proxy: { enabled: true, port: 7891 } } }, options: { expectedRevision: 0 } });
+  await f.timer.advance(300);
+  await f.timer.advance(200);
+  const launched = bridge.calls.find(call => call[0] === "launch");
+  assert.ok(launched, "应以探测过的代理端口重开 Codex");
+  assert.ok(launched[1].args.includes("--proxy-server=http://127.0.0.1:7891"));
+
+  // 场景 3：Antigravity 平台接线——canRestartHost、inspectHostProxy、requestHostRestart 与 restartHostWithProxy。
+  const agy = agyCreated[0];
+  const agyPlatform = agy.options.platform;
+  assert.equal(agyPlatform.canRestartHost(), true);
+  assert.deepEqual(await agyPlatform.inspectHostProxy(), { supported: true, running: true, proxyPort: null });
+  agy.nextResult = { accepted: false, reason: "busy" };
+  baseConfig.value = { ...baseConfig.value, launch: { ...baseConfig.value.launch, proxy: { enabled: false, port: 7890 } } };
+  assert.deepEqual(await agyPlatform.restartHostWithProxy({ proxyPort: 7899 }), { accepted: false, reason: "busy" });
+  assert.equal(patches.length, 1, "Antigravity 被拒也不改写配置");
+
+  // 场景 4：接受后若 patch 遇到 revision 冲突，重读配置重试一次；即便重试也失败，仍不推翻已接受的重启。
+  agy.nextResult = { accepted: true };
+  baseConfig.failPatch = true;
+  assert.deepEqual(await agyPlatform.restartHostWithProxy({ proxyPort: 7899 }), { accepted: true });
+  assert.equal(patches.length, 3, "CONFIG_CONFLICT 时应重读配置重试一次");
+  assert.deepEqual(agy.restarts.at(-1), { reason: "proxy", proxyPort: 7899 });
+
+  // 场景 5：缺少原生助手时 canRestartHost 为 false 且 restartHostWithProxy 直接返回 native-helper-missing。
+  agy.canRestart = false;
+  assert.equal(agyPlatform.canRestartHost(), false);
+  assert.deepEqual(await agyPlatform.restartHostWithProxy({ proxyPort: 7899 }), { accepted: false, reason: "native-helper-missing" });
 });

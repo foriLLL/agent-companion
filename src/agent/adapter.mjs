@@ -1,11 +1,10 @@
 import { setTimeout as sleep } from "node:timers/promises";
-import { buildCodexLaunchArgs, DEFAULT_CODEX_EXECUTABLE, reserveLoopbackPort } from "../launcher.mjs";
+import { buildCodexLaunchArgs, buildProxyLaunchEnv, configuredProxyPort, DEFAULT_CODEX_EXECUTABLE, reserveLoopbackPort } from "../launcher.mjs";
 import { notifyDesktop } from "../daemon.mjs";
 import { RuntimeState } from "../runtime-state.mjs";
 import { waitForCodexTargets } from "../targets.mjs";
 import { createCodexSession } from "./session.mjs";
 
-const PROXY_KEYS = ["HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy", "ALL_PROXY", "all_proxy"];
 const PROCESS_KEY = /^\d+:\d+$/;
 const MAX_HANDLED_KEYS = 32;
 function mergeHandledKeys(existing = [], additions = []) {
@@ -22,8 +21,11 @@ export const AGENT_NOTIFICATIONS = Object.freeze({
   "needs-restart": "Companion 未加载：退出并重新打开 Codex 即可显示卡片。",
   skipped: "本次未自动加载 Companion，下次打开 Codex 时生效。",
   cooldown: "Companion 刚刚尝试过自动重开，本次已跳过；请稍等两分钟后再重启 Codex 以加载卡片。",
-  "relaunch-failed": "Codex 自动重开失败，请手动打开 Codex。"
+  "relaunch-failed": "Codex 自动重开失败，请手动打开 Codex。",
+  reopening: "正在为 Codex 开启调试端口并重开，请稍候…",
+  "reopening-background": "正在后台为 Codex 开启调试端口并重开，不打断当前窗口…"
 });
+const NOTIFICATION_COOLDOWN_MS = Object.freeze({ reopening: 15_000, "reopening-background": 15_000 });
 // Linux 不自动重开：卡片只在经应用菜单（Companion 覆盖的启动入口）打开时加载。
 const LINUX_NOTIFICATIONS = Object.freeze({
   "needs-restart": "Companion 未加载：退出 ChatGPT 后从应用菜单重新打开即可显示卡片（终端直接运行 chatgpt 不会加载）。"
@@ -119,15 +121,13 @@ export function createAgentAdapter({
     },
     quit: options => nativeBridge ? nativeBridge.quit(options) : Promise.resolve({ accepted: false, reason: "native-helper-missing" }),
     show: options => nativeBridge ? nativeBridge.show(options) : Promise.resolve({ shown: false }),
-    async launch(options = {}) {
+    // proxyPort 由「以代理重启」显式给出时优先于配置：刚写入的配置可能还没经 watcher 送到这里。
+    async launch({ proxyPort: requestedProxyPort, ...options } = {}) {
       if (!nativeBridge || closed) return { launched: false, reason: closed ? "stopped" : "native-helper-missing" };
       const port = await reservePort();
       if (closed) return { launched: false, reason: "stopped" };
-      const proxy = config?.launch?.proxy;
-      const proxyPort = proxy?.enabled ? proxy.port : null;
-      const env = proxyPort === null ? {} : Object.fromEntries(PROXY_KEYS.slice(0, 4).map(key => [key, `http://127.0.0.1:${proxyPort}`]));
-      return nativeBridge.launch({ ...options, args: buildCodexLaunchArgs(port, proxyPort), env,
-        unsetEnv: proxyPort === null ? [...PROXY_KEYS] : PROXY_KEYS.slice(4) });
+      const proxyPort = requestedProxyPort !== undefined ? requestedProxyPort : configuredProxyPort(config);
+      return nativeBridge.launch({ ...options, args: buildCodexLaunchArgs(port, proxyPort), ...buildProxyLaunchEnv(proxyPort) });
     },
     async attach({ pid: codexPid, key, port }) {
       if (closed || current?.key === key) return;
@@ -187,7 +187,8 @@ export function createAgentAdapter({
       }
       const message = (hostPlatform === "linux" ? LINUX_NOTIFICATIONS[kind] : null) ?? AGENT_NOTIFICATIONS[kind];
       const previous = notifications.get(kind);
-      if (closed || !message || (previous !== undefined && now() - previous < 600_000)) return;
+      const cooldownMs = NOTIFICATION_COOLDOWN_MS[kind] ?? 600_000;
+      if (closed || !message || (previous !== undefined && now() - previous < cooldownMs)) return;
       notifications.set(kind, now());
       try { await notifyImpl("Agent Companion", message); }
       catch (error) { logger.warn?.(`[agent-companion] 通知失败：${error.message}`); }
