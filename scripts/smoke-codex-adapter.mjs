@@ -602,6 +602,71 @@ try {
   await evaluate(`delete document.documentElement.dataset.theme; reopenAdapter.dispose()`);
   assert.deepEqual(await evaluate(`errors`), []);
 
+  // 新会话页 + 打开左侧边栏与右侧边栏（+ 新标签页，内含更宽的 role=textbox 地址搜索框）：
+  // 1) 命中具名主列（data-app-shell-main-content-layout）时，抽屉必须贴在对话列右缘（右侧边栏左侧），绝不压住或挤歪右侧边栏；
+  // 2) 去掉所有 data-* 钩子后，纯几何分栏检测也必须停在对话列，绝不爬到包住双栏的 <main> 上。
+  for (const withHooks of [true, false]) {
+    await evaluate(`(() => {
+      document.body.innerHTML = \`
+        <style>
+          *{box-sizing:border-box}html,body{margin:0;height:100%;overflow:hidden}
+          .top{position:fixed;top:0;left:0;right:0;height:46px;display:flex;justify-content:flex-end;align-items:center;padding:0 10px;gap:6px}
+          .top button{width:28px;height:28px}
+          .app{position:fixed;top:46px;left:0;right:0;bottom:0;display:flex;flex-direction:row}
+          .left-side{width:240px;height:100%;flex:none;background:#f7f7f7}
+          .main-surface{flex:1;min-width:0;height:100%;display:flex;flex-direction:column}
+          .split-row{flex:1;min-width:0;height:100%;display:flex;flex-direction:row}
+          .conv-col{flex:1;min-width:0;height:100%;display:flex;flex-direction:column;align-items:center;justify-content:flex-end;padding-bottom:24px}
+          .composer{width:min(360px, calc(100% - 24px));height:44px;border:1px solid #ddd;border-radius:14px}
+          .right-side{width:460px;height:100%;flex:none;border-left:1px solid #eee;padding:80px 24px}
+          .addr{width:410px;height:40px}
+        </style>
+        <div class="top"><button aria-label="隐藏标签页">T</button></div>
+        <div class="app">
+          <nav class="left-side">Sidebar</nav>
+          <main class="main-surface" ${withHooks ? 'data-app-shell-main-surface=""' : ''}>
+            <div class="split-row">
+              <div class="conv-col" id="conv-col" ${withHooks ? 'data-app-shell-main-content-layout=""' : ''}>
+                <div class="composer" id="conv-composer" role="textbox" contenteditable="true" ${withHooks ? 'data-codex-composer=""' : ''}></div>
+              </div>
+              <aside class="right-side" id="right-side">
+                <input class="addr" id="side-addr" role="textbox" ${withHooks ? 'data-browser-sidebar-address-input=""' : ''} placeholder="搜索文件或输入 URL" />
+              </aside>
+            </div>
+          </main>
+        </div>\`;
+      globalThis.splitAdapter = createCodexAdapter({ host, onError: (error) => errors.push(error.message) });
+    })()`);
+    await evaluate(`splitAdapter.setOpen(true)`);
+    await waitFor(`splitAdapter.isOpen() && drawerOf().dataset.state === 'open'`, `新会话分栏抽屉打开 (${withHooks})`);
+    const splitState = await evaluate(`(() => {
+      const drawer = drawerOf().getBoundingClientRect();
+      const conv = document.getElementById('conv-col').getBoundingClientRect();
+      const aside = document.getElementById('right-side').getBoundingClientRect();
+      const mainPad = getComputedStyle(document.querySelector('main')).paddingRight;
+      const { displayMode, drawerSurface, room } = splitAdapter.getDiagnostics();
+      return {
+        displayMode, drawerSurface, room, mainPad,
+        drawerRight: Math.round(drawer.right),
+        convRight: Math.round(conv.right),
+        asideLeft: Math.round(aside.left),
+        asideWidth: Math.round(aside.width)
+      };
+    })()`);
+    assert.deepEqual(splitState, {
+      displayMode: "overlay",
+      drawerSurface: "popover",
+      room: null,
+      mainPad: "0px",
+      drawerRight: 820,
+      convRight: 820,
+      asideLeft: 820,
+      asideWidth: 460
+    }, `新会话页打开右侧边栏时（withHooks=${withHooks}）抽屉必须贴在对话列右缘，不压住也不挤歪右侧边栏`);
+    await evaluate(`splitAdapter.dispose()`);
+    assert.deepEqual(await evaluate(`errors`), []);
+  }
+
   await evaluate(`clearInterval(frameTimer);video.srcObject.getTracks().forEach(track=>track.stop())`);
   console.log("Codex adapter smoke passed:", JSON.stringify(evidence));
 } finally {

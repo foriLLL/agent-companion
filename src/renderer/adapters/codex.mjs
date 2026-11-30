@@ -909,35 +909,82 @@ export function createCodexAdapter({ host, placement = "standalone-button", onVi
   };
   // mainContentTargetWidth 的 DOM 对应：会话布局根（含输入框）的宽度。只认 Codex 的具名钩子。
   const SHIFT_HOOK = '[class*="shiftWithTranscript"]';
-  const measureHooks = () => {
-    const content = Array.from(document.querySelectorAll("[data-thread-user-message-navigation-content]"))
-      .find((node) => node.getBoundingClientRect().width > 0);
-    const root = content?.closest("[data-request-input-activity-root]") ?? null;
-    const frame = root ?? content?.closest(".thread-scroll-container") ?? null;
-    const bounds = frame?.getBoundingClientRect() ?? null;
-    return bounds && bounds.width > 0 && bounds.height > 0
-      ? { bounds, frame, shiftRoot: root?.querySelector(SHIFT_HOOK) ? root : null, source: "hooks" }
-      : { bounds: null, frame: null, shiftRoot: null, source: null };
-  };
+  const MAIN_COLUMN_HOOK = "[data-app-shell-main-content-layout]";
+  // 排除右侧边栏（+ 新标签页）的地址/搜索框，避免它带 role="textbox" 时被误认成对话输入框。
+  const isAuxiliaryInput = (node) => Boolean(
+    node.hasAttribute("data-browser-sidebar-address-input")
+    || node.closest?.("aside, [role='search']")
+    || node.getAttribute("role") === "searchbox"
+    || node.getAttribute("type") === "search"
+  );
   // 宿主改版保障：上面的钩子都是 Codex 的内部命名，改版后可能一个也找不到。
   // 输入框（textarea / contenteditable / role=textbox）是聊天界面一定有的语义元素；
   // 它所在的主面板就是会话区，宽度与原生布局根一致，判档照常用原生公式。
   const findComposer = () => {
-    let composer = null;
-    let widest = 0;
-    for (const node of document.querySelectorAll('textarea, [contenteditable="true"], [contenteditable="plaintext-only"], [role="textbox"]')) {
+    const visible = (selector) => Array.from(document.querySelectorAll(selector)).filter((node) => {
+      if (isAuxiliaryInput(node)) return false;
       const rect = node.getBoundingClientRect();
-      if (rect.height > 0 && rect.width > widest) { composer = node; widest = rect.width; }
-    }
-    return composer;
+      return rect.height > 0 && rect.width > 0;
+    });
+    const pickWidest = (list) => list.sort((a, b) => b.getBoundingClientRect().width - a.getBoundingClientRect().width)[0] ?? null;
+    // 优先认 Codex 具名对话输入框；缺失时再按主内容列与下半屏几何位置筛语义输入框。
+    const named = pickWidest(visible("[data-codex-composer]"));
+    if (named) return named;
+    const generic = visible('textarea, [contenteditable="true"], [contenteditable="plaintext-only"], [role="textbox"]');
+    const inMain = generic.filter((node) => node.closest?.(MAIN_COLUMN_HOOK));
+    if (inMain.length) return pickWidest(inMain);
+    const lower = generic.filter((node) => node.getBoundingClientRect().bottom >= window.innerHeight * 0.45);
+    return pickWidest(lower.length ? lower : generic);
   };
-  // 主面板：包住 start 的、占据窗口大半高度的最外层祖先。优先取标题栏以下的（不动标题栏），
-  // 其次取不占满整窗的（不含左侧栏），都没有时才是整个应用。
+  const measureHooks = () => {
+    const content = Array.from(document.querySelectorAll("[data-thread-user-message-navigation-content]"))
+      .find((node) => node.getBoundingClientRect().width > 0);
+    // 新会话页还没有消息节点，但往往已有对话输入框与 data-request-input-activity-root。
+    const composer = content ? null : findComposer();
+    const root = (content ?? composer)?.closest("[data-request-input-activity-root]") ?? null;
+    const frame = root ?? content?.closest(".thread-scroll-container") ?? null;
+    const bounds = frame?.getBoundingClientRect() ?? null;
+    return bounds && bounds.width > 0 && bounds.height > 0
+      ? { bounds, frame, shiftRoot: root?.querySelector(SHIFT_HOOK) ? root : null, composer, source: "hooks" }
+      : { bounds: null, frame: null, shiftRoot: null, composer: null, source: null };
+  };
+  const findTallHorizontalSibling = (node, rect, side = "any") => {
+    const parent = node?.parentElement;
+    if (!parent) return null;
+    const parentStyle = getComputedStyle(parent);
+    const isRowContainer = (parentStyle.display.includes("flex") && parentStyle.flexDirection.startsWith("row"))
+      || parentStyle.display.includes("grid");
+    if (!isRowContainer) return null;
+    for (const sibling of parent.children) {
+      if (sibling === node) continue;
+      const sibStyle = getComputedStyle(sibling);
+      if (sibStyle.position === "absolute" || sibStyle.position === "fixed"
+        || sibStyle.display === "none" || sibStyle.visibility === "hidden"
+        || Number.parseFloat(sibStyle.opacity) <= 0) continue;
+      const sib = sibling.getBoundingClientRect();
+      if (sib.width < 40 || sib.height < window.innerHeight * 0.4) continue;
+      const onRight = sib.left >= rect.right - 4;
+      const onLeft = sib.right <= rect.left + 4;
+      if (side === "right" ? onRight : side === "left" ? onLeft : (onRight || onLeft)) return sibling;
+    }
+    return null;
+  };
+  // 主面板：包住 start 的、占据窗口大半高度的最外层单列祖先。
+  // 命中具名主内容列或遇到左右并排的高分栏兄弟（如右侧「新标签页」aside / 左侧栏）即止步，
+  // 绝不能爬到同时包住对话区与右侧边栏的外层容器（如 <main data-app-shell-main-surface>）上。
   const findThreadPane = (start) => {
+    const namedColumn = start?.closest?.(MAIN_COLUMN_HOOK);
+    if (namedColumn) {
+      const rect = namedColumn.getBoundingClientRect();
+      if (rect.width > 0 && rect.height >= window.innerHeight / 2) return namedColumn;
+    }
     const tall = [];
     for (let node = start; node && node !== document.body && node !== document.documentElement; node = node.parentElement) {
       const rect = node.getBoundingClientRect();
-      if (rect.width > 0 && rect.height >= window.innerHeight / 2) tall.push({ node, rect });
+      if (rect.width > 0 && rect.height >= window.innerHeight / 2) {
+        tall.push({ node, rect });
+        if (findTallHorizontalSibling(node, rect)) break;
+      }
     }
     return (tall.findLast(({ rect }) => rect.top >= 24) ?? tall.findLast(({ rect }) => rect.width < window.innerWidth - 8) ?? tall.at(-1))?.node ?? null;
   };
@@ -1072,16 +1119,21 @@ export function createCodexAdapter({ host, placement = "standalone-button", onVi
     const input = composer ?? findComposer();
     const pane = findThreadPane(frame ?? input);
     if (!pane) return;
+    const paneRect = pane.getBoundingClientRect();
     const clear = (nodes) => nodes.length > 0 && nodes.every((node) => node.getBoundingClientRect().right <= limit + 1);
     const active = (kind) => dockRoot === pane && dockKind === kind;
     const inside = [frame, input].filter((node) => node && node !== pane && pane.contains(node));
-    // 留白不改变面板自身的右缘，只能靠面板里的会话区或输入框来确认是否生效。
+    // 留白不改变面板自身的右缘（也不得把右侧分栏挤歪），靠面板里的会话区或输入框来确认是否生效。
     if (inside.length) {
-      yield { kind: "pad", root: pane, shift: ROOM_WIDTH, works: () => clear(inside),
+      yield { kind: "pad", root: pane, shift: ROOM_WIDTH,
+        works: () => pane.getBoundingClientRect().right <= paneRect.right + 1 && clear(inside),
         base: active("pad") ? dockBase : Number.parseFloat(getComputedStyle(pane).paddingRight) || 0 };
     }
-    yield { kind: "clamp", root: pane, shift: ROOM_WIDTH, works: () => clear([pane, ...inside]),
-      base: active("clamp") ? dockBase : Math.max(0, Math.round(window.innerWidth - pane.getBoundingClientRect().right)) };
+    // 右侧并排有分栏兄弟（如「新标签页」aside）时不对主列做 clamp，避免收窄 flex 列后把右侧边栏向左拉歪。
+    if (!findTallHorizontalSibling(pane, paneRect, "right")) {
+      yield { kind: "clamp", root: pane, shift: ROOM_WIDTH, works: () => clear([pane, ...inside]),
+        base: active("clamp") ? dockBase : Math.max(0, Math.round(window.innerWidth - paneRect.right)) };
+    }
   };
   const planRoom = (context) => {
     for (const plan of roomPlans(context)) {
@@ -1184,7 +1236,9 @@ export function createCodexAdapter({ host, placement = "standalone-button", onVi
         : (wantsOpen() ? "floating" : null);
     const open = surface !== null;
     ownedRail.dataset.surface = surface ?? "none";
-    const drawerRight = bounds ? Math.max(0, window.innerWidth - bounds.right - narrowedBy) : 0;
+    const drawerRight = bounds
+      ? Math.min(Math.max(0, window.innerWidth - bounds.right - narrowedBy), Math.max(0, window.innerWidth - ROOM_WIDTH))
+      : 0;
     ownedRail.style.right = `${drawerRight}px`;
     toolbarButton.setAttribute("aria-expanded", String(open));
     setDrawerVisible(open);
