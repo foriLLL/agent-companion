@@ -7,7 +7,8 @@
   "layout": {
     "height": "content",
     "minHeight": 0,
-    "scroll": "outer"
+    "scroll": "outer",
+    "collapsible": true
   },
   "lifecycle": {
     "hidden": "suspend",

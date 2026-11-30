@@ -114,8 +114,10 @@ export function failedUsageData(previous, message) {
 
 const REFRESH_ICON = '<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M13.2 8a5.2 5.2 0 1 1-1.3-3.45"/><path d="M13.2 2.8v2.3h-2.3"/></svg>';
 
-export function mount({ root, rpc, effects, signal, host }) {
+export function mount({ root, rpc, effects, signal, host, setHeader }) {
   const antigravity = host?.id === "antigravity" && typeof host.quota === "function";
+  const headerTitle = antigravity ? "模型额度" : "额度";
+  setHeader?.({ title: headerTitle });
   root.innerHTML = `<style>
     :host{display:block;--text:var(--cc-card-fg-muted,color-mix(in srgb,currentColor 52%,transparent));
       --secondary:color-mix(in srgb,currentColor 72%,transparent);
@@ -126,7 +128,9 @@ export function mount({ root, rpc, effects, signal, host }) {
       --warn:var(--cc-warn,#9f4f0c);--danger:var(--cc-danger,#c42b25);
       font-family:var(--cc-card-font,var(--hg-font-family,inherit));letter-spacing:-.006em;-webkit-font-smoothing:antialiased}
     *{box-sizing:border-box}
-    .wrap{padding:10px 13px 12px;display:flex;flex-direction:column;gap:8px;font-size:12px;line-height:1.35}
+    .wrap{padding:12px var(--cc-card-pad-x,13px) 14px;display:flex;flex-direction:column;gap:8px;font-size:12px;line-height:1.35}
+    :host([data-has-slot-bar]) .wrap{padding-top:4px}
+    :host([data-has-slot-bar]) .head strong{display:none}
     .head{display:flex;align-items:center;gap:6px;min-height:22px}
     .head strong{font-size:var(--cc-section-title-size,13px);font-weight:var(--cc-section-title-weight,600);
       color:var(--cc-section-title-color,inherit)}
@@ -245,6 +249,16 @@ export function mount({ root, rpc, effects, signal, host }) {
         note.textContent = message;
       }
     }
+    const items = sections.flatMap((section) => section.items).filter((item) => !item.disabled && item.remaining !== null);
+    const summary = data.limitReached
+      ? "已用完额度"
+      : items.slice(0, 2).map((item) => `${item.label} ${item.remaining}%`).join(" · ");
+    setHeader?.({
+      title: headerTitle,
+      summary,
+      tone: data.limitReached ? "danger" : tone === "warn" ? "warn" : "",
+      collapsedOnly: !data.limitReached
+    });
   }
 
   function refresh(force = false) {

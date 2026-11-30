@@ -29,6 +29,7 @@ export const MANIFEST_FIELDS = Object.freeze([
 ]);
 
 export const LAYOUT_FIELDS = Object.freeze(["height", "minHeight", "scroll"]);
+export const OPTIONAL_LAYOUT_FIELDS = Object.freeze(["collapsible"]);
 export const LAYOUT_HEIGHTS = Object.freeze(["content", "viewport"]);
 export const LAYOUT_SCROLLS = Object.freeze(["inner", "outer"]);
 
@@ -115,12 +116,15 @@ export function validateManifest(input) {
   if (!isPlainObject(input.layout)) {
     fail("INVALID_TYPE", "layout", "layout 必须是对象");
   }
-  assertExactFields(input.layout, LAYOUT_FIELDS, "layout");
+  assertExactFields(input.layout, LAYOUT_FIELDS, "layout", OPTIONAL_LAYOUT_FIELDS);
   assertEnum(input.layout.height, LAYOUT_HEIGHTS, "layout.height");
   if (typeof input.layout.minHeight !== "number" || !Number.isFinite(input.layout.minHeight) || input.layout.minHeight < 0) {
     fail("INVALID_VALUE", "layout.minHeight", `layout.minHeight 必须是大于等于 0 的有限数字，实际为 ${JSON.stringify(input.layout.minHeight)}`);
   }
   assertEnum(input.layout.scroll, LAYOUT_SCROLLS, "layout.scroll");
+  if (Object.hasOwn(input.layout, "collapsible") && typeof input.layout.collapsible !== "boolean") {
+    fail("INVALID_TYPE", "layout.collapsible", "layout.collapsible 必须是布尔值");
+  }
 
   if (!isPlainObject(input.lifecycle)) {
     fail("INVALID_TYPE", "lifecycle", "lifecycle 必须是对象");
@@ -180,7 +184,8 @@ export function validateManifest(input) {
     layout: Object.freeze({
       height: input.layout.height,
       minHeight: input.layout.minHeight,
-      scroll: input.layout.scroll
+      scroll: input.layout.scroll,
+      ...(Object.hasOwn(input.layout, "collapsible") ? { collapsible: input.layout.collapsible } : {})
     }),
     lifecycle: Object.freeze({
       hidden: input.lifecycle.hidden,

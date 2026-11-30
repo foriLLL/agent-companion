@@ -178,9 +178,9 @@ const PANEL_STYLE = `
     letter-spacing:-.006em;-webkit-font-smoothing:antialiased;-webkit-app-region:no-drag;animation:pop .16s var(--ease) both}
   .panel *,.flash{box-sizing:border-box}
   ul{position:relative;min-height:0;list-style:none;margin:0;padding:6px;display:grid;gap:2px;overflow:auto;overscroll-behavior:contain;scrollbar-width:thin}
-  /* 方案 3（看板同源）：内缩居中圆头色条不碰圆角 + 左侧固定宽度状态列 + 纯中性选中底 + 右侧键帽反白。 */
-  .item{--task:#8b8d98;position:relative;display:grid;grid-template-columns:66px minmax(0,1fr) auto;column-gap:10px;align-items:start;
-    padding:8px 9px 8px 14px;border-radius:var(--cc-card-row-radius,8px);cursor:default}
+  /* 方案 3（看板同源）：内缩居中圆头色条不碰圆角 + 左侧紧凑居中状态列 + 纯中性选中底 + 右侧键帽反白。 */
+  .item{--task:#8b8d98;position:relative;display:grid;grid-template-columns:var(--sw-state-w,40px) minmax(0,1fr) auto;column-gap:10px;align-items:center;
+    padding:8px 10px 8px 14px;border-radius:var(--cc-card-row-radius,8px);cursor:default}
   .item::before{content:"";position:absolute;left:5px;top:50%;width:2.5px;height:16px;transform:translateY(-50%);border-radius:99px;
     background:var(--task);opacity:.62;pointer-events:none;transition:opacity .12s ease,height .12s ease}
   .item[data-outside]::before{opacity:.28}
@@ -188,7 +188,7 @@ const PANEL_STYLE = `
   .item[aria-selected=true]{background:var(--active)}
   .item[aria-selected=true]::before{opacity:1;height:22px}
   .item[aria-selected=true] .name{font-weight:600}
-  .sw-state{margin-top:2px;min-height:17px;max-width:100%;min-width:0;display:inline-flex;align-items:center;gap:5px;font-size:11px;font-weight:500;line-height:1;white-space:nowrap;color:var(--muted)}
+  .sw-state{align-self:center;min-height:17px;max-width:100%;min-width:0;display:inline-flex;align-items:center;gap:4px;font-size:11px;font-weight:500;line-height:1;white-space:nowrap;color:var(--muted)}
   .sw-state .state-text{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
   .sw-state[data-tone=warn]{color:var(--attention)}
   .sw-state[data-tone=warn-read]{color:var(--attention);font-weight:400}
@@ -302,6 +302,10 @@ export function createSwitcher({ doc, overlay, effects, style = "", renderItem, 
         item.append(key);
         return item;
       }));
+      // 按当前列表里最宽的状态项收敛状态列宽：全为纯文字（如「已回复」）时只占 36px，避免右侧空出一大截。
+      const hasSpin = Boolean(panel.list.querySelector(".sw-state .spin-glyph"));
+      const hasDot = !hasSpin && Boolean(panel.list.querySelector(".sw-state .beacon, .sw-state .unread-dot"));
+      panel.list.style.setProperty("--sw-state-w", hasSpin ? "52px" : hasDot ? "46px" : "36px");
     }
     for (const item of panel.list.children) item.setAttribute("aria-selected", String(item.dataset.id === controller.selected));
     paintFooter();

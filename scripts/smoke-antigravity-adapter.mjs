@@ -347,6 +347,210 @@ try {
     assert.equal(await evaluate("document.getElementById('agent-companion-rail').hidden"), true);
     await evaluate("adapter.setHasCards(true)");
 
+    // 对话区让位（与 Antigravity 原生 Overview Panel 一致）：
+    // 1) 原生 overview-panel-host + --overview-panel-reserve：medium 档推挤对话流、large 档仅留 gutter、small / Fill 档退回毛玻璃浮层
+    const nativeDockCheck = await evaluate(`(async () => {
+      document.documentElement.style.setProperty('--max-conversation-width', '48rem');
+      const shell = document.createElement('div');
+      shell.id = 'native-dock-shell';
+      shell.style.cssText = 'position:fixed;left:0;top:40px;right:0;bottom:0;display:flex';
+      shell.innerHTML = \`
+        <div id="ov-host" data-testid="overview-panel-host" style="position:relative;flex:1;min-width:0;height:100%;--overview-panel-reserve:0px;--overview-panel-gutter-reserve:0px">
+          <div style="width:100%;height:100%">
+            <div id="conv-view" data-testid="conversation-view" data-cascade-id="5f13e99e-f461-4309-9796-ce99e2b141ef"
+              style="box-sizing:border-box;width:100%;height:100%;display:flex;flex-direction:column;align-items:center;padding-right:var(--overview-panel-reserve, 0px);transition:padding-right 80ms cubic-bezier(0.16, 1, 0.3, 1)">
+              <div id="conv-msg" style="width:100%;max-width:max(30vw, var(--max-conversation-width, 48rem));box-sizing:border-box;padding:0 16px;height:200px">message stream</div>
+              <textarea id="conv-input" style="width:100%;max-width:max(30vw, var(--max-conversation-width, 48rem));height:60px"></textarea>
+            </div>
+          </div>
+        </div>\`;
+      document.body.append(shell);
+      const ovHost = document.getElementById('ov-host');
+      const convView = document.getElementById('conv-view');
+      const convMsg = document.getElementById('conv-msg');
+      const convInput = document.getElementById('conv-input');
+      await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+
+      // medium 档（1200 >= 768 + 32 + 386 = 1186，且 < 768 + 772 = 1540）
+      adapter.setOpen(true);
+      await new Promise((resolve) => setTimeout(resolve, 140));
+      const railRect = document.getElementById('agent-companion-rail').getBoundingClientRect();
+      const mediumDiag = adapter.getDiagnostics();
+      const mediumReserve = getComputedStyle(ovHost).getPropertyValue('--overview-panel-reserve').trim();
+      const mediumGutter = getComputedStyle(ovHost).getPropertyValue('--overview-panel-gutter-reserve').trim();
+      const mediumInlineUntouched = ovHost.style.getPropertyValue('--overview-panel-reserve').trim();
+      const mediumBackdropHidden = document.getElementById('agent-companion-rail-backdrop').hidden;
+      const mediumMsgRight = convMsg.getBoundingClientRect().right;
+      const mediumInputRight = convInput.getBoundingClientRect().right;
+      const cardLeft = railRect.left + 10;
+
+      // large 档（窄正文 24rem = 384px：1200 >= 384 + 2*386 = 1156）：正文居中不动，只设置 gutter-reserve
+      document.documentElement.style.setProperty('--max-conversation-width', '24rem');
+      await new Promise((resolve) => setTimeout(resolve, 140));
+      const largeDiag = adapter.getDiagnostics();
+      const largeReserve = getComputedStyle(ovHost).getPropertyValue('--overview-panel-reserve').trim();
+      const largeGutter = getComputedStyle(ovHost).getPropertyValue('--overview-panel-gutter-reserve').trim();
+
+      // small 档（Fill 模式 100%）：撤掉让位，恢复毛玻璃浮层背板
+      document.documentElement.style.setProperty('--max-conversation-width', '100%');
+      await new Promise((resolve) => setTimeout(resolve, 140));
+      const smallFillDiag = adapter.getDiagnostics();
+      const smallFillReserve = getComputedStyle(ovHost).getPropertyValue('--overview-panel-reserve').trim();
+      const smallFillBackdropHidden = document.getElementById('agent-companion-rail-backdrop').hidden;
+
+      // 回到 medium 档后关闭 Companion：原生 DOM 标记与留白全部还原
+      document.documentElement.style.setProperty('--max-conversation-width', '48rem');
+      await new Promise((resolve) => setTimeout(resolve, 140));
+      const restoredMediumRoom = adapter.getDiagnostics().room;
+      adapter.setOpen(false);
+      await new Promise((resolve) => setTimeout(resolve, 140));
+      const closedDiag = adapter.getDiagnostics();
+      const closedHasMark = ovHost.hasAttribute('data-companion-dock');
+      const closedPad = parseFloat(getComputedStyle(convView).paddingRight);
+
+      // 与原生 Overview 面板互斥：
+      // a) Overview 已打开且内联 --overview-panel-reserve:336px 时打开 Companion：会点 Overview 开关关闭它，且 native 实测照常通过
+      const overviewBtn = document.getElementById('overview');
+      let overviewClicks = 0;
+      const onOverviewToggle = () => {
+        overviewClicks += 1;
+        const wasPressed = overviewBtn.getAttribute('aria-pressed') === 'true';
+        overviewBtn.setAttribute('aria-pressed', String(!wasPressed));
+        ovHost.style.setProperty('--overview-panel-reserve', wasPressed ? '0px' : '336px');
+        const existing = document.getElementById('fake-overview-panel');
+        if (wasPressed) existing?.remove();
+        else ovHost.insertAdjacentHTML('beforeend', '<div id="fake-overview-panel" data-testid="overview-panel" style="position:absolute;top:8px;right:8px;width:320px;height:200px">ov</div>');
+      };
+      overviewBtn.addEventListener('click', onOverviewToggle);
+      overviewBtn.setAttribute('aria-pressed', 'true');
+      ovHost.style.setProperty('--overview-panel-reserve', '336px');
+      ovHost.insertAdjacentHTML('beforeend', '<div id="fake-overview-panel" data-testid="overview-panel" style="position:absolute;top:8px;right:8px;width:320px;height:200px">ov</div>');
+      document.querySelector('[data-agent-companion-entry]').click();
+      await new Promise((resolve) => setTimeout(resolve, 140));
+      const afterTakeover = {
+        companionOpen: adapter.isOpen(),
+        overviewClicks,
+        overviewPressed: overviewBtn.getAttribute('aria-pressed'),
+        room: adapter.getDiagnostics().room,
+        breakpoint: adapter.getDiagnostics().breakpoint
+      };
+      // b) Companion 开着时点击 Overview 开关：Companion 先收起，Overview 正常打开
+      overviewBtn.click();
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      const afterOverviewClick = {
+        companionOpen: adapter.isOpen(),
+        overviewPressed: overviewBtn.getAttribute('aria-pressed'),
+        room: adapter.getDiagnostics().room
+      };
+      // c) Companion 开着时 Overview 通过快捷键等外部途径直接挂载：Companion 自动收起
+      overviewBtn.click();
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      adapter.setOpen(true);
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      ovHost.insertAdjacentHTML('beforeend', '<div id="fake-overview-panel" data-testid="overview-panel" style="position:absolute;top:8px;right:8px;width:320px;height:200px">ov</div>');
+      await new Promise((resolve) => setTimeout(resolve, 80));
+      const closedByExternalOverview = !adapter.isOpen();
+
+      overviewBtn.removeEventListener('click', onOverviewToggle);
+      overviewBtn.removeAttribute('aria-pressed');
+      document.documentElement.style.removeProperty('--max-conversation-width');
+      shell.remove();
+      return {
+        mediumDiag, mediumReserve, mediumGutter, mediumInlineUntouched, mediumBackdropHidden,
+        mediumMsgRight, mediumInputRight, cardLeft,
+        largeDiag, largeReserve, largeGutter,
+        smallFillDiag, smallFillReserve, smallFillBackdropHidden,
+        restoredMediumRoom, closedDiag, closedHasMark, closedPad,
+        afterTakeover, afterOverviewClick, closedByExternalOverview
+      };
+    })()`);
+    assert.equal(nativeDockCheck.mediumDiag.room, "native", "原生 overview-panel-host 命中 native 让位");
+    assert.equal(nativeDockCheck.mediumDiag.breakpoint, "medium");
+    assert.equal(nativeDockCheck.mediumDiag.thread, "cascade-id");
+    assert.ok(parseFloat(nativeDockCheck.mediumReserve) >= 384, `medium 档应写入 --overview-panel-reserve，实际 ${nativeDockCheck.mediumReserve}`);
+    assert.equal(nativeDockCheck.mediumGutter, "0px");
+    assert.equal(nativeDockCheck.mediumInlineUntouched, "0px", "不改写宿主原生 inline style");
+    assert.equal(nativeDockCheck.mediumBackdropHidden, true, "让位态不显示多余毛玻璃背板");
+    assert.ok(nativeDockCheck.mediumMsgRight <= nativeDockCheck.cardLeft - 7, `对话正文应被挤到卡片左侧（${nativeDockCheck.mediumMsgRight} <= ${nativeDockCheck.cardLeft - 7}）`);
+    assert.ok(nativeDockCheck.mediumInputRight <= nativeDockCheck.cardLeft - 7, `输入框应被挤到卡片左侧（${nativeDockCheck.mediumInputRight} <= ${nativeDockCheck.cardLeft - 7}）`);
+    assert.equal(nativeDockCheck.largeDiag.room, "native");
+    assert.equal(nativeDockCheck.largeDiag.breakpoint, "large");
+    assert.equal(nativeDockCheck.largeReserve, "0px", "large 档正文居中不推挤");
+    assert.ok(parseFloat(nativeDockCheck.largeGutter) >= 384, `large 档应写入 --overview-panel-gutter-reserve，实际 ${nativeDockCheck.largeGutter}`);
+    assert.equal(nativeDockCheck.smallFillDiag.breakpoint, "small");
+    assert.equal(nativeDockCheck.smallFillDiag.room, null);
+    assert.equal(nativeDockCheck.smallFillReserve, "0px");
+    assert.equal(nativeDockCheck.smallFillBackdropHidden, false, "small 浮层态恢复羽化毛玻璃背板");
+    assert.equal(nativeDockCheck.restoredMediumRoom, "native");
+    assert.equal(nativeDockCheck.closedDiag.room, null);
+    assert.equal(nativeDockCheck.closedHasMark, false, "关闭后清理 data-companion-dock");
+    assert.equal(nativeDockCheck.closedPad, 0, "关闭后对话区恢复原留白");
+    assert.deepEqual(nativeDockCheck.afterTakeover, {
+      companionOpen: true, overviewClicks: 1, overviewPressed: "false", room: "native", breakpoint: "medium"
+    }, "打开 Companion 时应关掉原生 Overview 并保持 native 让位");
+    assert.deepEqual(nativeDockCheck.afterOverviewClick, {
+      companionOpen: false, overviewPressed: "true", room: null
+    }, "点击原生 Overview 开关时 Companion 应立即让出");
+    assert.equal(nativeDockCheck.closedByExternalOverview, true, "原生 Overview 经快捷键打开时 Companion 应自动收起");
+
+    // 2) 钩子全无（无 data-cascade-id / 无 overview-panel-host / 无 --overview-panel-reserve）：退到 composer 定位 + pad 让位
+    const padFallbackCheck = await evaluate(`(async () => {
+      const wrap = document.createElement('div');
+      wrap.id = 'hookless-wrap';
+      wrap.style.cssText = 'position:fixed;left:0;top:40px;right:0;bottom:0;background:#fff';
+      wrap.innerHTML = '<div id="hookless-pane" style="width:100%;height:100%"><div id="hookless-msg" style="width:100%;height:200px">plain chat</div><textarea id="hookless-input" style="box-sizing:border-box;width:100%;height:60px"></textarea></div>';
+      document.body.append(wrap);
+      adapter.setOpen(true);
+      await new Promise((resolve) => setTimeout(resolve, 560));
+      const diag = adapter.getDiagnostics();
+      const cardLeft = document.getElementById('agent-companion-rail').getBoundingClientRect().left + 10;
+      const msgRight = document.getElementById('hookless-msg').getBoundingClientRect().right;
+      const inputRight = document.getElementById('hookless-input').getBoundingClientRect().right;
+      adapter.setOpen(false);
+      await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+      const restoredPad = parseFloat(getComputedStyle(document.getElementById('hookless-pane')).paddingRight);
+      const restoredMark = document.getElementById('hookless-pane').hasAttribute('data-companion-dock');
+      wrap.remove();
+      return { diag, cardLeft, msgRight, inputRight, restoredPad, restoredMark };
+    })()`);
+    assert.equal(padFallbackCheck.diag.thread, "composer", "钩子全无时退到输入框主面板");
+    assert.equal(padFallbackCheck.diag.room, "pad", "原生变量不生效时退到 pad 让位");
+    assert.ok(padFallbackCheck.diag.roomFallbacks >= 1, "降级计入 roomFallbacks");
+    assert.ok(padFallbackCheck.msgRight <= padFallbackCheck.cardLeft - 7, `pad 让位后正文不被遮挡（${padFallbackCheck.msgRight} <= ${padFallbackCheck.cardLeft - 7}）`);
+    assert.ok(padFallbackCheck.inputRight <= padFallbackCheck.cardLeft - 7, `pad 让位后输入框不被遮挡（${padFallbackCheck.inputRight} <= ${padFallbackCheck.cardLeft - 7}）`);
+    assert.equal(padFallbackCheck.restoredPad, 0, "关闭后 pad 恢复原状");
+    assert.equal(padFallbackCheck.restoredMark, false);
+
+    // 3) pad 也不生效时（例如面板内部子元素写死 100vw 或不受 padding 约束）退到 clamp 限制容器宽度，且弹层不随容器收窄漂移
+    const clampFallbackCheck = await evaluate(`(async () => {
+      const style = document.createElement('style');
+      style.textContent = '#clamp-pane { padding-right: 0 !important; }';
+      document.head.append(style);
+      const wrap = document.createElement('div');
+      wrap.id = 'clamp-wrap';
+      wrap.style.cssText = 'position:fixed;left:0;top:40px;right:0;bottom:0;background:#fff';
+      wrap.innerHTML = '<div id="clamp-pane" data-cascade-id="5f13e99e-f461-4309-9796-ce99e2b141ef" style="width:100%;height:100%;overflow:hidden"><div id="clamp-msg" style="width:100%;height:200px">clamped chat</div></div>';
+      document.body.append(wrap);
+      adapter.setOpen(true);
+      await new Promise((resolve) => setTimeout(resolve, 560));
+      const diag1 = adapter.getDiagnostics();
+      const rail1 = document.getElementById('agent-companion-rail').getBoundingClientRect();
+      const paneRight1 = document.getElementById('clamp-pane').getBoundingClientRect().right;
+      // 再跑一轮帧确认 rail 不会因为 clamp 缩小 pane 而继续往左漂移
+      await new Promise((resolve) => setTimeout(resolve, 140));
+      const rail2 = document.getElementById('agent-companion-rail').getBoundingClientRect();
+      adapter.setOpen(false);
+      await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+      const restoredWidth = document.getElementById('clamp-pane').getBoundingClientRect().width;
+      wrap.remove();
+      style.remove();
+      return { diag1, rail1Left: rail1.left, rail2Left: rail2.left, cardLeft: rail1.left + 10, paneRight1, restoredWidth, innerWidth };
+    })()`);
+    assert.equal(clampFallbackCheck.diag1.room, "clamp", "pad 实测不生效时退到 clamp 让位");
+    assert.ok(clampFallbackCheck.paneRight1 <= clampFallbackCheck.cardLeft - 7, "clamp 后容器右缘不进入卡片区");
+    assert.ok(Math.abs(clampFallbackCheck.rail1Left - clampFallbackCheck.rail2Left) <= 1, "clamp 后弹层保持稳定不往左漂移");
+    assert.equal(clampFallbackCheck.restoredWidth, clampFallbackCheck.innerWidth, "关闭后容器恢复原宽");
+
     // threads：地址里的会话 id、路由跳转、订阅
     await evaluate(`(() => {
       globalThis.threads = createAntigravityThreads({ document, onError: (error) => errors.push(error.message) });
@@ -371,13 +575,42 @@ try {
     // 侧栏颜色标记：第一级 [data-cascade-id]；React 替换条目后补回；没有自动化属性时退到 /c/<id> 链接
     const other = "116aed13-e977-429d-9b9e-ba854977fd4a";
     const third = "0a2b3c4d-1111-4222-8333-944455556666";
-    await evaluate(`document.body.insertAdjacentHTML('beforeend', '<nav id="side"><div data-sidebar-row-id="${id}"><div id="row1" class="rounded-lg" data-cascade-id="${id}"><a href="/c/${id}"></a>Pi</div></div><div data-sidebar-row-id="${other}"><div id="row2" data-cascade-id="${other}">Ping</div></div></nav><main id="pane" data-cascade-id="${id}" style="height:400px">正文</main>')`);
+    await evaluate(`document.body.insertAdjacentHTML('beforeend', '<nav id="side"><div data-sidebar-row-id="${id}"><div id="row1" class="rounded-lg" style="padding-left:30px" data-cascade-id="${id}"><a href="/c/${id}" aria-label="Pi"></a><span class="truncate">Pi</span><div class="agy-row-actions"><button id="ag-arch" class="agy-btn h-6 w-6"><svg width="16" height="16"><circle cx="8" cy="8" r="2"/></svg></button></div></div></div><div data-sidebar-row-id="${other}"><div id="row2" style="padding-left:8px" data-cascade-id="${other}">Ping</div></div></nav><main id="pane" data-cascade-id="${id}" style="height:400px">正文</main>')`);
     await evaluate(`threads.setMarks([{ id: "${id}", color: 2 }, { id: "bad", color: 1 }, { id: "${other}", color: 99 }])`);
     assert.equal(await evaluate("document.getElementById('row1').getAttribute('data-agent-companion-task')"), "2");
     assert.equal(await evaluate("document.getElementById('row2').hasAttribute('data-agent-companion-task')"), false, "颜色越界不标");
     assert.equal(await evaluate("document.getElementById('pane').hasAttribute('data-agent-companion-task')"), false, "正文区的对话容器不是侧栏条目");
     assert.equal(await evaluate("document.getElementById('row1').className"), "rounded-lg", "不改原生 class");
-    assert.notEqual(await evaluate("getComputedStyle(document.getElementById('row1')).boxShadow"), "none", "画出左侧竖条");
+    assert.equal(await evaluate("getComputedStyle(document.getElementById('row1')).backgroundImage"), "none", "不铺整行底色，避免遮盖原生选中态");
+    assert.equal(await evaluate("getComputedStyle(document.getElementById('row1')).boxShadow"), "none", "不再画左侧弯色条");
+    assert.equal(await evaluate("getComputedStyle(document.getElementById('row1'), '::after').width"), "6px", "用左侧 6px 圆点标识看板任务");
+    // 侧栏悬停「加入/移出看板」按钮：挂入 .agy-row-actions 并抄原生按钮 class，点击触发回调且不冒泡导航
+    const hoverActionCheck = await evaluate(`(() => {
+      const triggered = [];
+      let rowClicks = 0;
+      const row1 = document.getElementById('row1');
+      row1.addEventListener('click', () => { rowClicks += 1; });
+      threads.setRowAction({
+        state: (tid) => tid === "${id}" ? { active: true, title: "移出任务看板", label: "移出任务看板" } : { active: false, title: "加入任务看板", label: "加入任务看板" },
+        onTrigger: (payload) => triggered.push(payload)
+      });
+      row1.dispatchEvent(new PointerEvent('pointerover', { bubbles: true }));
+      const btn = row1.querySelector('[data-agent-companion-row-action]');
+      const inActions = btn?.parentElement?.classList.contains('agy-row-actions') ?? false;
+      const cls = btn?.className ?? '';
+      const active = btn?.dataset.active ?? '';
+      btn?.click();
+      row1.dispatchEvent(new PointerEvent('pointerout', { bubbles: true, relatedTarget: document.body }));
+      const removedAfterLeave = !document.querySelector('[data-agent-companion-row-action]');
+      threads.setRowAction(null);
+      return { inActions, cls, active, triggered, rowClicks, removedAfterLeave };
+    })()`);
+    assert.equal(hoverActionCheck.inActions, true, "悬停按钮挂入原生 .agy-row-actions");
+    assert.equal(hoverActionCheck.cls, "agy-btn h-6 w-6", "悬停按钮样式对齐原生动作按钮");
+    assert.equal(hoverActionCheck.active, "true");
+    assert.deepEqual(hoverActionCheck.triggered, [{ id, title: "Pi", projectId: null }]);
+    assert.equal(hoverActionCheck.rowClicks, 0, "点加入看板按钮不触发打开会话");
+    assert.equal(hoverActionCheck.removedAfterLeave, true, "移出条目后清理悬停按钮");
     await evaluate(`document.getElementById('row1').outerHTML = '<div id="row1b" data-cascade-id="${id}">Pi</div>'`);
     await evaluate("new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)))");
     assert.equal(await evaluate("document.getElementById('row1b').getAttribute('data-agent-companion-task')"), "2", "重绘后补回");
@@ -440,7 +673,7 @@ try {
     // dispose 清理干净
     await evaluate("adapter.dispose(); threads.dispose(); unsubscribe()");
     assert.equal(await evaluate("document.querySelectorAll('[data-agent-companion-task]').length + (document.getElementById('agent-companion-thread-marks') ? 1 : 0)"), 0, "撤掉标记与样式");
-    assert.equal(await evaluate("!!document.getElementById('agent-companion-rail') || !!document.getElementById('agent-companion-entry') || document.querySelectorAll('[data-agent-companion-entry]').length > 0"), false);
+    assert.equal(await evaluate("!!document.getElementById('agent-companion-rail') || !!document.getElementById('agent-companion-entry') || !!document.getElementById('agent-companion-rail-dock-style') || !!document.getElementById('agent-companion-rail-dock-probe') || document.querySelectorAll('[data-agent-companion-entry], [data-companion-dock]').length > 0"), false);
     assert.equal(await evaluate("host.isConnected"), false);
     assert.deepEqual(await evaluate("errors"), []);
     console.log("antigravity adapter smoke ok");

@@ -26,7 +26,7 @@ export function mount({ root, rpc, effects, signal }) {
       --accent:var(--cc-card-accent,#2563eb);
       font-family:var(--cc-card-font,var(--hg-font-family,inherit));letter-spacing:-.006em;-webkit-font-smoothing:antialiased}
     *{box-sizing:border-box}
-    .row{display:flex;align-items:center;gap:8px;padding:8px 10px 8px 13px;font-size:12px;line-height:1.35}
+    .row{display:flex;align-items:center;gap:8px;padding:10px calc(var(--cc-card-pad-x,13px) - 2px) 10px var(--cc-card-pad-x,13px);font-size:12px;line-height:1.35}
     .dot{flex:none;width:6px;height:6px;border-radius:50%;background:transparent;border:1px solid var(--text)}
     .dot[data-tone=ok]{background:var(--cc-ok,#238559);border-color:transparent}
     .dot[data-tone=warn]{background:var(--cc-warn,#9f4f0c);border-color:transparent}

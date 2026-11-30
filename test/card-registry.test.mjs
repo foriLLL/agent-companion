@@ -49,10 +49,13 @@ test("validateManifest 接受合法 manifest 并拒绝未知字段与非法枚�
   assert.equal(validated.title, "Alpha");
   assert.throws(() => validated.title = "nope", TypeError);
   assert.deepEqual(validateManifest(manifest({ capabilities: ["threads", "overlay", "attention"] })).capabilities, ["threads", "overlay", "attention"]);
+  assert.equal(validateManifest(manifest({ layout: { height: "content", minHeight: 0, scroll: "outer", collapsible: false } })).layout.collapsible, false);
+  assert.equal(validateManifest(manifest()).layout.collapsible, undefined);
 
   const cases = [
     [manifest({ extra: true }), "UNKNOWN_FIELD", "extra"],
     [manifest({ layout: { height: "content", minHeight: 0, scroll: "outer", width: 1 } }), "UNKNOWN_FIELD", "layout.width"],
+    [manifest({ layout: { height: "content", minHeight: 0, scroll: "outer", collapsible: "no" } }), "INVALID_TYPE", "layout.collapsible"],
     [manifest({ layout: { height: "fixed", minHeight: 0, scroll: "outer" } }), "INVALID_VALUE", "layout.height"],
     [manifest({ layout: { height: "content", minHeight: -1, scroll: "outer" } }), "INVALID_VALUE", "layout.minHeight"],
     [manifest({ layout: { height: "content", minHeight: 0, scroll: "both" } }), "INVALID_VALUE", "layout.scroll"],

@@ -1,7 +1,41 @@
 import { createSettingsPanel } from "./settings-panel.mjs";
+import { createCardNav } from "./card-nav.mjs";
+import { createScrollHandoff, forwardOuterWheel } from "./scroll-handoff.mjs";
+
+const COLLAPSE_STORAGE_KEY = "agent-companion.shell.collapsed";
+const VALID_HEADER_TONES = new Set(["", "muted", "warn", "danger", "ok"]);
+const HEADER_TEXT_LIMIT = 80;
+
+function readCollapsedSet(storage) {
+  if (!storage || typeof storage.getItem !== "function") return new Set();
+  try {
+    const raw = storage.getItem(COLLAPSE_STORAGE_KEY);
+    if (!raw) return new Set();
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return new Set();
+    return new Set(parsed.filter((item) => typeof item === "string" && item.length > 0));
+  } catch {
+    return new Set();
+  }
+}
+
+function writeCollapsedSet(storage, set) {
+  if (!storage || typeof storage.setItem !== "function") return;
+  try {
+    storage.setItem(COLLAPSE_STORAGE_KEY, JSON.stringify([...set]));
+  } catch {
+    // 存档受限时忽略持久化失败，不影响当前会话的折叠交互。
+  }
+}
+
+function sanitizeHeaderText(value) {
+  if (typeof value !== "string") return "";
+  const compact = value.replace(/\s+/g, " ").trim();
+  return compact.length > HEADER_TEXT_LIMIT ? `${compact.slice(0, HEADER_TEXT_LIMIT - 1)}…` : compact;
+}
 
 // 外框属于平台；业务只能在内层 ShadowRoot 内渲染。
-export function createCardShell({ document: doc = document, hostId = "agent-companion-root" } = {}) {
+export function createCardShell({ document: doc = document, hostId = "agent-companion-root", storage = null } = {}) {
   const host = doc.createElement("div");
   host.id = hostId;
   host.setAttribute("aria-label", "Companion 卡片");
@@ -12,14 +46,57 @@ export function createCardShell({ document: doc = document, hostId = "agent-comp
     :host { font-family:var(--cc-card-font,var(--hg-font-family,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif));
       -webkit-font-smoothing:antialiased;letter-spacing:-.006em; }
     .shell { display:block;min-width:0; }
-    .stack { display:flex;flex-direction:column;gap:var(--cc-card-gap,24px);min-width:0;reading-flow:flex-visual; }
-    .slot { display:block;flex:none;min-width:0;width:100%;box-sizing:border-box;
-      border:0;border-radius:var(--cc-card-radius,var(--hg-panel-radius,20px));
+    .stack { display:flex;flex-direction:column;gap:var(--cc-card-gap,12px);min-width:0;reading-flow:flex-visual; }
+    .slot { position:relative;display:block;flex:none;min-width:0;width:100%;box-sizing:border-box;
+      border:0;border-radius:var(--cc-card-radius,var(--hg-panel-radius,16px));
       background:var(--cc-card-surface,var(--hg-card-bg,var(--cc-card-bg,Canvas)));color:var(--cc-card-fg,CanvasText);
       box-shadow:var(--cc-card-shadow,var(--hg-panel-shadow,var(--elevation-prominent,0 0 0 .5px rgba(26,28,31,.117),0 3px 7.5px #0000000a,0 0 20px #0000000d)));
-      overflow:clip;contain:layout style; }
+      overflow:clip;contain:style;transition:box-shadow .22s ease; }
     .slot[hidden] { display:none; }
+    .slot[data-nav-flash="true"] {
+      box-shadow:inset 0 0 0 1.5px color-mix(in srgb,var(--cc-card-fg,currentColor) 36%,transparent),
+        var(--cc-card-shadow,var(--hg-panel-shadow,var(--elevation-prominent,0 0 0 .5px rgba(26,28,31,.117),0 3px 7.5px #0000000a,0 0 20px #0000000d)));
+    }
+    /* B1 统一吸顶轻标题条：承载折叠/展开、标题摘要，并在鼠标停于标题条上滚动时直接驱动外层容器。 */
+    .slot-bar {
+      position:sticky;top:0;z-index:3;display:flex;align-items:center;gap:6px;width:100%;min-width:0;min-height:36px;
+      margin:0;padding:11px var(--cc-card-pad-x,16px) 8px calc(var(--cc-card-pad-x,16px) - 2px);border:0;box-sizing:border-box;text-align:left;cursor:pointer;user-select:none;
+      font:inherit;color:inherit;
+      background:color-mix(in srgb,var(--cc-card-bg,Canvas) 94%,transparent);
+      backdrop-filter:blur(8px);-webkit-backdrop-filter:blur(8px);
+      transition:background-color .12s ease;
+    }
+    .slot[data-collapsed="true"] > .slot-bar { padding-top:10px;padding-bottom:10px; }
+    .slot-bar:hover { background:color-mix(in srgb,var(--cc-card-bg,Canvas) 88%,var(--cc-card-hover,rgba(127,127,127,.08))); }
+    .slot-bar:focus-visible { outline:2px solid var(--cc-card-focus,var(--color-token-focus-border,#3a83f7));outline-offset:-2px; }
+    .slot-chev { flex:none;width:13px;height:13px;color:var(--cc-card-fg-muted,color-mix(in srgb,currentColor 50%,transparent));
+      transition:transform .16s cubic-bezier(.22,1,.36,1),color .12s ease; }
+    .slot-bar:hover .slot-chev { color:var(--cc-card-fg,currentColor); }
+    .slot[data-collapsed="true"] .slot-chev { transform:rotate(-90deg); }
+    .slot-title { flex:none;font-size:12px;font-weight:560;line-height:1.3;color:var(--cc-card-fg,currentColor);white-space:nowrap; }
+    .slot-summary { margin-left:auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;
+      font-size:11px;font-weight:450;line-height:1.3;color:var(--cc-card-fg-muted,color-mix(in srgb,currentColor 52%,transparent)); }
+    .slot-summary:empty { display:none; }
+    .slot-summary[data-tone="warn"] { color:var(--cc-warn,#9f4f0c);font-weight:500; }
+    .slot-summary[data-tone="danger"] { color:var(--cc-danger,#c42b25);font-weight:500; }
+    .slot-summary[data-tone="ok"] { color:var(--cc-ok,#238559);font-weight:500; }
+    .slot:not([data-collapsed="true"]) .slot-summary[data-collapsed-only="true"] { display:none; }
+    .body { position:relative;display:block;min-width:0; }
     .content { display:block;min-width:0; }
+    /* 折叠保留内部 DOM、scrollTop 与正在播放的媒体（不设 display:none 避免重置滚动与媒体状态）。 */
+    .slot[data-collapsed="true"] > .body {
+      height:0 !important;min-height:0 !important;max-height:0 !important;overflow:hidden !important;
+      visibility:hidden;pointer-events:none;
+    }
+    .slot[data-collapsed="true"] > .error { display:none; }
+    .edge-glow {
+      position:absolute;left:14px;right:14px;height:2px;border-radius:99px;pointer-events:none;z-index:4;
+      background:linear-gradient(90deg,transparent,color-mix(in srgb,var(--cc-card-fg,currentColor) 26%,transparent),transparent);
+      opacity:0;transition:opacity .18s ease;
+    }
+    .edge-glow[data-edge="top"] { top:0; }
+    .edge-glow[data-edge="bottom"] { bottom:0; }
+    .edge-glow[data-show="true"] { opacity:1; }
     .error { padding:24px 16px;min-height:140px;box-sizing:border-box; }
     .error[hidden],.content[hidden] { display:none; }
     .error p { font-size:12.5px;line-height:1.6;overflow-wrap:anywhere;color:var(--cc-card-fg-muted,inherit); }
@@ -27,7 +104,7 @@ export function createCardShell({ document: doc = document, hostId = "agent-comp
       border:1px solid var(--cc-card-border,color-mix(in srgb,currentColor 14%,transparent));
       border-radius:8px;background:transparent;color:inherit; }
     .error button:hover { background:var(--cc-card-hover,color-mix(in srgb,currentColor 7%,transparent)); }
-    .platform-bar { display:flex;align-items:center;justify-content:flex-end;gap:8px;margin-bottom:8px;
+    .platform-bar { display:flex;align-items:center;justify-content:flex-end;gap:8px;margin-bottom:6px;
       min-width:0;color:var(--cc-card-fg,CanvasText); }
     .platform-bar[hidden], .platform-bar [hidden] { display:none; }
     .platform-bar .brand { display:none;align-items:center;gap:6px;margin-right:auto;min-width:0;
@@ -73,11 +150,23 @@ export function createCardShell({ document: doc = document, hostId = "agent-comp
       border-radius:0;background:transparent;box-shadow:none;
       border-top:1px solid var(--cc-card-border,rgba(17,24,39,.09));
     }
+    :host([data-surface="unified"]) .slot[data-nav-flash="true"] {
+      box-shadow:inset 0 0 0 1.5px color-mix(in srgb,var(--cc-card-fg,currentColor) 32%,transparent);
+    }
+    :host([data-surface="unified"]) .slot-bar {
+      min-height:32px;padding:7px 12px 6px 11px;
+    }
+    :host([data-surface="unified"]) .slot[data-collapsed="true"] > .slot-bar {
+      padding-top:7px;padding-bottom:7px;
+    }
     :host([data-surface="unified"]) #companion-settings {
       margin:0;border-radius:0;box-shadow:none;background:transparent;
       border-top:1px solid var(--cc-card-border,rgba(17,24,39,.09));
     }
     :host([data-surface="unified"]) .platform-bar[hidden] ~ #companion-settings { border-top:0; }
+    @media (prefers-reduced-motion:reduce) {
+      .slot, .slot-bar, .slot-chev, .edge-glow { transition:none !important; }
+    }
   `;
   const shell = doc.createElement("div");
   shell.className = "shell";
@@ -103,11 +192,80 @@ export function createCardShell({ document: doc = document, hostId = "agent-comp
   stack.className = "stack";
   shell.append(platformBar, stack);
   root.append(style, shell);
+
   const slots = new Map();
+  let collapseStorage = storage;
+  let collapsedIds = readCollapsedSet(collapseStorage);
   let settings;
+  let hostVisible = true;
   let updateTimer = null;
   let stopUpdateRefresh = () => {};
   const win = doc.defaultView ?? globalThis;
+  const flashTimers = new Map();
+  const brakeTimers = new Map();
+
+  const flashEdgeBrake = (slot, dir) => {
+    if (!slot?.topGlow || !slot?.bottomGlow) return;
+    const target = dir < 0 ? slot.topGlow : slot.bottomGlow;
+    const other = dir < 0 ? slot.bottomGlow : slot.topGlow;
+    delete other.dataset.show;
+    target.dataset.show = "true";
+    const prev = brakeTimers.get(slot.id);
+    if (prev) win.clearTimeout?.(prev);
+    brakeTimers.set(slot.id, win.setTimeout?.(() => {
+      delete slot.topGlow.dataset.show;
+      delete slot.bottomGlow.dataset.show;
+      brakeTimers.delete(slot.id);
+    }, 220));
+  };
+
+  const scrollHandoff = createScrollHandoff({ onEdgeBrake: flashEdgeBrake });
+
+  const orderedVisibleSlots = () => {
+    const domOrder = [...stack.children];
+    return [...slots.values()]
+      .filter((entry) => !entry.outer.hidden)
+      .sort((left, right) => {
+        const diff = (Number(left.outer.style.order) || 0) - (Number(right.outer.style.order) || 0);
+        if (diff) return diff;
+        const domDiff = domOrder.indexOf(left.outer) - domOrder.indexOf(right.outer);
+        return domDiff || (left.seq - right.seq);
+      });
+  };
+
+  const nav = createCardNav({
+    document: doc,
+    host,
+    stack,
+    getItems: () => orderedVisibleSlots().map((entry) => ({
+      id: entry.id,
+      title: entry.headerTitle,
+      summary: entry.headerSummary,
+      collapsed: entry.collapsed,
+      element: entry.outer
+    })),
+    isSuppressed: () => !hostVisible || Boolean(settings && !settings.element.hidden),
+    onJump: (id, outer) => {
+      const entry = slots.get(id);
+      if (!entry) return;
+      if (entry.collapsed) entry.setCollapsed(false);
+      if (outer && typeof outer.scrollTo === "function") {
+        const outerRect = outer.getBoundingClientRect();
+        const slotRect = entry.outer.getBoundingClientRect();
+        const top = Math.max(0, outer.scrollTop + (slotRect.top - outerRect.top) - 6);
+        const reduce = Boolean(win.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches);
+        outer.scrollTo({ top, behavior: reduce ? "auto" : "smooth" });
+      }
+      entry.outer.dataset.navFlash = "true";
+      const prev = flashTimers.get(id);
+      if (prev) win.clearTimeout?.(prev);
+      flashTimers.set(id, win.setTimeout?.(() => {
+        delete entry.outer.dataset.navFlash;
+        flashTimers.delete(id);
+      }, 420));
+    }
+  });
+
   // 有新版本要手动处理，或刚自动更新完还没看过说明时，在「卡片配置」上标红点。
   function markUpdate(status) {
     const manual = status?.available && (!status.canApply || !status.auto || status.error) && !status.pending;
@@ -118,27 +276,81 @@ export function createCardShell({ document: doc = document, hostId = "agent-comp
   }
   const toggleSettings = () => {
     if (!settings) return;
-    if (!settings.element.hidden) settings.close();
-    else {
+    if (!settings.element.hidden) {
+      settings.close();
+      nav.scheduleSync();
+    } else {
       settingsButton.setAttribute("aria-expanded", "true");
       void settings.open();
+      nav.scheduleSync();
     }
   };
   settingsButton.addEventListener("click", toggleSettings);
 
+  let nextSeq = 0;
+
   function add(manifest, retry) {
+    const id = manifest.id;
+    // 默认 opt-in：避免给尚未适配 data-has-slot-bar 的既有第三方插件增加重复标题栏。
+    const collapsible = manifest.layout?.collapsible === true;
     const outer = doc.createElement("section");
     outer.className = "slot";
-    outer.dataset.card = manifest.id;
+    outer.dataset.card = id;
+    outer.dataset.collapsible = String(collapsible);
     outer.setAttribute("aria-label", manifest.title);
+
+    let bar = null;
+    let titleEl = null;
+    let summaryEl = null;
+    let onBarWheel = null;
+    if (collapsible) {
+      bar = doc.createElement("button");
+      bar.type = "button";
+      bar.className = "slot-bar";
+      bar.setAttribute("aria-expanded", "true");
+      bar.innerHTML = '<svg class="slot-chev" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>';
+      titleEl = doc.createElement("span");
+      titleEl.className = "slot-title";
+      titleEl.textContent = manifest.title;
+      summaryEl = doc.createElement("span");
+      summaryEl.className = "slot-summary";
+      bar.append(titleEl, summaryEl);
+      onBarWheel = (event) => {
+        nav.clearPin();
+        forwardOuterWheel(event, host);
+      };
+      bar.addEventListener("wheel", onBarWheel, { passive: false });
+      outer.append(bar);
+    }
+
+    const body = doc.createElement("div");
+    body.className = "body";
     const content = doc.createElement("div");
     content.className = "content";
     content.style.minHeight = `${manifest.layout.minHeight}px`;
     content.style.overflowY = manifest.layout.scroll === "inner" ? "auto" : "visible";
+    if (manifest.layout.scroll === "inner") {
+      content.style.overscrollBehavior = "contain";
+    }
     if (manifest.layout.height === "viewport") {
       content.style.height = "var(--cc-card-height, min(640px, 70vh))";
     }
+    if (collapsible) {
+      // 通知卡片内部 Shadow DOM 已有平台吸顶标题栏，允许卡片按需隐藏重复大标题。
+      content.setAttribute("data-has-slot-bar", "true");
+    }
     const cardRoot = content.attachShadow({ mode: "open" });
+
+    const topGlow = doc.createElement("div");
+    topGlow.className = "edge-glow";
+    topGlow.dataset.edge = "top";
+    topGlow.setAttribute("aria-hidden", "true");
+    const bottomGlow = doc.createElement("div");
+    bottomGlow.className = "edge-glow";
+    bottomGlow.dataset.edge = "bottom";
+    bottomGlow.setAttribute("aria-hidden", "true");
+    body.append(content, topGlow, bottomGlow);
+
     const errorBox = doc.createElement("div");
     errorBox.className = "error";
     errorBox.hidden = true;
@@ -151,20 +363,114 @@ export function createCardShell({ document: doc = document, hostId = "agent-comp
     button.textContent = "重试";
     button.addEventListener("click", retry);
     errorBox.append(title, message, button);
-    outer.append(content, errorBox);
+
+    outer.append(body, errorBox);
     stack.append(outer);
-    const slot = {
-      outer, root: cardRoot,
+
+    const onBarClick = () => { entry.setCollapsed(!entry.collapsed); };
+    const onContentWheel = (event) => {
+      scrollHandoff.handleWheel(event, { boundary: content, host, slot: entry });
+    };
+
+    const entry = {
+      id,
+      seq: ++nextSeq,
+      outer,
+      root: cardRoot,
+      topGlow,
+      bottomGlow,
+      collapsible,
+      collapsed: false,
+      headerTitle: manifest.title,
+      headerSummary: "",
+      setCollapsed(next) {
+        if (!collapsible) return false;
+        const flag = Boolean(next);
+        if (entry.collapsed === flag) return flag;
+        entry.collapsed = flag;
+        if (flag) {
+          outer.dataset.collapsed = "true";
+          bar?.setAttribute("aria-expanded", "false");
+          content.setAttribute("inert", "");
+          collapsedIds.add(id);
+        } else {
+          delete outer.dataset.collapsed;
+          bar?.setAttribute("aria-expanded", "true");
+          content.removeAttribute("inert");
+          collapsedIds.delete(id);
+        }
+        writeCollapsedSet(collapseStorage, collapsedIds);
+        nav.scheduleSync();
+        return flag;
+      },
+      setHeader(next = {}) {
+        if (!next || typeof next !== "object") return;
+        let changed = false;
+        if (Object.hasOwn(next, "title")) {
+          const text = sanitizeHeaderText(next.title) || manifest.title;
+          if (text !== entry.headerTitle) {
+            entry.headerTitle = text;
+            if (titleEl) titleEl.textContent = text;
+            changed = true;
+          }
+        }
+        if (Object.hasOwn(next, "summary")) {
+          const text = sanitizeHeaderText(next.summary);
+          if (text !== entry.headerSummary) {
+            entry.headerSummary = text;
+            if (summaryEl) summaryEl.textContent = text;
+            changed = true;
+          }
+        }
+        if (summaryEl && Object.hasOwn(next, "tone")) {
+          const tone = VALID_HEADER_TONES.has(next.tone) ? next.tone : "";
+          if (tone) summaryEl.dataset.tone = tone;
+          else delete summaryEl.dataset.tone;
+        }
+        if (summaryEl && Object.hasOwn(next, "collapsedOnly")) {
+          if (next.collapsedOnly) summaryEl.dataset.collapsedOnly = "true";
+          else delete summaryEl.dataset.collapsedOnly;
+        }
+        if (changed) nav.scheduleSync();
+      },
       showError(error) {
+        body.hidden = true;
         content.hidden = true;
         errorBox.hidden = false;
         message.textContent = error?.message || "卡片加载失败，请重试";
+        nav.scheduleSync();
       },
-      clearError() { content.hidden = false; errorBox.hidden = true; },
-      remove() { button.removeEventListener("click", retry); outer.remove(); slots.delete(manifest.id); }
+      clearError() {
+        body.hidden = false;
+        content.hidden = false;
+        errorBox.hidden = true;
+        nav.scheduleSync();
+      },
+      remove() {
+        button.removeEventListener("click", retry);
+        if (bar) bar.removeEventListener("click", onBarClick);
+        if (bar && onBarWheel) bar.removeEventListener("wheel", onBarWheel);
+        content.removeEventListener("wheel", onContentWheel);
+        const fTimer = flashTimers.get(id);
+        if (fTimer) { win.clearTimeout?.(fTimer); flashTimers.delete(id); }
+        const bTimer = brakeTimers.get(id);
+        if (bTimer) { win.clearTimeout?.(bTimer); brakeTimers.delete(id); }
+        outer.remove();
+        slots.delete(id);
+        nav.scheduleSync();
+      }
     };
-    slots.set(manifest.id, slot);
-    return slot;
+
+    content.addEventListener("wheel", onContentWheel, { passive: false });
+
+    if (bar) {
+      bar.addEventListener("click", onBarClick);
+      if (collapsedIds.has(id)) entry.setCollapsed(true);
+    }
+
+    slots.set(id, entry);
+    nav.scheduleSync();
+    return entry;
   }
 
   function reorder(order) {
@@ -180,15 +486,24 @@ export function createCardShell({ document: doc = document, hostId = "agent-comp
       }
       anchor = slot.outer;
     }
+    nav.scheduleSync();
   }
 
   return {
     host, root, add, reorder,
+    configureCollapseStorage(nextStorage) {
+      collapseStorage = nextStorage ?? null;
+      collapsedIds = readCollapsedSet(collapseStorage);
+      for (const entry of slots.values()) {
+        if (entry.collapsible) entry.setCollapsed(collapsedIds.has(entry.id));
+      }
+    },
     configureSettings({ call, connection, cardSettings }) {
       if (settings) return;
       settings = createSettingsPanel({ document: doc, call, connection, cardSettings, onUpdateStatus: markUpdate, onClose() {
         settingsButton.setAttribute("aria-expanded", "false");
         settingsButton.focus({ preventScroll: true });
+        nav.scheduleSync();
       } });
       // 更新状态只读后台本地记录，不访问网络。后台每 6 小时检查一次，结果不会推给页面：
       // 红点在挂载时、每 5 分钟、Codex 窗口回到前台时各同步一次，后台刚发现新版本也能很快标上。
@@ -216,7 +531,13 @@ export function createCardShell({ document: doc = document, hostId = "agent-comp
     setEmptyState({ enabled, count }) {
       empty.hidden = count > 0;
       empty.textContent = enabled ? "暂无启用的卡片" : "卡片已关闭";
+      nav.scheduleSync();
     },
+    setVisible(next) {
+      hostVisible = Boolean(next);
+      nav.scheduleSync();
+    },
+    syncNav: () => nav.sync(),
     isSettingsOpen: () => Boolean(settings && !settings.element.hidden),
     // 页面整体重新注入（例如卸载插件后卡片目录变化）时，新外框接着打开设置并显示原来的提示。
     settingsState: () => (settings && !settings.element.hidden ? { open: true, notice: settings.notice?.() ?? "" } : null),
@@ -224,12 +545,23 @@ export function createCardShell({ document: doc = document, hostId = "agent-comp
       if (!settings || !settings.element.hidden) return;
       settingsButton.setAttribute("aria-expanded", "true");
       void settings.open({ notice });
+      nav.scheduleSync();
     },
     get: (id) => slots.get(id),
-    diagnostics: () => ({ count: slots.size, ids: [...slots.keys()] }),
+    diagnostics: () => ({
+      count: slots.size,
+      ids: [...slots.keys()],
+      collapsed: [...slots.values()].filter((entry) => entry.collapsed).map((entry) => entry.id),
+      nav: nav.diagnostics()
+    }),
     dispose() {
       settingsButton.removeEventListener("click", toggleSettings);
       stopUpdateRefresh();
+      nav.dispose();
+      for (const timer of flashTimers.values()) win.clearTimeout?.(timer);
+      flashTimers.clear();
+      for (const timer of brakeTimers.values()) win.clearTimeout?.(timer);
+      brakeTimers.clear();
       settings?.destroy();
       for (const slot of [...slots.values()]) slot.remove();
       host.remove();

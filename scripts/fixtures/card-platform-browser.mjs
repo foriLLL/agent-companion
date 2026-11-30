@@ -142,7 +142,7 @@ export async function matrix() {
           assert(roots.every(root => root instanceof ShadowRoot) && new Set(roots).size === slots.length, "每卡独立 ShadowRoot");
           for (let index = 1; index < slots.length; index++) {
             const gap = slots[index].getBoundingClientRect().top - slots[index - 1].getBoundingClientRect().bottom;
-            assert(Math.abs(gap - 24) <= 1, `gap ${gap}, mask=${mask}, placement=${placement}, order=${order}`); gapChecks++;
+            assert(Math.abs(gap - 12) <= 1, `gap ${gap}, mask=${mask}, placement=${placement}, order=${order}`); gapChecks++;
           }
           if (!enabled.length) assert(f.shell.host.isConnected && f.shell.root.querySelector('[aria-label="Companion 设置"]'), "空集合丢失设置入口");
           cases++;
@@ -758,4 +758,139 @@ export async function cardBundles() {
   }
 }
 
-export const scenarios = { matrix, incremental, failures, lateMount, rpcIsolation, discoveredCard, nativeIntegration, storageContracts, suspendPolicy, viewportScroll, settingsEntrypoints, settingsWithoutSummary, settingsLayout, settingsBundle, cardBundles };
+export async function scrollCollapseAndNav() {
+  const manifests = [
+    {
+      id: "strip", title: "状态条", version: 1, defaultEnabled: true, defaultOrder: 0,
+      layout: { height: "content", minHeight: 0, scroll: "outer" },
+      lifecycle: { start: "immediate", hidden: "retain" }, state: { scope: "target", version: 1 }, capabilities: []
+    },
+    {
+      id: "board", title: "任务卡", version: 1, defaultEnabled: true, defaultOrder: 1,
+      layout: { height: "content", minHeight: 160, scroll: "outer", collapsible: true },
+      lifecycle: { start: "immediate", hidden: "retain" }, state: { scope: "target", version: 1 }, capabilities: []
+    },
+    {
+      id: "media-a", title: "长列表甲", version: 1, defaultEnabled: true, defaultOrder: 2,
+      layout: { height: "viewport", minHeight: 320, scroll: "inner", collapsible: true },
+      lifecycle: { start: "first-visible", hidden: "retain" }, state: { scope: "target", version: 1 }, capabilities: []
+    },
+    {
+      id: "media-b", title: "长列表乙", version: 1, defaultEnabled: true, defaultOrder: 3,
+      layout: { height: "viewport", minHeight: 320, scroll: "inner", collapsible: true },
+      lifecycle: { start: "first-visible", hidden: "retain" }, state: { scope: "target", version: 1 }, capabilities: []
+    }
+  ];
+  const outer = document.createElement("div");
+  outer.setAttribute("data-agent-companion-scroller", "true");
+  outer.style.cssText = "position:fixed;top:40px;right:20px;width:360px;height:520px;overflow-y:auto;padding:8px 8px 16px 14px;box-sizing:border-box";
+  document.body.append(outer);
+  const localBackend = memory(), sessionBackend = memory();
+  let shell;
+  const renderers = Object.fromEntries(manifests.map((manifest) => [manifest.id, {
+    mount(ctx) {
+      const box = document.createElement("div");
+      box.style.cssText = manifest.id === "strip" ? "height:38px"
+        : manifest.id === "board" ? "height:220px"
+          : "height:1200px";
+      box.textContent = manifest.title;
+      ctx.root.append(box);
+      if (manifest.id === "board") ctx.setHeader?.({ title: "任务卡 3", summary: "1 待确认", tone: "warn" });
+      if (manifest.id === "media-a") ctx.setHeader?.({ summary: "23 部片单", collapsedOnly: true });
+      return { api: { ctx } };
+    }
+  }]));
+  const runtime = createCardRuntime({
+    manifests,
+    renderers,
+    config: { enabled: true, order: manifests.map((m) => m.id), cards: cardConfig(manifests.map((m) => m.id)) },
+    shellFactory: () => { shell = createCardShell(); return shell; },
+    adapterFactory: ({ host, onVisibilityChange }) => {
+      outer.append(host);
+      onVisibilityChange({ visible: true, placement: "standalone-button", reason: "fixture" });
+      return {
+        setPlacement() {}, setHasCards() {}, setOpen() {},
+        isPlaced: () => true, getDiagnostics: () => ({ mode: "standalone-button" }),
+        dispose() { host.remove(); }
+      };
+    },
+    rpcClient: createRpcClient({ binding: () => () => undefined }),
+    localStorage: localBackend,
+    sessionStorage: sessionBackend
+  });
+  try {
+    await settled(runtime.getDiagnostics ? { runtime } : null, []).catch(() => {});
+    await until(() => manifests.every((m) => runtime.getDiagnostics().cards[m.id]?.state === "active"), "scrollCollapseAndNav active");
+    await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+
+    // B1：非折叠卡无标题条，可折叠卡带吸顶标题条与 data-has-slot-bar；setHeader 生效且 collapsedOnly 在展开态隐藏。
+    const stripSlot = shell.get("strip").outer;
+    const boardSlot = shell.get("board").outer;
+    const mediaASlot = shell.get("media-a").outer;
+    const mediaBSlot = shell.get("media-b").outer;
+    assert(!stripSlot.querySelector(".slot-bar"), "collapsible:false 不渲染标题条");
+    assert(boardSlot.querySelector(".slot-bar"), "可折叠卡渲染 B1 标题条");
+    equal(boardSlot.querySelector(".slot-title").textContent, "任务卡 3", "setHeader 标题同步");
+    equal(boardSlot.querySelector(".slot-summary").textContent, "1 待确认", "setHeader 摘要同步");
+    equal(mediaASlot.querySelector(".content").getAttribute("data-has-slot-bar"), "true", "通知卡片内部已有平台标题栏");
+    equal(getComputedStyle(mediaASlot.querySelector(".slot-summary")).display, "none", "collapsedOnly 摘要在展开态隐藏");
+
+    // A：内部滚到底后先刹停，停顿 > 180ms 再滑立刻接力到外层容器；标题条上滚轮永远直接滚外层。
+    const innerA = mediaASlot.querySelector(".content");
+    innerA.scrollTop = innerA.scrollHeight - innerA.clientHeight - 20;
+    const wheel = (target, deltaY) => target.dispatchEvent(new WheelEvent("wheel", { deltaY, bubbles: true, cancelable: true, composed: true }));
+    outer.scrollTop = 0;
+    wheel(innerA, 20);
+    innerA.scrollTop = innerA.scrollHeight - innerA.clientHeight;
+    wheel(innerA, 40);
+    equal(outer.scrollTop, 0, "同一波惯性撞底时先刹停不带动外层");
+    await new Promise((resolve) => setTimeout(resolve, 210));
+    wheel(innerA, 60);
+    assert(outer.scrollTop >= 55, `停顿后二次续滑应接力外层，实际 scrollTop=${outer.scrollTop}`);
+    const beforeBarScroll = outer.scrollTop;
+    wheel(mediaASlot.querySelector(".slot-bar"), 45);
+    assert(outer.scrollTop >= beforeBarScroll + 40, "在标题条上滚动应直接驱动外层容器");
+
+    // B1 折叠保留内部 scrollTop、设置 inert、并显示 collapsedOnly 摘要；展开恢复原 scrollTop。
+    innerA.scrollTop = 180;
+    mediaASlot.querySelector(".slot-bar").click();
+    assert(mediaASlot.dataset.collapsed === "true", "点击标题条折叠");
+    assert(innerA.hasAttribute("inert"), "折叠后内部设 inert 避开键盘 Tab");
+    assert(getComputedStyle(mediaASlot.querySelector(".slot-summary")).display !== "none", "折叠后显示 collapsedOnly 摘要");
+    mediaASlot.querySelector(".slot-bar").click();
+    equal(innerA.scrollTop, 180, "折叠再展开保持内部 scrollTop 不重置");
+    assert(!innerA.hasAttribute("inert"), "展开移除 inert");
+
+    // D1 左侧纯中性圆点：超一屏显示，点击某点立即锁定并展开目标卡；全部折叠缩回一屏内自动隐藏。
+    shell.syncNav();
+    const navHost = document.getElementById("agent-companion-nav");
+    assert(navHost && shell.diagnostics().nav.visible === true, "超一屏且 >=2 张卡时显示左侧圆点条");
+    const dots = [...navHost.shadowRoot.querySelectorAll(".dot")];
+    equal(dots.length, 4, "左侧圆点数量匹配可见卡片");
+    const boardDot = dots.find((d) => d.dataset.card === "board");
+    boardDot.click();
+    equal(boardDot.dataset.active, "true", "点击任务卡圆点立即高亮任务卡，不被下方更高的长列表抢走");
+
+    // 未带平台标记的外层滚动容器不会误挂载圆点条（避免宿主降级时错绑宿主对话区）。
+    outer.removeAttribute("data-agent-companion-scroller");
+    shell.syncNav();
+    equal(shell.diagnostics().nav.visible, false, "未标记的外层容器不启用左侧圆点条");
+    outer.setAttribute("data-agent-companion-scroller", "true");
+    shell.syncNav();
+    equal(shell.diagnostics().nav.visible, true, "恢复平台外层标记后重新显示圆点条");
+
+    // 折叠全部可折叠卡，总高度小于外层一屏 → 圆点条自动隐藏。
+    for (const slot of [boardSlot, mediaASlot, mediaBSlot]) slot.querySelector(".slot-bar").click();
+    await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+    shell.syncNav();
+    assert(outer.scrollHeight <= outer.clientHeight + 24, "全部折叠后应落入一屏内");
+    equal(shell.diagnostics().nav.visible, false, "总高度未超一屏时自动隐藏左侧圆点条");
+    return { handoff: true, collapsePreservedScroll: true, navAutoHide: true };
+  } finally {
+    await runtime.dispose();
+    outer.remove();
+    assert(!document.getElementById("agent-companion-nav"), "卸载后必须移除左侧圆点宿主");
+  }
+}
+
+export const scenarios = { matrix, incremental, failures, lateMount, rpcIsolation, discoveredCard, nativeIntegration, storageContracts, suspendPolicy, viewportScroll, scrollCollapseAndNav, settingsEntrypoints, settingsWithoutSummary, settingsLayout, settingsBundle, cardBundles };

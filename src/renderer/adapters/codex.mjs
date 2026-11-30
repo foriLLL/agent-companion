@@ -34,10 +34,16 @@ export function createCodexAdapter({ host, placement = "standalone-button", onVi
   let fallbackActive = false;
   let lastVisibility = null;
   const reportError = (error) => { try { onError?.(error); } catch {} };
+  const notifyHostLayout = () => {
+    if (typeof window.CustomEvent === "function") {
+      try { host.dispatchEvent(new window.CustomEvent("agent-companion:layout")); } catch {}
+    }
+  };
   const notifyVisibility = (visible, reason) => {
     if (lastVisibility?.visible === visible && lastVisibility?.placement === placement) return;
     lastVisibility = { visible, reason, placement };
     try { onVisibilityChange?.({ ...lastVisibility }); } catch (error) { reportError(error); }
+    notifyHostLayout();
   };
   const validatePlacement = (value) => {
     if (!["standalone-button", "inline-in-summary"].includes(value)) throw new TypeError(`Unknown placement: ${value}`);
@@ -362,7 +368,10 @@ export function createCodexAdapter({ host, placement = "standalone-button", onVi
     const fg = (isVisibleColor(panelStyle?.color) ? panelStyle.color : "")
       || token("--color-token-text-primary")
       || (dark ? "#ececec" : "#1a1c1f");
-    const radius = (isPositiveRadius(panelStyle?.borderRadius) ? panelStyle.borderRadius : "") || "20px";
+    // 独立卡片栈里包含单行代理卡与折叠态卡片（高度 ~40px），沿用原生 Summary 的 20px+ 会把短卡压成胶囊；
+    // 上限收在 16px 并配 16px 水平内边距（对齐原生 px-4），视觉圆润度与官方大卡保持一致。
+    const nativeRadius = isPositiveRadius(panelStyle?.borderRadius) ? Number.parseFloat(panelStyle.borderRadius) : Number.NaN;
+    const radius = Number.isFinite(nativeRadius) ? `${Math.min(16, Math.round(nativeRadius))}px` : "16px";
     // 独立模式没有原生面板可读，回退到 Codex 的 elevation token（随明暗主题切换）。
     const shadow = panelStyle?.boxShadow && panelStyle.boxShadow !== "none"
       ? panelStyle.boxShadow
@@ -409,14 +418,15 @@ export function createCodexAdapter({ host, placement = "standalone-button", onVi
     setHostVariable("--cc-card-border-strong", borderStrong);
     setHostVariable("--cc-card-input-bg", inputBg);
     setHostVariable("--cc-card-radius", radius);
-    setHostVariable("--cc-card-row-radius", "10px");
+    setHostVariable("--cc-card-row-radius", "8px");
+    setHostVariable("--cc-card-pad-x", "16px");
     setHostVariable("--cc-card-shadow", shadow);
     setHostVariable("--cc-card-font", font);
     setHostVariable("--cc-card-hover", hover);
     setHostVariable("--cc-card-active", active);
     setHostVariable("--cc-card-focus", focus);
     setHostVariable("--cc-card-accent", accent);
-    setHostVariable("--cc-card-gap", "24px");
+    setHostVariable("--cc-card-gap", "12px");
     setHostVariable("--cc-section-title-size", "13px");
     setHostVariable("--cc-section-title-weight", "600");
     setHostVariable("--cc-section-title-color", fg);
@@ -485,7 +495,10 @@ export function createCodexAdapter({ host, placement = "standalone-button", onVi
   const syncShellLayer = () => {
     // 类名之外再认 ARIA 语义，遮罩改名后模态弹窗仍能盖过抽屉。
     const layer = document.querySelector('.codex-dialog-overlay, [aria-modal="true"], dialog[open]') ? "auto" : SHELL_TOP_LAYER;
-    if (shell.style.getPropertyValue("z-index") !== layer) shell.style.setProperty("z-index", layer, "important");
+    if (shell.style.getPropertyValue("z-index") !== layer) {
+      shell.style.setProperty("z-index", layer, "important");
+      notifyHostLayout();
+    }
   };
   const shellShadow = shell.attachShadow({ mode: "open" });
   shellShadow.innerHTML = `
@@ -523,6 +536,7 @@ export function createCodexAdapter({ host, placement = "standalone-button", onVi
   const companionButton = shellShadow.querySelector("button");
   const ownedRail = shellShadow.querySelector(".drawer");
   ownedRail.dataset.mode = "standalone";
+  ownedRail.setAttribute("data-agent-companion-scroller", "true");
   let drawerOpen = false;
   let drawerAnimation = null;
   const drawerMotion = window.matchMedia("(prefers-reduced-motion: reduce)");
@@ -558,6 +572,7 @@ export function createCodexAdapter({ host, placement = "standalone-button", onVi
       ownedRail.dataset.state = open ? "open" : "closed";
 
       schedulePlacement();
+      notifyHostLayout();
     };
     if (drawerMotion.matches || typeof ownedRail.animate !== "function") { finish(); return; }
     const animation = ownedRail.animate([from, to], motion(open ? "drawerOpen" : "drawerClose"));
@@ -1286,6 +1301,7 @@ export function createCodexAdapter({ host, placement = "standalone-button", onVi
     syncResizeObservation(mountParent, nativePanel);
     placementMode = summary.mode;
     notifyVisibility(true, "summary-visible");
+    notifyHostLayout();
     // 从入口点进来的：卡片挂好后滚进视野一次。超过时限（摘要没能打开）就不再滚，免得之后手动开摘要时突然跳动。
     if (revealInlineUntil) {
       if (performance.now() <= revealInlineUntil) inlineRail.scrollIntoView?.({ block: "nearest", behavior: drawerMotion.matches ? "auto" : "smooth" });

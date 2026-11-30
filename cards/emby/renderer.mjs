@@ -2569,6 +2569,15 @@ export function mount(ctx) {
     else view = renderLoading();
     embyApp.replaceChildren(view);
     restoreScroll();
+    const playbackItem = embyState.view === "playback" ? embyState.playback?.item : null;
+    const playingTitle = playbackItem
+      ? [playbackItem.type === "Episode" ? playbackItem.seriesName : "", playbackItem.name].filter(Boolean).join(" · ") || "播放中"
+      : "";
+    ctx.setHeader?.(playingTitle
+      ? { summary: `▶ ${playingTitle}`, tone: "ok", collapsedOnly: false }
+      : embyState.home.resume.length > 0
+        ? { summary: `继续观看 ${embyState.home.resume.length} 部`, tone: "", collapsedOnly: true }
+        : { summary: "", tone: "", collapsedOnly: true });
     if (options.focusSearch) {
       requestAnimationFrame(() => {
         const input = embyApp.querySelector(".emby-search-input");

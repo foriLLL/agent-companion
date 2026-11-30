@@ -25,16 +25,25 @@ export function createCodexThreads({ document, onError } = {}) {
     sectionToggle: "data-app-action-sidebar-section-toggle"
   };
   const MARK = "data-agent-companion-task";
+  const INSET = "data-agent-companion-task-inset";
   const LANDING = "data-agent-companion-task-landing";
+  const ACTION_MARK = "data-agent-companion-row-action";
   const STYLE_ID = "agent-companion-thread-marks";
   const FLOW_CLASS = "agent-companion-thread-flow";
   const SIDEBAR_ID = "app-shell-sidebar";
   // 薄荷、天空蓝、杏橙、樱粉、薰衣草、湖青、柠檬黄、深靛；顺序即看板分配颜色的顺序。
   const COLORS = Object.freeze(["#3fb37f", "#3b8ff0", "#f08a36", "#ee6b8f", "#a07ae8", "#1fb0bc", "#e6b422", "#3f3ca8"]);
+  const ICON_ADD = '<svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2.25" y="2.5" width="4.5" height="11" rx="1.2"/><rect x="9.25" y="2.5" width="4.5" height="5.2" rx="1.2"/><path d="M11.5 10.2v3.3M9.85 11.85h3.3"/></svg>';
+  const ICON_ACTIVE = '<svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2.25" y="2.5" width="4.5" height="11" rx="1.2"/><rect x="9.25" y="2.5" width="4.5" height="5.2" rx="1.2"/><path d="m9.55 11.9 1.35 1.35 2.75-2.85"/></svg>';
   const THREAD_ID = /^[A-Za-z0-9][A-Za-z0-9-]{7,127}$/;
   const EXPAND_ATTEMPTS = 8;
   const marks = new Map();
   const listeners = new Set();
+  let rowAction = null;
+  let hoveredRow = null;
+  let hoveredId = null;
+  let hoverButton = null;
+  let hoverListenersBound = false;
   let observer = null;
   let frame = 0;
   let signature = "";
@@ -71,17 +80,171 @@ export function createCodexThreads({ document, onError } = {}) {
     const style = document.createElement("style");
     style.id = STYLE_ID;
     style.textContent = [
-      // 注册为颜色类型，落点高亮才能平滑过渡回常态底色。
+      // 注册为颜色类型，落点高亮才能平滑过渡回原生透明。
       "@property --agent-companion-tint{syntax:'<color>';inherits:false;initial-value:transparent}",
       ...COLORS.map((color, index) => `[${MARK}="${index}"]{--agent-companion-task:${color}}`),
-      // background-image 叠在原生 hover/active 背景之上，不覆盖它们。
-      `[${MARK}]{--agent-companion-tint:color-mix(in srgb,var(--agent-companion-task) 13%,transparent);background-image:linear-gradient(var(--agent-companion-tint),var(--agent-companion-tint))!important;box-shadow:inset 2px 0 0 color-mix(in srgb,var(--agent-companion-task) 85%,transparent)}`,
-      `[${MARK}][${LANDING}]{animation:agent-companion-task-land .7s ease-out}`,
-      "@keyframes agent-companion-task-land{0%{--agent-companion-tint:color-mix(in srgb,var(--agent-companion-task) 34%,transparent)}100%{--agent-companion-tint:color-mix(in srgb,var(--agent-companion-task) 13%,transparent)}}",
+      // 不覆盖原生背景与阴影，保证原生当前选中态与悬停态清晰；左侧仅用一枚 6px 圆点标识看板任务。
+      `[${MARK}]{position:relative}`,
+      `[${MARK}]::after{content:"";position:absolute;left:6px;top:50%;width:6px;height:6px;border-radius:999px;transform:translateY(-50%);pointer-events:none;z-index:2;background:var(--agent-companion-task);box-shadow:0 0 0 1.5px color-mix(in srgb,var(--agent-companion-task) 22%,transparent)}`,
+      `[${MARK}][${INSET}="true"]{padding-left:20px!important}`,
+      `[${MARK}][${INSET}="true"]::after{left:7px}`,
+      `[${MARK}][${LANDING}]{background-image:linear-gradient(var(--agent-companion-tint),var(--agent-companion-tint))!important;animation:agent-companion-task-land .7s ease-out}`,
+      "@keyframes agent-companion-task-land{0%{--agent-companion-tint:color-mix(in srgb,var(--agent-companion-task) 26%,transparent)}100%{--agent-companion-tint:transparent}}",
+      `[${ACTION_MARK}]{flex:none;pointer-events:auto!important;color:var(--agent-companion-action-color,currentColor)!important}`,
+      `[${ACTION_MARK}] svg{opacity:var(--agent-companion-action-opacity,1)}`,
+      `[${ACTION_MARK}]:hover{color:var(--color-token-text-primary,currentColor)!important}`,
+      `[${ACTION_MARK}]:hover svg{opacity:1}`,
+      `[${ACTION_MARK}][data-active="true"]{color:var(--agent-companion-task,currentColor)!important}`,
+      `[${ACTION_MARK}][data-active="true"] svg{opacity:1}`,
+      `[${ACTION_MARK}="fallback"]{position:absolute;right:6px;top:50%;transform:translateY(-50%);z-index:10;display:inline-flex;align-items:center;justify-content:center;width:24px;height:24px;padding:0;border:0;border-radius:6px;background:var(--color-token-list-hover-background,color-mix(in srgb,currentColor 8%,transparent));color:inherit;cursor:pointer;opacity:0;transition:opacity .12s ease,background-color .12s ease}`,
+      `*:hover>[${ACTION_MARK}="fallback"],*:focus-within>[${ACTION_MARK}="fallback"],[${ACTION_MARK}="fallback"]:hover,[${ACTION_MARK}="fallback"]:focus-visible{opacity:1}`,
+      `[${ACTION_MARK}="fallback"]:hover{background:color-mix(in srgb,currentColor 14%,transparent)}`,
       `.${FLOW_CLASS}{position:fixed;inset:0;pointer-events:none;z-index:2147483646}`,
-      `@media (prefers-reduced-motion:reduce){[${MARK}][${LANDING}]{animation:none}}`
+      `@media (prefers-reduced-motion:reduce){[${MARK}][${LANDING}]{animation:none}[${ACTION_MARK}="fallback"]{transition:none}}`
     ].join("\n");
     (document.head ?? document.documentElement).append(style);
+  }
+  function clearHoverAction() {
+    hoverButton?.remove();
+    hoverButton = null;
+    hoveredRow = null;
+    hoveredId = null;
+  }
+  function updateHoverButtonState(button, id) {
+    if (!button || !rowAction || !id) return;
+    const info = rowAction.state?.(id) ?? { active: false, title: "加入任务看板", label: "加入任务看板" };
+    const active = Boolean(info.active);
+    const label = info.label || (active ? "移出任务看板" : "加入任务看板");
+    button.dataset.active = String(active);
+    button.title = info.title || label;
+    button.setAttribute("aria-label", label);
+    button.setAttribute("aria-pressed", String(active));
+    const svg = active ? ICON_ACTIVE : ICON_ADD;
+    if (button.dataset.icon !== (active ? "active" : "add")) {
+      button.dataset.icon = active ? "active" : "add";
+      button.innerHTML = svg;
+    }
+  }
+  function findNativeActionButton(row) {
+    const rowRect = row.getBoundingClientRect();
+    const candidates = [...row.querySelectorAll("button")].filter((button) =>
+      !button.hasAttribute(ACTION_MARK)
+      && !button.hasAttribute("data-interactive-row-button")
+      && button.querySelector("svg")
+      && !button.textContent.trim()
+    );
+    if (!candidates.length) return null;
+    // 优先取位于条目右半边的原生悬停图标按钮（Pin / Archive / More），避开左侧状态或置顶图标。
+    const trailing = candidates.filter((button) => {
+      const rect = button.getBoundingClientRect();
+      return rect.width > 0 && rect.left >= rowRect.left + rowRect.width * 0.45;
+    });
+    const pool = trailing.length ? trailing : candidates;
+    pool.sort((a, b) => a.getBoundingClientRect().left - b.getBoundingClientRect().left);
+    for (const button of pool) {
+      const parent = button.parentElement;
+      if (!parent) continue;
+      const display = window.getComputedStyle(parent).display;
+      if (display === "flex" || display === "inline-flex") return button;
+    }
+    return pool[0] ?? null;
+  }
+  // 照抄同行原生动作按钮里实际绘制的 SVG 颜色与透明度，避免原生把浅灰色写在 <svg> 上导致我们的图标偏深。
+  function syncHoverButtonPaint(button, refButton) {
+    const icon = refButton?.querySelector("svg");
+    if (!icon) {
+      button.style.removeProperty("--agent-companion-action-color");
+      button.style.removeProperty("--agent-companion-action-opacity");
+      return;
+    }
+    const shape = icon.querySelector("path,rect,circle,line,polyline,polygon");
+    const buttonStyle = window.getComputedStyle(refButton);
+    const iconStyle = window.getComputedStyle(icon);
+    const shapeStyle = shape ? window.getComputedStyle(shape) : iconStyle;
+    const explicitFill = shape?.getAttribute("fill") || icon.getAttribute("fill");
+    const color = [
+      shapeStyle.stroke,
+      explicitFill && explicitFill !== "none" ? shapeStyle.fill : "",
+      iconStyle.color,
+      buttonStyle.color
+    ].find((value) => value && value !== "none" && value !== "transparent" && value !== "rgba(0, 0, 0, 0)") ?? "";
+    const alpha = [buttonStyle.opacity, iconStyle.opacity, shapeStyle.opacity]
+      .map((value) => Number.parseFloat(value))
+      .filter((value) => Number.isFinite(value))
+      .reduce((product, value) => product * value, 1);
+    if (color) button.style.setProperty("--agent-companion-action-color", color);
+    else button.style.removeProperty("--agent-companion-action-color");
+    if (alpha < 0.999) button.style.setProperty("--agent-companion-action-opacity", String(Math.max(0.1, Number(alpha.toFixed(3)))));
+    else button.style.removeProperty("--agent-companion-action-opacity");
+  }
+  function mountHoverAction(row, id) {
+    if (!rowAction || !row?.isConnected) return;
+    const refButton = findNativeActionButton(row);
+    const mode = refButton ? "native" : "fallback";
+    const button = hoverButton ?? document.createElement("button");
+    if (!hoverButton) {
+      button.type = "button";
+      const stop = (event) => { event.stopPropagation(); };
+      button.addEventListener("pointerdown", stop);
+      button.addEventListener("mousedown", stop);
+      button.addEventListener("click", (event) => {
+        event.preventDefault();
+        event.stopPropagation();
+        if (!rowAction || !hoveredRow?.isConnected) return;
+        const info = describe(hoveredRow);
+        if (!info) return;
+        try { rowAction.onTrigger?.(info); } catch (error) { report(error); }
+      });
+      hoverButton = button;
+    }
+    button.setAttribute(ACTION_MARK, mode);
+    if (refButton) {
+      button.className = refButton.className;
+      if (button.parentElement !== refButton.parentElement || button.nextElementSibling !== refButton) {
+        refButton.before(button);
+      }
+      syncHoverButtonPaint(button, refButton);
+    } else {
+      button.className = "";
+      syncHoverButtonPaint(button, null);
+      if (button.parentElement !== row) row.append(button);
+    }
+    hoveredRow = row;
+    hoveredId = id;
+    updateHoverButtonState(button, id);
+  }
+  const onPointerOver = (event) => {
+    if (disposed || !rowAction) return;
+    const el = event.target?.nodeType === 1 ? event.target : event.target?.parentElement;
+    const row = el?.closest?.(`[${ATTR.row}]`) ?? null;
+    const id = row ? rowId(row) : null;
+    if (!row || !id) return;
+    if (hoveredRow === row && hoveredId === id && hoverButton?.isConnected) {
+      updateHoverButtonState(hoverButton, id);
+      return;
+    }
+    mountHoverAction(row, id);
+  };
+  const onPointerOut = (event) => {
+    if (!hoveredRow) return;
+    const related = event.relatedTarget;
+    if (related && hoveredRow.contains(related)) return;
+    clearHoverAction();
+  };
+  function syncHoverListeners() {
+    const needed = !disposed && Boolean(rowAction);
+    if (needed && !hoverListenersBound) {
+      hoverListenersBound = true;
+      document.addEventListener("pointerover", onPointerOver, true);
+      document.addEventListener("pointerout", onPointerOut, true);
+      document.addEventListener("focusin", onPointerOver, true);
+    } else if (!needed && hoverListenersBound) {
+      hoverListenersBound = false;
+      document.removeEventListener("pointerover", onPointerOver, true);
+      document.removeEventListener("pointerout", onPointerOut, true);
+      document.removeEventListener("focusin", onPointerOver, true);
+      clearHoverAction();
+    }
   }
 
   // 一次扫描侧栏，标记和快照共用；侧栏条目数 × 标记数的重复查询放在每帧里不划算。
@@ -89,9 +252,25 @@ export function createCodexThreads({ document, onError } = {}) {
     for (const row of all) {
       const color = marks.get(rowId(row));
       const value = color === undefined ? null : String(color);
-      if (row.getAttribute(MARK) === value) continue;
-      if (value === null) row.removeAttribute(MARK);
-      else row.setAttribute(MARK, value);
+      if (row.getAttribute(MARK) !== value) {
+        if (value === null) {
+          row.removeAttribute(MARK);
+          row.removeAttribute(INSET);
+        } else {
+          const hadInset = row.hasAttribute(INSET);
+          row.setAttribute(MARK, value);
+          if (!hadInset) {
+            const padLeft = Number.parseFloat(window.getComputedStyle(row).paddingLeft) || 0;
+            const titleEl = row.querySelector("[data-thread-title]");
+            const titleGap = titleEl ? titleEl.getBoundingClientRect().left - row.getBoundingClientRect().left : padLeft;
+            if (padLeft < 18 && titleGap < 18) row.setAttribute(INSET, "true");
+          }
+        }
+      }
+    }
+    if (hoveredRow && hoveredId) {
+      if (hoveredRow.isConnected) mountHoverAction(hoveredRow, hoveredId);
+      else clearHoverAction();
     }
   }
 
@@ -127,14 +306,20 @@ export function createCodexThreads({ document, onError } = {}) {
   const schedule = () => { if (!frame && !disposed) frame = window.requestAnimationFrame(flush); };
   // Codex 输出回复时正文区会持续变动；有侧栏容器时只处理落在侧栏里（或替换了侧栏）的变化。
   function onMutations(records) {
+    const external = records.filter((record) => {
+      if (record.target?.hasAttribute?.(ACTION_MARK)) return false;
+      if (record.type === "childList" && [...record.addedNodes, ...record.removedNodes].every((node) => node?.hasAttribute?.(ACTION_MARK))) return false;
+      return true;
+    });
+    if (!external.length) return;
     const sidebar = document.getElementById(SIDEBAR_ID);
-    if (sidebar && !records.some((record) => sidebar.contains(record.target) || record.target.contains(sidebar))) return;
+    if (sidebar && !external.some((record) => sidebar.contains(record.target) || record.target.contains(sidebar))) return;
     schedule();
   }
 
-  // 只在有订阅或标记时观察侧栏；React 重绘会替换节点，标记在下一帧补回。
+  // 只在有订阅、标记或悬停动作时观察侧栏；React 重绘会替换节点，标记在下一帧补回。
   function syncObserver() {
-    const needed = !disposed && (listeners.size > 0 || marks.size > 0);
+    const needed = !disposed && (listeners.size > 0 || marks.size > 0 || Boolean(rowAction));
     if (needed && !observer) {
       observer = new window.MutationObserver(onMutations);
       observer.observe(document.documentElement, {
@@ -354,6 +539,15 @@ export function createCodexThreads({ document, onError } = {}) {
       applyMarks(rows());
       syncObserver();
     },
+    // 侧栏悬停动作按钮：{ state(id) => { active, title, label }, onTrigger({ id, title, projectId }) }；传 null 清除。
+    setRowAction(action = null) {
+      if (disposed) return;
+      rowAction = action && typeof action.onTrigger === "function" ? action : null;
+      if (rowAction) ensureStyle();
+      syncHoverListeners();
+      syncObserver();
+      if (rowAction && hoveredRow?.isConnected && hoveredId) updateHoverButtonState(hoverButton, hoveredId);
+    },
     async reveal(id, { source, projectId } = {}) {
       if (disposed || !THREAD_ID.test(id ?? "")) return { ok: false, reason: "invalid" };
       // 展开项目会改动侧栏，看板可能随之重绘、替换掉起点节点；先记下起点位置备用。
@@ -385,7 +579,14 @@ export function createCodexThreads({ document, onError } = {}) {
       observer = null;
       listeners.clear();
       marks.clear();
-      for (const row of document.querySelectorAll(`[${MARK}], [${LANDING}]`)) { row.removeAttribute(MARK); row.removeAttribute(LANDING); }
+      rowAction = null;
+      syncHoverListeners();
+      for (const row of document.querySelectorAll(`[${MARK}], [${INSET}], [${LANDING}]`)) {
+        row.removeAttribute(MARK);
+        row.removeAttribute(INSET);
+        row.removeAttribute(LANDING);
+      }
+      for (const node of document.querySelectorAll(`[${ACTION_MARK}]`)) node.remove();
       for (const node of document.querySelectorAll(`.${FLOW_CLASS}`)) node.remove();
       document.getElementById(STYLE_ID)?.remove();
     }

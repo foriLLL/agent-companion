@@ -165,13 +165,15 @@ function agoFull(ms, now = Date.now()) {
 // macOS 上按住 Option（settings.switcherKey 为 ctrl 时是 Control）连按 Tab 在看板会话之间切换，同一修饰键加 J 跳到需要你处理的会话；
 // settings.switcher 为 false 时都关闭，settings.switcherAll 为 true 时切换面板也列出看板外最近打开的会话。
 // 卡片里有视频在播时，任务需要你或完成会经平台提醒层弹出提醒（settings.alertAttention / alertDone）。
-export function mount({ root, rpc, effects, signal, threads, isVisible, overlay, attention, settings }) {
+export function mount({ root, rpc, effects, signal, threads, isVisible, overlay, attention, settings, setHeader }) {
   const doc = root.ownerDocument;
   root.innerHTML = `<style>
     :host{display:block;${TOKENS};
       font-family:var(--cc-card-font,var(--hg-font-family,inherit));letter-spacing:-.006em;-webkit-font-smoothing:antialiased}
     *{box-sizing:border-box}
-    .board{padding:10px 6px 8px;font-size:12.5px;line-height:1.4}
+    .board{padding:10px calc(var(--cc-card-pad-x,13px) - 6px) 11px;font-size:12.5px;line-height:1.4}
+    :host([data-has-slot-bar]) .board{padding-top:2px}
+    :host([data-has-slot-bar]) header{display:none}
     header{display:flex;align-items:center;gap:6px;padding:0 8px 7px;min-height:22px}
     h2{flex:none;margin:0;font-size:var(--cc-section-title-size,13px);font-weight:var(--cc-section-title-weight,600);
       color:var(--cc-section-title-color,inherit);white-space:nowrap}
@@ -372,6 +374,11 @@ ${TRACE_STYLE}
         return chip;
       }));
     }
+    setHeader?.({
+      title: total ? `任务看板 ${total}` : "任务看板",
+      summary: nextChips.map(([, text]) => text).join(" · "),
+      tone: human ? "warn" : ""
+    });
     if (!threads) empty.textContent = "任务看板需要在 Codex 注入模式下使用。";
     else if (autoAdd) empty.textContent = "还没有任务。新开的会话会自动加入看板，也可以把当前会话加进来。";
     else if (!current) empty.textContent = "还没有任务。打开一个会话，就能把它加入看板。";
@@ -909,8 +916,20 @@ ${TRACE_STYLE}
   effects.listen(peek, "pointerenter", () => cancelPeek());
   effects.listen(peek, "pointerleave", () => schedulePeekClose());
   if (threads) effects.add(threads.subscribe(render));
-  // 卡片收起时不必刷新状态；颜色标记由平台在侧栏重绘时自行补回。
+  // 侧栏悬停「加入/移出任务看板」按钮：在 Codex 与 Antigravity 两侧的侧栏条目上与原生动作条同样式显示。
+  threads?.setRowAction?.({
+    state: (id) => taskFor(id)
+      ? { active: true, title: "移出任务看板", label: "移出任务看板" }
+      : { active: false, title: "加入任务看板", label: "加入任务看板" },
+    onTrigger: ({ id, title, projectId }) => {
+      const existing = taskFor(id);
+      if (existing) void complete(existing);
+      else void mutate("add", { threadId: id, title: title ?? threads?.title(id) ?? null, projectId: projectId ?? null });
+    }
+  });
+  // 卡片收起时不必刷新状态；颜色标记与悬停按钮由平台在卸载时统一清理。
   effects.add(stopWatch);
+  effects.add(() => threads?.setRowAction?.(null));
   effects.add(() => threads?.setMarks([]));
   trace = createTraceView({ rpc, effects, signal, threads, element, fail, isVisible });
   peek.append(trace.root);

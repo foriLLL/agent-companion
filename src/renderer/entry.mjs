@@ -70,7 +70,14 @@ function bootstrap({ action = "mount", config = {}, host = "codex", artifactHash
   try { restoreUi = previous?.runtime?.getUiState?.() ?? null; } catch {}
   try { previous?.unmount?.(); } catch {}
   // 只清理本平台旧宿主，不访问原生 Summary。
-  for (const id of ["agent-companion-root", "agent-companion-rail", "agent-companion-rail-backdrop"]) document.getElementById(id)?.remove();
+  for (const id of [
+    "agent-companion-root",
+    "agent-companion-rail",
+    "agent-companion-rail-backdrop",
+    "agent-companion-rail-dock-style",
+    "agent-companion-rail-dock-probe",
+    "agent-companion-nav"
+  ]) document.getElementById(id)?.remove();
   const renderers = Object.fromEntries([...cards].map(([id, { module }]) => [id, module]));
   const rendererHashes = Object.fromEntries([...cards].map(([id, { hash }]) => [id, hash]));
   const runtime = createCardRuntime({ manifests, renderers, rendererHashes, config, artifactHash, host, restoreUi });

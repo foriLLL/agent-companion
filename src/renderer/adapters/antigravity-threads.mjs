@@ -5,7 +5,8 @@
  * 侧栏颜色标记：会话条目按稳定程度分两级找——侧栏条目里的自动化属性 `[data-sidebar-row-id] [data-cascade-id]`
  * （值即会话 id；正文区的对话容器也带 data-cascade-id，但不在侧栏条目里，不能单用它），
  * 再退到指向 `/c/<会话 id>` 的链接所在的、高度像一行条目的元素。只在条目上加 `data-agent-companion-task`，
- * 由自己的样式表画底色和左侧竖条，不改原生 class / style；React 重绘替换节点后下一帧补回。
+ * 由自己的样式表画左侧圆点标识，不覆盖原生选中态与悬停背景；React 重绘替换节点后下一帧补回。
+ * 悬停条目时在原生 `.agy-row-actions` 动作条里插入「加入/移出看板」按钮（找不到动作条时退到右侧悬停按钮）。
  */
 export function createAntigravityThreads({ document, onError } = {}) {
   const window = document.defaultView;
@@ -14,13 +15,22 @@ export function createAntigravityThreads({ document, onError } = {}) {
   const CONVERSATION_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
   const ROUTE = /\/c\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})(?:[/?#]|$)/i;
   const MARK = "data-agent-companion-task";
+  const INSET = "data-agent-companion-task-inset";
   const LANDING = "data-agent-companion-task-landing";
+  const ACTION_MARK = "data-agent-companion-row-action";
   const STYLE_ID = "agent-companion-thread-marks";
   const ROW_ATTR = "data-cascade-id";
   const MAX_ROW_HEIGHT = 72;
   const LINK = /^\/c\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/i;
+  const ICON_ADD = '<svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2.25" y="2.5" width="4.5" height="11" rx="1.2"/><rect x="9.25" y="2.5" width="4.5" height="5.2" rx="1.2"/><path d="M11.5 10.2v3.3M9.85 11.85h3.3"/></svg>';
+  const ICON_ACTIVE = '<svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2.25" y="2.5" width="4.5" height="11" rx="1.2"/><rect x="9.25" y="2.5" width="4.5" height="5.2" rx="1.2"/><path d="m9.55 11.9 1.35 1.35 2.75-2.85"/></svg>';
   const listeners = new Set();
   const marks = new Map();
+  let rowAction = null;
+  let hoveredRow = null;
+  let hoveredId = null;
+  let hoverButton = null;
+  let hoverListenersBound = false;
   let observer = null;
   let frame = 0;
   let styled = false;
@@ -73,6 +83,30 @@ export function createAntigravityThreads({ document, onError } = {}) {
     }
     return found;
   }
+  function rowEntryFor(target) {
+    const el = target?.nodeType === 1 ? target : target?.parentElement;
+    if (!el) return null;
+    const byAttr = el.closest?.(`[data-sidebar-row-id] [${ROW_ATTR}]`);
+    if (byAttr) {
+      const id = byAttr.getAttribute(ROW_ATTR);
+      if (CONVERSATION_ID.test(id ?? "")) return { row: byAttr, id: id.toLowerCase() };
+    }
+    const link = el.closest?.('a[href^="/c/"]') ?? el.parentElement?.querySelector?.(':scope > a[href^="/c/"]');
+    const id = link ? LINK.exec(link.getAttribute("href") ?? "")?.[1] : null;
+    const row = link?.parentElement ?? null;
+    const height = row?.getBoundingClientRect().height ?? 0;
+    if (id && row && height > 0 && height <= MAX_ROW_HEIGHT) return { row, id: id.toLowerCase() };
+    return null;
+  }
+  function rowTitleOf(row) {
+    const fromAria = row.querySelector('a[href^="/c/"][aria-label]')?.getAttribute("aria-label")?.trim();
+    if (fromAria) return fromAria.slice(0, 200);
+    const truncate = row.querySelector('[class*="truncate"]')?.textContent?.trim();
+    if (truncate) return truncate.slice(0, 200);
+    const clone = row.cloneNode(true);
+    for (const node of clone.querySelectorAll(`.agy-row-actions, [${ACTION_MARK}]`)) node.remove();
+    return clone.textContent?.replace(/\s+/g, " ").trim().slice(0, 200) || null;
+  }
   function ensureStyle() {
     styled = true;
     if (document.getElementById(STYLE_ID)) return;
@@ -81,13 +115,145 @@ export function createAntigravityThreads({ document, onError } = {}) {
     style.textContent = [
       "@property --agent-companion-tint{syntax:'<color>';inherits:false;initial-value:transparent}",
       ...COLORS.map((color, index) => `[${MARK}="${index}"]{--agent-companion-task:${color}}`),
-      // background-image 叠在原生 hover / 选中背景之上，不覆盖它们。
-      `[${MARK}]{--agent-companion-tint:color-mix(in srgb,var(--agent-companion-task) 13%,transparent);background-image:linear-gradient(var(--agent-companion-tint),var(--agent-companion-tint))!important;box-shadow:inset 2px 0 0 color-mix(in srgb,var(--agent-companion-task) 85%,transparent)}`,
-      `[${MARK}][${LANDING}]{animation:agent-companion-task-land .7s ease-out}`,
-      "@keyframes agent-companion-task-land{0%{--agent-companion-tint:color-mix(in srgb,var(--agent-companion-task) 34%,transparent)}100%{--agent-companion-tint:color-mix(in srgb,var(--agent-companion-task) 13%,transparent)}}",
-      `@media (prefers-reduced-motion:reduce){[${MARK}][${LANDING}]{animation:none}}`
+      // 不覆盖原生背景与阴影，保留原生当前选中态与悬停动作条底色；仅在左侧留白处画一枚简洁圆点。
+      `[${MARK}]{position:relative}`,
+      `[${MARK}]::after{content:"";position:absolute;left:12px;top:50%;width:6px;height:6px;border-radius:999px;transform:translateY(-50%);pointer-events:none;z-index:2;background:var(--agent-companion-task);box-shadow:0 0 0 1.5px color-mix(in srgb,var(--agent-companion-task) 22%,transparent)}`,
+      `[${MARK}][${INSET}="true"]{padding-left:22px!important}`,
+      `[${MARK}][${INSET}="true"]::after{left:8px}`,
+      `[${MARK}][${LANDING}]{background-image:linear-gradient(var(--agent-companion-tint),var(--agent-companion-tint))!important;animation:agent-companion-task-land .7s ease-out}`,
+      "@keyframes agent-companion-task-land{0%{--agent-companion-tint:color-mix(in srgb,var(--agent-companion-task) 26%,transparent)}100%{--agent-companion-tint:transparent}}",
+      `[${ACTION_MARK}]{flex:none;pointer-events:auto!important;color:var(--agent-companion-action-color,currentColor)!important}`,
+      `[${ACTION_MARK}] svg{opacity:var(--agent-companion-action-opacity,1)}`,
+      `[${ACTION_MARK}]:hover{color:var(--foreground,currentColor)!important}`,
+      `[${ACTION_MARK}]:hover svg{opacity:1}`,
+      `[${ACTION_MARK}][data-active="true"]{color:var(--agent-companion-task,currentColor)!important}`,
+      `[${ACTION_MARK}][data-active="true"] svg{opacity:1}`,
+      `[${ACTION_MARK}="fallback"]{position:absolute;right:6px;top:50%;transform:translateY(-50%);z-index:10;display:inline-flex;align-items:center;justify-content:center;width:24px;height:24px;padding:0;border:0;border-radius:6px;background:var(--sidebar-muted,color-mix(in srgb,currentColor 8%,transparent));color:inherit;cursor:pointer;opacity:0;transition:opacity .12s ease,background-color .12s ease}`,
+      `*:hover>[${ACTION_MARK}="fallback"],*:focus-within>[${ACTION_MARK}="fallback"],[${ACTION_MARK}="fallback"]:hover,[${ACTION_MARK}="fallback"]:focus-visible{opacity:1}`,
+      `[${ACTION_MARK}="fallback"]:hover{background:color-mix(in srgb,currentColor 14%,transparent)}`,
+      `@media (prefers-reduced-motion:reduce){[${MARK}][${LANDING}]{animation:none}[${ACTION_MARK}="fallback"]{transition:none}}`
     ].join("\n");
     (document.head ?? document.documentElement).append(style);
+  }
+  function clearHoverAction() {
+    hoverButton?.remove();
+    hoverButton = null;
+    hoveredRow = null;
+    hoveredId = null;
+  }
+  function updateHoverButtonState(button, id) {
+    if (!button || !rowAction || !id) return;
+    const info = rowAction.state?.(id) ?? { active: false, title: "加入任务看板", label: "加入任务看板" };
+    const active = Boolean(info.active);
+    const label = info.label || (active ? "移出任务看板" : "加入任务看板");
+    button.dataset.active = String(active);
+    button.title = info.title || label;
+    button.setAttribute("aria-label", label);
+    button.setAttribute("aria-pressed", String(active));
+    const svg = active ? ICON_ACTIVE : ICON_ADD;
+    if (button.dataset.icon !== (active ? "active" : "add")) {
+      button.dataset.icon = active ? "active" : "add";
+      button.innerHTML = svg;
+    }
+  }
+  function syncHoverButtonPaint(button, refButton) {
+    const icon = refButton?.querySelector("svg");
+    if (!icon) {
+      button.style.removeProperty("--agent-companion-action-color");
+      button.style.removeProperty("--agent-companion-action-opacity");
+      return;
+    }
+    const shape = icon.querySelector("path,rect,circle,line,polyline,polygon");
+    const buttonStyle = window.getComputedStyle(refButton);
+    const iconStyle = window.getComputedStyle(icon);
+    const shapeStyle = shape ? window.getComputedStyle(shape) : iconStyle;
+    const explicitFill = shape?.getAttribute("fill") || icon.getAttribute("fill");
+    const color = [
+      shapeStyle.stroke,
+      explicitFill && explicitFill !== "none" ? shapeStyle.fill : "",
+      iconStyle.color,
+      buttonStyle.color
+    ].find((value) => value && value !== "none" && value !== "transparent" && value !== "rgba(0, 0, 0, 0)") ?? "";
+    const alpha = [buttonStyle.opacity, iconStyle.opacity, shapeStyle.opacity]
+      .map((value) => Number.parseFloat(value))
+      .filter((value) => Number.isFinite(value))
+      .reduce((product, value) => product * value, 1);
+    if (color) button.style.setProperty("--agent-companion-action-color", color);
+    else button.style.removeProperty("--agent-companion-action-color");
+    if (alpha < 0.999) button.style.setProperty("--agent-companion-action-opacity", String(Math.max(0.1, Number(alpha.toFixed(3)))));
+    else button.style.removeProperty("--agent-companion-action-opacity");
+  }
+  function mountHoverAction(row, id) {
+    if (!rowAction || !row?.isConnected) return;
+    const actionsBox = row.querySelector(".agy-row-actions")
+      ?? row.querySelector('[data-testid="conversation-archive-button"], [data-testid="conversation-pin-button"]')?.parentElement
+      ?? null;
+    const refButton = actionsBox
+      ? [...actionsBox.querySelectorAll("button")].find((button) => !button.hasAttribute(ACTION_MARK)) ?? null
+      : null;
+    const mode = refButton ? "native" : "fallback";
+    const button = hoverButton ?? document.createElement("button");
+    if (!hoverButton) {
+      button.type = "button";
+      const stop = (event) => { event.stopPropagation(); };
+      button.addEventListener("pointerdown", stop);
+      button.addEventListener("mousedown", stop);
+      button.addEventListener("click", (event) => {
+        event.preventDefault();
+        event.stopPropagation();
+        if (!rowAction || !hoveredId || !hoveredRow?.isConnected) return;
+        try {
+          rowAction.onTrigger?.({ id: hoveredId, title: rowTitleOf(hoveredRow), projectId: null });
+        } catch (error) { try { onError?.(error); } catch {} }
+      });
+      hoverButton = button;
+    }
+    button.setAttribute(ACTION_MARK, mode);
+    if (refButton) {
+      button.className = refButton.className;
+      if (button.parentElement !== refButton.parentElement || button.nextElementSibling !== refButton) {
+        refButton.before(button);
+      }
+      syncHoverButtonPaint(button, refButton);
+    } else {
+      button.className = "";
+      syncHoverButtonPaint(button, null);
+      if (button.parentElement !== row) row.append(button);
+    }
+    hoveredRow = row;
+    hoveredId = id;
+    updateHoverButtonState(button, id);
+  }
+  const onPointerOver = (event) => {
+    if (disposed || !rowAction) return;
+    const entry = rowEntryFor(event.target);
+    if (!entry) return;
+    if (hoveredRow === entry.row && hoveredId === entry.id && hoverButton?.isConnected) {
+      updateHoverButtonState(hoverButton, entry.id);
+      return;
+    }
+    mountHoverAction(entry.row, entry.id);
+  };
+  const onPointerOut = (event) => {
+    if (!hoveredRow) return;
+    const related = event.relatedTarget;
+    if (related && hoveredRow.contains(related)) return;
+    clearHoverAction();
+  };
+  function syncHoverListeners() {
+    const needed = !disposed && Boolean(rowAction);
+    if (needed && !hoverListenersBound) {
+      hoverListenersBound = true;
+      document.addEventListener("pointerover", onPointerOver, true);
+      document.addEventListener("pointerout", onPointerOut, true);
+      document.addEventListener("focusin", onPointerOver, true);
+    } else if (!needed && hoverListenersBound) {
+      hoverListenersBound = false;
+      document.removeEventListener("pointerover", onPointerOver, true);
+      document.removeEventListener("pointerout", onPointerOut, true);
+      document.removeEventListener("focusin", onPointerOver, true);
+      clearHoverAction();
+    }
   }
   function applyMarks() {
     frame = 0;
@@ -96,19 +262,37 @@ export function createAntigravityThreads({ document, onError } = {}) {
       for (const { row, id } of rows()) {
         const color = marks.get(id);
         const value = color === undefined ? null : String(color);
-        if (row.getAttribute(MARK) === value) continue;
-        if (value === null) row.removeAttribute(MARK);
-        else row.setAttribute(MARK, value);
+        if (row.getAttribute(MARK) !== value) {
+          if (value === null) {
+            row.removeAttribute(MARK);
+            row.removeAttribute(INSET);
+          } else {
+            const hadInset = row.hasAttribute(INSET);
+            row.setAttribute(MARK, value);
+            if (!hadInset) {
+              const padLeft = Number.parseFloat(window.getComputedStyle(row).paddingLeft) || 0;
+              if (padLeft < 20) row.setAttribute(INSET, "true");
+            }
+          }
+        }
+      }
+      if (hoveredRow && hoveredId) {
+        if (hoveredRow.isConnected) mountHoverAction(hoveredRow, hoveredId);
+        else clearHoverAction();
       }
     } catch (error) { try { onError?.(error); } catch {} }
   }
   const scheduleMarks = () => { if (!frame && !disposed) frame = window.requestAnimationFrame(applyMarks); };
   // 有标记时才观察；回复输出期间正文区一直在变，只理会新增 / 移除了节点或会话 id 变了的记录，按帧合并。
   function syncObserver() {
-    const needed = !disposed && marks.size > 0;
+    const needed = !disposed && (marks.size > 0 || Boolean(rowAction));
     if (needed && !observer) {
       observer = new window.MutationObserver((records) => {
-        if (records.some((record) => record.type === "attributes" || record.addedNodes.length || record.removedNodes.length)) scheduleMarks();
+        if (records.some((record) => {
+          if (record.target?.hasAttribute?.(ACTION_MARK)) return false;
+          if (record.type === "childList" && [...record.addedNodes, ...record.removedNodes].every((node) => node?.hasAttribute?.(ACTION_MARK))) return false;
+          return record.type === "attributes" || record.addedNodes.length || record.removedNodes.length;
+        })) scheduleMarks();
       });
       observer.observe(document.documentElement, { childList: true, subtree: true, attributes: true, attributeFilter: [ROW_ATTR, "href"] });
     } else if (!needed && observer) {
@@ -190,6 +374,15 @@ export function createAntigravityThreads({ document, onError } = {}) {
       applyMarks();
       syncObserver();
     },
+    // 侧栏悬停动作按钮：{ state(id) => { active, title, label }, onTrigger({ id, title, projectId }) }；传 null 清除。
+    setRowAction(action = null) {
+      if (disposed) return;
+      rowAction = action && typeof action.onTrigger === "function" ? action : null;
+      if (rowAction) ensureStyle();
+      syncHoverListeners();
+      syncObserver();
+      if (rowAction && hoveredRow?.isConnected && hoveredId) updateHoverButtonState(hoverButton, hoveredId);
+    },
     async reveal(id) {
       if (disposed || !CONVERSATION_ID.test(id ?? "")) return { ok: false, reason: "invalid" };
       try {
@@ -210,10 +403,17 @@ export function createAntigravityThreads({ document, onError } = {}) {
       syncWatch();
       if (frame) window.cancelAnimationFrame(frame);
       marks.clear();
+      rowAction = null;
+      syncHoverListeners();
       syncObserver();
-      // 从没画过标记就不碰页面。
+      // 从没画过标记或悬停按钮就不碰页面。
       if (!styled) return;
-      for (const row of document.querySelectorAll(`[${MARK}], [${LANDING}]`)) { row.removeAttribute(MARK); row.removeAttribute(LANDING); }
+      for (const row of document.querySelectorAll(`[${MARK}], [${INSET}], [${LANDING}]`)) {
+        row.removeAttribute(MARK);
+        row.removeAttribute(INSET);
+        row.removeAttribute(LANDING);
+      }
+      for (const node of document.querySelectorAll(`[${ACTION_MARK}]`)) node.remove();
       document.getElementById(STYLE_ID)?.remove();
     }
   });

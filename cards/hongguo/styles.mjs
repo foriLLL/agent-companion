@@ -45,6 +45,7 @@ export const cardStyles = `
           background: transparent;
           color: var(--cc-card-fg, var(--hg-panel-color, #1a1c1f));
         }
+        :host([data-has-slot-bar]) .hg-view[data-view="home"] > .hg-toolbar { display: none; }
         .hg-toolbar-title {
           min-width: 0;
           flex: 1;
@@ -110,7 +111,7 @@ export const cardStyles = `
         .hg-scroll::-webkit-scrollbar { width: 4px; }
         .hg-scroll::-webkit-scrollbar-thumb { background: rgba(127,127,127,.34); border-radius: 2px; }
         .hg-scroll::-webkit-scrollbar-track { background: transparent; }
-        .hg-content { padding: 8px 13px 14px; }
+        .hg-content { padding: 6px var(--cc-card-pad-x, 13px) 15px; }
         .hg-search-form { display: flex; gap: 6px; margin-bottom: 12px; }
         .hg-search-input {
           min-width: 0;

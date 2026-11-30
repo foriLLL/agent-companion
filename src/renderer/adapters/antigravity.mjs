@@ -1,11 +1,17 @@
 /**
- * Antigravity 布局适配器：卡片区做成和原生 Overview 一样的标题栏弹层。
+ * Antigravity 布局适配器：卡片区做成和原生 Overview 一样的标题栏面板，并按同一套断点逻辑让位。
  *
  * 入口按稳定程度分三级：
  * 1. 会话页标题栏里 Overview 开关（`data-testid="toggle-overview-panel"`）左侧插一个同款按钮，样式抄它的 class；
  * 2. 找不到 Overview 开关（新建会话、首页等）时，退到右上角标题栏最右侧的原生图标按钮（如 `⋮`）左侧；
  * 3. 标题栏完全无锚点时，右上角显示自有的悬浮按钮（避开右下角发送按钮与输入框）。
- * 各级都能用 ⌥⌘J 开关。原生节点只在它旁边插入自己的按钮，不改原生节点的属性和样式。
+ * 各级都能用 ⌥⌘J 开关。
+ *
+ * 让位按 Antigravity 原生 Overview Panel 的三档断点（`large` / `medium` / `small` + 12px 迟滞）与三级实测方式执行：
+ * 1. `native`：覆盖原生 `--overview-panel-reserve` / `--overview-panel-gutter-reserve`，复用宿主原生 500ms expo-out 过渡；
+ * 2. `pad`：原生变量不再被消费时，在 `medium` 档给对话容器加 `padding-right` 让位；
+ * 3. `clamp`：留白不生效时，直接限制对话容器 `max-width`；
+ * 全部不可用或处于 `small` 档时，退回叠在对话上方的毛玻璃浮层。只增删 `data-companion-*` 属性与自有样式表，不改写原生 `style`/`class`。
  */
 export function createAntigravityAdapter({ host, placement = "standalone-button", onVisibilityChange, onError, hasCards = true, hasSettings = false } = {}) {
   if (!host?.shadowRoot) throw new TypeError("Antigravity adapter requires a host with an open ShadowRoot");
@@ -13,6 +19,8 @@ export function createAntigravityAdapter({ host, placement = "standalone-button"
   const RAIL_ID = "agent-companion-rail";
   const ENTRY_MARK = "data-agent-companion-entry";
   const OVERVIEW_SELECTOR = '[data-testid="toggle-overview-panel"]';
+  const OVERVIEW_HOST_SELECTOR = '[data-testid="overview-panel-host"]';
+  const OVERVIEW_PANEL_SELECTOR = '[data-testid="overview-panel"], [data-testid="battle-overview-dropdown"]';
   const ROUTE_ID = /\/c\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})(?:[/?#]|$)/i;
   const CLIP_OVERFLOW = new Set(["hidden", "clip", "scroll", "auto"]);
   const REPLACED_TAGS = new Set(["IFRAME", "WEBVIEW", "CANVAS", "VIDEO", "IMG", "OBJECT", "EMBED"]);
@@ -34,7 +42,7 @@ export function createAntigravityAdapter({ host, placement = "standalone-button"
       "class", "style", "hidden", "inert",
       "data-state", "data-open", "data-closed", "data-collapsed",
       "data-panel-size", "data-panel-group-direction", "data-orientation", "data-side",
-      "aria-hidden", "aria-expanded"
+      "data-ending-style", "aria-hidden", "aria-expanded", "aria-pressed"
     ]
   };
   // 弹层关闭时无需监听全页属性变化，避免流式输出期间频繁触发重检。
@@ -46,6 +54,9 @@ export function createAntigravityAdapter({ host, placement = "standalone-button"
   const MAX_LAYOUT_OBSERVED = 64;
   const CAPTURE_PASSIVE = { capture: true, passive: true };
   const PANEL_WIDTH = 380;
+  // 与 Antigravity 原生 Overview Panel（cEd）一致的断点迟滞（12px）与默认正文宽度（48rem）。
+  const BREAKPOINT_HYSTERESIS = 12;
+  const DEFAULT_CONVERSATION_REM = 48;
   // 标题栏按钮正常态与选中态的 class（Antigravity 的 HeaderButtonIcon：选中时换成 secondary 底色）。
   const NORMAL_CLASSES = ["bg-transparent", "text-secondary-foreground"];
   const SELECTED_CLASSES = ["bg-secondary", "text-foreground"];
@@ -65,6 +76,26 @@ export function createAntigravityAdapter({ host, placement = "standalone-button"
   let lastEntryCheck = 0;
   let lastVisibility = null;
   const hostStyles = new Map();
+  const nativeAttributes = new Map();
+  const markNative = (node, name, value) => {
+    let originals = nativeAttributes.get(node);
+    if (!originals) nativeAttributes.set(node, originals = new Map());
+    if (!originals.has(name)) originals.set(name, node.getAttribute(name));
+    node.setAttribute(name, value);
+  };
+  const restoreNativeAttribute = (node, name) => {
+    const originals = nativeAttributes.get(node);
+    if (!originals?.has(name)) return;
+    const value = originals.get(name);
+    if (value === null) node.removeAttribute(name);
+    else node.setAttribute(name, value);
+    originals.delete(name);
+    if (!originals.size) nativeAttributes.delete(node);
+  };
+  const dockStyle = document.createElement("style");
+  dockStyle.id = `${RAIL_ID}-dock-style`;
+  const probeStyle = document.createElement("style");
+  probeStyle.id = `${RAIL_ID}-dock-probe`;
 
   const notifyVisibility = (visible, reason) => {
     if (lastVisibility?.visible === visible && lastVisibility?.reason === reason) return;
@@ -91,6 +122,7 @@ export function createAntigravityAdapter({ host, placement = "standalone-button"
   const rail = document.createElement("div");
   rail.id = RAIL_ID;
   rail.hidden = true;
+  rail.setAttribute("data-agent-companion-scroller", "true");
   rail.setAttribute("role", "dialog");
   rail.setAttribute("aria-label", "Agent Companion");
   rail.style.cssText = [
@@ -210,7 +242,7 @@ export function createAntigravityAdapter({ host, placement = "standalone-button"
   };
   const isOwnNode = (node) => {
     if (!node) return false;
-    if (node === rail || node === backdrop || node === floating) return true;
+    if (node === rail || node === backdrop || node === floating || node === dockStyle || node === probeStyle) return true;
     const el = node.nodeType === 1 ? node : node.parentElement;
     if (!el) return false;
     return rail.contains(el) || floating.contains(el) || el.hasAttribute?.(ENTRY_MARK)
@@ -298,30 +330,58 @@ export function createAntigravityAdapter({ host, placement = "standalone-button"
     return Boolean(rect && rect.width >= 1 && rect.height >= 1
       && isPointExposed(button, rect.left + rect.width / 2, rect.top + rect.height / 2, { allowDialogs: true }));
   };
-  // 找当前真正可见且未被全屏侧栏盖住的正文对话容器。
+  // 找当前真正可见且未被全屏侧栏盖住的正文对话容器，按稳定程度分三级：
+  // 1. [data-cascade-id]（排除侧栏条目）；2. [data-testid="conversation-view"]；3. 输入框所在的半窗以上主面板。
+  const isPaneExposed = (node, rect) => {
+    const points = [
+      [rect.left + rect.width * 0.2, rect.top + rect.height * 0.5],
+      [rect.left + rect.width * 0.5, rect.top + rect.height * 0.5],
+      [rect.left + rect.width * 0.8, rect.top + rect.height * 0.5],
+      [rect.left + rect.width * 0.5, rect.top + rect.height * 0.2],
+      [rect.left + rect.width * 0.5, rect.top + rect.height * 0.8]
+    ];
+    return points.some(([x, y]) => isPointExposed(node, x, y));
+  };
+  const findComposer = (root = document) => {
+    let composer = null;
+    let widest = 0;
+    for (const node of root.querySelectorAll('textarea, [contenteditable="true"], [contenteditable="plaintext-only"], [role="textbox"]')) {
+      if (isOwnNode(node) || node.closest?.("[data-sidebar-row-id]")) continue;
+      const rect = visibleRect(node);
+      if (rect && rect.height > 0 && rect.width > widest) { composer = node; widest = rect.width; }
+    }
+    return composer;
+  };
   const findVisiblePane = (minWidth) => {
     const currentId = ROUTE_ID.exec(window.location.pathname)?.[1]?.toLowerCase() ?? null;
-    const candidates = [];
-    for (const node of document.querySelectorAll("[data-cascade-id]")) {
-      if (node.closest("[data-sidebar-row-id]")) continue;
+    const collect = (selector, source) => {
+      const candidates = [];
+      for (const node of document.querySelectorAll(selector)) {
+        if (isOwnNode(node) || node.closest("[data-sidebar-row-id]")) continue;
+        const rect = visibleRect(node);
+        if (!rect || rect.width < minWidth || rect.height < 1) continue;
+        if (!isPaneExposed(node, rect)) continue;
+        const id = node.getAttribute("data-cascade-id")?.toLowerCase() ?? "";
+        candidates.push({ node, rect, source, current: Boolean(currentId && id === currentId) });
+      }
+      if (!candidates.length) return null;
+      const preferred = candidates.filter((item) => item.current);
+      const pool = preferred.length ? preferred : candidates;
+      pool.sort((a, b) => (b.rect.width - a.rect.width) || (b.rect.height - a.rect.height));
+      return pool[0];
+    };
+    const byHook = collect("[data-cascade-id]", "cascade-id") ?? collect('[data-testid="conversation-view"]', "conversation-view");
+    if (byHook) return byHook;
+    const composer = findComposer();
+    if (!composer) return null;
+    const tall = [];
+    for (let node = composer.parentElement; node && node !== document.body && node !== document.documentElement; node = node.parentElement) {
+      if (isOwnNode(node)) continue;
       const rect = visibleRect(node);
-      if (!rect || rect.width < minWidth || rect.height < 1) continue;
-      const points = [
-        [rect.left + rect.width * 0.2, rect.top + rect.height * 0.5],
-        [rect.left + rect.width * 0.5, rect.top + rect.height * 0.5],
-        [rect.left + rect.width * 0.8, rect.top + rect.height * 0.5],
-        [rect.left + rect.width * 0.5, rect.top + rect.height * 0.2],
-        [rect.left + rect.width * 0.5, rect.top + rect.height * 0.8]
-      ];
-      if (!points.some(([x, y]) => isPointExposed(node, x, y))) continue;
-      const id = node.getAttribute("data-cascade-id")?.toLowerCase() ?? "";
-      candidates.push({ node, rect, current: Boolean(currentId && id === currentId) });
+      if (rect && rect.width >= minWidth && rect.height >= window.innerHeight / 2) tall.push({ node, rect });
     }
-    if (!candidates.length) return null;
-    const preferred = candidates.filter((item) => item.current);
-    const pool = preferred.length ? preferred : candidates;
-    pool.sort((a, b) => (b.rect.width - a.rect.width) || (b.rect.height - a.rect.height));
-    return pool[0];
+    const picked = tall.findLast(({ rect }) => rect.top >= 24) ?? tall.findLast(({ rect }) => rect.width < window.innerWidth - 8) ?? tall.at(-1);
+    return picked && isPaneExposed(picked.node, picked.rect) ? { node: picked.node, rect: picked.rect, source: "composer", current: false } : null;
   };
 
   // ---------- 标题栏入口 ----------
@@ -448,19 +508,256 @@ export function createAntigravityAdapter({ host, placement = "standalone-button"
     setEntriesExpanded();
   };
 
+  // ---------- 对话区让位（与 Antigravity 原生 Overview Panel 一致） ----------
+  let dockRoot = null;
+  let dockKind = null;
+  let dockBase = 0;
+  let dockReserve = 0;
+  let dockBreakpoint = null;
+  let layoutBreakpoint = null;
+  let paneSource = null;
+  let roomFallbacks = 0;
+  let failedRoom = new WeakMap();
+  let drivingOverview = false;
+  let closingOverviewUntil = 0;
+  let nativeOverviewOpen = false;
+
+  const isOverviewPanelVisible = () => [...document.querySelectorAll(OVERVIEW_PANEL_SELECTOR)]
+    .some((el) => !el.hasAttribute("data-ending-style") && Boolean(visibleRect(el)));
+  const findActiveOverviewToggle = () => [...document.querySelectorAll(OVERVIEW_SELECTOR)]
+    .find((button) => isAnchorVisible(button)
+      && (button.getAttribute("aria-pressed") === "true" || button.getAttribute("aria-expanded") === "true")) ?? null;
+
+  const readConversationContentWidth = () => {
+    const rootStyle = window.getComputedStyle(document.documentElement);
+    const raw = rootStyle.getPropertyValue("--max-conversation-width").trim();
+    if (raw === "100%") return window.innerWidth;
+    const rootFontSize = Number.parseFloat(rootStyle.fontSize);
+    const baseRem = Number.isFinite(rootFontSize) && rootFontSize > 0 ? rootFontSize : 16;
+    const remMatch = /^([\d.]+)rem$/i.exec(raw);
+    const pxMatch = /^([\d.]+)px$/i.exec(raw);
+    const parsed = remMatch ? Number.parseFloat(remMatch[1]) * baseRem
+      : pxMatch ? Number.parseFloat(pxMatch[1])
+        : DEFAULT_CONVERSATION_REM * baseRem;
+    return Math.max(0.3 * window.innerWidth, Number.isFinite(parsed) && parsed > 0 ? parsed : DEFAULT_CONVERSATION_REM * baseRem);
+  };
+  const resolveBreakpoint = (hostWidth, reserve, prev) => {
+    const contentWidth = readConversationContentWidth();
+    const hysteresis = prev ? BREAKPOINT_HYSTERESIS : 0;
+    if (hostWidth >= contentWidth + reserve * 2 + (prev === "large" ? 0 : hysteresis)) return "large";
+    if (hostWidth >= contentWidth + 32 + reserve + (prev === "small" ? hysteresis : 0)) return "medium";
+    return "small";
+  };
+  const roomFailed = (node, kind) => failedRoom.get(node)?.has(kind) === true;
+  const markRoomFailed = (node, kind) => {
+    if (!failedRoom.has(node)) failedRoom.set(node, new Set());
+    failedRoom.get(node).add(kind);
+    roomFallbacks += 1;
+  };
+  const clearDock = () => {
+    dockStyle.remove();
+    if (dockRoot) restoreNativeAttribute(dockRoot, "data-companion-dock");
+    dockRoot = null;
+    dockKind = null;
+    dockBase = 0;
+    dockReserve = 0;
+    dockBreakpoint = null;
+  };
+  // clamp 让位会缩小对话容器自身宽度；定位弹层与判档时按让位前的可用右边界算，避免来回抖动。
+  const unclampedPaneRect = (pane) => {
+    if (!pane) return null;
+    if (dockKind !== "clamp" || dockRoot !== pane.node) return pane.rect;
+    const parent = pane.node.parentElement;
+    const parentRect = parent ? visibleRect(parent) : null;
+    let right = parentRect ? Math.min(window.innerWidth, parentRect.right) : Math.min(window.innerWidth, pane.rect.right + dockReserve);
+    if (parent && parentRect) {
+      const parentStyle = window.getComputedStyle(parent);
+      const isRow = (parentStyle.display === "flex" || parentStyle.display === "inline-flex") && !parentStyle.flexDirection.startsWith("column");
+      if (isRow) {
+        for (const sibling of parent.children) {
+          if (sibling === pane.node || isOwnNode(sibling)) continue;
+          const sRect = visibleRect(sibling);
+          if (sRect && sRect.left >= pane.rect.right - 2) right = Math.min(right, sRect.left);
+        }
+      }
+    }
+    right = Math.max(right, pane.rect.right);
+    return { ...pane.rect, right, width: Math.max(0, right - pane.rect.left) };
+  };
+  const collectInsideNodes = (paneNode) => {
+    const inside = [];
+    const seen = new Set();
+    const push = (node) => {
+      if (!node || node === paneNode || isOwnNode(node) || seen.has(node)) return;
+      const style = window.getComputedStyle(node);
+      if (style.display === "none" || style.visibility === "hidden" || style.position === "absolute" || style.position === "fixed") return;
+      const rect = node.getBoundingClientRect();
+      if (rect.width <= 0 || rect.height <= 0) return;
+      seen.add(node);
+      inside.push(node);
+    };
+    const composer = findComposer(paneNode);
+    if (composer) push(composer);
+    for (const child of paneNode.children) {
+      push(child);
+      if (inside.length >= 6) break;
+    }
+    return inside;
+  };
+  const probeRoom = (plan) => {
+    const residual = dockStyle.isConnected;
+    if (residual) dockStyle.remove();
+    markNative(plan.root, "data-companion-dock-probe", "root");
+    const noTrans = '[data-companion-dock-probe="root"], [data-companion-dock-probe="root"] * { transition: none !important; }';
+    probeStyle.textContent = plan.baselineDeclarations
+      ? `${noTrans}\n[data-companion-dock-probe="root"] { ${plan.baselineDeclarations} }`
+      : noTrans;
+    document.documentElement.append(probeStyle);
+    const before = plan.measure?.();
+    probeStyle.textContent = `${noTrans}\n[data-companion-dock-probe="root"] { ${plan.probeDeclarations} }`;
+    let ok = false;
+    try {
+      ok = Boolean(plan.works(before));
+    } catch {
+      ok = false;
+    } finally {
+      // 在移除 probe 前先在 transition:none 下还原并强制同步样式，确保随后写入 dockStyle 时
+      // 原生 500ms var(--ease-expo-out) 过渡从当前基准值平滑启动，不会跳帧或反向闪动。
+      probeStyle.textContent = noTrans;
+      try { plan.measure?.(); } catch {}
+      probeStyle.remove();
+      restoreNativeAttribute(plan.root, "data-companion-dock-probe");
+      if (residual) document.documentElement.append(dockStyle);
+    }
+    return ok;
+  };
+  const roomPlans = function* ({ hostNode, paneNode, paneRect, reserve, breakpoint }) {
+    const limit = paneRect.right - reserve;
+    const nativeRoot = hostNode ?? paneNode;
+    // 第一级（native）：覆盖 Antigravity 原生 --overview-panel-reserve / --overview-panel-gutter-reserve，
+    // 复用 ConversationView、输入框、回到底部按钮、宽表格与查找栏的原生布局及 500ms expo-out 动画。
+    yield {
+      kind: "native",
+      root: nativeRoot,
+      base: 0,
+      baselineDeclarations: "--overview-panel-reserve:0px !important;",
+      probeDeclarations: `--overview-panel-reserve:${reserve}px !important;`,
+      declarations: breakpoint === "large"
+        ? `--overview-panel-reserve:0px !important;--overview-panel-gutter-reserve:${reserve}px !important;`
+        : `--overview-panel-reserve:${reserve}px !important;--overview-panel-gutter-reserve:0px !important;`,
+      measure: () => Number.parseFloat(window.getComputedStyle(paneNode).paddingRight) || 0,
+      works: (padAtZero) => {
+        const padAtReserve = Number.parseFloat(window.getComputedStyle(paneNode).paddingRight) || 0;
+        return Math.abs((padAtReserve - padAtZero) - reserve) <= 2;
+      }
+    };
+    // large 档正文居中后右侧留白已经足够，不需要用 pad / clamp 推挤。
+    if (breakpoint !== "medium") return;
+    const inside = collectInsideNodes(paneNode);
+    const clear = (nodes) => nodes.every((node) => node.getBoundingClientRect().right <= limit + 1);
+    const padBase = dockRoot === paneNode && dockKind === "pad"
+      ? dockBase
+      : (Number.parseFloat(window.getComputedStyle(paneNode).paddingRight) || 0);
+    const reducedMotion = Boolean(window.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches);
+    const padTransition = reducedMotion ? "" : "transition:padding-right 500ms var(--ease-expo-out, cubic-bezier(0.16, 1, 0.3, 1)) !important;";
+    const clampTransition = reducedMotion ? "" : "transition:max-width 500ms var(--ease-expo-out, cubic-bezier(0.16, 1, 0.3, 1)) !important;";
+    // 第二级（pad）：原生变量失效时，给对话容器加右侧留白，让正文与输入框按自身布局重新居中/收窄。
+    yield {
+      kind: "pad",
+      root: paneNode,
+      base: padBase,
+      probeDeclarations: `padding-right:${padBase + reserve}px !important;box-sizing:border-box !important;`,
+      declarations: `padding-right:${padBase + reserve}px !important;box-sizing:border-box !important;${padTransition}`,
+      measure: () => paneNode.getBoundingClientRect().right,
+      works: () => {
+        const rect = paneNode.getBoundingClientRect();
+        const padRight = Number.parseFloat(window.getComputedStyle(paneNode).paddingRight) || 0;
+        if (rect.right > paneRect.right + 1 || padRight < padBase + reserve - 2) return false;
+        return inside.length === 0 || clear(inside);
+      }
+    };
+    // 第三级（clamp）：留白不起作用时，直接限制对话容器宽度。
+    const maxWidth = Math.max(0, Math.round(paneRect.width - reserve));
+    yield {
+      kind: "clamp",
+      root: paneNode,
+      base: 0,
+      probeDeclarations: `max-width:${maxWidth}px !important;`,
+      declarations: `max-width:${maxWidth}px !important;${clampTransition}`,
+      measure: () => paneNode.getBoundingClientRect().right,
+      works: () => paneNode.getBoundingClientRect().right <= limit + 1 && clear(inside)
+    };
+  };
+  const planRoom = (context) => {
+    for (const plan of roomPlans(context)) {
+      if (roomFailed(plan.root, plan.kind)) continue;
+      if ((plan.root === dockRoot && plan.kind === dockKind) || probeRoom(plan)) return plan;
+      markRoomFailed(plan.root, plan.kind);
+    }
+    return null;
+  };
+  const syncDock = ({ pane, paneRect, reserve }) => {
+    if (!pane || !paneRect || reserve <= 0) {
+      layoutBreakpoint = null;
+      clearDock();
+      return;
+    }
+    const hostNode = pane.node.closest?.(OVERVIEW_HOST_SELECTOR) ?? null;
+    const hostRect = hostNode ? visibleRect(hostNode) : null;
+    const hostWidth = hostRect ? hostRect.width : paneRect.width;
+    const breakpoint = resolveBreakpoint(hostWidth, reserve, layoutBreakpoint);
+    layoutBreakpoint = breakpoint;
+    if (breakpoint === "small") {
+      clearDock();
+      return;
+    }
+    const plan = planRoom({ hostNode, paneNode: pane.node, paneRect, reserve, breakpoint });
+    if (!plan) {
+      clearDock();
+      return;
+    }
+    const sameRoot = plan.root === dockRoot && plan.kind === dockKind;
+    if (!sameRoot) {
+      clearDock();
+      dockRoot = plan.root;
+      dockKind = plan.kind;
+      dockBase = plan.base;
+      markNative(plan.root, "data-companion-dock", "root");
+    }
+    dockReserve = reserve;
+    dockBreakpoint = breakpoint;
+    const css = `[data-companion-dock="root"] { ${plan.declarations} }`;
+    if (dockStyle.textContent !== css) dockStyle.textContent = css;
+    if (!dockStyle.isConnected) document.documentElement.append(dockStyle);
+  };
+
+  let lastLayoutKey = "";
+  const notifyHostLayout = () => {
+    const key = `${rail.hidden ? 1 : 0}|${rail.style.left}|${rail.style.right}|${rail.style.top}|${rail.style.maxHeight}|${dockKind || ""}`;
+    if (key === lastLayoutKey) return;
+    lastLayoutKey = key;
+    if (typeof window.CustomEvent === "function") {
+      try { host.dispatchEvent(new window.CustomEvent("agent-companion:layout")); } catch {}
+    }
+  };
   const syncBackdrop = () => {
-    backdrop.hidden = disposed || rail.hidden;
-    if (backdrop.hidden) return;
-    const rect = rail.getBoundingClientRect();
-    if (!rect.width || !rect.height) { backdrop.hidden = true; return; }
-    const left = Math.max(0, rect.left - 38);
-    const top = Math.max(0, rect.top - 14);
-    const right = Math.min(window.innerWidth, rect.right + 8);
-    const bottom = Math.min(window.innerHeight, rect.bottom + 14);
-    setStyle(backdrop, "left", `${left}px`);
-    setStyle(backdrop, "top", `${top}px`);
-    setStyle(backdrop, "width", `${Math.max(0, right - left)}px`);
-    setStyle(backdrop, "height", `${Math.max(0, bottom - top)}px`);
+    try {
+      // 处于 medium / large 让位态时卡片背后是干净背景，不需要毛玻璃遮罩；仅在 small 浮层态或让位降级时显示羽化背板。
+      backdrop.hidden = disposed || rail.hidden || Boolean(dockKind);
+      if (backdrop.hidden) return;
+      const rect = rail.getBoundingClientRect();
+      if (!rect.width || !rect.height) { backdrop.hidden = true; return; }
+      const left = Math.max(0, rect.left - 38);
+      const top = Math.max(0, rect.top - 14);
+      const right = Math.min(window.innerWidth, rect.right + 8);
+      const bottom = Math.min(window.innerHeight, rect.bottom + 14);
+      setStyle(backdrop, "left", `${left}px`);
+      setStyle(backdrop, "top", `${top}px`);
+      setStyle(backdrop, "width", `${Math.max(0, right - left)}px`);
+      setStyle(backdrop, "height", `${Math.max(0, bottom - top)}px`);
+    } finally {
+      notifyHostLayout();
+    }
   };
 
   let trackedPane = null;
@@ -519,12 +816,25 @@ export function createAntigravityAdapter({ host, placement = "standalone-button"
   const position = ({ observe = true } = {}) => {
     if (rail.hidden) {
       if (observe) syncLayoutObservation(null, null);
+      layoutBreakpoint = null;
+      paneSource = null;
+      clearDock();
       syncBackdrop();
       return false;
     }
     if (repositioning) return false;
     repositioning = true;
     try {
+      // 检测原生 Overview 面板是否通过快捷键等外部途径刚被打开；若是则收起 Companion 避免重叠。
+      const overviewNow = isOverviewPanelVisible() || Boolean(findActiveOverviewToggle());
+      if (Date.now() >= closingOverviewUntil) {
+        if (!nativeOverviewOpen && overviewNow) {
+          nativeOverviewOpen = true;
+          window.queueMicrotask(() => { if (!disposed && open) setOpen(false); });
+          return false;
+        }
+        nativeOverviewOpen = overviewNow;
+      }
       const prevLeft = rail.style.left;
       const prevRight = rail.style.right;
       const prevTop = rail.style.top;
@@ -535,12 +845,16 @@ export function createAntigravityAdapter({ host, placement = "standalone-button"
       // 按钮离对话区右边框还有一段，跟着它右边会空出一大块。对话区取当前可见且未被全屏侧栏盖住的正文容器
       // （带 data-cascade-id、不在侧栏条目里）；没有可见对话区（如首页或侧栏全屏）时退到窗口右边。
       const pane = findVisiblePane(Math.min(200, Math.floor(width * 0.6)));
+      const paneRect = unclampedPaneRect(pane);
+      paneSource = pane?.source ?? null;
       if (observe) syncLayoutObservation(pane?.node ?? null, target);
       else if (pane?.node?.isConnected) trackedPane = pane.node;
+      let railLeft = window.innerWidth - 16 - width;
       if (targetRect) {
-        const paneRight = pane?.rect.right;
+        const paneRight = paneRect?.right;
         const edge = Number.isFinite(paneRight) && paneRight > width ? Math.min(paneRight, window.innerWidth) : Math.max(targetRect.right, window.innerWidth - 8);
-        setStyle(rail, "left", `${Math.max(8, Math.min(edge - 6 - width, window.innerWidth - width - 8))}px`);
+        railLeft = Math.max(8, Math.min(edge - 6 - width, window.innerWidth - width - 8));
+        setStyle(rail, "left", `${railLeft}px`);
         setStyle(rail, "right", "auto");
         setStyle(rail, "top", `${Math.round(targetRect.bottom + 6)}px`);
         setStyle(rail, "bottom", "auto");
@@ -552,6 +866,9 @@ export function createAntigravityAdapter({ host, placement = "standalone-button"
         setStyle(rail, "bottom", "auto");
         setStyle(rail, "maxHeight", "calc(100vh - 110px)");
       }
+      // 留白量对齐原生 Overview Panel：卡片左缘（railLeft + 10px）再往左留 8px（正文自身另带 1rem=16px 内边距，总间距 24px）。
+      const reserve = paneRect ? Math.max(0, Math.round(paneRect.right - (railLeft + 10) + 8)) : 0;
+      syncDock({ pane, paneRect, reserve });
       syncBackdrop();
       return rail.style.left !== prevLeft || rail.style.right !== prevRight || rail.style.top !== prevTop;
     } finally {
@@ -620,7 +937,7 @@ export function createAntigravityAdapter({ host, placement = "standalone-button"
     withObserverPaused(() => {
       rail.hidden = !visible;
       if (visible) { syncStyles(); ensureEntries(); lastEntryCheck = Date.now(); position(); }
-      else { stopMotionTrack(); syncLayoutObservation(null, null); syncBackdrop(); }
+      else { stopMotionTrack(); syncLayoutObservation(null, null); layoutBreakpoint = null; paneSource = null; clearDock(); syncBackdrop(); }
       setEntriesExpanded();
     });
     notifyVisibility(visible, visible ? "popover" : available ? "closed" : "no-cards");
@@ -628,7 +945,23 @@ export function createAntigravityAdapter({ host, placement = "standalone-button"
   const setOpen = (value, source = null) => {
     if (disposed) return;
     if (source) anchor = source;
-    open = Boolean(value);
+    const nextOpen = Boolean(value);
+    if (nextOpen && !open) {
+      failedRoom = new WeakMap();
+      const overviewToggle = findActiveOverviewToggle()
+        ?? (isOverviewPanelVisible() ? [...document.querySelectorAll(OVERVIEW_SELECTOR)].find(isAnchorVisible) : null);
+      if (overviewToggle) {
+        closingOverviewUntil = Date.now() + 600;
+        nativeOverviewOpen = false;
+        drivingOverview = true;
+        try { overviewToggle.click(); } finally { drivingOverview = false; }
+      } else {
+        nativeOverviewOpen = false;
+      }
+    } else if (!nextOpen) {
+      closingOverviewUntil = 0;
+    }
+    open = nextOpen;
     render();
   };
 
@@ -638,8 +971,14 @@ export function createAntigravityAdapter({ host, placement = "standalone-button"
     setOpen(!open, event.currentTarget === floatingButton ? null : event.currentTarget);
   }
   floatingButton.addEventListener("click", onEntryClick);
+  // 与原生 Overview 面板互斥：捕获阶段先收起 Companion，原生点击照常传播，不劫持 Overview 开关。
+  const onNativeOverviewClick = (event) => {
+    if (disposed || drivingOverview || !open) return;
+    const trigger = event.composedPath().find((node) => node?.nodeType === 1 && node.matches?.(OVERVIEW_SELECTOR));
+    if (trigger) setOpen(false);
+  };
 
-  // 卡片是叠在对话旁的浮层，点对话、点输入框都不收起；只由入口按钮、⌥⌘J 开关。
+  // 面板打开后点对话、点输入框都不收起；只由入口按钮、⌥⌘J 或打开原生 Overview 开关收起。
   // Esc 只在焦点落在卡片里时收起：输入框里的 Esc 是 Antigravity 自己的（例如停止生成）。
   const ownsEvent = (event) => event.composedPath().some((node) => isOwnNode(node));
   // ⌥⌘J 在 window 捕获阶段处理，先于页面里的任何快捷键。
@@ -720,8 +1059,11 @@ export function createAntigravityAdapter({ host, placement = "standalone-button"
     const prop = event.propertyName;
     return !prop || !PAINT_ONLY_TRANSITIONS.has(prop);
   };
+  const isOwnDockTransition = (event) => Boolean(dockKind)
+    && (event.target === trackedPane || event.target === dockRoot)
+    && (event.propertyName === "padding-right" || event.propertyName === "max-width");
   const onMotionStart = (event) => {
-    if (disposed || rail.hidden || ownsEvent(event) || !isLayoutTarget(event.target)) return;
+    if (disposed || rail.hidden || ownsEvent(event) || isOwnDockTransition(event) || !isLayoutTarget(event.target)) return;
     if (event.type === "animationstart") {
       if (isInfiniteAnimation(event.target, event.animationName)) return;
     } else if (!isLayoutTransition(event) || event.propertyName === "opacity") {
@@ -730,7 +1072,7 @@ export function createAntigravityAdapter({ host, placement = "standalone-button"
     trackMotion(MOTION_BURST_MS);
   };
   const onMotionEnd = (event) => {
-    if (disposed || ownsEvent(event) || !isLayoutTarget(event.target)) return;
+    if (disposed || ownsEvent(event) || isOwnDockTransition(event) || !isLayoutTarget(event.target)) return;
     const isTransition = event.type.startsWith("transition");
     if (isTransition && !isLayoutTransition(event)) return;
     if (!isTransition && isInfiniteAnimation(event.target, event.animationName)) return;
@@ -751,7 +1093,11 @@ export function createAntigravityAdapter({ host, placement = "standalone-button"
     if (event.code === "KeyJ" && event.metaKey && event.altKey && !event.shiftKey && !event.ctrlKey) return;
     trackMotion(MOTION_BURST_MS);
   };
+  const isOwnChildList = (record) => record.type === "childList"
+    && (record.addedNodes.length > 0 || record.removedNodes.length > 0)
+    && [...record.addedNodes, ...record.removedNodes].every((node) => isOwnNode(node));
   const isOwnMutation = (record) => isOwnNode(record.target)
+    || isOwnChildList(record)
     || (record.type === "attributes" && typeof record.attributeName === "string"
       && (record.attributeName.startsWith("data-agent-companion") || record.attributeName.startsWith("data-companion-")));
   const isLayoutMutation = (record) => {
@@ -796,6 +1142,7 @@ export function createAntigravityAdapter({ host, placement = "standalone-button"
   themeObserver.observe(document.documentElement, { attributes: true, attributeFilter: ["class", "style", "data-theme"] });
   const colorScheme = window.matchMedia?.("(prefers-color-scheme: dark)");
   colorScheme?.addEventListener?.("change", onThemeChange);
+  document.addEventListener("click", onNativeOverviewClick, true);
   window.addEventListener("keydown", onToggleKeyDown, true);
   window.addEventListener("keydown", onShortcutActivity, CAPTURE_PASSIVE);
   window.addEventListener("pointerdown", onPointerActivity, CAPTURE_PASSIVE);
@@ -832,6 +1179,10 @@ export function createAntigravityAdapter({ host, placement = "standalone-button"
       placement, mode: !disposed && !rail.hidden ? "popover" : "hidden", visible: !disposed && !rail.hidden,
       hasCards, hasSettings, disposed, tracking: Boolean(motionFrame),
       entry: entries().length > 0 ? entryTier : "floating",
+      thread: paneSource,
+      room: dockKind,
+      roomFallbacks,
+      breakpoint: layoutBreakpoint,
       page: ROUTE_ID.test(window.location.pathname) ? "conversation" : "other"
     }),
     dispose() {
@@ -842,12 +1193,17 @@ export function createAntigravityAdapter({ host, placement = "standalone-button"
       throttleTimer = 0;
       stopMotionTrack();
       trackedPane = null;
+      layoutBreakpoint = null;
+      paneSource = null;
+      clearDock();
+      probeStyle.remove();
       observer.disconnect();
       layoutResizeObserver?.disconnect();
       layoutObserved = [];
       resizeObserver?.disconnect();
       themeObserver.disconnect();
       colorScheme?.removeEventListener?.("change", onThemeChange);
+      document.removeEventListener("click", onNativeOverviewClick, true);
       window.removeEventListener("keydown", onToggleKeyDown, true);
       window.removeEventListener("keydown", onShortcutActivity, true);
       window.removeEventListener("pointerdown", onPointerActivity, true);

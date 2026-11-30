@@ -798,6 +798,14 @@ export function mount(ctx) {
     else view = renderHongguoLoading();
     hongguoApp.replaceChildren(view);
     restoreHongguoScroll();
+    const playingTitle = hongguoState.view === "playback"
+      ? (hongguoState.playback?.title || hongguoState.selectedDrama?.name || "播放中")
+      : "";
+    ctx.setHeader?.(playingTitle
+      ? { summary: `▶ ${playingTitle}`, tone: "ok", collapsedOnly: false }
+      : hongguoState.listItems.length > 0
+        ? { summary: `${hongguoState.listItems.length} 部片单`, tone: "", collapsedOnly: true }
+        : { summary: "", tone: "", collapsedOnly: true });
     // 回到首页时推荐从没加载成功过（在途请求被打开选集、搜索等取消）、也没在加载或等重试：重新加载。
     if (hongguoState.view === "home" && !hongguoState.homeLoaded && !hongguoState.homeLoading && !hongguoState.homeError
       && !hongguoHomeRequest && hongguoHomeRetryTimer === null) {

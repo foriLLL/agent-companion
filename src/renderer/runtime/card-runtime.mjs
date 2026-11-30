@@ -84,6 +84,7 @@ export function createCardRuntime({
   }
   localBackend ??= safeBackend("localStorage", (error) => report(error, { phase: "storage" }));
   sessionBackend ??= safeBackend("sessionStorage", (error) => report(error, { phase: "storage" }));
+  shell.configureCollapseStorage?.(localBackend);
   let scopeId;
   try { scopeId = resolveScopeId(sessionBackend); } catch (error) {
     report(error, { phase: "storage" });
@@ -174,7 +175,9 @@ export function createCardRuntime({
           // 提醒随本实例撤回：卸载、关闭或重试时由 effects 清掉它发出的提醒和订阅。
           ...(manifest.capabilities.includes("attention") && attention ? { attention: attention.forCard(manifest.id, effects) } : {}),
           // 只有平台负责可见性；业务可以申请展开，不能操作原生 DOM。
-          requestOpen: () => adapter?.setOpen(true)
+          requestOpen: () => adapter?.setOpen(true),
+          // 可选：更新平台吸顶标题栏的标题/摘要，便于折叠态或左侧定位提示展示关键状态。
+          setHeader: (header) => { if (!signal.aborted) record.slot.setHeader?.(header); }
         };
       },
       async mount(ctx) {
@@ -198,6 +201,7 @@ export function createCardRuntime({
 
   function visibilityChanged(state) {
     visibility = typeof state === "boolean" ? { visible: state, placement: config.placement } : state;
+    shell.setVisible?.(visibility.visible);
     for (const record of records.values()) {
       record.effects?.setSuspended?.(record.manifest.lifecycle.hidden === "suspend" && !visibility.visible);
       if (visibility.visible) start(record);

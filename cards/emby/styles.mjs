@@ -156,7 +156,7 @@ export const cardStyles = `
         .emby-scroll::-webkit-scrollbar-track { background: transparent; }
         .emby-row::-webkit-scrollbar,
         .emby-chips::-webkit-scrollbar { display: none; }
-        .emby-content { padding: 6px 13px 14px; }
+        .emby-content { padding: 6px var(--cc-card-pad-x, 13px) 15px; }
         .emby-section + .emby-section { margin-top: 14px; }
         .emby-section-title {
           display: flex;
