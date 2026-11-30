@@ -8,8 +8,8 @@
 class AgentCompanion < Formula
   desc "Card drawer for the Codex desktop app: task board, short dramas, Emby and more"
   homepage "https://github.com/foriLLL/agent-companion"
-  url "https://github.com/foriLLL/agent-companion/releases/download/v0.5.6/agent-companion-0.5.6.tar.gz"
-  sha256 "e62cc74913eeff3f6539b7eed122e7406697e5022e7d932b355e1b9275d8f8a6"
+  url "https://github.com/foriLLL/agent-companion/releases/download/v0.5.7/agent-companion-0.5.7.tar.gz"
+  sha256 "8f9fa4cdd270c6b2263c5820c2bc51f3bf646438a0bb761fcb5ee674c9b4a3c1"
   license "MIT"
   head "https://github.com/foriLLL/agent-companion.git", branch: "main"
 
