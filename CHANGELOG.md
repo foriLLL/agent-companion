@@ -4,6 +4,8 @@
 
 ## Unreleased
 
+## 0.5.9 - 2026-11-30
+
 - Codex 新会话页布局适配：修复在 Codex 新会话页同时打开左侧边栏、右侧边栏（`+ 新标签页`）与 Companion 时，因无消息钩子导致定位爬升到包裹双栏的外层 `<main>`、抽屉跳到右侧边栏之上并挤压新会话列的问题；`findComposer()` 现过滤侧边栏地址栏等辅助输入框并优先匹配 `[data-codex-composer]` 与主会话列，`measureHooks()` 在新会话页回落到 `[data-request-input-activity-root]`，`findThreadPane()` 优先锁定 `[data-app-shell-main-content-layout]` 并在命中流内横向分栏兄弟时停止上溯，同时在让位与 `drawerRight` 计算中保护右侧 `<aside>` 面板，并补充新会话页双栏冒烟回归测试。
 
 ## 0.5.8 - 2026-11-30
