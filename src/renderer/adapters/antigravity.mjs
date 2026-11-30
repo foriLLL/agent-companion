@@ -42,7 +42,7 @@ export function createAntigravityAdapter({ host, placement = "standalone-button"
       "class", "style", "hidden", "inert",
       "data-state", "data-open", "data-closed", "data-collapsed",
       "data-panel-size", "data-panel-group-direction", "data-orientation", "data-side",
-      "data-ending-style", "aria-hidden", "aria-expanded", "aria-pressed"
+      "data-ending-style", "aria-hidden", "aria-expanded", "aria-pressed", "aria-modal", "open"
     ]
   };
   // 弹层关闭时无需监听全页属性变化，避免流式输出期间频繁触发重检。
@@ -262,6 +262,154 @@ export function createAntigravityAdapter({ host, placement = "standalone-button"
       return Number.isFinite(num) ? (rgba[2] ? num / 100 : num) : 0;
     }
     return /^(?:rgb|hsl|hwb|lab|lch|oklab|oklch|color)\(/i.test(value) ? 1 : 0;
+  };
+  // 宿主模态弹窗（如 Confirm Undo、确认框等）出现时：
+  // 1) 通过 elementsFromPoint 实测全屏半透明遮罩 + 语义选择器定位弹窗与遮罩；
+  // 2) 先将 rail / backdrop 退让到遮罩 z-index 之下并当场用 elementsFromPoint 实测是否已被原生遮罩覆盖；
+  // 3) 若宿主根容器带 isolation:isolate / 层叠上下文隔离导致原生遮罩盖不过来，退到圆角兜底蒙层并透传点击。
+  const BACKDROP_TOP_LAYER = "2147483644";
+  const FLOATING_TOP_LAYER = "2147483645";
+  const RAIL_TOP_LAYER = "2147483646";
+  const MODAL_SELECTOR = '[aria-modal="true"], [role="alertdialog"], dialog[open], [data-radix-dialog-overlay], [data-base-ui-backdrop]';
+  let modalYielded = false;
+  let modalScrimFallback = false;
+  const effectiveRootZIndex = (el) => {
+    let outer = null;
+    for (let cur = el; cur && cur !== document.documentElement; cur = cur.parentElement) {
+      const z = Number.parseInt(window.getComputedStyle(cur).zIndex, 10);
+      if (Number.isFinite(z) && z > 0) outer = z;
+    }
+    return outer;
+  };
+  const isVisibleElement = (el) => {
+    if (!el || isOwnNode(el)) return false;
+    const style = window.getComputedStyle(el);
+    if (style.display === "none" || style.visibility === "hidden") return false;
+    if (Number.parseFloat(style.opacity) <= 0 && style.pointerEvents === "none") return false;
+    const rect = el.getBoundingClientRect();
+    return rect.width > 0 && rect.height > 0;
+  };
+  const isFullscreenBackdrop = (el) => {
+    if (!isVisibleElement(el)) return false;
+    const style = window.getComputedStyle(el);
+    if (style.position !== "fixed" && !(style.position === "absolute" && style.zIndex !== "auto")) return false;
+    const rect = el.getBoundingClientRect();
+    if (rect.width < window.innerWidth * 0.85 || rect.height < window.innerHeight * 0.85) return false;
+    const alpha = colorAlpha(style.backgroundColor);
+    return (alpha >= 0.04 && alpha < 0.92)
+      || Boolean(style.backdropFilter && style.backdropFilter !== "none")
+      || Boolean(style.webkitBackdropFilter && style.webkitBackdropFilter !== "none")
+      || Boolean(el.querySelector?.('[role="dialog"], [role="alertdialog"]'));
+  };
+  const readScrimColor = (el) => {
+    if (!el) return "rgba(0, 0, 0, 0.22)";
+    const bg = window.getComputedStyle(el).backgroundColor;
+    const alpha = colorAlpha(bg);
+    return alpha >= 0.04 && alpha < 0.92 ? bg : "rgba(0, 0, 0, 0.22)";
+  };
+  const detectHostModal = () => {
+    let found = false;
+    let minZ = Infinity;
+    let scrimEl = null;
+    const consider = (el, asScrim = false) => {
+      found = true;
+      if (asScrim && !scrimEl) scrimEl = el;
+      const z = effectiveRootZIndex(el);
+      if (z !== null && z < minZ) minZ = z;
+    };
+    // 1) 在视口左侧与顶边做多点命中测试：任何覆盖全屏的模态遮罩（无论 DOM 深度或类名）都会在至少两个边缘点命中。
+    const w = window.innerWidth;
+    const h = window.innerHeight;
+    if (w > 200 && h > 200) {
+      const counts = new Map();
+      for (const [px, py] of [[Math.round(w * 0.12), Math.round(h * 0.5)], [Math.round(w * 0.5), 16], [Math.round(w * 0.12), Math.round(h * 0.85)]]) {
+        const seen = new Set();
+        for (const el of document.elementsFromPoint(px, py)) {
+          if (seen.has(el) || isOwnNode(el) || el === document.body || el === document.documentElement) continue;
+          seen.add(el);
+          if (isFullscreenBackdrop(el)) counts.set(el, (counts.get(el) ?? 0) + 1);
+        }
+      }
+      for (const [el, hitCount] of counts) {
+        if (hitCount >= 2) consider(el, true);
+      }
+    }
+    // 2) 语义选择器（含原生 <dialog open>、aria-modal、alertdialog、Radix/Base UI 遮罩）。
+    for (const el of document.querySelectorAll(MODAL_SELECTOR)) {
+      if (!isVisibleElement(el) || el.closest?.(OVERVIEW_PANEL_SELECTOR)) continue;
+      consider(el, isFullscreenBackdrop(el));
+      if (el.previousElementSibling && isFullscreenBackdrop(el.previousElementSibling)) consider(el.previousElementSibling, true);
+      if (el.parentElement && isFullscreenBackdrop(el.parentElement)) consider(el.parentElement, true);
+    }
+    if (!found) return null;
+    return {
+      modalZ: Number.isFinite(minZ) ? minZ : 0,
+      scrimEl,
+      scrimBg: readScrimColor(scrimEl)
+    };
+  };
+  const isCoveredByHostScrim = (scrimEl) => {
+    if (!scrimEl || rail.hidden) return false;
+    const rect = host.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) return false;
+    const cx = Math.min(Math.max(0, Math.round(rect.left + rect.width / 2)), Math.max(0, window.innerWidth - 1));
+    const cy = Math.min(Math.max(0, Math.round(rect.top + rect.height / 2)), Math.max(0, window.innerHeight - 1));
+    // 兜底蒙层期间 rail 带 pointer-events:none；实测命中栈时须临时恢复 auto，避免被 elementsFromPoint 跳过导致下一帧抖动。
+    const prevPointer = rail.style.pointerEvents;
+    if (prevPointer === "none") rail.style.pointerEvents = "auto";
+    try {
+      const stack = document.elementsFromPoint(cx, cy);
+      const scrimIdx = stack.findIndex((el) => el === scrimEl || scrimEl.contains(el));
+      const railIdx = stack.findIndex((el) => el === rail || rail.contains(el));
+      return scrimIdx !== -1 && railIdx !== -1 && scrimIdx < railIdx;
+    } finally {
+      if (prevPointer === "none") rail.style.pointerEvents = prevPointer;
+    }
+  };
+  const clearModalScrim = () => {
+    modalScrimFallback = false;
+    setStyle(rail, "pointerEvents", "");
+    setStyle(backdrop, "opacity", "");
+    delete host.dataset.modalScrim;
+    host.style.removeProperty("--cc-modal-scrim");
+  };
+  const syncRailLayer = () => {
+    const modal = detectHostModal();
+    modalYielded = Boolean(modal);
+    if (!modal) {
+      setStyle(backdrop, "zIndex", BACKDROP_TOP_LAYER);
+      setStyle(floating, "zIndex", FLOATING_TOP_LAYER);
+      setStyle(rail, "zIndex", RAIL_TOP_LAYER);
+      clearModalScrim();
+      return;
+    }
+    const { modalZ, scrimEl, scrimBg } = modal;
+    let nextBackdrop = "auto";
+    let nextFloating = "auto";
+    let nextRail = "auto";
+    if (modalZ >= 3) {
+      const cap = Math.min(20, modalZ - 1);
+      nextRail = String(cap);
+      nextFloating = String(Math.max(1, cap - 1));
+      nextBackdrop = String(Math.max(0, cap - 2));
+    } else if (modalZ === 2) {
+      nextRail = "1";
+      nextFloating = "1";
+      nextBackdrop = "0";
+    }
+    setStyle(backdrop, "zIndex", nextBackdrop);
+    setStyle(floating, "zIndex", nextFloating);
+    setStyle(rail, "zIndex", nextRail);
+    // 实测原生遮罩是否已经盖到卡片上方；若被宿主 isolation:isolate 等层叠上下文挡住，启用圆角兜底蒙层并透传点击。
+    if (!rail.hidden && !isCoveredByHostScrim(scrimEl)) {
+      modalScrimFallback = true;
+      setStyle(rail, "pointerEvents", "none");
+      setStyle(backdrop, "opacity", "0");
+      host.dataset.modalScrim = "true";
+      host.style.setProperty("--cc-modal-scrim", scrimBg);
+    } else {
+      clearModalScrim();
+    }
   };
   const isOpaqueCover = (el) => {
     const style = window.getComputedStyle(el);
@@ -936,8 +1084,8 @@ export function createAntigravityAdapter({ host, placement = "standalone-button"
     const visible = open && available;
     withObserverPaused(() => {
       rail.hidden = !visible;
-      if (visible) { syncStyles(); ensureEntries(); lastEntryCheck = Date.now(); position(); }
-      else { stopMotionTrack(); syncLayoutObservation(null, null); layoutBreakpoint = null; paneSource = null; clearDock(); syncBackdrop(); }
+      if (visible) { syncStyles(); ensureEntries(); syncRailLayer(); lastEntryCheck = Date.now(); position(); }
+      else { stopMotionTrack(); syncLayoutObservation(null, null); layoutBreakpoint = null; paneSource = null; clearDock(); syncRailLayer(); syncBackdrop(); }
       setEntriesExpanded();
     });
     notifyVisibility(visible, visible ? "popover" : available ? "closed" : "no-cards");
@@ -1007,7 +1155,7 @@ export function createAntigravityAdapter({ host, placement = "standalone-button"
     if (disposed) return;
     lastEntryCheck = Date.now();
     let moved = false;
-    try { withObserverPaused(() => { ensureEntries(); moved = position(); }); } catch (error) { reportError(error); }
+    try { withObserverPaused(() => { ensureEntries(); syncRailLayer(); moved = position(); }); } catch (error) { reportError(error); }
     if (moved && !rail.hidden) trackMotion(MOTION_SETTLE_MS, { extendHardStop: false });
   };
   const schedule = ({ immediate = false } = {}) => {
@@ -1183,6 +1331,8 @@ export function createAntigravityAdapter({ host, placement = "standalone-button"
       room: dockKind,
       roomFallbacks,
       breakpoint: layoutBreakpoint,
+      modalYielded,
+      modalScrimFallback,
       page: ROUTE_ID.test(window.location.pathname) ? "conversation" : "other"
     }),
     dispose() {
@@ -1224,6 +1374,8 @@ export function createAntigravityAdapter({ host, placement = "standalone-button"
         else host.style.removeProperty(property);
       }
       delete host.dataset.surface;
+      delete host.dataset.modalScrim;
+      host.style.removeProperty("--cc-modal-scrim");
       hostStyles.clear();
       host.remove();
       rail.remove();

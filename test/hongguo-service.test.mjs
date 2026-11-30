@@ -4,7 +4,7 @@ import { HongguoService, jpegCoverUrl } from "../cards/hongguo/hongguo-service.m
 import { HongguoError } from "../cards/hongguo/hongguo-sdk-client.mjs";
 import { ServiceRegistry } from "../src/platform/services/registry.mjs";
 import { createService as createHongguoService } from "../cards/hongguo/service.mjs";
-import { playableEpisodeCount } from "../cards/hongguo/renderer.mjs";
+import { normalizePlaybackRate, playableEpisodeCount } from "../cards/hongguo/renderer.mjs";
 
 const HEIC = "https://p3-reading-sign.fqnovelpic.com/novel-pic/abc123~tplv-81nmtwyey9-superreso-aifit:400:0.heic?lk3s=1&x-signature=x";
 
@@ -265,6 +265,16 @@ test("选集与连播以官网开放的集数为界，未开放的集不会点�
   // 旧数据没有 accessibleEpisodeCount 时退回 totalEpisodes。
   assert.equal(playableEpisodeCount({ totalEpisodes: 4 }), 4);
   assert.equal(playableEpisodeCount(null), 0);
+});
+
+test("红果播放器倍速归一化：保留合法倍速并过滤越界或非法值", () => {
+  assert.equal(normalizePlaybackRate(2), 2);
+  assert.equal(normalizePlaybackRate(1.5), 1.5);
+  assert.equal(normalizePlaybackRate("1.25"), 1.25);
+  assert.equal(normalizePlaybackRate(0.1), 1);
+  assert.equal(normalizePlaybackRate(8), 1);
+  assert.equal(normalizePlaybackRate(NaN), 1);
+  assert.equal(normalizePlaybackRate(undefined), 1);
 });
 
 test("切集销毁同一目标的旧播放会话", async () => {

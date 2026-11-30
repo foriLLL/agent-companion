@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { SHOW_DELAY_MS, createSwitchController, isMac, mergeRecent, modifierOf, orderByRecent, touchRecent } from "../cards/tasks/switcher.mjs";
+import { shortcutHintText } from "../cards/tasks/renderer.mjs";
 import { createOverlayLayer } from "../src/renderer/shell/overlay-layer.mjs";
 import { createEffects } from "../src/renderer/platform/effects.mjs";
 
@@ -303,4 +304,11 @@ test("修饰键 + J 跳到需要你处理的会话：只在空闲时、按物理
   f.controller.keydown(down("∆", { code: "KeyJ" }));
   assert.equal(jumps, 2, "面板开着时 J 只拦下");
   assert.equal(f.controller.phase, "open");
+});
+
+test("任务看板标题快捷键提示：随修饰键动态切换，关闭或非 macOS 时隐藏", () => {
+  assert.equal(shortcutHintText({ enabled: true, key: "alt", mac: true }), "⌥Tab 切换任务");
+  assert.equal(shortcutHintText({ enabled: true, key: "ctrl", mac: true }), "⌃Tab 切换任务");
+  assert.equal(shortcutHintText({ enabled: false, key: "alt", mac: true }), "");
+  assert.equal(shortcutHintText({ enabled: true, key: "alt", mac: false }), "");
 });

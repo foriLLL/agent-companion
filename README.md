@@ -1,13 +1,10 @@
 <div align="center">
 
-<img src="packaging/mac-app/AppIcon.png" width="92" height="92" alt="Agent Companion" />
-
 # Agent Companion
 
-**An extensible card & plugin workbench for AI coding desktop apps.**
+**A customizable card platform for optimizing AI Agent desktop workflows.**
 
-Multi-session task board, live execution traces, model quota, and hot-reloadable card plugins<br/>
-for **ChatGPT** and **Antigravity** — without patching app binaries or breaking signatures.
+Inject an extensible card workbench into **ChatGPT** and **Antigravity** — ships with **Task Board**, **Hongguo**, and **Emby** built in, running seamlessly in the background after one install.
 
 <p>
   <a href="https://github.com/foriLLL/agent-companion/releases/latest"><img src="https://img.shields.io/github/v/release/foriLLL/agent-companion?style=flat-square&color=2f9e6e" alt="Latest Release" /></a>
@@ -33,12 +30,10 @@ for **ChatGPT** and **Antigravity** — without patching app binaries or breakin
 
 ## Why Agent Companion?
 
-Running multiple AI coding agents in parallel turns desktop apps into a tab-switching tax — checking which agent is waiting for approval, reading where a long turn stalled, watching model quota, or keeping a side utility next to your chat. Closed Electron apps don't let you add panels.
+When running multiple AI Agent sessions in parallel, two everyday moments stand out:
 
-- **Zero-Touch Multi-Host Injection** — Works with **ChatGPT** and **Antigravity** via a resident background service and a loopback-only debugging port. Never modifies `app.asar`, app bundles, or code signatures.
-- **Multi-Agent Mission Control** — Pin active sessions onto one prioritized board, inspect multi-lane execution traces (`plan`, `model`, `shell`, `files`, `sub-agents`, `you`), switch sessions with `⌥Tab`, and jump straight to blocked agents with `⌥J`.
-- **Everything Is a Plugin** — Built-in cards and community cards share one package format. Install cards from any Git repo with `agent-companion cards install owner/repo` — changes hot-reload in seconds, no rebuild or central store required.
-- **AI-Native Extensibility** — The card contract is intentionally tiny (`manifest.json`, `renderer.mjs`, optional `service.mjs`). Describe the panel you want to your coding agent and ship a custom card in minutes.
+- **Tracking parallel agents & switching between them** — Checking which agent finished or got blocked waiting for input means clicking through sidebar threads one by one. **Task Board** pins active sessions into one priority list with live hover Traces, `⌥Tab` instant switching, and `⌥J` to jump straight to agents waiting on you.
+- **Putting idle wait time to good use** — Complex turns take minutes; staring at a spinner is boring, yet switching apps makes it easy to miss an approval prompt. Built-in **Hongguo** (no login, no ads) and **Emby** let you watch short dramas or videos right beside your chat — automatically pausing with an alert the moment a task needs you, so you can jump straight back in one click.
 
 ---
 
@@ -113,9 +108,9 @@ All five built-in cards are packaged using the exact same plugin format as third
 | Card | Purpose | Hosts | Default |
 |---|---|---|---|
 | **Task Board** | Pin parallel sessions, see live status & plan progress, inspect multi-lane Traces, switch with `⌥Tab` / `⌥J` | ChatGPT, Antigravity | On |
-| **Usage** | Model quota & reset countdowns — compact progress bars for ChatGPT (`codex app-server`), 4-ring groups for Antigravity (Gemini + Claude/GPT) | ChatGPT, Antigravity | Off |
-| **Proxy Status** | Compact single-line indicator for ChatGPT launch proxy & loopback port health | ChatGPT | On |
-| **Hongguo** | Browse, search, watchlist, season/episode picker & auto-play short dramas (requires FFmpeg) | ChatGPT, Antigravity | On |
+| **Usage** | Model quota & reset countdowns — compact monochrome progress bars for ChatGPT (`codex app-server`) and Antigravity (Gemini + Claude/GPT) | ChatGPT, Antigravity | Off |
+| **Proxy Status** | Compact single-line indicator for launch proxy & loopback port health, with one-click proxy restart | ChatGPT, Antigravity | On |
+| **Hongguo** | Browse, search, watchlist, season/episode picker, auto-play & persistent playback speed (no login, no ads; requires FFmpeg) | ChatGPT, Antigravity | On |
 | **Emby** | Multi-server self-hosted Emby client: libraries, resume, source/subtitle picker & progress reporting | ChatGPT, Antigravity | On |
 
 ### Task Board & Live Trace
@@ -154,7 +149,7 @@ Long agent turns take minutes. When video is playing in **Hongguo** or **Emby** 
 <details>
 <summary><strong>Deep dive: Emby playback paths &amp; Hongguo notes / compliance</strong></summary>
 
-- **Emby**: `emby.json` (`0600`) stores server/user metadata; each `AccessToken` is stored in the OS credential store (`agent-companion.emby`); passwords never touch disk. Playback prefers H.264/AAC HLS when allowed, native MP4 via CDP media interception or MP4Box/MSE, and local FFmpeg for HEVC, EC-3, high-bitrate streams, or burned-in PGS/VobSub/DVB subtitles (SRT/WebVTT/ASS/SSA render natively without re-encoding). Probe a server read-only before connecting: `npm run probe:emby -- --server https://emby.example.com --username alice --search "three body"`.
+- **Emby**: `emby.json` (`0600`) stores server/user metadata; each `AccessToken` is stored in the OS credential store (`agent-companion.emby`); passwords never touch disk. Playback prefers direct `<video src>` via CDP media interception or H.264/AAC HLS, and falls back to local on-demand fMP4-HLS (`LocalHlsSession` + `hls.js`) via FFmpeg for HEVC, EC-3, high-bitrate streams, or burned-in PGS/VobSub/DVB subtitles (SRT/WebVTT/ASS/SSA render natively without re-encoding). Probe a server read-only before connecting: `npm run probe:emby -- --server https://emby.example.com --username alice --search "three body"`.
 - **Hongguo**: fetches public listings and streams via the bundled [openhongguo](https://github.com/beilunyang/openhongguo) wasm SDK using a local anonymous device profile (`hongguo/anonymous.json`) and decrypts/remuxes through local FFmpeg (`-decryption_key` and signed URLs appear in FFmpeg's process arguments during playback). This is not an official playback path; rules or availability may change at any time. Confirm local laws, terms of service, and content rights before use — this project does not host or license any media.
 
 </details>
@@ -182,12 +177,18 @@ Newly installed cards start **disabled by default** — enable them in Companion
 
 ### Let Your AI Build a Card
 
-Open **ChatGPT** or **Antigravity** and describe what you want:
+Once `agent-companion` is installed, open **ChatGPT** or **Antigravity** in any workspace and paste this self-contained prompt (swap in whatever card you want):
 
 ```text
-Create an Agent Companion card plugin named "pomodoro": 25 min focus, 5 min break,
-start/pause/reset controls, and daily completed count persisted in card storage.
-Follow cards/README.md.
+Build an Agent Companion card plugin named "pomodoro" using the local `agent-companion` CLI and hot-load it:
+1. Run `agent-companion cards create pomodoro --title "Pomodoro"` to scaffold the plugin, and inspect built-in cards
+   via `agent-companion cards list --json` (plus the card spec at
+   https://raw.githubusercontent.com/foriLLL/agent-companion/main/cards/README.md).
+2. Requirements: 25 min focus / 5 min break timer with start/pause/reset controls, persisting today's completed count
+   in `ctx.storage`. Render strictly inside `ctx.root` (ShadowRoot), style with `--cc-*` theme tokens for light/dark mode,
+   and register all listeners/timers through `ctx.effects`.
+3. Finish by running `agent-companion cards build && agent-companion cards link .` in the plugin directory so it
+   hot-reloads into Agent Companion, then let me know to enable "Pomodoro" in Companion Settings.
 ```
 
 Or scaffold and iterate manually:

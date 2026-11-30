@@ -1,13 +1,10 @@
 <div align="center">
 
-<img src="packaging/mac-app/AppIcon.png" width="92" height="92" alt="Agent Companion" />
-
 # Agent Companion
 
-**面向 AI Agent 桌面端的可扩展卡片与插件工作台。**
+**可定制优化 AI Agent 桌面端工作流的卡片平台。**
 
-为 **ChatGPT** 与 **Antigravity** 注入多会话任务看板、实时执行 Trace、模型额度与可热插拔的卡片插件<br/>
-——不修改 `app.asar`、不破坏应用签名，安装一次后台无感生效。
+为 **ChatGPT** 与 **Antigravity** 注入可自由扩展的卡片工作台，内置**任务看板**、**红果短剧**与 **Emby**，安装一次后台无感生效。
 
 <p>
   <a href="https://github.com/foriLLL/agent-companion/releases/latest"><img src="https://img.shields.io/github/v/release/foriLLL/agent-companion?style=flat-square&color=2f9e6e" alt="Latest Release" /></a>
@@ -31,12 +28,10 @@
 
 ## 为什么做 Agent Companion？
 
-同时推进多个 AI Coding Agent 会话时，你不得不反复切窗口确认谁在等你授权、长任务卡在哪一步、额度还剩多少；等 Agent 跑测试或生成代码时，也常常希望对话旁边有一块可以随手放工具或播放器的扩展区——但桌面端都是封闭的 Electron 应用，无法直接装插件。
+同时跑多个 AI Agent 会话时，日常高频遇到的就是两个场景：
 
-- **零侵入多宿主注入** — 同时支持 **ChatGPT** 与 **Antigravity**，通过后台常驻服务与本机回环调试端口注入界面，不改动 `app.asar`、安装包或应用签名。
-- **多会话任务调度与观测** — 把并行会话钉在一处，按「需要你 / 未读 / 进行中」自动排序；悬停看多泳道执行 Trace（计划、模型、命令、文件、子代理、你），用 `⌥Tab` 极速切换、用 `⌥J` 一键跳到卡住等你确认的会话。
-- **一切皆插件** — 内置卡片与社区卡片采用完全相同的插件包规范。一行 `agent-companion cards install owner/repo` 即可从任意 Git 仓库安装，几秒内热生效，无需中心化市场或重新构建。
-- **AI 原生可扩展** — 卡片协议刻意保持极简（`manifest.json` + `renderer.mjs` + 可选 `service.mjs`）。直接告诉你的 Agent 想要什么卡片，几分钟就能写出来并热加载到对话旁。
+- **多任务并行难追踪，来回切会话太累** — 哪个任务已经跑完、哪个卡在等你授权或回答，往往要逐个点开侧栏翻看。**任务看板**把关注中的会话集中在一处并按「待处理 / 未读 / 进行中」自动排布，悬停可看实时执行 Trace，随时用 `⌥Tab` 快速切换、用 `⌥J` 一键跳到等你处理的会话。
+- **等 Agent 跑长任务的碎片时间，正好用来摸鱼看剧** — 一个复杂回合动辄几分钟，干等太无聊，切出窗口看视频又怕错过确认提示。内置**红果短剧**（免登录、无广告）与 **Emby** 播放器，直接在对话旁看短剧；一旦看板上的任务需要你处理，视频会自动暂停并弹窗提醒，点一下直达对应会话。
 
 ---
 
@@ -111,9 +106,9 @@ npm start
 | 卡片 | 用途 | 适用宿主 | 默认 |
 |---|---|---|---|
 | **任务看板** | 集中跟踪多会话状态、计划进度、多泳道 Trace 与 `⌥Tab` / `⌥J` 极速切换 | ChatGPT、Antigravity | 开启 |
-| **额度** | 剩余额度与重置倒计时：ChatGPT 用紧凑进度条（`codex app-server`），Antigravity 用分组圆环（Gemini + Claude / GPT） | ChatGPT、Antigravity | 关闭 |
-| **代理状态** | 单行状态条实时显示 ChatGPT 启动代理与本机端口连通性 | ChatGPT | 开启 |
-| **红果短剧** | 推荐瀑布流、搜索、片单折叠、选季选集与自动连播（需 FFmpeg） | ChatGPT、Antigravity | 开启 |
+| **额度** | 剩余额度与重置倒计时：ChatGPT（`codex app-server`）与 Antigravity（Gemini + Claude / GPT）均采用紧凑单色进度条 | ChatGPT、Antigravity | 关闭 |
+| **代理状态** | 单行状态条实时显示启动代理与本机端口连通性，未走代理时支持一键以代理重启 | ChatGPT、Antigravity | 开启 |
+| **红果短剧** | 推荐瀑布流、搜索、片单折叠、选季选集、自动连播与倍速记忆（免登录无广告，需 FFmpeg） | ChatGPT、Antigravity | 开启 |
 | **Emby** | 自建 Emby 客户端：多服务器、媒体库、续播、选源、字幕与播放进度上报 | ChatGPT、Antigravity | 开启 |
 
 ### 任务看板与实时 Trace
@@ -152,7 +147,7 @@ npm start
 <details>
 <summary><strong>更多细节：Emby 播放路径与红果短剧说明 / 合规提示</strong></summary>
 
-- **Emby**：`emby.json`（`0600`）只存服务器与用户元信息，`AccessToken` 存入系统凭证库（`agent-companion.emby`），密码绝不落盘。播放依次优先 H.264/AAC HLS、CDP 媒体拦截或 MP4Box/MSE 原生直出，仅对 HEVC、EC-3、超高码率或 PGS/VobSub/DVB 图形字幕走本机 FFmpeg（SRT/WebVTT/ASS/SSA 独立渲染不重编码）。连接前可用只读探针验证：`npm run probe:emby -- --server https://emby.example.com --username alice --search 三体`。
+- **Emby**：`emby.json`（`0600`）只存服务器与用户元信息，`AccessToken` 存入系统凭证库（`agent-companion.emby`），密码绝不落盘。播放依次优先 CDP 媒体拦截原生直放与 H.264/AAC HLS，仅对 HEVC、EC-3、超高码率或 PGS/VobSub/DVB 图形字幕经本机 FFmpeg 转本地按需 fMP4-HLS（`LocalHlsSession` + `hls.js`；SRT/WebVTT/ASS/SSA 独立渲染不重编码）。连接前可用只读探针验证：`npm run probe:emby -- --server https://emby.example.com --username alice --search 三体`。
 - **红果短剧**：经随包分发的非官方 wasm SDK [openhongguo](https://github.com/beilunyang/openhongguo) 以本机匿名设备档案（`hongguo/anonymous.json`）拉取公开片源，并经本机 FFmpeg 解密转封装播放（播放期间签名地址与 `-decryption_key` 会出现在本机 FFmpeg 命令行参数中，同一系统用户的进程可见）。内容与规则可能随时变化，请自行确认所在地法律、站点条款及内容权利；本项目不提供、托管或授权任何视频内容。
 
 </details>
@@ -180,11 +175,17 @@ agent-companion cards remove <id> [--purge]                              # 卸�
 
 ### 让 AI 为你写一张卡片
 
-在 **ChatGPT** 或 **Antigravity** 中直接描述你的需求：
+装好 `agent-companion` 后，在任意目录打开 **ChatGPT** 或 **Antigravity**，把下面这段自包含提示词直接发给它（按需替换功能描述即可）：
 
 ```text
-给 Agent Companion 写一张「番茄钟」卡片插件：25 分钟专注、5 分钟休息，
-支持开始、暂停、重置，并把今天完成的番茄数存进卡片 storage。按 cards/README.md 规范来写。
+请用本机已安装的 agent-companion CLI 为我开发一张「番茄钟」卡片插件并热加载到界面里：
+1. 先执行 `agent-companion cards create pomodoro --title "番茄钟"` 生成标准骨架，
+   并通过 `agent-companion cards list --json` 查看本机内置卡片目录（以及规范文档
+   https://raw.githubusercontent.com/foriLLL/agent-companion/main/cards/README.md ）作为参考。
+2. 功能要求：25 分钟专注、5 分钟休息，支持开始/暂停/重置，并把今天完成的番茄数存进 `ctx.storage`；
+   界面只在 `ctx.root`（ShadowRoot）内渲染，复用 `--cc-*` 主题变量适配亮暗色，事件与定时器统一经 `ctx.effects` 管理。
+3. 写完后在插件目录执行 `agent-companion cards build && agent-companion cards link .` 完成打包与软链热加载，
+   然后提醒我去 Companion 设置里开启「番茄钟」。
 ```
 
 也可以手动生成骨架并热开发：

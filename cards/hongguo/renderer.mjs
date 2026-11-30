@@ -13,6 +13,13 @@ export function playableEpisodeCount(drama) {
   return Math.floor(accessible);
 }
 
+// 播放器倍速归一化：限定在浏览器支持的常用区间（0.25x–4x），异常值回退 1x。
+export function normalizePlaybackRate(value) {
+  const rate = Number(value);
+  if (!Number.isFinite(rate) || rate < 0.25 || rate > 4) return 1;
+  return Math.round(rate * 100) / 100;
+}
+
 export function mount(ctx) {
   const scope = createMediaScope(ctx);
   const { rpc, requestRpc, cancelRpc, listen, unlisten, setTimeout, clearTimeout, requestAnimationFrame, queueMicrotask, createObjectURL, revokeObjectURL, isDisposed } = scope;
@@ -27,6 +34,25 @@ export function mount(ctx) {
   const releaseObjectUrl = () => {
     if (objectUrl) revokeObjectURL(objectUrl);
     objectUrl = null;
+  };
+  const playbackStore = ctx.storage?.namespace("playback", {
+    version: 1,
+    validate: (value) => value !== null && typeof value === "object"
+      && Number.isFinite(Number(value.playbackRate))
+      && Number(value.playbackRate) >= 0.25
+      && Number(value.playbackRate) <= 4
+  }) ?? null;
+  const loadSavedPlaybackRate = () => {
+    try {
+      return normalizePlaybackRate(playbackStore?.read({ playbackRate: 1 })?.value?.playbackRate ?? 1);
+    } catch {
+      return 1;
+    }
+  };
+  const savePlaybackRate = (value) => {
+    const next = normalizePlaybackRate(value);
+    hongguoState.playbackRate = next;
+    try { playbackStore?.update(() => ({ playbackRate: next })); } catch {}
   };
   const hongguoState = {
     view: "loading",
@@ -53,6 +79,7 @@ export function mount(ctx) {
     listExpanded: false,
     selectedDrama: null,
     playback: null,
+    playbackRate: loadSavedPlaybackRate(),
     error: null,
     retryAction: null,
     detailReturnView: "home",
@@ -601,6 +628,28 @@ export function mount(ctx) {
     video.playsInline = true;
     video.preload = "metadata";
     video.disablePictureInPicture = true;
+    // 持久化倍速：同时写 defaultPlaybackRate 与 playbackRate，防止 video.load()/hls.js 挂载时把倍速重置回 1x。
+    let applyingPlaybackRate = false;
+    const applySavedPlaybackRate = () => {
+      const target = normalizePlaybackRate(hongguoState.playbackRate);
+      applyingPlaybackRate = true;
+      try {
+        if (video.defaultPlaybackRate !== target) video.defaultPlaybackRate = target;
+        if (video.playbackRate !== target) video.playbackRate = target;
+      } finally {
+        applyingPlaybackRate = false;
+      }
+    };
+    applySavedPlaybackRate();
+    listen(video, "loadedmetadata", applySavedPlaybackRate);
+    listen(video, "canplay", applySavedPlaybackRate);
+    listen(video, "play", applySavedPlaybackRate);
+    listen(video, "ratechange", () => {
+      if (applyingPlaybackRate || hongguoPlaybackStopping || !video.isConnected || video.readyState === 0) return;
+      const next = normalizePlaybackRate(video.playbackRate);
+      if (video.defaultPlaybackRate !== next) video.defaultPlaybackRate = next;
+      if (next !== hongguoState.playbackRate) savePlaybackRate(next);
+    });
     const chrome = makeElement("div", "hg-playback-chrome");
     const back = makeElement("button", "hg-icon-button hg-playback-back");
     back.type = "button";
@@ -736,10 +785,12 @@ export function mount(ctx) {
           video.src = playback.externalSource;
           status.hidden = true;
           video.load();
+          applySavedPlaybackRate();
           if (isDisposed() || hongguoState.playback !== playback) return;
           void video.play().catch(() => {});
         } else {
           configureHongguoHls(video, playback, status);
+          applySavedPlaybackRate();
         }
       } catch (errorValue) {
         if (hongguoState.playback !== playback || hongguoState.view !== "playback") return;

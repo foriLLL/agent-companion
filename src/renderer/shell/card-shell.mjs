@@ -57,24 +57,45 @@ export function createCardShell({ document: doc = document, hostId = "agent-comp
       box-shadow:inset 0 0 0 1.5px color-mix(in srgb,var(--cc-card-fg,currentColor) 36%,transparent),
         var(--cc-card-shadow,var(--hg-panel-shadow,var(--elevation-prominent,0 0 0 .5px rgba(26,28,31,.117),0 3px 7.5px #0000000a,0 0 20px #0000000d)));
     }
-    /* B1 统一吸顶轻标题条：承载折叠/展开、标题摘要，并在鼠标停于标题条上滚动时直接驱动外层容器。 */
-    .slot-bar {
-      position:sticky;top:0;z-index:3;display:flex;align-items:center;gap:6px;width:100%;min-width:0;min-height:36px;
-      margin:0;padding:11px var(--cc-card-pad-x,16px) 8px calc(var(--cc-card-pad-x,16px) - 2px);border:0;box-sizing:border-box;text-align:left;cursor:pointer;user-select:none;
-      font:inherit;color:inherit;
+    /* B1 统一吸顶轻标题条：承载折叠/展开、标题摘要与可选右侧动作按钮，并在鼠标停于标题条上滚动时直接驱动外层容器。 */
+    .slot-head {
+      position:sticky;top:0;z-index:3;display:flex;align-items:center;min-width:0;
       background:color-mix(in srgb,var(--cc-card-bg,Canvas) 94%,transparent);
       backdrop-filter:blur(8px);-webkit-backdrop-filter:blur(8px);
       transition:background-color .12s ease;
     }
-    .slot[data-collapsed="true"] > .slot-bar { padding-top:10px;padding-bottom:10px; }
-    .slot-bar:hover { background:color-mix(in srgb,var(--cc-card-bg,Canvas) 88%,var(--cc-card-hover,rgba(127,127,127,.08))); }
+    .slot-head:hover { background:color-mix(in srgb,var(--cc-card-bg,Canvas) 88%,var(--cc-card-hover,rgba(127,127,127,.08))); }
+    .slot-bar {
+      flex:1;display:flex;align-items:center;gap:6px;min-width:0;min-height:36px;
+      margin:0;padding:11px var(--cc-card-pad-x,16px) 8px calc(var(--cc-card-pad-x,16px) - 2px);border:0;box-sizing:border-box;text-align:left;cursor:pointer;user-select:none;
+      font:inherit;color:inherit;background:transparent;
+    }
+    .slot-head:has(.slot-action:not([hidden])) .slot-bar { padding-right:4px; }
+    .slot[data-collapsed="true"] .slot-bar { padding-top:10px;padding-bottom:10px;padding-right:var(--cc-card-pad-x,16px); }
     .slot-bar:focus-visible { outline:2px solid var(--cc-card-focus,var(--color-token-focus-border,#3a83f7));outline-offset:-2px; }
+    .slot-action {
+      flex:none;display:grid;place-items:center;width:22px;height:22px;padding:0;
+      margin:3px calc(var(--cc-card-pad-x,16px) - 4px) 0 0;border:0;border-radius:6px;
+      background:transparent;color:var(--cc-card-fg-muted,color-mix(in srgb,currentColor 52%,transparent));
+      cursor:pointer;transition:background-color .14s,color .14s;
+    }
+    .slot-action[hidden], .slot[data-collapsed="true"] .slot-action { display:none; }
+    .slot-action:hover:not(:disabled) { background:var(--cc-card-hover,color-mix(in srgb,currentColor 6%,transparent));color:var(--cc-card-fg,currentColor); }
+    .slot-action:focus-visible { outline:2px solid var(--cc-card-focus,var(--color-token-focus-border,#3a83f7));outline-offset:1px; }
+    .slot-action:disabled { opacity:.5;cursor:default; }
+    .slot-action svg { display:block;width:13px;height:13px;fill:none;stroke:currentColor;stroke-width:1.4;stroke-linecap:round;stroke-linejoin:round; }
+    .slot-action[data-busy] svg { animation:slot-spin .75s linear infinite; }
+    @keyframes slot-spin { to { transform:rotate(360deg); } }
     .slot-chev { flex:none;width:13px;height:13px;color:var(--cc-card-fg-muted,color-mix(in srgb,currentColor 50%,transparent));
       transition:transform .16s cubic-bezier(.22,1,.36,1),color .12s ease; }
-    .slot-bar:hover .slot-chev { color:var(--cc-card-fg,currentColor); }
+    .slot-head:hover .slot-chev { color:var(--cc-card-fg,currentColor); }
     .slot[data-collapsed="true"] .slot-chev { transform:rotate(-90deg); }
     .slot-title { flex:none;font-size:12px;font-weight:560;line-height:1.3;color:var(--cc-card-fg,currentColor);white-space:nowrap; }
-    .slot-summary { margin-left:auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;
+    .slot-hint { flex:0 2 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;
+      font-size:11px;font-weight:400;line-height:1.3;
+      color:var(--cc-card-fg-muted,color-mix(in srgb,currentColor 46%,transparent));opacity:.78; }
+    .slot-hint:empty { display:none; }
+    .slot-summary { flex:0 1 auto;margin-left:auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;
       font-size:11px;font-weight:450;line-height:1.3;color:var(--cc-card-fg-muted,color-mix(in srgb,currentColor 52%,transparent)); }
     .slot-summary:empty { display:none; }
     .slot-summary[data-tone="warn"] { color:var(--cc-warn,#9f4f0c);font-weight:500; }
@@ -126,11 +147,19 @@ export function createCardShell({ document: doc = document, hostId = "agent-comp
     /* 统一面板模式（如 Antigravity）：所有启用卡片收拢进一张细边大面板，由各区块自身 border-top 分隔，
        与 CSS order / DOM 顺序解耦，且空态或仅开设置页时底边不叠双线。 */
     :host([data-surface="unified"]) .shell {
+      position:relative;
       border-radius:var(--cc-card-radius,var(--hg-panel-radius,14px));
       background:var(--cc-card-surface,var(--cc-card-bg,Canvas));
       color:var(--cc-card-fg,CanvasText);
       box-shadow:var(--cc-card-shadow,0 0 0 1px var(--cc-card-border,rgba(17,24,39,.09)));
       overflow:clip;
+    }
+    /* 宿主模态弹窗被根层叠上下文隔离、原生遮罩无法盖到外层弹层时，由宿主适配器打开兜底蒙层并透传点击。 */
+    :host([data-modal-scrim="true"]) { pointer-events:none !important; }
+    :host([data-surface="unified"][data-modal-scrim="true"]) .shell::after,
+    :host(:not([data-surface="unified"])[data-modal-scrim="true"]) .slot::after {
+      content:"";position:absolute;inset:0;border-radius:inherit;z-index:20;pointer-events:none;
+      background:var(--cc-modal-scrim,rgba(0,0,0,.22));
     }
     :host([data-surface="unified"]) .shell:not(:has(> .platform-bar:not([hidden]), > #companion-settings:not([hidden]), > .stack > .slot:not([hidden]))) {
       background:transparent;box-shadow:none;
@@ -156,8 +185,14 @@ export function createCardShell({ document: doc = document, hostId = "agent-comp
     :host([data-surface="unified"]) .slot-bar {
       min-height:32px;padding:7px 12px 6px 11px;
     }
-    :host([data-surface="unified"]) .slot[data-collapsed="true"] > .slot-bar {
-      padding-top:7px;padding-bottom:7px;
+    :host([data-surface="unified"]) .slot-head:has(.slot-action:not([hidden])) .slot-bar {
+      padding-right:4px;
+    }
+    :host([data-surface="unified"]) .slot-action {
+      margin:1px 8px 0 0;
+    }
+    :host([data-surface="unified"]) .slot[data-collapsed="true"] .slot-bar {
+      padding-top:7px;padding-bottom:7px;padding-right:12px;
     }
     :host([data-surface="unified"]) #companion-settings {
       margin:0;border-radius:0;box-shadow:none;background:transparent;
@@ -299,11 +334,24 @@ export function createCardShell({ document: doc = document, hostId = "agent-comp
     outer.dataset.collapsible = String(collapsible);
     outer.setAttribute("aria-label", manifest.title);
 
+    const ACTION_ICONS = {
+      refresh: '<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M13.2 8a5.2 5.2 0 1 1-1.3-3.45"/><path d="M13.2 2.8v2.3h-2.3"/></svg>'
+    };
+    let head = null;
     let bar = null;
     let titleEl = null;
+    let hintEl = null;
     let summaryEl = null;
+    let actionEl = null;
+    let actionClickHandler = null;
     let onBarWheel = null;
+    const onActionClick = (event) => {
+      event.stopPropagation();
+      try { actionClickHandler?.(); } catch {}
+    };
     if (collapsible) {
+      head = doc.createElement("div");
+      head.className = "slot-head";
       bar = doc.createElement("button");
       bar.type = "button";
       bar.className = "slot-bar";
@@ -312,15 +360,23 @@ export function createCardShell({ document: doc = document, hostId = "agent-comp
       titleEl = doc.createElement("span");
       titleEl.className = "slot-title";
       titleEl.textContent = manifest.title;
+      hintEl = doc.createElement("span");
+      hintEl.className = "slot-hint";
       summaryEl = doc.createElement("span");
       summaryEl.className = "slot-summary";
-      bar.append(titleEl, summaryEl);
+      bar.append(titleEl, hintEl, summaryEl);
+      actionEl = doc.createElement("button");
+      actionEl.type = "button";
+      actionEl.className = "slot-action";
+      actionEl.hidden = true;
+      actionEl.addEventListener("click", onActionClick);
       onBarWheel = (event) => {
         nav.clearPin();
         forwardOuterWheel(event, host);
       };
-      bar.addEventListener("wheel", onBarWheel, { passive: false });
-      outer.append(bar);
+      head.addEventListener("wheel", onBarWheel, { passive: false });
+      head.append(bar, actionEl);
+      outer.append(head);
     }
 
     const body = doc.createElement("div");
@@ -372,6 +428,16 @@ export function createCardShell({ document: doc = document, hostId = "agent-comp
       scrollHandoff.handleWheel(event, { boundary: content, host, slot: entry });
     };
 
+    const syncSummaryDisplay = () => {
+      if (!summaryEl) return;
+      const useCollapsed = entry.collapsed && entry.headerCollapsedSummary !== null;
+      const text = useCollapsed ? entry.headerCollapsedSummary : entry.headerSummary;
+      if (summaryEl.textContent !== text) summaryEl.textContent = text;
+      const tone = useCollapsed && entry.headerCollapsedTone !== null ? entry.headerCollapsedTone : entry.headerTone;
+      if (tone) summaryEl.dataset.tone = tone;
+      else delete summaryEl.dataset.tone;
+    };
+
     const entry = {
       id,
       seq: ++nextSeq,
@@ -382,7 +448,11 @@ export function createCardShell({ document: doc = document, hostId = "agent-comp
       collapsible,
       collapsed: false,
       headerTitle: manifest.title,
+      headerHint: "",
       headerSummary: "",
+      headerCollapsedSummary: null,
+      headerTone: "",
+      headerCollapsedTone: null,
       setCollapsed(next) {
         if (!collapsible) return false;
         const flag = Boolean(next);
@@ -399,6 +469,7 @@ export function createCardShell({ document: doc = document, hostId = "agent-comp
           content.removeAttribute("inert");
           collapsedIds.delete(id);
         }
+        syncSummaryDisplay();
         writeCollapsedSet(collapseStorage, collapsedIds);
         nav.scheduleSync();
         return flag;
@@ -414,22 +485,64 @@ export function createCardShell({ document: doc = document, hostId = "agent-comp
             changed = true;
           }
         }
+        if (Object.hasOwn(next, "hint")) {
+          const text = sanitizeHeaderText(next.hint);
+          if (text !== entry.headerHint) {
+            entry.headerHint = text;
+            if (hintEl) hintEl.textContent = text;
+            changed = true;
+          }
+        }
+        if (hintEl && Object.hasOwn(next, "hintTitle")) {
+          const tip = sanitizeHeaderText(next.hintTitle);
+          if (tip) hintEl.title = tip;
+          else hintEl.removeAttribute("title");
+        }
         if (Object.hasOwn(next, "summary")) {
           const text = sanitizeHeaderText(next.summary);
           if (text !== entry.headerSummary) {
             entry.headerSummary = text;
-            if (summaryEl) summaryEl.textContent = text;
             changed = true;
           }
         }
-        if (summaryEl && Object.hasOwn(next, "tone")) {
-          const tone = VALID_HEADER_TONES.has(next.tone) ? next.tone : "";
-          if (tone) summaryEl.dataset.tone = tone;
-          else delete summaryEl.dataset.tone;
+        if (Object.hasOwn(next, "collapsedSummary")) {
+          const text = next.collapsedSummary === null ? null : sanitizeHeaderText(next.collapsedSummary);
+          if (text !== entry.headerCollapsedSummary) {
+            entry.headerCollapsedSummary = text;
+            changed = true;
+          }
         }
+        if (Object.hasOwn(next, "tone")) {
+          entry.headerTone = VALID_HEADER_TONES.has(next.tone) ? next.tone : "";
+        }
+        if (Object.hasOwn(next, "collapsedTone")) {
+          entry.headerCollapsedTone = next.collapsedTone === null ? null
+            : VALID_HEADER_TONES.has(next.collapsedTone) ? next.collapsedTone : "";
+        }
+        syncSummaryDisplay();
         if (summaryEl && Object.hasOwn(next, "collapsedOnly")) {
           if (next.collapsedOnly) summaryEl.dataset.collapsedOnly = "true";
           else delete summaryEl.dataset.collapsedOnly;
+        }
+        if (actionEl && Object.hasOwn(next, "action")) {
+          const act = next.action;
+          if (!act || typeof act !== "object" || typeof act.onClick !== "function") {
+            actionClickHandler = null;
+            actionEl.hidden = true;
+          } else {
+            actionClickHandler = act.onClick;
+            const svg = ACTION_ICONS[act.icon] ?? ACTION_ICONS.refresh;
+            if (actionEl.dataset.icon !== (act.icon || "refresh")) {
+              actionEl.dataset.icon = act.icon || "refresh";
+              actionEl.innerHTML = svg;
+            }
+            actionEl.setAttribute("aria-label", sanitizeHeaderText(act.label) || "操作");
+            actionEl.title = sanitizeHeaderText(act.title || act.label) || "";
+            actionEl.disabled = Boolean(act.disabled);
+            if (act.busy) actionEl.setAttribute("data-busy", "");
+            else actionEl.removeAttribute("data-busy");
+            actionEl.hidden = false;
+          }
         }
         if (changed) nav.scheduleSync();
       },
@@ -449,7 +562,8 @@ export function createCardShell({ document: doc = document, hostId = "agent-comp
       remove() {
         button.removeEventListener("click", retry);
         if (bar) bar.removeEventListener("click", onBarClick);
-        if (bar && onBarWheel) bar.removeEventListener("wheel", onBarWheel);
+        if (actionEl) actionEl.removeEventListener("click", onActionClick);
+        if (head && onBarWheel) head.removeEventListener("wheel", onBarWheel);
         content.removeEventListener("wheel", onContentWheel);
         const fTimer = flashTimers.get(id);
         if (fTimer) { win.clearTimeout?.(fTimer); flashTimers.delete(id); }

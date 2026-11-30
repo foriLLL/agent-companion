@@ -129,8 +129,8 @@ export function mount({ root, rpc, effects, signal, host, setHeader }) {
       font-family:var(--cc-card-font,var(--hg-font-family,inherit));letter-spacing:-.006em;-webkit-font-smoothing:antialiased}
     *{box-sizing:border-box}
     .wrap{padding:12px var(--cc-card-pad-x,13px) 14px;display:flex;flex-direction:column;gap:8px;font-size:12px;line-height:1.35}
-    :host([data-has-slot-bar]) .wrap{padding-top:4px}
-    :host([data-has-slot-bar]) .head strong{display:none}
+    :host([data-has-slot-bar]) .wrap{padding-top:2px}
+    :host([data-has-slot-bar]) .head{display:none}
     .head{display:flex;align-items:center;gap:6px;min-height:22px}
     .head strong{font-size:var(--cc-section-title-size,13px);font-weight:var(--cc-section-title-weight,600);
       color:var(--cc-section-title-color,inherit)}
@@ -250,14 +250,30 @@ export function mount({ root, rpc, effects, signal, host, setHeader }) {
       }
     }
     const items = sections.flatMap((section) => section.items).filter((item) => !item.disabled && item.remaining !== null);
-    const summary = data.limitReached
+    const collapsedSummary = data.limitReached
       ? "已用完额度"
       : items.slice(0, 2).map((item) => `${item.label} ${item.remaining}%`).join(" · ");
+    const updatedLabel = ago.textContent || (pending ? "正在读取…" : "");
+    syncSlotHeader(updatedLabel, collapsedSummary, data.limitReached ? "danger" : tone === "warn" ? "warn" : "");
+  }
+
+  function syncSlotHeader(expandedSummary, collapsedSummary = null, collapsedTone = "") {
     setHeader?.({
       title: headerTitle,
-      summary,
-      tone: data.limitReached ? "danger" : tone === "warn" ? "warn" : "",
-      collapsedOnly: !data.limitReached
+      hint: data?.plan ?? "",
+      summary: expandedSummary,
+      collapsedSummary,
+      tone: "",
+      collapsedTone,
+      collapsedOnly: false,
+      action: {
+        icon: "refresh",
+        label: "刷新额度",
+        title: "刷新",
+        busy: Boolean(pending),
+        disabled: Boolean(pending),
+        onClick: () => { void refresh(true); }
+      }
     });
   }
 
@@ -282,9 +298,11 @@ export function mount({ root, rpc, effects, signal, host, setHeader }) {
         if (!signal.aborted) {
           button.disabled = false;
           button.removeAttribute("data-busy");
+          render();
         }
       }
     })();
+    syncSlotHeader(data ? (ago.textContent || "刷新中…") : "正在读取额度…", null, "");
     return pending;
   }
 

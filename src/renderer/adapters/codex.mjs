@@ -494,7 +494,7 @@ export function createCodexAdapter({ host, placement = "standalone-button", onVi
   const SHELL_TOP_LAYER = "2147483646";
   const syncShellLayer = () => {
     // 类名之外再认 ARIA 语义，遮罩改名后模态弹窗仍能盖过抽屉。
-    const layer = document.querySelector('.codex-dialog-overlay, [aria-modal="true"], dialog[open]') ? "auto" : SHELL_TOP_LAYER;
+    const layer = document.querySelector('.codex-dialog-overlay, [aria-modal="true"], [role="alertdialog"], dialog[open]') ? "auto" : SHELL_TOP_LAYER;
     if (shell.style.getPropertyValue("z-index") !== layer) {
       shell.style.setProperty("z-index", layer, "important");
       notifyHostLayout();

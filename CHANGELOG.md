@@ -4,6 +4,12 @@
 
 ## Unreleased
 
+- 任务看板标题快捷键提示：在标题栏右侧新增动态快捷键轻提示（`⌥Tab 切换任务` / `⌃Tab 切换任务`），随设置开关与自定义修饰键实时更新，关闭快捷键或非 macOS 平台自动隐藏；平台卡片外壳新增通用 `.slot-hint` 提示槽与右侧动作按钮（`.slot-action`）。
+- 额度卡片标题整合：展开时将「刚刚更新」与刷新按钮（`↻`）收进平台折叠标题条同一行（Codex 套餐名同步在标题后轻提示），消除孤行空白；折叠时自动切换为剩余额度摘要。
+- 宿主模态弹窗层级适配（Antigravity / Codex）：Antigravity 适配器在宿主模态弹窗（如 `Confirm Undo`）打开时自动实测全屏遮罩并退让弹层层级；若宿主根容器启用 `isolation: isolate` 等层叠上下文隔离导致原生遮罩无法覆盖，自动启用同色圆角兜底蒙层并透传点击，弹窗关闭后即时恢复；Codex 同步补充 `[role="alertdialog"]` 识别。
+- 红果短剧倍速记忆：将用户选择的播放器倍速（`0.25x–4x`）持久化到卡片存档，并在切换选集、自动连播与重开播放时同步保持 `defaultPlaybackRate` 与 `playbackRate`。
+- README 与自动录制脚本：新增独立可复用的 `npm run record:readme`（`scripts/record-readme-assets.mjs`）一键生成脱敏新版动图与高清截图；刷新中英文 README 的全部演示素材、精简定位与痛点叙述，并补全「让 AI 为你写一张卡片」的自包含提示词。
+
 ## 0.5.7 - 2026-11-30
 
 - 媒体播放（`LocalHlsSession`）：修复 FFmpeg 写完末尾分片并退出（`close`）与在途轮询扫描并发时跳过最终清单重扫、导致偶发误报 `HLS_SEGMENT_EOF` 的竞态问题；改为串行扫描队列并在退出时补扫最终 `live.m3u8` 后再结算等待队列。

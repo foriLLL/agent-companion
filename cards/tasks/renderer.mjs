@@ -1,9 +1,16 @@
 import { TRACE_STYLE, createTraceView } from "./trace.mjs";
-import { createSwitcher, mergeRecent, modifierOf, orderByRecent, touchRecent } from "./switcher.mjs";
+import { MODIFIERS, createSwitcher, isMac, mergeRecent, modifierOf, orderByRecent, touchRecent } from "./switcher.mjs";
 import { ALERT_TEXT, alertLevel, taskAlerts } from "./alerts.mjs";
 
 // Companion 设置面板里本卡的一节。
 export { settings } from "./settings.mjs";
+
+// 标题栏快捷键提示：随「快捷键切换看板会话」开关与修饰键（⌥ / ⌃）动态变化；关闭或非 macOS 时隐藏。
+export function shortcutHintText({ enabled = true, key = "alt", mac = true } = {}) {
+  if (!enabled || !mac) return "";
+  const mod = MODIFIERS[modifierOf(key)];
+  return `${mod.symbol}Tab 切换任务`;
+}
 
 // 撤销一批移出时的放回顺序：每个 index 是在前面几个移出之后记下的，必须按移出的逆序（后移出的先放回）
 // 才能各回原位；按 index 升序放回，后面的任务会被前面放回的挤错位置。entries 按移出顺序排列。
@@ -179,7 +186,9 @@ export function mount({ root, rpc, effects, signal, threads, isVisible, overlay,
       color:var(--cc-section-title-color,inherit);white-space:nowrap}
     .count{font-size:11px;color:var(--muted);font-variant-numeric:tabular-nums}
     .count:empty{display:none}
-    .chips{min-width:0;margin-left:auto;display:flex;align-items:center;gap:8px;overflow:hidden;font-size:11px;color:var(--muted);font-variant-numeric:tabular-nums}
+    .hint{flex:0 2 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:11px;font-weight:400;color:var(--muted);opacity:.78}
+    .hint:empty{display:none}
+    .chips{flex:0 1 auto;min-width:0;margin-left:auto;display:flex;align-items:center;gap:8px;overflow:hidden;font-size:11px;color:var(--muted);font-variant-numeric:tabular-nums}
     .chip{display:inline-flex;align-items:center;white-space:nowrap}
     .chip[data-kind=human]{color:var(--attention)}
     button{font:inherit;color:inherit;border:0;background:none;padding:0;cursor:pointer;letter-spacing:inherit}
@@ -279,7 +288,7 @@ ${TRACE_STYLE}
     @keyframes edge-urgent{0%,100%{opacity:.42;transform:scaleY(.8)}14%{opacity:1;transform:scaleY(1.22)}28%{opacity:.45;transform:scaleY(.84)}44%{opacity:1;transform:scaleY(1.22)}60%{opacity:.42;transform:scaleY(.8)}}
     @media (prefers-reduced-motion:reduce){*,*::before,*::after{animation:none!important;transition:none!important}}
   </style><section class="board" aria-label="任务看板">
-    <header><h2>任务看板</h2><span class="count"></span><span class="chips"></span></header>
+    <header><h2>任务看板</h2><span class="count"></span><span class="hint"></span><span class="chips"></span></header>
     <button type="button" class="add" hidden>${icon("plus")}<span class="title">加入当前会话 · <b></b></span></button>
     <ul></ul>
     <div class="peek" popover="manual" aria-label="会话 Trace"></div>
@@ -288,6 +297,7 @@ ${TRACE_STYLE}
     <div class="toast" role="status" hidden><i class="glyph"></i><span></span><button type="button">撤销</button></div>
   </section>`;
   const count = root.querySelector(".count");
+  const hint = root.querySelector(".hint");
   const chips = root.querySelector(".chips");
   const addButton = root.querySelector(".add");
   const addTitle = addButton.querySelector("b");
@@ -315,6 +325,8 @@ ${TRACE_STYLE}
   // 由后台存盘，后台服务重启、自动更新或页面刷新后接着用。visited 记下看板外会话打开时的标题和项目。
   let recent = [];
   const visited = new Map();
+  const nav = doc.defaultView?.navigator;
+  const mac = isMac(nav?.userAgentData?.platform ?? nav?.platform);
   let switcherOn = settings?.switcher !== false;
   let switcherKey = modifierOf(settings?.switcherKey);
   let switcherAll = settings?.switcherAll === true;
@@ -363,6 +375,10 @@ ${TRACE_STYLE}
     addButton.title = current?.title ?? "";
     const total = board?.tasks.length ?? 0;
     count.textContent = total ? String(total) : "";
+    const hintText = overlay && threads ? shortcutHintText({ enabled: switcherOn, key: switcherKey, mac }) : "";
+    const hintTitle = hintText ? `按住 ${switcherKey === "ctrl" ? "Control" : "Option"} 连按 Tab 快速切换任务（可在设置中修改）` : "";
+    hint.textContent = hintText;
+    if (hintTitle) hint.title = hintTitle; else hint.removeAttribute("title");
     const running = board?.tasks.filter((task) => task.status === "running").length ?? 0;
     const human = board?.tasks.filter((task) => STATUS[task.status]?.human).length ?? 0;
     const nextChips = [human ? ["human", `${human} 待处理`] : null, running ? ["running", `${running} 进行中`] : null].filter(Boolean);
@@ -376,6 +392,8 @@ ${TRACE_STYLE}
     }
     setHeader?.({
       title: total ? `任务看板 ${total}` : "任务看板",
+      hint: hintText,
+      hintTitle,
       summary: nextChips.map(([, text]) => text).join(" · "),
       tone: human ? "warn" : ""
     });

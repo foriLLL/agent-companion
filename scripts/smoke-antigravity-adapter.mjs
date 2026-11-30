@@ -670,6 +670,78 @@ try {
       settingsBottomBorder: "0px"
     }, "统一面板在重排、隐藏、设置开合与空态下分隔线均应干净无双线");
 
+    // 宿主模态弹窗（如 Confirm Undo）出现时：
+    // 1) 普通 body 级 z-50 遮罩：rail 退到遮罩之下，原生遮罩直接盖住卡片，不启用兜底蒙层；
+    await evaluate(`(() => {
+      adapter.setOpen(true);
+      const overlay = document.createElement('div');
+      overlay.id = 'mock-host-modal';
+      overlay.style.cssText = 'position:fixed;inset:0;z-index:50;background:rgba(0,0,0,.4);display:grid;place-items:center';
+      overlay.innerHTML = '<div role="dialog" style="width:420px;height:180px;background:#fff;border-radius:16px">Confirm Undo</div>';
+      document.body.append(overlay);
+    })()`);
+    await evaluate("new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)))");
+    assert.deepEqual(await evaluate("({ yielded: adapter.getDiagnostics().modalYielded, fallback: adapter.getDiagnostics().modalScrimFallback })"),
+      { yielded: true, fallback: false }, "普通 z-50 弹窗应直接由原生遮罩覆盖");
+    const modalLayerState = await evaluate(`(() => {
+      const rail = document.getElementById('agent-companion-rail');
+      const backdrop = document.getElementById('agent-companion-rail-backdrop');
+      return {
+        railZ: Number(getComputedStyle(rail).zIndex),
+        backdropZ: Number(getComputedStyle(backdrop).zIndex)
+      };
+    })()`);
+    assert.ok(modalLayerState.railZ > 0 && modalLayerState.railZ < 50, `模态弹窗期间 rail 应退到遮罩之下：${JSON.stringify(modalLayerState)}`);
+    assert.ok(modalLayerState.backdropZ < modalLayerState.railZ, `背板应仍在 rail 下方：${JSON.stringify(modalLayerState)}`);
+    await evaluate("document.getElementById('mock-host-modal')?.remove()");
+    await evaluate("new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)))");
+    assert.equal(await evaluate("adapter.getDiagnostics().modalYielded"), false, "模态弹窗关闭后应恢复层级");
+    assert.equal(await evaluate("getComputedStyle(document.getElementById('agent-companion-rail')).zIndex"), "2147483646", "恢复到顶层 z-index");
+
+    // 2) 被 isolation:isolate 根容器隔离的模态遮罩：实测原生遮罩盖不到 rail 时自动启用圆角兜底蒙层并透传点击，连跑多帧不闪烁
+    await evaluate(`(() => {
+      const isolated = document.createElement('div');
+      isolated.id = 'mock-isolated-root';
+      isolated.style.cssText = 'position:relative;isolation:isolate';
+      const overlay = document.createElement('div');
+      overlay.style.cssText = 'position:fixed;inset:0;z-index:50;background:rgba(0,0,0,.25);display:grid;place-items:center';
+      overlay.innerHTML = '<div role="dialog" style="width:420px;height:180px;background:#fff;border-radius:16px">Confirm Undo</div>';
+      isolated.append(overlay);
+      document.body.append(isolated);
+    })()`);
+    await evaluate("new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)))");
+    // 触发一次外部 DOM 变动确认下一帧兜底蒙层不会闪烁消失
+    await evaluate("document.body.dataset.tick = '1'");
+    await evaluate("new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)))");
+    assert.deepEqual(await evaluate(`({
+      yielded: adapter.getDiagnostics().modalYielded,
+      fallback: adapter.getDiagnostics().modalScrimFallback,
+      scrimAttr: host.dataset.modalScrim,
+      scrimColor: host.style.getPropertyValue('--cc-modal-scrim'),
+      railPointer: document.getElementById('agent-companion-rail').style.pointerEvents
+    })`), {
+      yielded: true,
+      fallback: true,
+      scrimAttr: "true",
+      scrimColor: "rgba(0, 0, 0, 0.25)",
+      railPointer: "none"
+    }, "isolation:isolate 隔离的弹窗应稳定启用同色兜底蒙层并透传点击");
+    await evaluate("document.getElementById('mock-isolated-root')?.remove(); delete document.body.dataset.tick");
+    await evaluate("new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)))");
+    assert.deepEqual(await evaluate(`({
+      yielded: adapter.getDiagnostics().modalYielded,
+      fallback: adapter.getDiagnostics().modalScrimFallback,
+      scrimAttr: host.dataset.modalScrim ?? null,
+      railPointer: document.getElementById('agent-companion-rail').style.pointerEvents,
+      railZ: getComputedStyle(document.getElementById('agent-companion-rail')).zIndex
+    })`), {
+      yielded: false,
+      fallback: false,
+      scrimAttr: null,
+      railPointer: "",
+      railZ: "2147483646"
+    }, "隔离弹窗关闭后应干净撤掉兜底蒙层并恢复交互与顶层层级");
+
     // dispose 清理干净
     await evaluate("adapter.dispose(); threads.dispose(); unsubscribe()");
     assert.equal(await evaluate("document.querySelectorAll('[data-agent-companion-task]').length + (document.getElementById('agent-companion-thread-marks') ? 1 : 0)"), 0, "撤掉标记与样式");
