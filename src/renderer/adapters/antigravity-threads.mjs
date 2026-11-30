@@ -5,7 +5,7 @@
  * 侧栏颜色标记：会话条目按稳定程度分两级找——侧栏条目里的自动化属性 `[data-sidebar-row-id] [data-cascade-id]`
  * （值即会话 id；正文区的对话容器也带 data-cascade-id，但不在侧栏条目里，不能单用它），
  * 再退到指向 `/c/<会话 id>` 的链接所在的、高度像一行条目的元素。只在条目上加 `data-agent-companion-task`，
- * 由自己的样式表画左侧圆点标识，不覆盖原生选中态与悬停背景；React 重绘替换节点后下一帧补回。
+ * 由自己的样式表画左侧竖条与左侧渐隐微光晕，不覆盖原生选中态与悬停背景；React 重绘替换节点后下一帧补回。
  * 悬停条目时在原生 `.agy-row-actions` 动作条里插入「加入/移出看板」按钮（找不到动作条时退到右侧悬停按钮）。
  */
 export function createAntigravityThreads({ document, onError } = {}) {
@@ -112,15 +112,19 @@ export function createAntigravityThreads({ document, onError } = {}) {
     if (document.getElementById(STYLE_ID)) return;
     const style = document.createElement("style");
     style.id = STYLE_ID;
+    const leftGlow = "linear-gradient(90deg,color-mix(in srgb,var(--agent-companion-task) var(--agent-companion-glow-1),transparent) 0%,color-mix(in srgb,var(--agent-companion-task) var(--agent-companion-glow-2),transparent) 28%,transparent 56%)";
     style.textContent = [
       "@property --agent-companion-tint{syntax:'<color>';inherits:false;initial-value:transparent}",
       ...COLORS.map((color, index) => `[${MARK}="${index}"]{--agent-companion-task:${color}}`),
-      // 不覆盖原生背景与阴影，保留原生当前选中态与悬停动作条底色；仅在左侧留白处画一枚简洁圆点。
-      `[${MARK}]{position:relative}`,
-      `[${MARK}]::after{content:"";position:absolute;left:12px;top:50%;width:6px;height:6px;border-radius:999px;transform:translateY(-50%);pointer-events:none;z-index:2;background:var(--agent-companion-task);box-shadow:0 0 0 1.5px color-mix(in srgb,var(--agent-companion-task) 22%,transparent)}`,
-      `[${MARK}][${INSET}="true"]{padding-left:22px!important}`,
-      `[${MARK}][${INSET}="true"]::after{left:8px}`,
-      `[${MARK}][${LANDING}]{background-image:linear-gradient(var(--agent-companion-tint),var(--agent-companion-tint))!important;animation:agent-companion-task-land .7s ease-out}`,
+      // 左侧 3px 圆角竖条（与右侧任务看板 .task::before 粗细/圆角/透明度一致）+ 左侧渐隐微光晕，右侧完全透明不干扰原生选中态与悬停动作条。
+      `[${MARK}]{--agent-companion-glow-1:14%;--agent-companion-glow-2:5%;position:relative;background-image:${leftGlow}!important}`,
+      `:is(html.dark,[data-theme="dark"]) [${MARK}]{--agent-companion-glow-1:19%;--agent-companion-glow-2:7%}`,
+      `@media (prefers-color-scheme:dark){:root:not(.light):not([data-theme="light"]) [${MARK}]{--agent-companion-glow-1:19%;--agent-companion-glow-2:7%}}`,
+      `[${MARK}]::after{content:"";position:absolute;left:5px;top:50%;width:3px;height:16px;border-radius:999px;transform:translateY(-50%);pointer-events:none;z-index:2;background:var(--agent-companion-task);opacity:.82;transition:opacity .15s ease,height .15s ease}`,
+      `[${MARK}]:hover::after,[${MARK}][aria-current="page"]::after,[${MARK}][data-active="true"]::after{opacity:1;height:19px}`,
+      `[${MARK}][${INSET}="true"]{padding-left:18px!important}`,
+      `[${MARK}][${INSET}="true"]::after{left:5px}`,
+      `[${MARK}][${LANDING}]{background-image:linear-gradient(var(--agent-companion-tint),var(--agent-companion-tint)),${leftGlow}!important;animation:agent-companion-task-land .7s ease-out}`,
       "@keyframes agent-companion-task-land{0%{--agent-companion-tint:color-mix(in srgb,var(--agent-companion-task) 26%,transparent)}100%{--agent-companion-tint:transparent}}",
       `[${ACTION_MARK}]{flex:none;pointer-events:auto!important;color:var(--agent-companion-action-color,currentColor)!important}`,
       `[${ACTION_MARK}] svg{opacity:var(--agent-companion-action-opacity,1)}`,
@@ -131,7 +135,7 @@ export function createAntigravityThreads({ document, onError } = {}) {
       `[${ACTION_MARK}="fallback"]{position:absolute;right:6px;top:50%;transform:translateY(-50%);z-index:10;display:inline-flex;align-items:center;justify-content:center;width:24px;height:24px;padding:0;border:0;border-radius:6px;background:var(--sidebar-muted,color-mix(in srgb,currentColor 8%,transparent));color:inherit;cursor:pointer;opacity:0;transition:opacity .12s ease,background-color .12s ease}`,
       `*:hover>[${ACTION_MARK}="fallback"],*:focus-within>[${ACTION_MARK}="fallback"],[${ACTION_MARK}="fallback"]:hover,[${ACTION_MARK}="fallback"]:focus-visible{opacity:1}`,
       `[${ACTION_MARK}="fallback"]:hover{background:color-mix(in srgb,currentColor 14%,transparent)}`,
-      `@media (prefers-reduced-motion:reduce){[${MARK}][${LANDING}]{animation:none}[${ACTION_MARK}="fallback"]{transition:none}}`
+      `@media (prefers-reduced-motion:reduce){[${MARK}]::after,[${ACTION_MARK}="fallback"]{transition:none}[${MARK}][${LANDING}]{animation:none}}`
     ].join("\n");
     (document.head ?? document.documentElement).append(style);
   }
@@ -271,7 +275,7 @@ export function createAntigravityThreads({ document, onError } = {}) {
             row.setAttribute(MARK, value);
             if (!hadInset) {
               const padLeft = Number.parseFloat(window.getComputedStyle(row).paddingLeft) || 0;
-              if (padLeft < 20) row.setAttribute(INSET, "true");
+              if (padLeft < 18) row.setAttribute(INSET, "true");
             }
           }
         }

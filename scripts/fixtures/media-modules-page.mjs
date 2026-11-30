@@ -31,6 +31,8 @@ const pendingHongguoDetails = new Map();
 let hongguoHomeMode = "normal";
 let pendingHongguoHome = null;
 let hongguoListOverride = null;
+let hongguoFeedHandler = null;
+let hongguoHomeHandler = null;
 const base = location.origin;
 async function handle(method, params) {
   if (method === "emby.connection.status") return { connected: true, baseUrl: "https://fixture.invalid", username: "fixture" };
@@ -70,9 +72,14 @@ async function handle(method, params) {
     return { data: await response.arrayBuffer(), url: params.url };
   }
   if (method === "hongguo.home") {
+    if (hongguoHomeHandler) return hongguoHomeHandler(params);
     if (hongguoHomeMode === "fail") throw Object.assign(new Error("推荐暂不可用"), { code: "HONGGUO_NETWORK", retryable: true });
     if (hongguoHomeMode === "hold") return new Promise((resolve, reject) => { pendingHongguoHome = { resolve, reject }; });
     return { items: [drama], hasMore: false };
+  }
+  if (method === "hongguo.feed.next") {
+    if (hongguoFeedHandler) return hongguoFeedHandler(params);
+    return { items: [], cursor: null, hasMore: false, total: 1 };
   }
   if (method === "hongguo.search") return new Promise((resolve, reject) => hongguoSearches.set(params.cursor ? `${params.query}:${params.cursor}` : params.query, { resolve, reject }));
   if (method === "hongguo.image.load") return { contentType: "image/png", data: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a1ioAAAAASUVORK5CYII=", encoding: "base64" };
@@ -347,6 +354,55 @@ async function run() {
   assert(listContext.root.querySelectorAll(".hg-list-row").length === 3, "收起后回到 3 部");
   hongguoListOverride = null;
 
+  // 下滑加载更多遇 FEED_EXPIRED（如后台重启/重连）时静默重建推荐流并增量追加，不重建滚动容器也不弹回顶部。
+  const page1 = Array.from({ length: 10 }, (_v, idx) => ({ ...drama, id: String(8001 + idx), name: `推荐 ${idx + 1}` }));
+  const page2 = Array.from({ length: 4 }, (_v, idx) => ({ ...drama, id: String(8101 + idx), name: `续页 ${idx + 1}` }));
+  const page3 = Array.from({ length: 2 }, (_v, idx) => ({ ...drama, id: String(8201 + idx), name: `尾页 ${idx + 1}` }));
+  let feedHomeCalls = 0;
+  hongguoHomeHandler = () => {
+    feedHomeCalls += 1;
+    return { items: page1, cursor: feedHomeCalls === 1 ? "stale-cursor" : "fresh-cursor", hasMore: true, total: 10 };
+  };
+  hongguoFeedHandler = (params) => {
+    if (params.cursor === "stale-cursor") {
+      throw Object.assign(new Error("推荐流已更新，请重新加载"), { code: "FEED_EXPIRED", retryable: true });
+    }
+    if (params.cursor === "fresh-cursor") {
+      return { items: page2, cursor: "page2-cursor", hasMore: true, total: 14 };
+    }
+    if (params.cursor === "page2-cursor") {
+      return { items: page3, cursor: null, hasMore: false, total: 16 };
+    }
+    return { items: [], cursor: null, hasMore: false, total: 16 };
+  };
+  const feedContext = context("hongguo");
+  const feedCard = mountHongguo(feedContext);
+  await wait(() => feedCard.api.getState().featuredCount === 10 && feedContext.root.querySelector(".hg-scroll"), "分页推荐首屏");
+  const feedScroll = feedContext.root.querySelector(".hg-scroll");
+  assert(feedScroll.scrollHeight > feedScroll.clientHeight + 200, "分页推荐首屏可纵向滚动");
+  const nearBottom = feedScroll.scrollHeight - feedScroll.clientHeight - 40;
+  feedScroll.scrollTop = nearBottom;
+  feedScroll.dispatchEvent(new Event("scroll"));
+  await wait(() => feedCard.api.getState().featuredCount === 14, "FEED_EXPIRED 静默重建并推进下一页");
+  assert(
+    feedContext.root.querySelector(".hg-scroll") === feedScroll
+      && Math.abs(feedScroll.scrollTop - nearBottom) <= 2
+      && !feedContext.root.textContent.includes("正在加载推荐")
+      && feedCard.api.getState().homeLoading === false,
+    "FEED_EXPIRED 原地追加不重建滚动容器也不弹回顶部"
+  );
+  const secondBottom = feedScroll.scrollHeight - feedScroll.clientHeight - 40;
+  feedScroll.scrollTop = secondBottom;
+  feedScroll.dispatchEvent(new Event("scroll"));
+  await wait(() => feedCard.api.getState().featuredCount === 16 && !feedCard.api.getState().feedHasMore, "正常分页原地追加尾页");
+  assert(
+    feedContext.root.querySelector(".hg-scroll") === feedScroll
+      && Math.abs(feedScroll.scrollTop - secondBottom) <= 2,
+    "正常下滑加载更多保留同一滚动容器与 scrollTop"
+  );
+  hongguoHomeHandler = null;
+  hongguoFeedHandler = null;
+
   emby.api.dispatch("back");
   mode = "local-hls";
   emby.api.dispatch("showSearch", { query: "媒体", items: [movie] });
@@ -390,7 +446,9 @@ async function run() {
   secondContext.controller.abort();
   failedHomeContext.controller.abort();
   lateHomeContext.controller.abort();
-  await Promise.all([emby.dispose(), hg.dispose(), second.dispose(), failedHome.dispose(), lateHome.dispose()]);
+  listContext.controller.abort();
+  feedContext.controller.abort();
+  await Promise.all([emby.dispose(), hg.dispose(), second.dispose(), failedHome.dispose(), lateHome.dispose(), listCard.dispose(), feedCard.dispose()]);
   assert(embyContext.root.childNodes.length === 0, "卸载移除业务 DOM");
   assert(hgContext.root.childNodes.length === 0, "红果卸载移除业务 DOM");
   assert(embyContext.effects.diagnostics().active === 0, "卸载回收平台副作用");

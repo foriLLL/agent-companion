@@ -4,6 +4,9 @@
 
 ## Unreleased
 
+- 红果短剧滚动与分页修复：修复下滑加载更多命中 `FEED_EXPIRED`（如后台服务重启/断线重连后旧游标失效）时回退调用 `loadHongguoHome()` 导致顶部闪现「正在加载推荐…」、整页 DOM 重建并把滚动位置弹回顶部的问题；改为在 `loadMoreHongguo()` 内静默重建推荐流、去重并在首屏全重复时顺势推进一页，加载更多直接向 `.hg-feature-grid` 原地增量追加且不拆毁 `.hg-scroll`；`renderHongguo()` 统一自动记录并同步恢复当前滚动位置，并补充 Chromium 冒烟回归测试。
+- 双宿主侧栏与看板色条升级：Antigravity 与 Codex 侧栏看板标记由 `6px` 圆点升级为 `3px × 16px` 圆角胶囊竖条（悬停 / 选中提亮并拉长至 `19px`）并叠加从左向右渐隐的微光晕（`0% → 28% → 56% transparent`，亮色 `14%/5%`、暗色 `19%/7%`，右侧保持透明不干扰原生选中态与悬停动作条）；同步将右侧任务看板与 `⌥Tab` 任务切换器竖条加宽统一为 `3px × 16px`（看板紧急脉冲 `3.5px`），保持左右视觉粗细一致。
+
 ## 0.5.9 - 2026-11-30
 
 - Codex 新会话页布局适配：修复在 Codex 新会话页同时打开左侧边栏、右侧边栏（`+ 新标签页`）与 Companion 时，因无消息钩子导致定位爬升到包裹双栏的外层 `<main>`、抽屉跳到右侧边栏之上并挤压新会话列的问题；`findComposer()` 现过滤侧边栏地址栏等辅助输入框并优先匹配 `[data-codex-composer]` 与主会话列，`measureHooks()` 在新会话页回落到 `[data-request-input-activity-root]`，`findThreadPane()` 优先锁定 `[data-app-shell-main-content-layout]` 并在命中流内横向分栏兄弟时停止上溯，同时在让位与 `drawerRight` 计算中保护右侧 `<aside>` 面板，并补充新会话页双栏冒烟回归测试。

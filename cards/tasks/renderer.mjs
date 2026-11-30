@@ -200,12 +200,12 @@ export function mount({ root, rpc, effects, signal, threads, isVisible, overlay,
     .add .title{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
     .add b{font-weight:500;color:var(--text)}
     ul{list-style:none;margin:0;padding:0;display:grid;gap:1px}
-    /* 条目：左侧 2.2px 短促居中指示线呼应侧栏颜色；需要人处理且未读时，指示线与右侧状态圆点同速脉冲。 */
+    /* 条目：左侧 3px 圆角竖条与侧栏标记粗细/样式完全一致；需要人处理且未读时，指示条与右侧状态圆点同速脉冲。 */
     .task{--task:#8b8d98;--row-pad-y:7.5px;--line1-h:19px;--meta-gap:2px;--meta-h:18px;--action-size:20px;
       position:relative;display:flex;align-items:stretch;border-radius:var(--cc-card-row-radius,8px);
       transition:background-color .12s ease}
-    .task::before{content:"";position:absolute;left:3.5px;top:10px;height:15px;width:2.2px;border-radius:2px;
-      background:var(--task);opacity:.72;transform-origin:center;pointer-events:none;
+    .task::before{content:"";position:absolute;left:3.5px;top:9px;height:16px;width:3px;border-radius:999px;
+      background:var(--task);opacity:.82;transform-origin:center;pointer-events:none;
       transition:opacity .15s ease,height .15s ease,top .15s ease}
     .task:hover::before,.task:focus-within::before,.task[data-peek]::before{opacity:1;top:8px;height:calc(100% - 16px)}
     .task:hover,.task:focus-within,.task[data-peek]{background:var(--hover)}
@@ -218,7 +218,7 @@ export function mount({ root, rpc, effects, signal, threads, isVisible, overlay,
     .task[data-tone=danger][data-urgent]:hover,.task[data-tone=danger][data-urgent]:focus-within,.task[data-tone=danger][data-urgent][data-peek]{
       background:color-mix(in srgb,var(--danger) 9%,transparent)}
     /* 待确认 / 已中断 / 没动静统一节奏的快速双拍脉冲（纯 GPU 合成，与右侧涟漪同周期，已读自动静止）。 */
-    .task[data-urgent]::before{width:2.5px;animation:edge-urgent var(--urgent-dur) ease-in-out infinite;will-change:transform,opacity}
+    .task[data-urgent]::before{width:3.5px;animation:edge-urgent var(--urgent-dur) ease-in-out infinite;will-change:transform,opacity}
     .task[data-status=stopped]{opacity:.8}
     .task[data-status=archived],.task[data-status=missing]{opacity:.72}
     .main{flex:1;min-width:0;display:flex;flex-direction:column;padding:var(--row-pad-y) 9px var(--row-pad-y) 13px;text-align:left;border-radius:var(--cc-card-row-radius,8px)}

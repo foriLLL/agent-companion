@@ -581,9 +581,10 @@ try {
     assert.equal(await evaluate("document.getElementById('row2').hasAttribute('data-agent-companion-task')"), false, "颜色越界不标");
     assert.equal(await evaluate("document.getElementById('pane').hasAttribute('data-agent-companion-task')"), false, "正文区的对话容器不是侧栏条目");
     assert.equal(await evaluate("document.getElementById('row1').className"), "rounded-lg", "不改原生 class");
-    assert.equal(await evaluate("getComputedStyle(document.getElementById('row1')).backgroundImage"), "none", "不铺整行底色，避免遮盖原生选中态");
-    assert.equal(await evaluate("getComputedStyle(document.getElementById('row1')).boxShadow"), "none", "不再画左侧弯色条");
-    assert.equal(await evaluate("getComputedStyle(document.getElementById('row1'), '::after').width"), "6px", "用左侧 6px 圆点标识看板任务");
+    assert.match(await evaluate("getComputedStyle(document.getElementById('row1')).backgroundImage"), /linear-gradient\(90deg,/, "叠加左侧渐隐微光晕且不覆盖原生背景色");
+    assert.equal(await evaluate("getComputedStyle(document.getElementById('row1')).boxShadow"), "none", "不覆写原生阴影");
+    assert.equal(await evaluate("getComputedStyle(document.getElementById('row1'), '::after').width"), "3px", "用与任务看板一致的左侧 3px 圆角竖条标识看板任务");
+    assert.equal(await evaluate("getComputedStyle(document.getElementById('row1'), '::after').height"), "16px", "左侧竖条默认高度与任务看板一致（16px）");
     // 侧栏悬停「加入/移出看板」按钮：挂入 .agy-row-actions 并抄原生按钮 class，点击触发回调且不冒泡导航
     const hoverActionCheck = await evaluate(`(() => {
       const triggered = [];

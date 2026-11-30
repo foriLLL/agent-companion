@@ -124,6 +124,13 @@ export function mount(ctx) {
     hongguoState.homeLoading = false;
   };
 
+  const cancelHongguoFeed = (silent = false) => {
+    const requestId = hongguoFeedRequestId;
+    hongguoFeedRequestId = null;
+    if (requestId) cancelRpc(requestId, silent);
+    hongguoState.feedLoading = false;
+  };
+
   const rememberHongguoScroll = () => {
     const scroller = hongguoApp.querySelector(".hg-scroll[data-scroll-key]");
     if (scroller) hongguoState.scrollPositions.set(scroller.dataset.scrollKey, scroller.scrollTop);
@@ -133,9 +140,13 @@ export function mount(ctx) {
     const scroller = hongguoApp.querySelector(".hg-scroll[data-scroll-key]");
     if (!scroller) return;
     const top = hongguoState.scrollPositions.get(scroller.dataset.scrollKey) || 0;
-    requestAnimationFrame(() => {
-      if (scroller.isConnected) scroller.scrollTop = top;
-    });
+    if (top <= 0) return;
+    scroller.scrollTop = top;
+    if (scroller.scrollTop < top - 1) {
+      requestAnimationFrame(() => {
+        if (scroller.isConnected && scroller.scrollTop < top - 1) scroller.scrollTop = top;
+      });
+    }
   };
 
   const releaseHongguoImages = () => {
@@ -356,6 +367,38 @@ export function mount(ctx) {
     return view;
   };
 
+  let clearFeedRetryListener = null;
+
+  const makeHongguoFeatureButton = (item) => {
+    const button = makeElement("button", "hg-feature");
+    button.type = "button";
+    button.append(makeHongguoPoster(item, "hg-feature-poster"), makeElement("span", "hg-feature-name", item.name));
+    listen(button, "click", () => void openHongguoDetail(item));
+    return button;
+  };
+
+  const renderFeedStatusContent = (feedStatus) => {
+    clearFeedRetryListener?.();
+    clearFeedRetryListener = null;
+    feedStatus.replaceChildren();
+    if (hongguoState.feedLoading) {
+      const status = makeElement("div", "hg-inline-status");
+      status.append(makeElement("span", "hg-mini-spinner"), makeElement("span", "", "正在加载更多…"));
+      feedStatus.append(status);
+    } else if (hongguoState.feedError) {
+      const retry = makeElement("button", "hg-button", "加载失败，点击重试");
+      retry.type = "button";
+      clearFeedRetryListener = listen(retry, "click", () => void loadMoreHongguo());
+      feedStatus.append(retry);
+    } else if (hongguoState.feedHasMore) {
+      feedStatus.textContent = "继续下滑加载更多";
+    } else {
+      feedStatus.textContent = hongguoState.feedTotal > 0
+        ? `已加载本次推荐的 ${hongguoState.feedTotal} 部短剧`
+        : "已经到底了";
+    }
+  };
+
   const renderHongguoHome = () => {
     const view = makeElement("div", "hg-view");
     view.dataset.view = "home";
@@ -404,31 +447,12 @@ export function mount(ctx) {
       scroll.append(makeElement("h3", "hg-section-title", "为你推荐"));
       const grid = makeElement("div", "hg-feature-grid");
       for (const item of hongguoState.featured) {
-        const button = makeElement("button", "hg-feature");
-        button.type = "button";
-        button.append(makeHongguoPoster(item, "hg-feature-poster"), makeElement("span", "hg-feature-name", item.name));
-        listen(button, "click", () => void openHongguoDetail(item));
-        grid.append(button);
+        grid.append(makeHongguoFeatureButton(item));
       }
       scroll.append(grid);
       const feedStatus = makeElement("div", "hg-feed-status");
       feedStatus.dataset.feedStatus = "true";
-      if (hongguoState.feedLoading) {
-        const status = makeElement("div", "hg-inline-status");
-        status.append(makeElement("span", "hg-mini-spinner"), makeElement("span", "", "正在加载更多…"));
-        feedStatus.append(status);
-      } else if (hongguoState.feedError) {
-        const retry = makeElement("button", "hg-button", "加载失败，点击重试");
-        retry.type = "button";
-        listen(retry, "click", () => void loadMoreHongguo());
-        feedStatus.append(retry);
-      } else if (hongguoState.feedHasMore) {
-        feedStatus.textContent = "继续下滑加载更多";
-      } else {
-        feedStatus.textContent = hongguoState.feedTotal > 0
-          ? `已加载本次推荐的 ${hongguoState.feedTotal} 部短剧`
-          : "已经到底了";
-      }
+      renderFeedStatusContent(feedStatus);
       scroll.append(feedStatus);
       listen(scroll, "scroll", () => {
         if (scroll.scrollHeight - scroll.scrollTop - scroll.clientHeight < 180) void loadMoreHongguo();
@@ -838,8 +862,9 @@ export function mount(ctx) {
     return view;
   };
 
-  const renderHongguo = () => {
+  const renderHongguo = ({ preserveScroll = true } = {}) => {
     if (isDisposed()) return;
+    if (preserveScroll) rememberHongguoScroll();
     let view;
     if (hongguoState.view === "home") view = renderHongguoHome();
     else if (hongguoState.view === "search") view = renderHongguoSearch();
@@ -866,6 +891,21 @@ export function mount(ctx) {
     }
   };
 
+  const appendFeaturedItemsInPlace = (incoming) => {
+    const grid = hongguoApp.querySelector(".hg-feature-grid");
+    const feedStatus = hongguoApp.querySelector('[data-feed-status="true"]');
+    if (!grid || !feedStatus) {
+      renderHongguo();
+      return;
+    }
+    if (incoming.length > 0) {
+      const fragment = document.createDocumentFragment();
+      for (const item of incoming) fragment.append(makeHongguoFeatureButton(item));
+      grid.append(fragment);
+    }
+    renderFeedStatusContent(feedStatus);
+  };
+
   const loadMoreHongguo = async () => {
     if (
       isDisposed()
@@ -877,41 +917,112 @@ export function mount(ctx) {
     hongguoState.feedLoading = true;
     hongguoState.feedError = null;
     const status = hongguoApp.querySelector('[data-feed-status="true"]');
-    if (status) status.textContent = "正在加载更多…";
+    if (status) renderFeedStatusContent(status);
     const cursor = hongguoState.feedCursor;
     const request = requestRpc("hongguo.feed.next", { cursor, limit: 20 }, { timeoutMs: 15_000 });
     hongguoFeedRequestId = request.id;
+
+    const existing = new Set(hongguoState.featured.map((item) => item.id));
+    const collectUnique = (items) => {
+      const unique = [];
+      for (const item of Array.isArray(items) ? items : []) {
+        if (!item?.id || existing.has(item.id)) continue;
+        existing.add(item.id);
+        unique.push(item);
+      }
+      return unique;
+    };
+
+    const finishFeedPage = ({ incoming, nextCursor, hasMore, total, resetTotal = false }) => {
+      hongguoState.featured.push(...incoming);
+      hongguoState.feedCursor = hasMore && nextCursor ? nextCursor : null;
+      hongguoState.feedHasMore = Boolean(hongguoState.feedCursor);
+      const reportedTotal = Number(total) || 0;
+      hongguoState.feedTotal = resetTotal
+        ? Math.max(hongguoState.featured.length, reportedTotal)
+        : Math.max(hongguoState.feedTotal, hongguoState.featured.length, reportedTotal);
+      hongguoState.feedLoading = false;
+      hongguoState.feedError = null;
+      if (hongguoState.view === "home") appendFeaturedItemsInPlace(incoming);
+    };
+
     try {
       const result = await request.promise;
       if (isDisposed() || hongguoFeedRequestId !== request.id || hongguoState.feedCursor !== cursor) return;
       hongguoFeedRequestId = null;
-      const existing = new Set(hongguoState.featured.map((item) => item.id));
-      const incoming = Array.isArray(result?.items) ? result.items.filter((item) => !existing.has(item?.id)) : [];
-      rememberHongguoScroll();
-      hongguoState.featured.push(...incoming);
-      hongguoState.feedCursor = result?.cursor || null;
-      hongguoState.feedHasMore = result?.hasMore === true && Boolean(result?.cursor);
-      hongguoState.feedTotal = Math.max(hongguoState.feedTotal, Number(result?.total) || 0);
-      hongguoState.feedLoading = false;
-      hongguoState.feedError = null;
-      renderHongguo();
+      const incoming = collectUnique(result?.items);
+      finishFeedPage({
+        incoming,
+        nextCursor: result?.cursor || null,
+        hasMore: result?.hasMore === true && Boolean(result?.cursor),
+        total: result?.total
+      });
     } catch (errorValue) {
       if (hongguoFeedRequestId !== request.id) return;
       hongguoFeedRequestId = null;
-      hongguoState.feedLoading = false;
       const error = toRpcError(errorValue);
       if (error.code === "FEED_EXPIRED") {
-        void loadHongguoHome();
-        return;
+        // 后台重启/重连或上游游标失效时，在加载更多内部静默重建推荐流并去重追加，
+        // 避免回退到 loadHongguoHome() 导致整页重建、顶部闪现加载态与滚动弹回顶部。
+        const recoverHome = requestRpc("hongguo.home", { limit: 20 }, { timeoutMs: 30_000 });
+        let activeRecoverId = recoverHome.id;
+        hongguoFeedRequestId = activeRecoverId;
+        try {
+          const fresh = await recoverHome.promise;
+          if (isDisposed() || hongguoFeedRequestId !== activeRecoverId || hongguoState.feedCursor !== cursor) return;
+          hongguoFeedRequestId = null;
+          const freshItems = Array.isArray(fresh?.items)
+            ? fresh.items
+            : Array.isArray(fresh?.featured) ? fresh.featured : [];
+          const incoming = collectUnique(freshItems);
+          let nextCursor = fresh?.hasMore === true && fresh?.cursor && fresh.cursor !== cursor ? fresh.cursor : null;
+          let total = Number(fresh?.total) || 0;
+          // 重建流后若首屏恰好全是已在列表里的剧集，顺势推进一页拿后续内容，避免停在旧页反复撞底。
+          if (incoming.length === 0 && nextCursor) {
+            const recoverNext = requestRpc("hongguo.feed.next", { cursor: nextCursor, limit: 20 }, { timeoutMs: 15_000 });
+            activeRecoverId = recoverNext.id;
+            hongguoFeedRequestId = activeRecoverId;
+            try {
+              const page = await recoverNext.promise;
+              if (isDisposed() || hongguoFeedRequestId !== activeRecoverId || hongguoState.feedCursor !== cursor) return;
+              hongguoFeedRequestId = null;
+              incoming.push(...collectUnique(page?.items));
+              nextCursor = page?.hasMore === true && page?.cursor && page.cursor !== cursor ? page.cursor : null;
+              total = Math.max(total, Number(page?.total) || 0);
+            } catch (nextErrorValue) {
+              if (hongguoFeedRequestId !== activeRecoverId) return;
+              if (toRpcError(nextErrorValue).code === "FEED_EXPIRED") {
+                hongguoFeedRequestId = null;
+                nextCursor = null;
+              } else {
+                throw nextErrorValue;
+              }
+            }
+          }
+          // 若重建并推进后依然没有新内容，结束本轮分页，防止底部反复触发死循环。
+          const hasMore = Boolean(nextCursor) && incoming.length > 0;
+          finishFeedPage({ incoming, nextCursor, hasMore, total, resetTotal: true });
+          return;
+        } catch (recoverErrorValue) {
+          if (hongguoFeedRequestId !== activeRecoverId) return;
+          hongguoFeedRequestId = null;
+          if (isDisposed() || hongguoState.feedCursor !== cursor) return;
+          hongguoState.feedLoading = false;
+          hongguoState.feedError = toRpcError(recoverErrorValue).message;
+          if (hongguoState.view === "home") appendFeaturedItemsInPlace([]);
+          return;
+        }
       }
+      hongguoState.feedLoading = false;
       hongguoState.feedError = error.message;
-      if (hongguoState.view === "home") renderHongguo();
+      if (hongguoState.view === "home") appendFeaturedItemsInPlace([]);
     }
   };
 
   const loadHongguoHome = async ({ automatic = false } = {}) => {
     if (isDisposed() || (automatic && hongguoState.view !== "home")) return;
     cancelHongguoHome();
+    cancelHongguoFeed();
     cancelHongguoSearch();
     cancelHongguoDetail();
     if (!automatic) {
@@ -1038,6 +1149,7 @@ export function mount(ctx) {
     cancelHongguoDetail();
     cancelHongguoHome();
     rememberHongguoScroll();
+    hongguoState.scrollPositions.set("search", 0);
     hongguoState.searchQuery = keyword;
     hongguoState.searchResults = [];
     hongguoState.searchError = null;
@@ -1053,11 +1165,10 @@ export function mount(ctx) {
     if (append && (!hongguoState.searchHasMore || !hongguoState.searchCursor)) return;
     const keyword = hongguoState.searchQuery;
     const cursor = append ? hongguoState.searchCursor : "";
-    if (append) rememberHongguoScroll();
     hongguoState.searchLoading = !append;
     hongguoState.searchMoreLoading = append;
     hongguoState.searchMoreError = null;
-    renderHongguo();
+    renderHongguo({ preserveScroll: append });
     const request = requestRpc("hongguo.search", { query: keyword, cursor }, { timeoutMs: 30_000 });
     hongguoSearchRequest = request;
     try {
@@ -1181,10 +1292,9 @@ export function mount(ctx) {
   const cleanupHongguo = () => {
     cancelHongguoSearch();
     cancelHongguoHome();
-    if (hongguoHomeRetryTimer !== null) clearTimeout(hongguoHomeRetryTimer);
-    hongguoHomeRetryTimer = null;
-    if (hongguoFeedRequestId) cancelRpc(hongguoFeedRequestId, true);
-    hongguoFeedRequestId = null;
+    cancelHongguoFeed(true);
+    clearFeedRetryListener?.();
+    clearFeedRetryListener = null;
     stopHongguoPlayback(true);
     for (const request of hongguoImageRequests.values()) cancelRpc(request.id, true);
     hongguoImageRequests.clear();

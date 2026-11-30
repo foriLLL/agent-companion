@@ -79,16 +79,20 @@ export function createCodexThreads({ document, onError } = {}) {
     if (document.getElementById(STYLE_ID)) return;
     const style = document.createElement("style");
     style.id = STYLE_ID;
+    const leftGlow = "linear-gradient(90deg,color-mix(in srgb,var(--agent-companion-task) var(--agent-companion-glow-1),transparent) 0%,color-mix(in srgb,var(--agent-companion-task) var(--agent-companion-glow-2),transparent) 28%,transparent 56%)";
     style.textContent = [
       // 注册为颜色类型，落点高亮才能平滑过渡回原生透明。
       "@property --agent-companion-tint{syntax:'<color>';inherits:false;initial-value:transparent}",
       ...COLORS.map((color, index) => `[${MARK}="${index}"]{--agent-companion-task:${color}}`),
-      // 不覆盖原生背景与阴影，保证原生当前选中态与悬停态清晰；左侧仅用一枚 6px 圆点标识看板任务。
-      `[${MARK}]{position:relative}`,
-      `[${MARK}]::after{content:"";position:absolute;left:6px;top:50%;width:6px;height:6px;border-radius:999px;transform:translateY(-50%);pointer-events:none;z-index:2;background:var(--agent-companion-task);box-shadow:0 0 0 1.5px color-mix(in srgb,var(--agent-companion-task) 22%,transparent)}`,
-      `[${MARK}][${INSET}="true"]{padding-left:20px!important}`,
-      `[${MARK}][${INSET}="true"]::after{left:7px}`,
-      `[${MARK}][${LANDING}]{background-image:linear-gradient(var(--agent-companion-tint),var(--agent-companion-tint))!important;animation:agent-companion-task-land .7s ease-out}`,
+      // 左侧 3px 圆角竖条（与右侧任务看板 .task::before 粗细/圆角/透明度一致）+ 左侧渐隐微光晕，右侧完全透明不干扰原生选中态与悬停动作条。
+      `[${MARK}]{--agent-companion-glow-1:14%;--agent-companion-glow-2:5%;position:relative;background-image:${leftGlow}!important}`,
+      `:is(html.dark,[data-theme="dark"]) [${MARK}]{--agent-companion-glow-1:19%;--agent-companion-glow-2:7%}`,
+      `@media (prefers-color-scheme:dark){:root:not(.light):not([data-theme="light"]) [${MARK}]{--agent-companion-glow-1:19%;--agent-companion-glow-2:7%}}`,
+      `[${MARK}]::after{content:"";position:absolute;left:5px;top:50%;width:3px;height:16px;border-radius:999px;transform:translateY(-50%);pointer-events:none;z-index:2;background:var(--agent-companion-task);opacity:.82;transition:opacity .15s ease,height .15s ease}`,
+      `[${MARK}]:hover::after,[${MARK}][${ATTR.active}="true"]::after{opacity:1;height:19px}`,
+      `[${MARK}][${INSET}="true"]{padding-left:18px!important}`,
+      `[${MARK}][${INSET}="true"]::after{left:5px}`,
+      `[${MARK}][${LANDING}]{background-image:linear-gradient(var(--agent-companion-tint),var(--agent-companion-tint)),${leftGlow}!important;animation:agent-companion-task-land .7s ease-out}`,
       "@keyframes agent-companion-task-land{0%{--agent-companion-tint:color-mix(in srgb,var(--agent-companion-task) 26%,transparent)}100%{--agent-companion-tint:transparent}}",
       `[${ACTION_MARK}]{flex:none;pointer-events:auto!important;color:var(--agent-companion-action-color,currentColor)!important}`,
       `[${ACTION_MARK}] svg{opacity:var(--agent-companion-action-opacity,1)}`,
@@ -100,7 +104,7 @@ export function createCodexThreads({ document, onError } = {}) {
       `*:hover>[${ACTION_MARK}="fallback"],*:focus-within>[${ACTION_MARK}="fallback"],[${ACTION_MARK}="fallback"]:hover,[${ACTION_MARK}="fallback"]:focus-visible{opacity:1}`,
       `[${ACTION_MARK}="fallback"]:hover{background:color-mix(in srgb,currentColor 14%,transparent)}`,
       `.${FLOW_CLASS}{position:fixed;inset:0;pointer-events:none;z-index:2147483646}`,
-      `@media (prefers-reduced-motion:reduce){[${MARK}][${LANDING}]{animation:none}[${ACTION_MARK}="fallback"]{transition:none}}`
+      `@media (prefers-reduced-motion:reduce){[${MARK}]::after,[${ACTION_MARK}="fallback"]{transition:none}[${MARK}][${LANDING}]{animation:none}}`
     ].join("\n");
     (document.head ?? document.documentElement).append(style);
   }

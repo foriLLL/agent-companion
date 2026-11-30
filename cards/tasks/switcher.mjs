@@ -181,7 +181,7 @@ const PANEL_STYLE = `
   /* 方案 3（看板同源）：内缩居中圆头色条不碰圆角 + 左侧紧凑居中状态列 + 纯中性选中底 + 右侧键帽反白。 */
   .item{--task:#8b8d98;position:relative;display:grid;grid-template-columns:var(--sw-state-w,40px) minmax(0,1fr) auto;column-gap:10px;align-items:center;
     padding:8px 10px 8px 14px;border-radius:var(--cc-card-row-radius,8px);cursor:default}
-  .item::before{content:"";position:absolute;left:5px;top:50%;width:2.5px;height:16px;transform:translateY(-50%);border-radius:99px;
+  .item::before{content:"";position:absolute;left:5px;top:50%;width:3px;height:16px;transform:translateY(-50%);border-radius:999px;
     background:var(--task);opacity:.62;pointer-events:none;transition:opacity .12s ease,height .12s ease}
   .item[data-outside]::before{opacity:.28}
   .item:hover:not([aria-selected=true]){background:var(--hover)}
