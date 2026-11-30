@@ -3,7 +3,7 @@ import { execFile } from "node:child_process";
 import { EventEmitter } from "node:events";
 import { mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import test from "node:test";
 import { promisify } from "node:util";
 import { resolveFfmpegPath } from "../src/platform/media/ffmpeg-path.mjs";
@@ -157,24 +157,22 @@ test("LocalHlsSession mock spawn：虚拟清单预热、seek 重启、越界 404
     };
     const startNumber = Number(args[args.indexOf("-start_number") + 1] || 0);
     const playlistPath = args.at(-1);
-    const runDir = playlistPath.slice(0, playlistPath.lastIndexOf("/"));
+    const runDir = dirname(playlistPath);
     spawned.push({ startNumber, runDir, child });
     queueMicrotask(async () => {
-      try {
-        await writeFile(join(runDir, "init.mp4"), Buffer.from(`init-${startNumber}`));
-        await writeFile(join(runDir, `seg_${startNumber}.m4s`), Buffer.from(`seg-${startNumber}`));
-        await writeFile(join(runDir, `seg_${startNumber + 1}.m4s`), Buffer.from(`seg-${startNumber + 1}`));
-        await writeFile(playlistPath, [
-          "#EXTM3U",
-          "#EXT-X-VERSION:7",
-          "#EXT-X-MAP:URI=\"init.mp4\"",
-          "#EXTINF:3.000000,",
-          `seg_${startNumber}.m4s`,
-          "#EXTINF:3.000000,",
-          `seg_${startNumber + 1}.m4s`,
-          ""
-        ].join("\n"));
-      } catch {}
+      await writeFile(join(runDir, "init.mp4"), Buffer.from(`init-${startNumber}`));
+      await writeFile(join(runDir, `seg_${startNumber}.m4s`), Buffer.from(`seg-${startNumber}`));
+      await writeFile(join(runDir, `seg_${startNumber + 1}.m4s`), Buffer.from(`seg-${startNumber + 1}`));
+      await writeFile(playlistPath, [
+        "#EXTM3U",
+        "#EXT-X-VERSION:7",
+        "#EXT-X-MAP:URI=\"init.mp4\"",
+        "#EXTINF:3.000000,",
+        `seg_${startNumber}.m4s`,
+        "#EXTINF:3.000000,",
+        `seg_${startNumber + 1}.m4s`,
+        ""
+      ].join("\n"));
     });
     return child;
   };
@@ -220,6 +218,62 @@ test("LocalHlsSession mock spawn：虚拟清单预热、seek 重启、越界 404
   await new Promise((resolve) => setTimeout(resolve, 40));
   await assert.rejects(stat(workDir));
   await assert.rejects(session.readResource("index.m3u8"), { code: "PLAYBACK_NOT_FOUND" });
+});
+
+test("LocalHlsSession：FFmpeg 退出与在途轮询扫描并发时，必须补扫最终清单而不误报 HLS_SEGMENT_EOF", async () => {
+  let childRef = null;
+  let runDirRef = null;
+  let playlistPathRef = null;
+  const spawnImpl = (_cmd, args) => {
+    const child = new EventEmitter();
+    child.stderr = new EventEmitter();
+    child.exitCode = null;
+    child.signalCode = null;
+    child.killed = false;
+    child.kill = () => true;
+    playlistPathRef = args.at(-1);
+    runDirRef = dirname(playlistPathRef);
+    childRef = child;
+    queueMicrotask(async () => {
+      await writeFile(join(runDirRef, "init.mp4"), Buffer.from("init-race"));
+      await writeFile(join(runDirRef, "seg_0.m4s"), Buffer.from("seg-0-race"));
+      await writeFile(playlistPathRef, "#EXTM3U\n#EXT-X-VERSION:7\n#EXTINF:3.0,\nseg_0.m4s\n");
+    });
+    return child;
+  };
+
+  const session = new LocalHlsSession({
+    inputUrl: "https://cdn.example/race.mp4",
+    mediaSource: {
+      Container: "mp4",
+      MediaStreams: [{ Type: "Video", Codec: "h264", Height: 720 }, { Type: "Audio", Codec: "aac" }]
+    },
+    durationSeconds: 6,
+    ffmpegPathImpl: "/mock/ffmpeg",
+    spawnImpl
+  });
+
+  try {
+    await session.warm({ startTimeSeconds: 0 });
+    const pendingSeg1 = session.readResource("seg_1.m4s");
+    // 模拟轮询扫描正在进行（scanPromise 未结束）的同时，FFmpeg 写完最后一片 seg_1.m4s 并立即以 0 退出。
+    let releaseInFlightScan;
+    const inFlightScan = new Promise((resolve) => { releaseInFlightScan = resolve; });
+    session.activeRun.scanPromise = inFlightScan;
+
+    await writeFile(join(runDirRef, "seg_1.m4s"), Buffer.from("seg-1-final"));
+    await writeFile(playlistPathRef, "#EXTM3U\n#EXT-X-VERSION:7\n#EXTINF:3.0,\nseg_0.m4s\n#EXTINF:3.0,\nseg_1.m4s\n#EXT-X-ENDLIST\n");
+    childRef.emit("close", 0, null);
+    // 释放假装在途的旧扫描，close 必须补扫最终清单并返回 seg_1.m4s，而不是误报 HLS_SEGMENT_EOF。
+    await Promise.resolve();
+    session.activeRun.scanPromise = null;
+    releaseInFlightScan();
+
+    const seg1 = await pendingSeg1;
+    assert.equal(Buffer.from(seg1.bytes).toString("utf8"), "seg-1-final");
+  } finally {
+    session.destroy();
+  }
 });
 
 test("LocalHlsSession 真实 FFmpeg 端到端：生成 fMP4-HLS、warm 与前后 seek", { skip: !resolveFfmpegPath() }, async () => {

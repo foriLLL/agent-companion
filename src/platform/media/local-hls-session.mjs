@@ -686,7 +686,8 @@ export class LocalHlsSession {
       failed: null,
       livePlaylistText: null,
       pollTimer: null,
-      scanning: false
+      scanPromise: null,
+      rescanNeeded: false
     };
     this.activeRun = run;
 
@@ -730,57 +731,72 @@ export class LocalHlsSession {
     return run;
   }
 
-  async #scanRun(run) {
-    if (run.scanning || run.generation !== this.generation || this.destroyed) return;
-    run.scanning = true;
-    try {
-      let playlistText;
-      try {
-        playlistText = await readFile(run.playlistPath, "utf8");
-      } catch {
-        return;
-      }
-      if (run.generation !== this.generation || this.destroyed) return;
-
-      const produced = parseProducedSegments(playlistText);
-      if (produced.length === 0) return;
-
-      run.livePlaylistText = playlistText;
-      if (!this.initBytes) {
-        try {
-          const bytes = await readFile(run.initPath);
-          if (bytes.byteLength > 0 && !this.initBytes) {
-            this.initBytes = bytes;
-            this.#resolveWaiterSet(this.initWaiters, bytes);
-          }
-        } catch {}
-      }
-
-      for (const index of produced) {
-        if (!run.segments.has(index) && index >= this.lastRequestedIndex - KEEP_BACK_SEGMENTS) {
-          run.segments.set(index, join(run.dir, `seg_${index}.m4s`));
-        }
-        if (index > run.highestProduced) run.highestProduced = index;
-        const waiters = run.waiters.get(index);
-        if (waiters && waiters.size > 0 && run.segments.has(index)) {
-          run.waiters.delete(index);
-          const filePath = run.segments.get(index);
-          void readFile(filePath).then(
-            (bytes) => this.#resolveWaiterSet(waiters, bytes),
-            (error) => this.#rejectWaiterSet(waiters, error)
-          );
-        }
-      }
-
-      if (this.livePlaylistWaiters.size > 0) {
-        this.#resolveWaiterSet(this.livePlaylistWaiters, playlistText);
-      }
-
-      this.#pruneOldSegments(run);
-      this.#maybePauseRun(run);
-    } finally {
-      run.scanning = false;
+  // 串行扫描清单：如果轮询扫描仍在进行时进程退出（close）触发补扫，
+  // 必须等当前扫描完成并再完整重扫一次最终的 live.m3u8，避免把已落盘的最后一片误判为 HLS_SEGMENT_EOF。
+  #scanRun(run) {
+    if (run.generation !== this.generation || this.destroyed) return Promise.resolve();
+    if (run.scanPromise) {
+      run.rescanNeeded = true;
+      return run.scanPromise.then(() => (run.rescanNeeded ? this.#scanRun(run) : undefined));
     }
+    const loop = (async () => {
+      do {
+        run.rescanNeeded = false;
+        await this.#scanRunOnce(run);
+      } while (run.rescanNeeded && run.generation === this.generation && !this.destroyed);
+    })().finally(() => {
+      if (run.scanPromise === loop) run.scanPromise = null;
+    });
+    run.scanPromise = loop;
+    return loop;
+  }
+
+  async #scanRunOnce(run) {
+    if (run.generation !== this.generation || this.destroyed) return;
+    let playlistText;
+    try {
+      playlistText = await readFile(run.playlistPath, "utf8");
+    } catch {
+      return;
+    }
+    if (run.generation !== this.generation || this.destroyed) return;
+
+    const produced = parseProducedSegments(playlistText);
+    if (produced.length === 0) return;
+
+    run.livePlaylistText = playlistText;
+    if (!this.initBytes) {
+      try {
+        const bytes = await readFile(run.initPath);
+        if (bytes.byteLength > 0 && !this.initBytes) {
+          this.initBytes = bytes;
+          this.#resolveWaiterSet(this.initWaiters, bytes);
+        }
+      } catch {}
+    }
+
+    for (const index of produced) {
+      if (!run.segments.has(index) && index >= this.lastRequestedIndex - KEEP_BACK_SEGMENTS) {
+        run.segments.set(index, join(run.dir, `seg_${index}.m4s`));
+      }
+      if (index > run.highestProduced) run.highestProduced = index;
+      const waiters = run.waiters.get(index);
+      if (waiters && waiters.size > 0 && run.segments.has(index)) {
+        run.waiters.delete(index);
+        const filePath = run.segments.get(index);
+        void readFile(filePath).then(
+          (bytes) => this.#resolveWaiterSet(waiters, bytes),
+          (error) => this.#rejectWaiterSet(waiters, error)
+        );
+      }
+    }
+
+    if (this.livePlaylistWaiters.size > 0) {
+      this.#resolveWaiterSet(this.livePlaylistWaiters, playlistText);
+    }
+
+    this.#pruneOldSegments(run);
+    this.#maybePauseRun(run);
   }
 
   #pruneOldSegments(run) {
