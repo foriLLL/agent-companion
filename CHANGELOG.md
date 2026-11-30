@@ -4,6 +4,8 @@
 
 ## Unreleased
 
+## 0.5.7 - 2026-11-30
+
 - 媒体播放（`LocalHlsSession`）：修复 FFmpeg 写完末尾分片并退出（`close`）与在途轮询扫描并发时跳过最终清单重扫、导致偶发误报 `HLS_SEGMENT_EOF` 的竞态问题；改为串行扫描队列并在退出时补扫最终 `live.m3u8` 后再结算等待队列。
 - 跨平台测试：修复 `LocalHlsSession` 单元测试使用 `"/"` 截取目录路径导致 Windows 平台失败的问题，改用 `path.dirname`，并补充退出与扫描并发回归测试。
 
