@@ -4,6 +4,8 @@
 
 ## Unreleased
 
+## 0.5.6 - 2026-11-30
+
 - Antigravity 布局让位与互斥：对齐原生 Overview Panel 的 `large / medium / small` 三档断点（含 12px 迟滞与 `--max-conversation-width` / Fill 模式识别），实现 `native`（覆盖 `--overview-panel-reserve` / `--overview-panel-gutter-reserve`，复用宿主原生 500ms expo-out 过渡）→ `pad` → `clamp` 三级实测让位，空间不足时自动退回毛玻璃浮层；打开/切换时与原生 Overview 面板自动互斥收起。
 - 卡片外壳与滚动导航：支持可选的吸顶折叠标题条（`layout.collapsible` + `ctx.setHeader` 动态摘要，折叠保留 DOM、滚动位置与媒体播放）；为内部可滚卡片（红果短剧、Emby）提供「边界停顿 + 二次续滑」外层滚动接力与顶底边缘刹车提示；新增左侧纯中性圆点快速定位条（一屏能看完时自动隐身，支持点击直达与滚动跟随）。
 - 双宿主视觉与侧栏交互：
