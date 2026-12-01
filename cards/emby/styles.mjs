@@ -148,8 +148,12 @@ export const cardStyles = `
           overflow-y: auto;
           /* 内层滚到底不再链式带动外层 rail */
           overscroll-behavior: contain;
-          scrollbar-width: thin;
-          scrollbar-color: rgba(127,127,127,.38) transparent;
+        }
+        @supports not selector(::-webkit-scrollbar) {
+          .emby-scroll {
+            scrollbar-width: thin;
+            scrollbar-color: rgba(127,127,127,.38) transparent;
+          }
         }
         .emby-scroll::-webkit-scrollbar { width: 4px; }
         .emby-scroll::-webkit-scrollbar-thumb { background: rgba(127,127,127,.38); border-radius: 2px; }

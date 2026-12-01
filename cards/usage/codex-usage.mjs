@@ -2,7 +2,8 @@
 // 凭证始终留在 Codex 自己的 CODEX_HOME 里，由 Codex 负责刷新令牌；这里只拿百分比与重置时间。
 // 只调用 account/rateLimits/read，不调用会返回邮箱等身份信息的 account/read。
 import { spawn } from "node:child_process";
-import { existsSync } from "node:fs";
+import { existsSync, readdirSync, statSync } from "node:fs";
+import path from "node:path";
 import { searchPathCandidates } from "../../sdk/service.mjs";
 
 const DEFAULT_TIMEOUT_MS = 45_000;
@@ -12,8 +13,35 @@ const PLAN_NAMES = {
   team: "Team", business: "Business", enterprise: "Enterprise", edu: "Edu"
 };
 
-// Codex 桌面端自带命令行；launchd 下 PATH 很短，按已知安装位置兜底。
-export function codexCliCandidates({ env = process.env, platform = process.platform } = {}) {
+function windowsCodexBinCandidates({ env, readdirImpl = readdirSync, statImpl = statSync } = {}) {
+  const localAppData = env.LOCALAPPDATA?.trim() || (env.USERPROFILE ? path.win32.join(env.USERPROFILE, "AppData", "Local") : "");
+  if (!localAppData) return [];
+  const results = [];
+  const binRoot = path.win32.join(localAppData, "OpenAI", "Codex", "bin");
+  try {
+    const entries = readdirImpl(binRoot, { withFileTypes: true })
+      .filter((entry) => entry.isDirectory())
+      .map((entry) => {
+        const candidate = path.win32.join(binRoot, entry.name, "codex.exe");
+        let mtimeMs = 0;
+        try { mtimeMs = statImpl(candidate).mtimeMs; } catch {}
+        return { candidate, mtimeMs };
+      })
+      .sort((a, b) => b.mtimeMs - a.mtimeMs);
+    for (const entry of entries) results.push(entry.candidate);
+  } catch {
+    // 目录尚未创建时忽略，继续检查常规安装路径与 PATH。
+  }
+  results.push(
+    path.win32.join(localAppData, "Programs", "ChatGPT", "resources", "codex-cli", "bin", "codex.exe"),
+    path.win32.join(localAppData, "Programs", "ChatGPT", "resources", "codex.exe"),
+    path.win32.join(localAppData, "Programs", "Codex", "resources", "codex.exe")
+  );
+  return results;
+}
+
+// Codex 桌面端自带命令行；后台服务下 PATH 很短，按已知安装位置兜底。
+export function codexCliCandidates({ env = process.env, platform = process.platform, readdirImpl, statImpl } = {}) {
   const candidates = [];
   if (env.AGENT_COMPANION_CODEX_CLI) candidates.push(env.AGENT_COMPANION_CODEX_CLI);
   if (platform === "darwin") {
@@ -24,20 +52,22 @@ export function codexCliCandidates({ env = process.env, platform = process.platf
     );
   } else if (platform === "linux") {
     candidates.push("/usr/lib/chatgpt/resources/codex-cli/bin/codex");
+  } else if (platform === "win32") {
+    candidates.push(...windowsCodexBinCandidates({ env, readdirImpl, statImpl }));
   }
-  candidates.push(...searchPathCandidates([platform === "win32" ? "codex.exe" : "codex"], { platform, env }));
+  candidates.push(...searchPathCandidates(platform === "win32" ? ["codex.exe", "codex.cmd"] : ["codex"], { platform, env }));
   if (platform !== "win32") candidates.push("/opt/homebrew/bin/codex", "/usr/local/bin/codex");
   return [...new Set(candidates)];
 }
 
-export function resolveCodexCli({ env = process.env, platform = process.platform, exists = existsSync } = {}) {
-  return codexCliCandidates({ env, platform }).find((candidate) => exists(candidate)) ?? null;
+export function resolveCodexCli({ env = process.env, platform = process.platform, exists = existsSync, readdirImpl, statImpl } = {}) {
+  return codexCliCandidates({ env, platform, readdirImpl, statImpl }).find((candidate) => exists(candidate)) ?? null;
 }
 
 // 启动一次 app-server：initialize → account/rateLimits/read，拿到结果即结束子进程。
 export function readCodexRateLimits({ codexBin, env = process.env, timeoutMs = DEFAULT_TIMEOUT_MS, spawnImpl = spawn } = {}) {
   if (!codexBin) return Promise.reject(Object.assign(new Error("没有找到 Codex 命令行"), { code: "CODEX_CLI_NOT_FOUND" }));
-  const child = spawnImpl(codexBin, ["app-server"], { stdio: ["pipe", "pipe", "pipe"], env });
+  const child = spawnImpl(codexBin, ["app-server"], { stdio: ["pipe", "pipe", "pipe"], env, windowsHide: true });
 
   return new Promise((resolve, reject) => {
     let stdoutBuffer = "";

@@ -1,6 +1,6 @@
 import { execFile } from "node:child_process";
-import { cp, lstat, mkdir, mkdtemp, readFile, readlink, realpath, rename, rm, stat, symlink, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { cp, lstat, mkdir, mkdtemp, readFile, readlink, realpath, rm, stat, symlink, writeFile } from "node:fs/promises";
+import { homedir, tmpdir } from "node:os";
 import { isAbsolute, join, resolve } from "node:path";
 import { promisify } from "node:util";
 import { isPathInside } from "../paths.mjs";
@@ -49,7 +49,7 @@ export async function parseCardSource(input, { ref = null, cwd = process.cwd(), 
   const value = input.trim();
   const local = value.startsWith(".") || value.startsWith("~") || isAbsolute(value);
   if (local || !GITHUB_SHORTHAND.test(value) && !/^(https:\/\/|git@|ssh:\/\/|file:\/\/)/.test(value)) {
-    const path = resolve(cwd, value.startsWith("~") ? value.replace(/^~(?=$|\/)/, process.env.HOME ?? "~") : value);
+    const path = resolve(cwd, value.startsWith("~") ? value.replace(/^~(?=$|[\\/])/, process.env.HOME || homedir()) : value);
     const info = await statImpl(path).catch(() => null);
     if (!info?.isDirectory()) throw new CardManageError("INVALID_SOURCE", `找不到目录 ${path}；GitHub 仓库请写成 owner/repo`);
     return { kind: "path", path };
@@ -85,7 +85,7 @@ async function writeInstalls(dir, installs) {
 async function git(args, { cwd, execFileImpl = execFileAsync } = {}) {
   try {
     const { stdout } = await execFileImpl("git", args, { cwd, timeout: 120_000, maxBuffer: 4 * 1024 * 1024,
-      env: { ...process.env, GIT_TERMINAL_PROMPT: "0" } });
+      windowsHide: true, env: { ...process.env, GIT_TERMINAL_PROMPT: "0" } });
     return String(stdout).trim();
   } catch (error) {
     if (error?.code === "ENOENT") throw new CardManageError("GIT_UNAVAILABLE", "找不到 git，请先安装 git");
@@ -95,14 +95,24 @@ async function git(args, { cwd, execFileImpl = execFileAsync } = {}) {
 }
 
 // 把来源取到一个临时目录；返回 { dir, commit, cleanup }。
-async function fetchSource(source, { execFileImpl } = {}) {
+async function fetchSource(source, { subpath = null, execFileImpl } = {}) {
   const temporary = await mkdtemp(join(tmpdir(), "companion-card-fetch-"));
   const cleanup = () => rm(temporary, { recursive: true, force: true });
   try {
     const dir = join(temporary, "src");
     if (source.kind === "path") {
-      await cp(source.path, dir, { recursive: true, filter: (path) => !/[\\/](\.git|node_modules)$/.test(path) });
-      return { dir, commit: null, cleanup };
+      let copyFrom = source.path;
+      if (subpath) {
+        // 先校验 --path 是否越界（含符号链接/目录联接逃逸），只复制目标子目录，避免复制无关链接在 Windows 触发 EPERM。
+        const root = await realpath(source.path);
+        const resolvedSub = await realpath(resolve(root, subpath)).catch(() => resolve(root, subpath));
+        if (resolvedSub !== root && !isPathInside(resolvedSub, root)) {
+          throw new CardManageError("INVALID_SOURCE", "--path 不能指向仓库之外");
+        }
+        copyFrom = resolvedSub;
+      }
+      await cp(copyFrom, dir, { recursive: true, filter: (path) => !/[\\/](\.git|node_modules)$/.test(path) });
+      return { dir, commit: null, subpathApplied: Boolean(subpath), cleanup };
     }
     if (source.ref && COMMIT.test(source.ref)) {
       await git(["clone", "--quiet", "--no-checkout", source.url, dir], { execFileImpl });
@@ -112,7 +122,7 @@ async function fetchSource(source, { execFileImpl } = {}) {
     }
     const commit = await git(["rev-parse", "HEAD"], { cwd: dir, execFileImpl });
     await rm(join(dir, ".git"), { recursive: true, force: true });
-    return { dir, commit, cleanup };
+    return { dir, commit, subpathApplied: false, cleanup };
   } catch (error) {
     await cleanup();
     throw error;
@@ -148,9 +158,9 @@ async function placePackage(userDir, id, preparedDir) {
   await cp(preparedDir, staging, { recursive: true });
   const target = join(userDir, id);
   const existing = await lstat(target).catch(() => null);
-  if (existing) await rename(target, trash);
-  try { await rename(staging, target); } catch (error) {
-    if (existing) await rename(trash, target).catch(() => {});
+  if (existing) await replaceFile(target, trash);
+  try { await replaceFile(staging, target); } catch (error) {
+    if (existing) await replaceFile(trash, target).catch(() => {});
     await rm(staging, { recursive: true, force: true });
     throw error;
   }
@@ -165,9 +175,9 @@ async function placePackage(userDir, id, preparedDir) {
 export async function installCard({ source: input, ref = null, path: subpath = null, force = false, userDir, builtinIds = [],
   cwd, now = () => new Date(), execFileImpl, build, expectedId = null } = {}) {
   const source = typeof input === "string" ? await parseCardSource(input, { ref, cwd }) : input;
-  const fetched = await fetchSource(source, { execFileImpl });
+  const fetched = await fetchSource(source, { subpath, execFileImpl });
   try {
-    const { dir, card } = await preparePackage(fetched.dir, { subpath, expectedId, build });
+    const { dir, card } = await preparePackage(fetched.dir, { subpath: fetched.subpathApplied ? null : subpath, expectedId, build });
     const target = join(userDir, card.id);
     const existing = await lstat(target).catch(() => null);
     if (existing && !force) throw new CardManageError("ALREADY_INSTALLED", `已安装 ${card.id}；更新请用 update，覆盖请加 --force`);

@@ -534,7 +534,11 @@ export function createSettingsPanel({ document: doc, call, connection, onClose =
     .cc-clean-details[open] > summary .cc-chev { transform:rotate(90deg); }
     .cc-source-fallback-body { padding:2px 12px 10px;display:grid;gap:6px; }
     .cc-source-fallback-actions { display:flex;justify-content:flex-end; }
-    .cc-update-notes-body { max-height:200px;overflow:auto;scrollbar-width:thin;padding:2px 12px 11px;display:grid;gap:6px; }
+    .cc-update-notes-body { max-height:200px;overflow:auto;padding:2px 12px 11px;display:grid;gap:6px; }
+    @supports not selector(::-webkit-scrollbar) { .cc-update-notes-body { scrollbar-width:thin; } }
+    .cc-update-notes-body::-webkit-scrollbar { width:4px; }
+    .cc-update-notes-body::-webkit-scrollbar-thumb { background:color-mix(in srgb,currentColor 26%,transparent);border-radius:2px; }
+    .cc-update-notes-body::-webkit-scrollbar-track { background:transparent; }
     .cc-notes-list { list-style:none;margin:0;padding:0;display:grid;gap:6px; }
     .cc-notes-list li { position:relative;padding-left:11px;font-size:12px;line-height:1.5;color:var(--fg2); }
     .cc-notes-list li::before { content:"";position:absolute;left:0;top:7px;width:4px;height:4px;border-radius:50%;background:var(--fg3);opacity:.7; }
@@ -891,10 +895,14 @@ export function createSettingsPanel({ document: doc, call, connection, onClose =
   }
   // 深层本机路径只保留最后两段，悬停 title 看完整来源，避免窄面板里折成多行。
   function compactOriginPath(from) {
-    if (!from || (!from.startsWith("/") && !from.startsWith("~/"))) return from;
-    const parts = from.split("/").filter(Boolean);
+    if (!from) return from;
+    const isLocalPath = from.startsWith("/") || from.startsWith("~/") || from.startsWith("~\\")
+      || /^[A-Za-z]:[\\/]/.test(from) || from.startsWith("\\\\");
+    if (!isLocalPath) return from;
+    const sep = from.includes("\\") && !from.includes("/") ? "\\" : "/";
+    const parts = from.split(/[\\/]+/).filter(Boolean);
     if (parts.length <= 3) return from;
-    return `…/${parts.slice(-2).join("/")}`;
+    return `…${sep}${parts.slice(-2).join(sep)}`;
   }
   function pluginOrigin(plugin = {}, { compact = false } = {}) {
     const raw = typeof plugin.from === "string" && plugin.from ? plugin.from : "";

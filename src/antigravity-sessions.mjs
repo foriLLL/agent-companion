@@ -2,6 +2,7 @@ import { execFile } from "node:child_process";
 import { open, stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, isAbsolute, join } from "node:path";
+import { pathToFileURL } from "node:url";
 import { promisify } from "node:util";
 import { STALLED_AFTER_MS, endsWithQuestion, firstLine } from "./codex-sessions.mjs";
 
@@ -96,7 +97,10 @@ function message(fields) {
 const clip = (text, limit = 120) => firstLine(typeof text === "string" ? text : "", limit);
 const pathName = (value) => {
   if (typeof value !== "string" || !value) return null;
-  try { return basename(value.startsWith("file:") ? decodeURIComponent(new URL(value).pathname) : value) || null; } catch { return basename(value) || null; }
+  try {
+    const raw = value.startsWith("file:") ? decodeURIComponent(new URL(value).pathname) : value;
+    return basename(raw.replace(/\\/g, "/")) || null;
+  } catch { return basename(value.replace(/\\/g, "/")) || null; }
 };
 
 // 等你处理的那一步在等什么：RequestedInteraction 是 oneof，按字段号认几种常见的，其余给笼统说法。
@@ -323,14 +327,63 @@ function sqliteBinary(platform = process.platform) {
   return platform === "darwin" ? "/usr/bin/sqlite3" : "sqlite3";
 }
 
+let cachedNodeSqlite = undefined;
+async function loadNodeSqlite() {
+  if (cachedNodeSqlite !== undefined) return cachedNodeSqlite;
+  try {
+    const mod = await import("node:sqlite");
+    cachedNodeSqlite = typeof mod?.DatabaseSync === "function" ? mod.DatabaseSync : null;
+  } catch {
+    cachedNodeSqlite = null;
+  }
+  return cachedNodeSqlite;
+}
+
+function sqliteImmutableUri(filePath) {
+  if (/^[A-Za-z]:[\\/]|^\\\\/.test(String(filePath))) {
+    return `${pathToFileURL(filePath).href}?mode=ro&immutable=1`;
+  }
+  return `file:${encodeURI(filePath)}?mode=ro&immutable=1`;
+}
+
+async function queryViaNodeSqlite(DatabaseSync, filePath, sql, platform) {
+  const execute = (target) => {
+    const db = new DatabaseSync(target, { readOnly: true });
+    try {
+      return db.prepare(sql).all().map((row) => ({ ...row }));
+    } finally {
+      db.close();
+    }
+  };
+  try {
+    return execute(filePath);
+  } catch (error) {
+    if (!/\(14\)|unable to open|CANTOPEN/i.test(String(error?.message ?? error))) throw error;
+    return execute(sqliteImmutableUri(filePath, platform));
+  }
+}
+
 // 库是 WAL 模式；Hub 关着、没有 -wal/-shm 时，只读连接建不了 shm 会报 CANTOPEN(14)，退回 immutable=1 快照读。
-export async function querySqlite(path, sql, { execFileImpl = execFileAsync, binary = sqliteBinary() } = {}) {
-  const run = (target) => execFileImpl(binary, ["-readonly", "-json", target, sql], { timeout: 5000, maxBuffer: 16 * 1024 * 1024 });
+// 默认优先使用 Node 内置 node:sqlite（无需额外安装 sqlite3.exe，Windows 开箱即用）；若运行环境不支持则退回 sqlite3 CLI。
+export async function querySqlite(path, sql, {
+  execFileImpl, binary, platform = process.platform, useNodeSqlite = execFileImpl === undefined && binary === undefined
+} = {}) {
+  if (useNodeSqlite) {
+    const DatabaseSync = await loadNodeSqlite();
+    if (DatabaseSync) return queryViaNodeSqlite(DatabaseSync, path, sql, platform);
+  }
+  const runExec = execFileImpl ?? execFileAsync;
+  const bin = binary ?? sqliteBinary(platform);
+  const run = (target) => runExec(bin, ["-readonly", "-json", target, sql], {
+    timeout: 5000,
+    maxBuffer: 16 * 1024 * 1024,
+    ...(platform === "win32" ? { windowsHide: true } : {})
+  });
   let stdout;
   try { ({ stdout } = await run(path)); }
   catch (error) {
     if (!/\(14\)|unable to open/i.test(String(error?.stderr ?? error?.message ?? error))) throw error;
-    ({ stdout } = await run(`file:${encodeURI(path)}?mode=ro&immutable=1`));
+    ({ stdout } = await run(sqliteImmutableUri(path, platform)));
   }
   return stdout.trim() ? JSON.parse(stdout) : [];
 }

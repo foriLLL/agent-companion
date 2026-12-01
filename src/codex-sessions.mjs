@@ -1,7 +1,15 @@
 import { open, readdir, readFile, stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { isAbsolute, join } from "node:path";
+import { promisify } from "node:util";
+import zlib from "node:zlib";
 import { applyPlanEvents, createPlanState, currentPlan, parsePlanEvents, planFromMessage } from "./codex-plan.mjs";
+
+const zstdDecompressAsync = typeof zlib.zstdDecompress === "function" ? promisify(zlib.zstdDecompress) : null;
+const ZSTD_FILE_LIMIT = 16 * 1024 * 1024;
+const ZSTD_OUTPUT_LIMIT = 32 * 1024 * 1024;
+const isZstdPath = (filePath) => typeof filePath === "string" && filePath.endsWith(".jsonl.zst");
+const isRolloutName = (name) => name.startsWith("rollout-") && (name.endsWith(".jsonl") || name.endsWith(".jsonl.zst"));
 
 // 只读 Codex 本机会话数据：session_index.jsonl 里的会话名，以及 rollout 尾部的回合事件。
 // 为了在看板上显示「正在做什么」，会返回一行截短的进度：工具与命令首行、修改的文件名、
@@ -61,22 +69,32 @@ export function isDesktopUserSession(payload) {
   return !/tui|exec|cli|vscode/i.test(String(payload.originator ?? ""));
 }
 
-async function findIn(directory, suffix) {
+async function findIn(directory, id) {
   try {
-    const name = (await readdir(directory)).find((entry) => entry.startsWith("rollout-") && entry.endsWith(suffix));
+    const names = await readdir(directory);
+    const plain = `-${id}.jsonl`;
+    const compressed = `-${id}.jsonl.zst`;
+    const name = names.find((entry) => entry.startsWith("rollout-") && entry.endsWith(plain))
+      ?? names.find((entry) => entry.startsWith("rollout-") && entry.endsWith(compressed));
     return name ? join(directory, name) : null;
   } catch { return null; }
 }
 
-async function walk(directory, suffix, depth) {
+async function walk(directory, id, depth) {
   let entries;
   try { entries = await readdir(directory, { withFileTypes: true }); } catch { return null; }
+  const plain = `-${id}.jsonl`;
+  const compressed = `-${id}.jsonl.zst`;
+  let compressedMatch = null;
   for (const entry of entries) {
-    if (entry.isFile() && entry.name.startsWith("rollout-") && entry.name.endsWith(suffix)) return join(directory, entry.name);
+    if (!entry.isFile() || !entry.name.startsWith("rollout-")) continue;
+    if (entry.name.endsWith(plain)) return join(directory, entry.name);
+    if (!compressedMatch && entry.name.endsWith(compressed)) compressedMatch = join(directory, entry.name);
   }
+  if (compressedMatch) return compressedMatch;
   if (depth === 0) return null;
   for (const entry of entries.filter((item) => item.isDirectory()).sort((a, b) => b.name.localeCompare(a.name))) {
-    const found = await walk(join(directory, entry.name), suffix, depth - 1);
+    const found = await walk(join(directory, entry.name), id, depth - 1);
     if (found) return found;
   }
   return null;
@@ -370,7 +388,23 @@ function completeLines(buffer, skipFirst) {
   return { text: buffer.subarray(from, last + 1).toString("utf8"), used: last + 1 };
 }
 
+async function readZstdBuffer(path, size) {
+  if (!zstdDecompressAsync) return null;
+  const fileSize = size ?? (await stat(path)).size;
+  if (fileSize > ZSTD_FILE_LIMIT) return null;
+  try {
+    return await zstdDecompressAsync(await readFile(path), { maxOutputLength: ZSTD_OUTPUT_LIMIT });
+  } catch {
+    return null;
+  }
+}
+
 async function readTail(path, size, bytes) {
+  if (isZstdPath(path)) {
+    const decompressed = await readZstdBuffer(path, size);
+    if (!decompressed) return "";
+    return decompressed.subarray(Math.max(0, decompressed.length - bytes)).toString("utf8");
+  }
   const handle = await open(path, "r");
   try {
     const length = Math.min(size, bytes);
@@ -469,7 +503,7 @@ export class CodexSessions {
         if (error?.code === "ENOENT" || error?.code === "ENOTDIR") continue;
         throw error;
       }
-      for (const name of names) if (name.startsWith("rollout-") && name.endsWith(".jsonl")) paths.push(join(directory, name));
+      for (const name of names) if (isRolloutName(name)) paths.push(join(directory, name));
     }
     return paths;
   }
@@ -479,6 +513,17 @@ export class CodexSessions {
    * 第一行完整但不是 session_meta 时为空对象。
    */
   async sessionMeta(path) {
+    if (isZstdPath(path)) {
+      const decompressed = await readZstdBuffer(path);
+      if (!decompressed) return null;
+      const end = decompressed.indexOf(10);
+      const slice = end < 0 ? decompressed : decompressed.subarray(0, end);
+      if (slice.length > META_LINE_LIMIT) return null;
+      try {
+        const line = JSON.parse(slice.toString("utf8"));
+        return line?.type === "session_meta" && line.payload && typeof line.payload === "object" && !Array.isArray(line.payload) ? line.payload : {};
+      } catch { return null; }
+    }
     const handle = await open(path, "r");
     try {
       const chunks = [];
@@ -506,17 +551,16 @@ export class CodexSessions {
       try { await stat(cached); return cached; } catch { this.paths.delete(id); }
     }
     if ((this.misses.get(id) ?? 0) > this.now()) return null;
-    const suffix = `-${id}.jsonl`;
     const sessions = join(this.codexHome, "sessions");
     const created = threadCreatedAt(id);
     let found = null;
     if (created) {
       for (const offset of [0, -86_400_000, 86_400_000]) {
-        found = await findIn(dayDir(sessions, created + offset), suffix);
+        found = await findIn(dayDir(sessions, created + offset), id);
         if (found) break;
       }
     }
-    found ??= await walk(sessions, suffix, 3);
+    found ??= await walk(sessions, id, 3);
     if (found) this.paths.set(id, found);
     else this.misses.set(id, this.now() + MISS_CACHE_MS);
     return found;
@@ -538,10 +582,22 @@ export class CodexSessions {
     if (!path) return { status: (await this.isArchived(id)) ? "archived" : "missing", updatedAt: null, turnAt: null, activity: null, summary: null };
     const info = await stat(path);
     let last = null;
-    for (const [index, bytes] of TAIL_BYTES.entries()) {
-      const final = index === TAIL_BYTES.length - 1;
-      last = lastLifecycle(await readTail(path, info.size, bytes), { inTurn: final && bytes < info.size });
-      if (last || bytes >= info.size) break;
+    if (isZstdPath(path)) {
+      const decompressed = await readZstdBuffer(path, info.size);
+      if (decompressed) {
+        for (const [index, bytes] of TAIL_BYTES.entries()) {
+          const final = index === TAIL_BYTES.length - 1;
+          const tail = decompressed.subarray(Math.max(0, decompressed.length - bytes)).toString("utf8");
+          last = lastLifecycle(tail, { inTurn: final && bytes < decompressed.length });
+          if (last || bytes >= decompressed.length) break;
+        }
+      }
+    } else {
+      for (const [index, bytes] of TAIL_BYTES.entries()) {
+        const final = index === TAIL_BYTES.length - 1;
+        last = lastLifecycle(await readTail(path, info.size, bytes), { inTurn: final && bytes < info.size });
+        if (last || bytes >= info.size) break;
+      }
     }
     const updatedAt = Math.round(info.mtimeMs);
     const base = { updatedAt, activity: last?.activity ?? null, summary: last?.summary ?? null };
@@ -556,9 +612,18 @@ export class CodexSessions {
     if (!path) return { model: null, contextWindow: null, turns: [], updatedAt: null };
     const info = await stat(path);
     let trace = null;
-    for (const bytes of [2 * 1024 * 1024, 8 * 1024 * 1024]) {
-      trace = parseTrace(await readTail(path, info.size, bytes));
-      if (trace.turns.length >= MAX_TRACE_TURNS || bytes >= info.size) break;
+    if (isZstdPath(path)) {
+      const decompressed = await readZstdBuffer(path, info.size);
+      if (!decompressed) return { model: null, contextWindow: null, turns: [], updatedAt: Math.round(info.mtimeMs) };
+      for (const bytes of [2 * 1024 * 1024, 8 * 1024 * 1024]) {
+        trace = parseTrace(decompressed.subarray(Math.max(0, decompressed.length - bytes)).toString("utf8"));
+        if (trace.turns.length >= MAX_TRACE_TURNS || bytes >= decompressed.length) break;
+      }
+    } else {
+      for (const bytes of [2 * 1024 * 1024, 8 * 1024 * 1024]) {
+        trace = parseTrace(await readTail(path, info.size, bytes));
+        if (trace.turns.length >= MAX_TRACE_TURNS || bytes >= info.size) break;
+      }
     }
     const updatedAt = Math.round(info.mtimeMs);
     const last = trace.turns.at(-1);
@@ -581,8 +646,31 @@ export class CodexSessions {
   async readPlan(id) {
     const path = await this.locate(id);
     if (!path) return null;
-    let size;
-    try { size = (await stat(path)).size; } catch { return null; }
+    let info;
+    try { info = await stat(path); } catch { return null; }
+    if (isZstdPath(path)) {
+      const key = `${info.mtimeMs}:${info.size}`;
+      let entry = this.plans.get(path);
+      if (!entry || entry.stamp !== key) {
+        const decompressed = await readZstdBuffer(path, info.size);
+        if (!decompressed) return null;
+        let state = createPlanState();
+        for (const window of PLAN_WINDOWS) {
+          const start = Math.max(0, decompressed.length - window);
+          const { text } = completeLines(decompressed.subarray(start), start > 0);
+          const events = parsePlanEvents(text);
+          if (start === 0 || window === PLAN_WINDOWS.at(-1) || events.some((event) => event.type === "turn")) {
+            state = applyPlanEvents(createPlanState(), events);
+            break;
+          }
+        }
+        entry = { stamp: key, state };
+        this.plans.set(path, entry);
+        while (this.plans.size > PLAN_CACHE_LIMIT) this.plans.delete(this.plans.keys().next().value);
+      }
+      return currentPlan(entry.state);
+    }
+    const size = info.size;
     let entry = this.plans.get(path);
     // 文件被截短，或新增内容比最大窗口还多：从尾部重新找起。
     if (entry && (size < entry.offset || size - entry.offset > PLAN_WINDOWS.at(-1))) entry = null;

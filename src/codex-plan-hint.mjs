@@ -1,8 +1,9 @@
 import { randomBytes } from "node:crypto";
-import { chmod, lstat, readFile, realpath, rename, stat, unlink, writeFile } from "node:fs/promises";
+import { chmod, lstat, mkdir, readFile, realpath, stat, unlink, writeFile } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
 import { defaultCodexHome } from "./codex-sessions.mjs";
 import { PLAN_HINT_START, PLAN_HINT_END, PLAN_HINT_BODY, PLAN_TOOL_MARKER, PLAN_TOOL_SNIPPET } from "./codex-plan-hint-text.mjs";
+import { replaceFile } from "./platform/replace-file.mjs";
 
 export { PLAN_HINT_START, PLAN_HINT_END, PLAN_HINT_BODY, PLAN_TOOL_MARKER, PLAN_TOOL_SNIPPET } from "./codex-plan-hint-text.mjs";
 
@@ -46,11 +47,12 @@ function findPlanTool(lines) {
 }
 
 export function hasPlanTool(text) {
-  return Boolean(findPlanTool(text.split("\n")));
+  return Boolean(findPlanTool(text.split(/\r?\n/)));
 }
 
 export function withoutPlanTool(text) {
-  let lines = text.split("\n");
+  const eol = eolOf(text);
+  let lines = text.split(/\r?\n/);
   for (let found = findPlanTool(lines); found; found = findPlanTool(lines)) {
     let { start, end } = found;
     while (start > 0 && !lines[start - 1].trim()) start -= 1;
@@ -61,15 +63,15 @@ export function withoutPlanTool(text) {
     // 在中间时留一个空行隔开前后两张表；在末尾时保证以换行结束。
     lines = before.length && after.length ? [...before, "", ...after] : before.length ? [...before, ""] : after;
   }
-  const result = lines.join("\n");
-  return result === "\n" ? "" : result;
+  const result = lines.join(eol);
+  return result === eol ? "" : result;
 }
 
 // 用户自己配置过 update_plan（任何写法），或在根上用内联表 / 点号键写了 tools，就以用户的为准不追加：
 // 再加一张 [tools.update_plan] 可能重复定义，让 Codex 读不了配置。
 export function userPlanTool(text) {
   let root = true;
-  for (const raw of withoutPlanTool(text).split("\n")) {
+  for (const raw of withoutPlanTool(text).split(/\r?\n/)) {
     const line = raw.trim();
     if (!line || line.startsWith("#")) continue;
     if (/\bupdate_plan\b/.test(line)) return true;
@@ -81,8 +83,10 @@ export function userPlanTool(text) {
 
 export function withPlanTool(text) {
   if (hasPlanTool(text) || userPlanTool(text)) return text;
-  const base = text.replace(/\n+$/, "");
-  return `${base ? `${base}\n\n` : ""}${PLAN_TOOL_MARKER}\n${PLAN_TOOL_SNIPPET}\n`;
+  const eol = eolOf(text);
+  const base = text.replace(/(?:\r?\n)+$/, "");
+  const block = `${PLAN_TOOL_MARKER}\n${PLAN_TOOL_SNIPPET}\n`;
+  return `${base ? `${base}${eol}${eol}` : ""}${eol === "\n" ? block : block.replaceAll("\n", eol)}`;
 }
 
 const eolOf = (text) => (text.includes("\r\n") ? "\r\n" : "\n");
@@ -132,11 +136,12 @@ async function edit(path, transform, newMode) {
     await unlink(real).catch((error) => { if (error.code !== "ENOENT") throw error; });
     return true;
   }
+  await mkdir(dirname(real), { recursive: true });
   const temporary = join(dirname(real), `.${basename(real)}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`);
   try {
     await writeFile(temporary, next, { mode, flag: "wx" });
     await chmod(temporary, mode);
-    await rename(temporary, real);
+    await replaceFile(temporary, real);
   } catch (error) {
     await unlink(temporary).catch(() => {});
     throw error;

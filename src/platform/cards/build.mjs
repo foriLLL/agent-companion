@@ -45,7 +45,9 @@ async function bundle(entry, { cwd, bunExecutable }) {
   const temporary = await mkdtemp(join(tmpdir(), "companion-card-out-"));
   try {
     const output = join(temporary, RENDERER_BUNDLE);
-    await execFileAsync(bun, ["build", entry, "--target=browser", "--format=iife", "--outfile", output], { cwd, maxBuffer: 16 * 1024 * 1024 });
+    await execFileAsync(bun, ["build", entry, "--target=browser", "--format=iife", "--outfile", output], {
+      cwd, maxBuffer: 16 * 1024 * 1024, windowsHide: true
+    });
     return await readFile(output, "utf8");
   } finally { await rm(temporary, { recursive: true, force: true }); }
 }
