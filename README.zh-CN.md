@@ -72,8 +72,8 @@ npm start
 <summary><strong>环境要求、Windows / Linux 说明与可选 FFmpeg / HDR 配置</strong></summary>
 
 - **宿主应用**：macOS 版 ChatGPT 桌面端（`/Applications/ChatGPT.app`）、Windows 商店版 ChatGPT/Codex（`%LOCALAPPDATA%\Microsoft\WindowsApps\chatgpt-desktop.exe`，其它路径用 `AGENT_COMPANION_CODEX_APP` 指定）或 Linux 官方 deb/rpm 版（`/usr/lib/chatgpt/ChatGPT`，其它路径用 `AGENT_COMPANION_CODEX_EXECUTABLE` 指定），以及 macOS / Windows 版 Google Antigravity（`2.35+`）。
-- **源码依赖**：`git`、Node.js `22+`、npm（devDependencies 内置固定版本 Bun），macOS 另需 Xcode Command Line Tools（`xcode-select --install`）；Windows 无需额外编译器（使用系统自带 `csc.exe`）。
-- **Windows**：通过当前用户权限注册登录自启计划任务 `Agent Companion`（无需管理员权限），由无窗口 `agent-runner.exe` 托管后台服务；Emby Token 使用系统 DPAPI 加密存放在数据目录；桌面通知使用 WinRT Toast；`Antigravity` 浮层快捷键为 `Ctrl+Alt+J`（macOS 为 `⌥⌘J`）。
+- **源码依赖**：`git`、Node.js `22+`、npm（devDependencies 内置固定版本 Bun），macOS 另需 Xcode Command Line Tools（`xcode-select --install`）；Windows 无需额外编译器（使用系统自带 `csc.exe`），但需要 Node.js `22.15+`（任务看板用内置 `node:sqlite` 读 Antigravity 会话库、读 Codex 的 zstd 压缩会话）。
+- **Windows**：PowerShell 提示「禁止运行脚本」而无法执行 `npm` 时，改用 `npm.cmd ci` / `npm.cmd start`，或在「命令提示符」里执行。通过当前用户权限注册登录自启计划任务 `Agent Companion`（无需管理员权限），由无窗口 `agent-runner.exe` 托管后台服务；Emby Token 使用系统 DPAPI 加密存放在数据目录；桌面通知使用 WinRT Toast；`Antigravity` 浮层快捷键为 `Ctrl+Alt+J`（macOS 为 `⌥⌘J`）。
 - **Linux**：需 `systemd --user`；可选 `notify-send`（重开提醒）与 `secret-tool`（保存 Emby Token，缺失时退回 `0600` 文件）。安装写入 `~/.config/systemd/user/agent-companion-agent.service` 与 `~/.local/share/applications/chatgpt.desktop`（不会覆盖已有自定义文件）。请从应用菜单打开 ChatGPT，终端直接运行 `chatgpt` 不会带调试参数。
 - **FFmpeg**：红果短剧播放必需；Emby 仅在 HEVC、EC-3、MKV、超高码率或图形字幕烧录时需要（任务看板、额度、代理状态及 Emby HLS / 兼容 MP4 均不需要）。项目不打包 FFmpeg，自动从 `AGENT_COMPANION_FFMPEG`、`PATH` 与常见包管理器目录查找（`npm start` 在 macOS 有 Homebrew、Windows 有 WinGet 时会自动安装完整版 `Gyan.FFmpeg`；Windows 本地转码自动探测 `D3D11VA` + `NVENC`/`AMF`/`QSV`/`MediaFoundation` 硬件加速并带流级背压限速）。
   - 杜比视界（P5/P8 RPU → BT.709 SDR）与 HDR10/HLG 色调映射依赖 `libplacebo`：macOS 需 `brew install ffmpeg-full molten-vk`；Windows 需完整版 `winget install Gyan.FFmpeg`（不要装 `Essentials` 精简版）。
