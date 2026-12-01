@@ -47,6 +47,16 @@ jobs:
             sudo apt-get install -y ffmpeg
           fi
 
+      # 让真实 FFmpeg 的端到端用例（本地 HLS 转码、红果 CENC 解密链路）在 Windows 上也跑一遍。
+      - name: Ensure system FFmpeg for integration tests (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          if (-not (Get-Command ffmpeg -ErrorAction SilentlyContinue)) {
+            choco install ffmpeg --no-progress -y
+          }
+          ffmpeg -hide_banner -version | Select-Object -First 1
+
       - name: Build Windows native helpers
         if: runner.os == 'Windows'
         run: node scripts/build-native.mjs
