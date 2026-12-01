@@ -118,7 +118,7 @@ export async function ensureFfmpeg({
     const winget = findWingetImpl({ env, fileExists });
     if (!winget) return { status: "missing" };
     log("[agent-companion] 未检测到 FFmpeg，正在通过 WinGet 安装完整版 Gyan.FFmpeg（设置 AGENT_COMPANION_SKIP_FFMPEG=1 可跳过）…");
-    if (!await runImpl(winget, ["install", "--id", "Gyan.FFmpeg", "--exact", "--accept-source-agreements", "--accept-package-agreements"])) {
+    if (!await runImpl(winget, ["install", "--id", "Gyan.FFmpeg", "--exact", "--source", "winget", "--accept-source-agreements", "--accept-package-agreements"])) {
       return { status: "install-failed" };
     }
     const installed = lookup();
