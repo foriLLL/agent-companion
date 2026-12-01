@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { EventEmitter } from "node:events";
 import { mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import test from "node:test";
@@ -334,6 +335,84 @@ test("LocalHlsSession 真实 FFmpeg 端到端：生成 fMP4-HLS、warm 与前后
   } finally {
     session.destroy();
     await rm(temp, { recursive: true, force: true });
+  }
+});
+
+// 红果的播放链路：FFmpeg 直接读带签名的远端地址（inputUrl），用 -decryption_key 解 CENC 加密，
+// 转码成 fMP4-HLS。Windows 上不强制软编，顺带走一遍硬件编码器探测与失败回退。
+test("LocalHlsSession 真实 FFmpeg 端到端：直连 HTTP 地址并解密 CENC 加密片源（红果链路）", { skip: !resolveFfmpegPath() }, async (t) => {
+  const ffmpeg = resolveFfmpegPath();
+  const temp = await mkdtemp(join(tmpdir(), "local-hls-cenc-"));
+  t.after(() => rm(temp, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }));
+  const key = "00112233445566778899aabbccddeeff";
+  const clipPath = join(temp, "encrypted.mp4");
+  // 红果的片源是 bytevc1（HEVC）；FFmpeg 没编进 libx265 时退回 H.264。
+  const { stdout: encoders } = await execFileAsync(ffmpeg, ["-hide_banner", "-encoders"], { windowsHide: true, maxBuffer: 1024 * 1024 });
+  const hevc = /\blibx265\b/.test(encoders);
+  await execFileAsync(ffmpeg, [
+    "-hide_banner", "-loglevel", "error",
+    "-f", "lavfi", "-i", "testsrc2=size=320x180:rate=24",
+    "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000",
+    "-t", "9",
+    ...(hevc
+      ? ["-c:v", "libx265", "-preset", "ultrafast", "-x265-params", "log-level=error", "-tag:v", "hvc1"]
+      : ["-c:v", "libx264", "-preset", "ultrafast"]),
+    "-pix_fmt", "yuv420p",
+    "-c:a", "aac",
+    "-encryption_scheme", "cenc-aes-ctr", "-encryption_key", key, "-encryption_kid", "0123456789abcdef0123456789abcdef",
+    "-movflags", "+faststart",
+    clipPath
+  ], { windowsHide: true });
+  const bytes = await readFile(clipPath);
+
+  const server = createServer((request, response) => {
+    const match = /^bytes=(\d+)-(\d*)$/.exec(request.headers.range ?? "");
+    const start = match ? Number(match[1]) : 0;
+    const end = match && match[2] ? Math.min(Number(match[2]), bytes.length - 1) : bytes.length - 1;
+    response.writeHead(match ? 206 : 200, {
+      "Content-Type": "video/mp4",
+      "Accept-Ranges": "bytes",
+      "Content-Length": String(end - start + 1),
+      ...(match ? { "Content-Range": `bytes ${start}-${end}/${bytes.length}` } : {})
+    });
+    response.end(request.method === "HEAD" ? undefined : bytes.subarray(start, end + 1));
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  t.after(() => new Promise((resolve) => server.close(resolve)));
+  server.unref();
+
+  const session = new LocalHlsSession({
+    inputUrl: `http://127.0.0.1:${server.address().port}/episode.mp4`,
+    decryptionKey: key,
+    mediaSource: {
+      MediaStreams: [
+        { Type: "Video", Codec: hevc ? "hevc" : "h264", Width: 320, Height: 180 },
+        { Type: "Audio", Codec: "aac" }
+      ]
+    },
+    durationSeconds: 9,
+    env: process.platform === "win32" ? {} : { AGENT_COMPANION_FORCE_SW_ENCODE: "1" }
+  });
+  try {
+    await session.warm({ startTimeSeconds: 0 });
+    const playlist = await session.readResource("index.m3u8");
+    assert.match(playlist.text, /seg_2\.m4s/);
+    const init = Buffer.from((await session.readResource("init.mp4")).bytes);
+    const seg0 = Buffer.from((await session.readResource("seg_0.m4s")).bytes);
+    const seg2 = Buffer.from((await session.readResource("seg_2.m4s")).bytes);
+    assert.ok(init.includes(Buffer.from("ftyp")));
+    assert.ok(seg0.includes(Buffer.from("moof")));
+    assert.ok(seg2.includes(Buffer.from("moof")));
+
+    // 解密正确时 init + 分片能被干净地解码；密钥错了会解出一堆码流错误。
+    const joined = join(temp, "joined.mp4");
+    await writeFile(joined, Buffer.concat([init, seg0]));
+    const { stderr } = await execFileAsync(ffmpeg, [
+      "-hide_banner", "-loglevel", "error", "-nostdin", "-i", joined, "-f", "null", "-"
+    ], { windowsHide: true });
+    assert.equal(String(stderr).trim(), "");
+  } finally {
+    session.destroy();
   }
 });
 
