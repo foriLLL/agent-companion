@@ -141,6 +141,9 @@ namespace AgentCompanionNative {
     public const uint FILE_FLAG_BACKUP_SEMANTICS = 0x02000000;
     public const uint FILE_FLAG_OPEN_REPARSE_POINT = 0x00200000;
     public const uint CREATE_UNICODE_ENVIRONMENT = 0x00000400;
+    public const uint NORMAL_PRIORITY_CLASS = 0x00000020;
+    public const uint CREATE_BREAKAWAY_FROM_JOB = 0x01000000;
+    public const int ERROR_ACCESS_DENIED = 5;
     public const uint STARTF_USESHOWWINDOW = 0x00000001;
     public const short SW_HIDE = 0;
     public const short SW_SHOWNORMAL = 1;
@@ -1059,7 +1062,8 @@ namespace AgentCompanionNative {
       foreach (DictionaryEntry entry in Environment.GetEnvironmentVariables()) {
         var k = entry.Key as string;
         var v = entry.Value as string;
-        if (k != null && v != null) merged[k] = v;
+        // agent 自己的运行参数（AGENT_COMPANION_*）不传给宿主：macOS 上宿主由系统拉起，同样看不到它们。
+        if (k != null && v != null && !k.StartsWith("AGENT_COMPANION_", StringComparison.OrdinalIgnoreCase)) merged[k] = v;
       }
       for (int i = 0; i < unsetKeys.Count; i++) {
         merged.Remove(unsetKeys[i]);
@@ -1128,6 +1132,17 @@ namespace AgentCompanionNative {
       IntPtr envBlock = BuildEnvironmentBlock(envOverrides, unsetEnv);
       bool created;
       int lastError;
+      // 工作目录用宿主自己的目录，不沿用 agent 的（仓库目录），以免宿主占住它。
+      string launchDir = null;
+      try {
+        string dir = Path.GetDirectoryName(target.LaunchPath);
+        if (!string.IsNullOrEmpty(dir) && Directory.Exists(dir)) launchDir = dir;
+      } catch {
+        launchDir = null;
+      }
+      // 后台服务跑在计划任务里：显式用普通优先级（否则继承任务的低优先级），并尽量脱离任务的作业对象，
+      // 让宿主的生命周期与后台服务无关；作业不允许脱离时退回普通启动。
+      uint baseFlags = Win32.CREATE_UNICODE_ENVIRONMENT | Win32.NORMAL_PRIORITY_CLASS;
       try {
         // bInheritHandles=false：绝不让被启动的宿主继承 stdout 管道，避免 Node execFile 永久挂起。
         created = Win32.CreateProcessW(
@@ -1136,12 +1151,26 @@ namespace AgentCompanionNative {
           IntPtr.Zero,
           IntPtr.Zero,
           false,
-          Win32.CREATE_UNICODE_ENVIRONMENT,
+          baseFlags | Win32.CREATE_BREAKAWAY_FROM_JOB,
           envBlock,
-          null,
+          launchDir,
           ref si,
           out pi);
         lastError = Marshal.GetLastWin32Error();
+        if (!created && lastError == Win32.ERROR_ACCESS_DENIED) {
+          created = Win32.CreateProcessW(
+            target.LaunchPath,
+            new StringBuilder(cmdLine),
+            IntPtr.Zero,
+            IntPtr.Zero,
+            false,
+            baseFlags,
+            envBlock,
+            launchDir,
+            ref si,
+            out pi);
+          lastError = Marshal.GetLastWin32Error();
+        }
       } finally {
         Marshal.FreeHGlobal(envBlock);
       }
