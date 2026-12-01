@@ -8,6 +8,7 @@ import { spawn } from "node:child_process";
 import { CdpConnection } from "../src/cdp-connection.mjs";
 import { reserveLoopbackPort } from "../src/launcher.mjs";
 import { listCdpTargets } from "../src/targets.mjs";
+import { resolveSmokeChrome } from "./smoke-chrome-path.mjs";
 
 // --repo 支持从独立 QA worktree 验证待集成实现，不复制或改写其模块。
 const ownRepo = resolve(dirname(fileURLToPath(import.meta.url)), "..");
@@ -74,7 +75,7 @@ await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
 const port = await reserveLoopbackPort();
 const profile = join(temp, "profile");
 const url = `http://127.0.0.1:${server.address().port}`;
-const chrome = spawn("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome", [
+const chrome = spawn(resolveSmokeChrome(), [
   "--headless=new", "--disable-gpu", "--no-first-run", "--no-default-browser-check", "--window-size=1280,900",
   "--remote-debugging-address=127.0.0.1", `--remote-debugging-port=${port}`, `--user-data-dir=${profile}`, url
 ], { stdio: "ignore" });

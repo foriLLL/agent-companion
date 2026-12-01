@@ -9,9 +9,11 @@ import { promisify } from "node:util";
 import { resolveFfmpegPath } from "../src/platform/media/ffmpeg-path.mjs";
 import {
   DEFAULT_HLS_SEGMENT_SECONDS,
+  HARDWARE_VIDEO_PROFILES,
   LocalHlsSession,
   buildLocalHlsArguments,
   buildVodPlaylist,
+  detectHardwareVideoProfile,
   ffmpegStrategy,
   parseLocalHlsResource,
   videoBitrateProfile,
@@ -215,7 +217,10 @@ test("LocalHlsSession mock spawn：虚拟清单预热、seek 重启、越界 404
   } finally {
     session.destroy();
   }
-  await new Promise((resolve) => setTimeout(resolve, 40));
+  for (let attempt = 0; attempt < 25; attempt += 1) {
+    if (await stat(workDir).then(() => false, () => true)) break;
+    await new Promise((resolve) => setTimeout(resolve, 40));
+  }
   await assert.rejects(stat(workDir));
   await assert.rejects(session.readResource("index.m3u8"), { code: "PLAYBACK_NOT_FOUND" });
 });
@@ -326,6 +331,308 @@ test("LocalHlsSession 真实 FFmpeg 端到端：生成 fMP4-HLS、warm 与前后
     assert.ok(Buffer.from(seg3.bytes).includes(Buffer.from("moof")));
     const back0 = await session.readResource("seg_0.m4s");
     assert.ok(Buffer.from(back0.bytes).includes(Buffer.from("moof")));
+  } finally {
+    session.destroy();
+    await rm(temp, { recursive: true, force: true });
+  }
+});
+
+test("detectHardwareVideoProfile 与 buildLocalHlsArguments 覆盖 Windows 硬件编码器优先级与参数", async () => {
+  assert.deepEqual(
+    await detectHardwareVideoProfile("/usr/local/bin/ffmpeg", { platform: "darwin", execFileImpl: async () => { throw new Error("不应在 macOS 探测"); } }),
+    HARDWARE_VIDEO_PROFILES.videotoolbox
+  );
+  assert.equal(
+    await detectHardwareVideoProfile("/usr/bin/ffmpeg", { platform: "linux", execFileImpl: async () => { throw new Error("不应在 Linux 探测"); } }),
+    null
+  );
+
+  const probedEncoders = [];
+  const winProfile = await detectHardwareVideoProfile("C:\\ffmpeg\\ffmpeg.exe", {
+    platform: "win32",
+    execFileImpl: async (_file, args) => {
+      if (args.includes("-encoders")) {
+        return { stdout: " V....D h264_nvenc\n V....D h264_amf\n V....D h264_mf\n" };
+      }
+      const enc = args[args.indexOf("-c:v") + 1];
+      probedEncoders.push(enc);
+      if (enc === "h264_nvenc") throw new Error("no nvidia gpu");
+      return { stdout: "" };
+    }
+  });
+  assert.deepEqual(probedEncoders, ["h264_nvenc", "h264_amf"]);
+  assert.deepEqual(winProfile, HARDWARE_VIDEO_PROFILES.amf);
+
+  const mediaSource = {
+    Container: "mkv",
+    MediaStreams: [
+      { Type: "Video", Codec: "hevc", Width: 1920, Height: 1080, BitRate: 12_000_000, RealFrameRate: 24 },
+      { Type: "Audio", Codec: "aac" }
+    ]
+  };
+  const strategy = ffmpegStrategy(mediaSource, null, { maxHeight: 1080 });
+  for (const [key, expectedCodec, expectedFlag] of [
+    ["nvenc", "h264_nvenc", "-forced-idr"],
+    ["amf", "h264_amf", "-forced_idr"],
+    ["qsv", "h264_qsv", "-forced_idr"],
+    ["mf", "h264_mf", "-hw_encoding"]
+  ]) {
+    const args = buildLocalHlsArguments({
+      inputUrl: "http://127.0.0.1:9999/media",
+      mediaSource,
+      strategy,
+      outputDir: "C:\\temp\\run",
+      hardwareVideo: HARDWARE_VIDEO_PROFILES[key]
+    });
+    assert.equal(args[args.indexOf("-hwaccel") + 1], "d3d11va");
+    assert.ok(args.indexOf("-hwaccel") < args.indexOf("-i"));
+    assert.equal(args[args.indexOf("-c:v") + 1], expectedCodec);
+    assert.equal(args.includes(expectedFlag), true, `${expectedCodec} 应携带 ${expectedFlag}`);
+  }
+});
+
+test("LocalHlsSession：硬件编码首片前失败时自动无感降级到 libx264 并保留在途等待者", async () => {
+  const attempts = [];
+  const spawnImpl = (_cmd, args) => {
+    const child = new EventEmitter();
+    child.stderr = new EventEmitter();
+    child.exitCode = null;
+    child.signalCode = null;
+    child.kill = () => {
+      child.exitCode = 0;
+      return true;
+    };
+    const encoder = args[args.indexOf("-c:v") + 1];
+    const playlistPath = args.at(-1);
+    const runDir = dirname(playlistPath);
+    attempts.push({ encoder, hasHwaccel: args.includes("-hwaccel") });
+    queueMicrotask(async () => {
+      if (attempts.length === 1) {
+        child.stderr.emit("data", Buffer.from("amf driver init failed"));
+        child.exitCode = 1;
+        child.emit("close", 1, null);
+        return;
+      }
+      await writeFile(join(runDir, "init.mp4"), Buffer.from("init-sw-fallback"));
+      await writeFile(join(runDir, "seg_0.m4s"), Buffer.from("seg-0-sw-fallback"));
+      await writeFile(playlistPath, "#EXTM3U\n#EXT-X-VERSION:7\n#EXTINF:3.0,\nseg_0.m4s\n");
+    });
+    return child;
+  };
+
+  const session = new LocalHlsSession({
+    inputUrl: "https://cdn.example/video.mkv",
+    mediaSource: {
+      Container: "mkv",
+      MediaStreams: [{ Type: "Video", Codec: "hevc", Height: 1080 }, { Type: "Audio", Codec: "aac" }]
+    },
+    durationSeconds: 30,
+    platform: "win32",
+    ffmpegPathImpl: "C:\\mock\\ffmpeg.exe",
+    hardwareProbeImpl: async () => HARDWARE_VIDEO_PROFILES.amf,
+    spawnImpl
+  });
+  try {
+    const [init, seg0] = await Promise.all([
+      session.readResource("init.mp4"),
+      session.readResource("seg_0.m4s")
+    ]);
+    assert.equal(Buffer.from(init.bytes).toString("utf8"), "init-sw-fallback");
+    assert.equal(Buffer.from(seg0.bytes).toString("utf8"), "seg-0-sw-fallback");
+    assert.deepEqual(attempts, [
+      { encoder: "h264_amf", hasHwaccel: true },
+      { encoder: "libx264", hasHwaccel: false }
+    ]);
+    assert.equal(session.hardwareVideo, false);
+  } finally {
+    session.destroy();
+  }
+});
+
+test("RangeProxy：分块流按 1MB 首块 → 2MB 顺序双缓冲预取，pause/resume 精准控制持续流背压", async () => {
+  // 1) 分块 Range 路径：5 MB 数据，验证首块 1 MB、后续 2 MB 且内容逐字节一致。
+  const totalBytes = 5 * 1024 * 1024;
+  const source = Buffer.alloc(totalBytes);
+  for (let i = 0; i < totalBytes; i += 4096) source[i] = (i / 4096) & 0xff;
+  const requestedSizes = [];
+  const chunkedProxy = new RangeProxy({
+    async readRange({ start, end }) {
+      const clampedEnd = Math.min(totalBytes - 1, end);
+      requestedSizes.push(clampedEnd - start + 1);
+      return {
+        bytes: source.subarray(start, clampedEnd + 1),
+        start,
+        end: clampedEnd,
+        total: totalBytes,
+        contentType: "video/mp4"
+      };
+    }
+  });
+  try {
+    const url = await chunkedProxy.start();
+    const res = await fetch(url, { headers: { Range: "bytes=0-" } });
+    assert.equal(res.status, 206);
+    const body = Buffer.from(await res.arrayBuffer());
+    assert.equal(body.byteLength, totalBytes);
+    assert.equal(body.equals(source), true);
+    assert.deepEqual(requestedSizes, [1024 * 1024, 2 * 1024 * 1024, 2 * 1024 * 1024]);
+  } finally {
+    await chunkedProxy.close();
+  }
+
+  // 2) 持续流路径：pause 后必须停止拉取上游下一块，resume 后无缝继续。
+  let pulls = 0;
+  const streamProxy = new RangeProxy({
+    async openRangeStream({ start }) {
+      const chunks = [Buffer.from("AAAA"), Buffer.from("BBBB"), Buffer.from("CCCC")];
+      let index = 0;
+      const body = {
+        [Symbol.asyncIterator]() {
+          return {
+            async next() {
+              if (index >= chunks.length) return { done: true, value: undefined };
+              pulls += 1;
+              return { done: false, value: chunks[index++] };
+            }
+          };
+        }
+      };
+      return {
+        body,
+        start,
+        end: 11,
+        total: 12,
+        contentType: "video/mp4",
+        cancel: async () => {}
+      };
+    }
+  });
+  try {
+    const url = await streamProxy.start();
+    streamProxy.pause();
+    const pendingFetch = fetch(url, { headers: { Range: "bytes=0-11" } });
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    assert.equal(pulls, 0, "pause 期间不应拉取任何上游数据");
+    streamProxy.resume();
+    const res = await pendingFetch;
+    assert.equal(await res.text(), "AAAABBBBCCCC");
+    assert.equal(pulls, 3);
+  } finally {
+    await streamProxy.close();
+  }
+});
+
+test("LocalHlsSession Windows 背压：超前 6 片自动暂停 RangeProxy，消费后恢复且不发 SIGSTOP", async () => {
+  const signals = [];
+  const spawnImpl = (_cmd, args) => {
+    const child = new EventEmitter();
+    child.stderr = new EventEmitter();
+    child.exitCode = null;
+    child.signalCode = null;
+    child.kill = (sig) => {
+      signals.push(sig);
+      if (sig === "SIGKILL" || sig === "SIGTERM") {
+        child.signalCode = sig;
+        queueMicrotask(() => child.emit("close", null, sig));
+      }
+      return true;
+    };
+    const playlistPath = args.at(-1);
+    const runDir = dirname(playlistPath);
+    queueMicrotask(async () => {
+      await writeFile(join(runDir, "init.mp4"), Buffer.from("init-win-bp"));
+      const lines = ["#EXTM3U", "#EXT-X-VERSION:7", '#EXT-X-MAP:URI="init.mp4"'];
+      for (let i = 0; i <= 6; i += 1) {
+        await writeFile(join(runDir, `seg_${i}.m4s`), Buffer.from(`seg-${i}`));
+        lines.push("#EXTINF:3.000000,", `seg_${i}.m4s`);
+      }
+      await writeFile(playlistPath, `${lines.join("\n")}\n`);
+    });
+    return child;
+  };
+
+  const session = new LocalHlsSession({
+    readRange: async ({ start, end }) => ({
+      bytes: Buffer.alloc(Math.max(1, end - start + 1)),
+      start,
+      end,
+      total: 10 * 1024 * 1024,
+      contentType: "video/mp4"
+    }),
+    mediaSource: {
+      Container: "mkv",
+      MediaStreams: [{ Type: "Video", Codec: "hevc", Height: 1080 }, { Type: "Audio", Codec: "aac" }]
+    },
+    durationSeconds: 60,
+    platform: "win32",
+    ffmpegPathImpl: "C:\\mock\\ffmpeg.exe",
+    hardwareProbeImpl: async () => null,
+    spawnImpl
+  });
+  try {
+    await session.warm({ startTimeSeconds: 0 });
+    assert.equal(session.activeRun.paused, true);
+    assert.equal(session.proxy.paused, true);
+    assert.equal(signals.includes("SIGSTOP"), false);
+
+    // 消费下一片后超前量 < 6，应自动恢复 RangeProxy 供流。
+    const seg1 = await session.readResource("seg_1.m4s");
+    assert.equal(Buffer.from(seg1.bytes).toString("utf8"), "seg-1");
+    assert.equal(session.activeRun.paused, false);
+    assert.equal(session.proxy.paused, false);
+  } finally {
+    session.destroy();
+  }
+});
+
+test("LocalHlsSession Windows 真实 FFmpeg 硬件编码端到端：自动探测硬编、产出 fMP4-HLS 并支持 seek", {
+  skip: process.platform !== "win32" || !resolveFfmpegPath()
+}, async () => {
+  const ffmpeg = resolveFfmpegPath();
+  const detected = await detectHardwareVideoProfile(ffmpeg, { platform: "win32" });
+  const temp = await mkdtemp(join(tmpdir(), "local-hls-win-hw-"));
+  const clipPath = join(temp, "sample-hevc.mkv");
+  await execFileAsync(ffmpeg, [
+    "-hide_banner", "-loglevel", "error",
+    "-f", "lavfi", "-i", "testsrc2=size=640x360:rate=24",
+    "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000",
+    "-t", "9",
+    "-c:v", "libx265", "-preset", "ultrafast", "-pix_fmt", "yuv420p",
+    "-c:a", "aac",
+    clipPath
+  ], { windowsHide: true });
+  const bytes = await readFile(clipPath);
+  const session = new LocalHlsSession({
+    readRange: async ({ start, end }) => {
+      const clampedEnd = Math.min(bytes.length - 1, end);
+      return {
+        bytes: bytes.subarray(start, clampedEnd + 1),
+        start,
+        end: clampedEnd,
+        total: bytes.length,
+        contentType: "video/x-matroska"
+      };
+    },
+    mediaSource: {
+      Container: "mkv",
+      MediaStreams: [
+        { Type: "Video", Codec: "hevc", Width: 640, Height: 360, RealFrameRate: 24 },
+        { Type: "Audio", Codec: "aac" }
+      ]
+    },
+    durationSeconds: 9,
+    platform: "win32",
+    env: {}
+  });
+  try {
+    await session.warm({ startTimeSeconds: 0 });
+    assert.equal(session.hardwareVideo, Boolean(detected));
+    const init = await session.readResource("init.mp4");
+    const seg0 = await session.readResource("seg_0.m4s");
+    const seg2 = await session.readResource("seg_2.m4s");
+    assert.ok(Buffer.from(init.bytes).includes(Buffer.from("ftyp")));
+    assert.ok(Buffer.from(seg0.bytes).includes(Buffer.from("moof")));
+    assert.ok(Buffer.from(seg2.bytes).includes(Buffer.from("moof")));
   } finally {
     session.destroy();
     await rm(temp, { recursive: true, force: true });

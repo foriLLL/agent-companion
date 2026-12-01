@@ -9,7 +9,7 @@
 <p>
   <a href="https://github.com/foriLLL/agent-companion/releases/latest"><img src="https://img.shields.io/github/v/release/foriLLL/agent-companion?style=flat-square&color=2f9e6e" alt="Latest Release" /></a>
   <a href="https://github.com/foriLLL/agent-companion/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/foriLLL/agent-companion/ci.yml?branch=main&style=flat-square&label=CI" alt="CI" /></a>
-  <img src="https://img.shields.io/badge/platform-macOS%20%7C%20Linux%20(preview)-555?style=flat-square" alt="Platform" />
+  <img src="https://img.shields.io/badge/platform-macOS%20%7C%20Windows%20%7C%20Linux%20(preview)-555?style=flat-square" alt="Platform" />
   <a href="LICENSE"><img src="https://img.shields.io/github/license/foriLLL/agent-companion?style=flat-square" alt="License" /></a>
   <a href="https://github.com/topics/agent-companion-card"><img src="https://img.shields.io/badge/plugins-agent--companion--card-0ea5e9?style=flat-square" alt="Card Plugins" /></a>
 </p>
@@ -37,10 +37,10 @@
 
 ## 支持的宿主与平台
 
-| 宿主 | macOS（Apple Silicon / Intel） | Linux（x64 / ARM64） | Windows |
+| 宿主 | macOS（Apple Silicon / Intel） | Windows（x64 / ARM64） | Linux（x64 / ARM64） |
 |---|---|---|---|
-| **ChatGPT 桌面端** | **已支持** — `launchd` 后台自动安全重开刚启动（30 秒内，含后台与更新重启）的实例 | **预览** — 覆盖 `chatgpt.desktop` 菜单入口 + `systemd --user` 常驻（不自动退出） | 暂不支持 |
-| **Antigravity** | **预览** — 同样支持刚启动（30 秒内，含后台与更新重启）自动重开，或 `agent-companion antigravity [--restart]` | — | 暂不支持 |
+| **ChatGPT 桌面端** | **已支持** — `launchd` 后台自动安全重开刚启动（30 秒内，含后台与更新重启）的实例 | **已支持** — 计划任务后台常驻 + `companion-native.exe` 安全重开刚启动（30 秒内）的商店版/桌面版实例 | **预览** — 覆盖 `chatgpt.desktop` 菜单入口 + `systemd --user` 常驻（不自动退出） |
+| **Antigravity** | **预览** — 同样支持刚启动（30 秒内，含后台与更新重启）自动重开，或 `agent-companion antigravity [--restart]` | **预览** — 同样支持刚启动（30 秒内）自动重开，或 `node src/cli.mjs antigravity [--restart]`（快捷键 `Ctrl+Alt+J`） | — |
 
 ---
 
@@ -57,7 +57,7 @@ agent-companion agent install
 
 Homebrew 会自动装好 Node.js 与 FFmpeg、在本地编译原生助手，并在后续有新正式版时自动后台更新。装好后重新打开一次 **ChatGPT** 或 **Antigravity** 即可看到卡片入口。
 
-### 从源码安装（macOS / Linux）
+### 从源码安装（macOS / Windows / Linux）
 
 ```sh
 git clone https://github.com/foriLLL/agent-companion.git
@@ -66,17 +66,18 @@ npm ci
 npm start
 ```
 
-`npm start` 一次完成渲染器打包、macOS 原生助手编译（需 Xcode Command Line Tools）、FFmpeg 检查以及登录自启后台服务注册（macOS：`launchd`；Linux：`systemd --user` + 菜单入口）。装好后请保留仓库目录；后续更新在仓库内执行 `git pull && npm ci && npm start`。
+`npm start` 一次完成渲染器打包、原生助手编译（macOS 需 Xcode Command Line Tools；Windows 直接使用系统内置 `.NET Framework` `csc.exe`，无需额外 SDK）、FFmpeg 检查以及登录自启后台服务注册（macOS：`launchd`；Windows：任务计划程序 + 无窗口守护壳 `agent-runner.exe`；Linux：`systemd --user` + 菜单入口）。装好后请保留仓库目录；后续更新在仓库内执行 `git pull && npm ci && npm start`。
 
 <details>
-<summary><strong>环境要求、Linux 说明与可选 FFmpeg / HDR 配置</strong></summary>
+<summary><strong>环境要求、Windows / Linux 说明与可选 FFmpeg / HDR 配置</strong></summary>
 
-- **宿主应用**：macOS 版 ChatGPT 桌面端（`/Applications/ChatGPT.app`）或 Linux 官方 deb/rpm 版（`/usr/lib/chatgpt/ChatGPT`，其它路径用 `AGENT_COMPANION_CODEX_EXECUTABLE` 指定），以及 macOS 版 Google Antigravity（`2.35+`）。
-- **源码依赖**：`git`、Node.js `22+`、npm（devDependencies 内置固定版本 Bun），macOS 另需 Xcode Command Line Tools（`xcode-select --install`）。
+- **宿主应用**：macOS 版 ChatGPT 桌面端（`/Applications/ChatGPT.app`）、Windows 商店版 ChatGPT/Codex（`%LOCALAPPDATA%\Microsoft\WindowsApps\chatgpt-desktop.exe`，其它路径用 `AGENT_COMPANION_CODEX_APP` 指定）或 Linux 官方 deb/rpm 版（`/usr/lib/chatgpt/ChatGPT`，其它路径用 `AGENT_COMPANION_CODEX_EXECUTABLE` 指定），以及 macOS / Windows 版 Google Antigravity（`2.35+`）。
+- **源码依赖**：`git`、Node.js `22+`、npm（devDependencies 内置固定版本 Bun），macOS 另需 Xcode Command Line Tools（`xcode-select --install`）；Windows 无需额外编译器（使用系统自带 `csc.exe`）。
+- **Windows**：通过当前用户权限注册登录自启计划任务 `Agent Companion`（无需管理员权限），由无窗口 `agent-runner.exe` 托管后台服务；Emby Token 使用系统 DPAPI 加密存放在数据目录；桌面通知使用 WinRT Toast；`Antigravity` 浮层快捷键为 `Ctrl+Alt+J`（macOS 为 `⌥⌘J`）。
 - **Linux**：需 `systemd --user`；可选 `notify-send`（重开提醒）与 `secret-tool`（保存 Emby Token，缺失时退回 `0600` 文件）。安装写入 `~/.config/systemd/user/agent-companion-agent.service` 与 `~/.local/share/applications/chatgpt.desktop`（不会覆盖已有自定义文件）。请从应用菜单打开 ChatGPT，终端直接运行 `chatgpt` 不会带调试参数。
-- **FFmpeg**：红果短剧播放必需；Emby 仅在 HEVC、EC-3、MKV、超高码率或图形字幕烧录时需要（任务看板、额度、代理状态及 Emby HLS / 兼容 MP4 均不需要）。项目不打包 FFmpeg，自动从 `AGENT_COMPANION_FFMPEG`、`PATH` 与常见包管理器目录查找。
-  - macOS 杜比视界（P5/P8 RPU → BT.709 SDR）与 HDR10/HLG 色调映射需 `brew install ffmpeg-full molten-vk`。
-- **数据目录**：`~/Library/Application Support/agent-companion/`（macOS） · `~/.config/agent-companion/`（Linux）。
+- **FFmpeg**：红果短剧播放必需；Emby 仅在 HEVC、EC-3、MKV、超高码率或图形字幕烧录时需要（任务看板、额度、代理状态及 Emby HLS / 兼容 MP4 均不需要）。项目不打包 FFmpeg，自动从 `AGENT_COMPANION_FFMPEG`、`PATH` 与常见包管理器目录查找（`npm start` 在 macOS 有 Homebrew、Windows 有 WinGet 时会自动安装完整版 `Gyan.FFmpeg`；Windows 本地转码自动探测 `D3D11VA` + `NVENC`/`AMF`/`QSV`/`MediaFoundation` 硬件加速并带流级背压限速）。
+  - 杜比视界（P5/P8 RPU → BT.709 SDR）与 HDR10/HLG 色调映射依赖 `libplacebo`：macOS 需 `brew install ffmpeg-full molten-vk`；Windows 需完整版 `winget install Gyan.FFmpeg`（不要装 `Essentials` 精简版）。
+- **数据目录**：`~/Library/Application Support/agent-companion/`（macOS） · `%APPDATA%\agent-companion\`（Windows） · `~/.config/agent-companion/`（Linux）。
 - **关闭 Antigravity 宿主**：设置 `AGENT_COMPANION_ANTIGRAVITY=0`。
 
 </details>
@@ -242,7 +243,7 @@ flowchart LR
   Services -.->|"会话 · 媒体代理"| Local["本机数据与<br/>系统凭证库"]
 ```
 
-- **安全自动重开（macOS）**：`companion-native` 经 `NSWorkspace` 监听启动，仅对刚启动 30 秒内的单个普通实例（含后台启动与更新重启）请求正常退出（`NSRunningApplication.terminate()`，绝不强杀），再以本机随机调试端口重开并注入（后台实例以 `--background` 不激活重开）；已运行中的基线会话与已处理实例 key 会持久化到 `runtime.json`，不会被自动打断。
+- **安全自动重开（macOS / Windows）**：`companion-native`（macOS 经 `NSWorkspace`，Windows 经 Win32 PEB/窗口检测与 MSIX `AppExecutionAlias` 解析）仅对刚启动 30 秒内的单个普通实例（含后台启动与更新重启）请求温和退出（`NSRunningApplication.terminate()` / `WM_CLOSE`，绝不强杀），再以本机随机调试端口重开并注入（后台实例不激活重开）；已运行中的基线会话与已处理实例 key 会持久化到 `runtime.json`，不会被自动打断。
 - **分级宿主适配**：顶栏锚点与布局让位按稳定性分级降级，宿主页改版时也能保底可用；ChatGPT 升级后可运行 `npm run check:host` 只读自检。
 - **自动更新**：Homebrew 安装每 6 小时检查一次 GitHub Release，发现新正式版后后台升级并重启后台服务（不重启 ChatGPT / Antigravity，视频播放中会等播完再重启）。
 
@@ -264,8 +265,8 @@ flowchart LR
 ## 已知边界
 
 - 界面目前仅提供**简体中文**。
-- **Linux** 为预览版（登录后会话页的卡片布局尚未完整验证）；**Windows** 暂不支持。
-- **Antigravity** 为 macOS 预览版；任务看板按字段号解析本地 protobuf 摘要库，Antigravity 升级改动格式时可能需要跟进适配。
+- **Linux** 为预览版（登录后会话页的卡片布局尚未完整验证）；**Windows** `Alt+Tab` 由系统保留，任务看板键盘切换器仅在 macOS 启用。
+- **Antigravity** 为 macOS / Windows 预览版；任务看板按字段号解析本地 protobuf 摘要库，Antigravity 升级改动格式时可能需要跟进适配。
 - 安装前已在运行且未带调试参数的宿主，需要手动重开一次（Antigravity 可用 `agent-companion antigravity --restart`）。
 - Emby 不支持 Emby Connect、Live TV、音频库、DRM 及自签名 HTTPS 证书。
 - 宿主 DOM 改版后可能出现局部样式降级，可运行 `npm run check:host` 检查。

@@ -418,3 +418,26 @@ test("registerLocal 提供本地 HLS 资源读取、路径安全校验与 unregi
   assert.equal(afterUnregister.status, 404);
   await afterUnregister.body?.cancel();
 });
+
+test("registerLocal 在读取失败时通过 CORS 暴露后端错误码与可读消息", async (t) => {
+  const proxy = new HlsProxy({ upstream: null, randomUUIDImpl: () => "local-secret-err" });
+  await proxy.start();
+  t.after(() => proxy.close());
+
+  const session = proxy.registerLocal({
+    async readResource() {
+      const error = new Error("当前 FFmpeg 无法处理杜比视界/HDR 色彩；请安装完整版 FFmpeg");
+      error.code = "HDR_TONEMAPPING_UNAVAILABLE";
+      error.retryable = false;
+      throw error;
+    }
+  });
+
+  const failed = await fetch(session.urlFor("init.mp4"));
+  assert.equal(failed.status, 502);
+  assert.equal(failed.headers.get("x-companion-error-code"), "HDR_TONEMAPPING_UNAVAILABLE");
+  assert.equal(decodeURIComponent(failed.headers.get("x-companion-error-message") || ""), "当前 FFmpeg 无法处理杜比视界/HDR 色彩；请安装完整版 FFmpeg");
+  assert.equal(failed.headers.get("x-companion-error-retryable"), "false");
+  assert.match(failed.headers.get("access-control-expose-headers") || "", /X-Companion-Error-Code/);
+  await failed.body?.cancel();
+});

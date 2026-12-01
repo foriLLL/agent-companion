@@ -24,7 +24,7 @@ test("进程快照只认主进程，不含 Helper 与语言服务器", async () 
     `  103 /Applications/Antigravity.app/Contents/Resources/bin/language_server --standalone`,
     `  104 ${EXE}Other`
   ].join("\n");
-  const snapshot = createAntigravitySnapshot({ execFileImpl: async () => ({ stdout }) });
+  const snapshot = createAntigravitySnapshot({ execFileImpl: async () => ({ stdout }), platform: "darwin" });
   assert.deepEqual(await snapshot(), [{ pid: 101, port: 9339, address: "127.0.0.1", loopback: true, proxyPort: null }]);
 });
 

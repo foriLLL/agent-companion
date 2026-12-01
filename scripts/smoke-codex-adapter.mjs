@@ -8,6 +8,7 @@ import { CdpConnection } from "../src/cdp-connection.mjs";
 import { reserveLoopbackPort } from "../src/launcher.mjs";
 import { listCdpTargets } from "../src/targets.mjs";
 import { createCodexAdapter } from "../src/renderer/adapters/codex.mjs";
+import { resolveSmokeChrome } from "./smoke-chrome-path.mjs";
 
 // 原生 Summary 布局函数的同构替身：函数体照抄原生，导出名故意打乱，验证适配器按行为而非导出名识别。
 const nativeLayoutFunctions = `function a(e,t=300){let n=(e-736)/2,r=t-300;return n<180+r/2?"overlay":n<400+r?"shift":"gutter"}
@@ -51,7 +52,7 @@ const runtimeEntryUrl = `http://127.0.0.1:${layoutServer.address().port}/assets/
 // 只启动独立临时 Chrome profile；不访问用户 Codex 的 CDP 端口或配置。
 const port = await reserveLoopbackPort();
 const profile = await mkdtemp(path.join(os.tmpdir(), "companion-native-adapter-"));
-const chrome = spawn("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome", [
+const chrome = spawn(resolveSmokeChrome(), [
   "--headless=new", "--disable-gpu", "--no-first-run", "--no-default-browser-check",
   "--autoplay-policy=no-user-gesture-required", "--window-size=1280,900",
   "--remote-debugging-address=127.0.0.1", `--remote-debugging-port=${port}`,
@@ -71,6 +72,8 @@ try {
     if (!connection) await new Promise((resolve) => setTimeout(resolve, 100));
   }
   assert.ok(connection, "独立 Chromium 必须启动");
+  // Windows headless Chrome 的 --window-size 包含窗口边框，显式锁定视口尺寸确保跨平台一致。
+  await connection.send("Emulation.setDeviceMetricsOverride", { width: 1280, height: 900, deviceScaleFactor: 1, mobile: false });
   const evaluate = async (expression) => {
     const result = await connection.send("Runtime.evaluate", { expression, awaitPromise: true, returnByValue: true });
     if (result.exceptionDetails) throw new Error(result.exceptionDetails.exception?.description ?? result.exceptionDetails.text);
@@ -559,7 +562,7 @@ try {
   await connection.send("Emulation.setDeviceMetricsOverride", { width: 1000, height: 900, deviceScaleFactor: 1, mobile: false });
   await waitFor(`unknownAdapter.getDiagnostics().displayMode === 'overlay' && drawerOf().dataset.state === 'closed' && !document.querySelector('[data-companion-dock]')`, "未知结构下 overlay 档同样收起");
   assert.equal(await evaluate(`getComputedStyle(document.querySelector('main')).paddingRight`), "0px", "收起后撤销留白");
-  await connection.send("Emulation.clearDeviceMetricsOverride");
+  await connection.send("Emulation.setDeviceMetricsOverride", { width: 1280, height: 900, deviceScaleFactor: 1, mobile: false });
   await waitFor(`unknownAdapter.isOpen() && unknownAdapter.getDiagnostics().room === 'pad'`, "回到宽窗后重新让位");
   await evaluate(`unknownAdapter.setOpen(false)`);
   await waitFor(`drawerOf().dataset.state === 'closed' && !document.querySelector('[data-companion-dock]') && getComputedStyle(document.querySelector('main')).paddingRight === '0px'`, "关闭后撤销留白");

@@ -3,16 +3,18 @@ import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { spawn } from "node:child_process";
+import { fileURLToPath } from "node:url";
 import { CdpConnection } from "../src/cdp-connection.mjs";
 import { reserveLoopbackPort } from "../src/launcher.mjs";
 import { listCdpTargets } from "../src/targets.mjs";
+import { resolveSmokeChrome } from "./smoke-chrome-path.mjs";
 
 // 平台提醒层冒烟：独立临时 Chrome profile，卡片 ShadowRoot 里放真实播放的 <video>，验证
 // 只在播放时提醒、暂停 / 继续播放、自动收起、合并、全屏时盖在画面上、去处理先退出全屏、卡片卸载撤回。
 //   node scripts/smoke-attention.mjs [--screenshot-dir <dir>]
 const shotIndex = process.argv.indexOf("--screenshot-dir");
 const shotDir = shotIndex > 0 ? process.argv[shotIndex + 1] : null;
-const root = path.dirname(path.dirname(new URL(import.meta.url).pathname));
+const root = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
 // data: URL 无法解析相对导入，先把同目录下的相对导入递归换成 data: URL。
 const moduleUrl = async (file) => {
   let source = await readFile(path.join(root, file), "utf8");
@@ -24,7 +26,7 @@ const moduleUrl = async (file) => {
 
 const port = await reserveLoopbackPort();
 const profile = await mkdtemp(path.join(os.tmpdir(), "companion-attention-"));
-const chrome = spawn("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome", [
+const chrome = spawn(resolveSmokeChrome(), [
   "--headless=new", "--disable-gpu", "--no-first-run", "--no-default-browser-check", "--window-size=1280,760",
   "--autoplay-policy=no-user-gesture-required",
   "--remote-debugging-address=127.0.0.1", `--remote-debugging-port=${port}`, `--user-data-dir=${profile}`, "about:blank"

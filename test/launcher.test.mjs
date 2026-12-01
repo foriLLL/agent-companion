@@ -101,8 +101,22 @@ test("detectCodexProxy 优先选择本 Companion CDP 端口对应的 Codex", asy
   assert.deepEqual(await detectCodexProxy({ executable: exe, cdpPort: 6000, inspectImpl, platform: "darwin" }), { running: true, proxyPort: 7890 });
   assert.deepEqual(await detectCodexProxy({ executable: exe, cdpPort: 5000, inspectImpl, platform: "darwin" }), { running: true, proxyPort: null });
   assert.deepEqual(await detectCodexProxy({ executable: exe, inspectImpl: async () => [], platform: "darwin" }), { running: false, proxyPort: null });
-  assert.deepEqual(await detectCodexProxy({ executable: exe, platform: "win32", inspectImpl: async () => { throw new Error("不应检查进程"); } }),
+  assert.deepEqual(await detectCodexProxy({ executable: exe, platform: "freebsd", inspectImpl: async () => { throw new Error("不应检查进程"); } }),
     { supported: false, running: null, proxyPort: null });
+});
+
+test("Windows 用进程发现结果判断 CDP 与代理端口", async () => {
+  const exe = "C:\\Users\\demo\\AppData\\Local\\Microsoft\\WindowsApps\\chatgpt-desktop.exe";
+  const findWindowsImpl = async (executable) => {
+    assert.equal(executable, exe);
+    const args = ["--remote-debugging-address=127.0.0.1", "--remote-debugging-port=5432", "--proxy-server=http://127.0.0.1:7890"];
+    return [{ pid: 42, key: "42:1", launchedAt: 1, command: `"C:\\Program Files\\WindowsApps\\OpenAI.Codex\\app\\ChatGPT.exe" ${args.join(" ")}`, arguments: args }];
+  };
+  const processes = await inspectRunningCodex(exe, { platform: "win32", findWindowsImpl, execFileImpl: async () => { throw new Error("不应调用 ps"); } });
+  assert.deepEqual(processes.map(({ pid, hasCdpFlag, cdpPort, proxyPort }) => ({ pid, hasCdpFlag, cdpPort, proxyPort })),
+    [{ pid: 42, hasCdpFlag: true, cdpPort: 5432, proxyPort: 7890 }]);
+  const inspectImpl = (executable) => inspectRunningCodex(executable, { platform: "win32", findWindowsImpl });
+  assert.deepEqual(await detectCodexProxy({ executable: exe, cdpPort: 5432, inspectImpl, platform: "win32" }), { running: true, proxyPort: 7890 });
 });
 
 test("Linux 用 /proc 找到的主进程命令行判断 CDP 与代理端口", async () => {

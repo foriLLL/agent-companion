@@ -10,11 +10,12 @@ import { CdpConnection } from "../src/cdp-connection.mjs";
 import { reserveLoopbackPort } from "../src/launcher.mjs";
 import { attachMediaIntercept, registerMediaInterceptPort } from "../src/platform/media/media-intercept.mjs";
 import { listCdpTargets } from "../src/targets.mjs";
+import { resolveSmokeChrome } from "./smoke-chrome-path.mjs";
 
 const run = promisify(execFile);
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const temporary = await mkdtemp(path.join(tmpdir(), "companion-media-modules-"));
-const chromePath = process.env.CHROME || "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome";
+const chromePath = resolveSmokeChrome();
 const ffmpeg = process.env.AGENT_COMPANION_FFMPEG || "ffmpeg";
 let chrome;
 let cdp;
@@ -36,11 +37,11 @@ try {
     "-hls_time", "3",
     "-hls_segment_type", "fmp4",
     "-hls_fmp4_init_filename", "init.mp4",
-    "-hls_segment_filename", path.join(localHlsDir, "seg_%d.m4s"),
+    "-hls_segment_filename", path.join(localHlsDir, "seg_%d.m4s").replace(/\\/g, "/"),
     "-hls_flags", "independent_segments",
     "-hls_list_size", "0",
-    path.join(localHlsDir, "index.m3u8")
-  ]);
+    path.join(localHlsDir, "index.m3u8").replace(/\\/g, "/")
+  ], { cwd: localHlsDir });
   const localHls = {};
   for (const entry of await readdir(localHlsDir)) {
     const filePath = path.join(localHlsDir, entry);
