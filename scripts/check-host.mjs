@@ -1,4 +1,5 @@
 import { execFile } from "node:child_process";
+import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { cardsArtifact } from "../src/agent/session.mjs";
@@ -129,7 +130,7 @@ async function main(argv) {
   if (degradedTotal > 0) process.exitCode = 2;
 }
 
-if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) {
+if (process.argv[1] && fileURLToPath(import.meta.url) === resolve(process.argv[1])) {
   main(process.argv.slice(2)).catch((error) => {
     console.error(`[check-host] ${error.message}`);
     process.exitCode = 1;

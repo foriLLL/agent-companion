@@ -1,20 +1,22 @@
 import { execFile, spawn } from "node:child_process";
 import net from "node:net";
 import { promisify } from "node:util";
-import { findLinuxCodexProcesses } from "./platform/processes.mjs";
+import { defaultWindowsCodexExecutable, findLinuxCodexProcesses, findWindowsProcesses } from "./platform/processes.mjs";
 
 const execFileAsync = promisify(execFile);
 
 // Codex 桌面端主程序：macOS 为 ChatGPT.app，Linux 为官方 deb/rpm 的安装位置
-// （/usr/bin/chatgpt 只是 exec 到这里的脚本）。
-export function defaultCodexExecutable(platform = process.platform) {
-  return platform === "linux" ? "/usr/lib/chatgpt/ChatGPT" : "/Applications/ChatGPT.app/Contents/MacOS/ChatGPT";
+// （/usr/bin/chatgpt 只是 exec 到这里的脚本），Windows 优先使用商店版 AppExecutionAlias。
+export function defaultCodexExecutable(platform = process.platform, options = {}) {
+  if (platform === "linux") return "/usr/lib/chatgpt/ChatGPT";
+  if (platform === "win32") return defaultWindowsCodexExecutable(options);
+  return "/Applications/ChatGPT.app/Contents/MacOS/ChatGPT";
 }
 export const DEFAULT_CODEX_EXECUTABLE = defaultCodexExecutable();
 
-// 能从命令行识别 Codex 进程及其启动参数的平台。Windows 的打包应用进程模型不同，降级为不可用。
+// 能从命令行识别 Codex 进程及其启动参数的平台。
 export function codexProcessSupported(platform = process.platform) {
-  return platform === "darwin" || platform === "linux";
+  return platform === "darwin" || platform === "linux" || platform === "win32";
 }
 
 export async function reserveLoopbackPort() {
@@ -65,11 +67,18 @@ export function parseCodexProxyPort(command) {
  * execFileImpl 可注入以便测试。
  */
 export async function inspectRunningCodex(executable = DEFAULT_CODEX_EXECUTABLE, {
-  execFileImpl = execFileAsync, platform = process.platform, findLinuxImpl = findLinuxCodexProcesses
+  execFileImpl = execFileAsync, platform = process.platform,
+  findLinuxImpl = findLinuxCodexProcesses, findWindowsImpl = findWindowsProcesses
 } = {}) {
   if (platform === "linux") {
     // Chromium 子进程与主进程同一可执行文件，靠 /proc 的 cmdline 排除 --type= 子进程。
     return (await findLinuxImpl(executable)).map(({ pid, command }) => ({
+      pid, command, hasCdpFlag: command.includes(`${CDP_PORT_FLAG}=`) || command.includes(`${CDP_PORT_FLAG} `),
+      cdpPort: parseCdpPort(command), proxyPort: parseCodexProxyPort(command)
+    }));
+  }
+  if (platform === "win32") {
+    return (await findWindowsImpl(executable, { execFileImpl })).map(({ pid, command }) => ({
       pid, command, hasCdpFlag: command.includes(`${CDP_PORT_FLAG}=`) || command.includes(`${CDP_PORT_FLAG} `),
       cdpPort: parseCdpPort(command), proxyPort: parseCodexProxyPort(command)
     }));
@@ -127,9 +136,10 @@ function hasProxyPort(proxyPort) {
 
 export function buildCodexLaunchEnvironment(proxyPort, baseEnvironment = process.env) {
   const environment = { ...baseEnvironment };
-  // 代理是本次 Codex 启动的显式选择，避免继承 Companion 进程的旧代理值。
-  for (const name of ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"]) {
-    delete environment[name];
+  // 代理是本次 Codex 启动的显式选择，避免继承 Companion 进程的旧代理值（兼容 Windows 环境变量大小写）。
+  const proxyKeys = new Set(["http_proxy", "https_proxy", "all_proxy"]);
+  for (const name of Object.keys(environment)) {
+    if (proxyKeys.has(name.toLowerCase())) delete environment[name];
   }
   if (hasProxyPort(proxyPort)) {
     const proxy = `http://127.0.0.1:${proxyPort}`;

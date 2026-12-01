@@ -1,5 +1,5 @@
 import { spawn, execFile } from "node:child_process";
-import { mkdir, open, readFile } from "node:fs/promises";
+import { mkdir, open, readFile, stat, unlink, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { promisify } from "node:util";
@@ -16,7 +16,8 @@ import { createAntigravityHost } from "./antigravity-host.mjs";
 import { createAgentFileLogger } from "./logger.mjs";
 import { startMainThreadWatchdog } from "./watchdog.mjs";
 import { companionDataDir } from "../platform/paths.mjs";
-import { findLinuxCodexProcesses } from "../platform/processes.mjs";
+import { defaultWindowsCodexExecutable, findLinuxCodexProcesses, findWindowsProcesses } from "../platform/processes.mjs";
+import { replaceFile } from "../platform/replace-file.mjs";
 import { createUpdater, defaultUpdateStatePath, detectInstall, RESTART_EXIT_CODE } from "../updater.mjs";
 import { CardCatalog, defaultCardRoots } from "../platform/cards/catalog.mjs";
 
@@ -24,16 +25,87 @@ const execFileAsync = promisify(execFile);
 export const AGENT_VERSION = packageInfo.version;
 export const defaultAgentLockPath = (home = homedir()) => join(companionDataDir(home), "agent.lock");
 
-export function resolveCodexAppPath({ env = process.env } = {}) {
+export function resolveCodexAppPath({ env = process.env, platform = process.platform } = {}) {
+  if (platform === "win32") {
+    return resolve(env.AGENT_COMPANION_CODEX_APP || env.AGENT_COMPANION_CODEX_EXECUTABLE || defaultWindowsCodexExecutable({ env }));
+  }
   return resolve(env.AGENT_COMPANION_CODEX_APP || defaultCodexExecutable("darwin").replace(/\/Contents\/MacOS\/[^/]+$/, ""));
 }
 
+async function acquireWindowsAgentLock({ path, pid, now, isAlive }) {
+  const claimPath = `${path}.claim`;
+  await mkdir(dirname(path), { recursive: true });
+  let claimHandle = null;
+  for (let attempt = 0; attempt < 25; attempt += 1) {
+    try {
+      claimHandle = await open(claimPath, "wx");
+      break;
+    } catch (error) {
+      if (error.code !== "EEXIST") throw error;
+      // 超过 30 秒的陈旧 claim（上次抢锁期间断电/强杀）视为过期，清理后重试。
+      const info = await stat(claimPath).catch(() => null);
+      if (info && Date.now() - info.mtimeMs > 30_000) {
+        await unlink(claimPath).catch(() => {});
+        continue;
+      }
+      await new Promise((resolveWait) => setTimeout(resolveWait, 20));
+    }
+  }
+  if (!claimHandle) return null;
+  try {
+    const raw = await readFile(path, "utf8").catch((error) => {
+      if (error.code === "ENOENT") return "";
+      throw error;
+    });
+    if (raw.trim()) {
+      let owner;
+      try { owner = JSON.parse(raw); } catch { throw new Error("agent 锁文件损坏；未覆盖未知持有者"); }
+      if (!Number.isSafeInteger(owner.pid) || owner.pid <= 0 || owner.pid > 0x7fffffff) throw new Error("agent 锁持有者无效");
+      if (isAlive(owner.pid)) return null;
+    }
+    const owner = { pid, startedAt: now() };
+    const tempPath = `${path}.${pid}.${Date.now()}.tmp`;
+    await writeFile(tempPath, `${JSON.stringify(owner)}\n`, "utf8");
+    try {
+      await replaceFile(tempPath, path, { platform: "win32" });
+    } catch (error) {
+      await unlink(tempPath).catch(() => {});
+      throw error;
+    }
+    let released = false;
+    return {
+      ...owner,
+      path,
+      async release() {
+        if (released) return;
+        released = true;
+        try {
+          const current = await readFile(path, "utf8").catch(() => "");
+          const parsed = current.trim() ? JSON.parse(current) : null;
+          if (parsed && parsed.pid === owner.pid && parsed.startedAt === owner.startedAt) {
+            await writeFile(path, "", "utf8");
+          }
+        } catch {
+          // 退出清理阶段锁文件已被移除或无法读写时不阻断退出。
+        }
+      }
+    };
+  } finally {
+    await claimHandle.close().catch(() => {});
+    await unlink(claimPath).catch((error) => { if (error.code !== "ENOENT") throw error; });
+  }
+}
+
 // lockf/flock 锁随父进程 FD 的关闭自动释放。文件不删除，避免并发打开不同 inode。
+// Windows 使用原子 claim 文件 + 锁记录 + PID 存活核验实现等价单实例保护。
 // PID 检查兼容已有锁记录；只有明确死亡的持有者可被覆盖。
 export async function acquireAgentLock({
   path = defaultAgentLockPath(), pid = process.pid, now = Date.now,
   isAlive = pidIsAlive, spawnImpl = spawn, platform = process.platform
 } = {}) {
+  if (platform === "win32") {
+    return acquireWindowsAgentLock({ path, pid, now, isAlive });
+  }
   await mkdir(dirname(path), { recursive: true, mode: 0o700 });
   const file = await open(path, "a+", 0o600);
   let acquired = false;
@@ -72,11 +144,17 @@ export async function acquireAgentLock({
 }
 
 export function createPollingSnapshot({ executable = DEFAULT_CODEX_EXECUTABLE, execFileImpl = execFileAsync, now = Date.now,
-  platform = process.platform, findLinuxImpl = findLinuxCodexProcesses } = {}) {
+  platform = process.platform, findLinuxImpl = findLinuxCodexProcesses, findWindowsImpl = findWindowsProcesses } = {}) {
   if (platform === "linux") {
     // Linux 没有原生助手：不判断前台与输入，只用于识别与 attach，不自动重开。
     return async () => ({
       apps: (await findLinuxImpl(executable)).map(app => ({ ...app, finishedLaunching: true })),
+      frontmostPid: 0, inputStamp: "0:0:0:0:0", inputIdleMs: 0, now: now()
+    });
+  }
+  if (platform === "win32") {
+    return async () => ({
+      apps: (await findWindowsImpl(executable, { execFileImpl })).map(app => ({ ...app, finishedLaunching: true })),
       frontmostPid: 0, inputStamp: "0:0:0:0:0", inputIdleMs: 0, now: now()
     });
   }
@@ -108,15 +186,18 @@ export function createAgentDependencies(options = {}) {
   const env = options.env ?? process.env;
   // options.platform 是给页面的 RPC 平台对象，宿主操作系统单独用 hostPlatform。
   const platform = options.hostPlatform ?? process.platform;
-  const appPath = options.appPath ?? resolveCodexAppPath({ env });
+  const appPath = options.appPath ?? resolveCodexAppPath({ env, platform });
   const executable = options.executable ?? (platform === "linux"
     ? resolve(env.AGENT_COMPANION_CODEX_EXECUTABLE || defaultCodexExecutable("linux"))
-    : `${appPath}/Contents/MacOS/${DEFAULT_CODEX_EXECUTABLE.split("/").at(-1)}`);
-  // 原生助手（NSWorkspace）只存在于 macOS，其它平台不自动查找。
-  const helperPath = options.helperPath !== undefined ? options.helperPath : platform !== "darwin" ? null
-    : resolveNativeHelperPath({ env, execPath: options.execPath, cwd: options.cwd, arch: options.arch });
+    : platform === "win32"
+      ? appPath
+      : `${appPath}/Contents/MacOS/${DEFAULT_CODEX_EXECUTABLE.split("/").at(-1)}`);
+  // 原生助手存在于 macOS 与 Windows，Linux 不自动查找。
+  const helperPath = options.helperPath !== undefined ? options.helperPath
+    : (platform !== "darwin" && platform !== "win32") ? null
+    : resolveNativeHelperPath({ env, execPath: options.execPath, cwd: options.cwd, arch: options.arch, platform });
   const nativeBridge = options.nativeBridge ?? (helperPath ? createNativeBridge({
-    helperPath, appPath, execFileImpl: options.execFileImpl, spawnImpl: options.spawnImpl
+    helperPath, appPath, execFileImpl: options.execFileImpl, spawnImpl: options.spawnImpl, platform
   }) : null);
   // 卡片目录：内置卡片 + 数据目录下用户安装的卡片。cards: false 表示不加载任何卡片（测试）。
   const cards = options.cards === false ? null : options.cards ?? new CardCatalog({
@@ -172,7 +253,7 @@ export async function runAgent(options = {}) {
   const setTimer = options.setTimeoutImpl ?? setTimeout;
   const clearTimer = options.clearTimeoutImpl ?? clearTimeout;
   const lock = await acquireAgentLock({ path: deps.lockPath, pid: processRef.pid, now,
-    isAlive: options.isAlive, spawnImpl: options.lockSpawnImpl ?? options.spawnImpl });
+    isAlive: options.isAlive, spawnImpl: options.lockSpawnImpl ?? options.spawnImpl, platform: deps.hostPlatform });
   if (!lock) return { running: false, reason: "already-running", stop: async () => {} };
 
   let stopped = false;
@@ -329,6 +410,7 @@ export async function runAgent(options = {}) {
     watchdog = null;
     controller?.stop();
     for (const signal of ["SIGTERM", "SIGINT"]) processRef.removeListener(signal, onSignal);
+    if (watchParentStdin) processRef.stdin?.removeListener?.("end", onSignal);
     nativeWatch?.close();
     nativeWatch = null;
     for (const timer of [pollTimer, pendingTimer, retryTimer, cardsTimer]) clearTimer(timer);
@@ -351,6 +433,9 @@ export async function runAgent(options = {}) {
     })();
     return stopping;
   }
+  const watchParentStdin = deps.hostPlatform === "win32"
+    && (options.env ?? process.env).AGENT_COMPANION_PARENT_STDIN_SHUTDOWN === "1"
+    && Boolean(processRef.stdin?.once);
   function onSignal() { void stop().then(() => { processRef.exitCode = 0; }, error => { report(error); processRef.exitCode = 1; }); }
   // 新版本已装好：正常清理后以非零码退出，launchd 按 KeepAlive.SuccessfulExit=false 拉起新版本。
   // 清理完成后仍有句柄残留时 5 秒后强制退出；stop() 本身卡住（例如某个插件的 dispose 不返回）时
@@ -391,6 +476,10 @@ export async function runAgent(options = {}) {
       autoRelaunch: () => Boolean(deps.nativeBridge && config.agent.autoRelaunch),
       notifyWhenManual: deps.hostPlatform === "linux" });
     for (const signal of ["SIGTERM", "SIGINT"]) processRef.once(signal, onSignal);
+    if (watchParentStdin) {
+      processRef.stdin.once("end", onSignal);
+      processRef.stdin.resume?.();
+    }
     watcher = await (options.watchConfig ?? watchCompanionConfig)({ config: deps.configStore,
       onChange: async next => {
         if (stopped) return;
