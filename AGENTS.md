@@ -1,13 +1,14 @@
 # AGENTS.md
 
-Agent Companion — 在 Codex 桌面端（macOS；Linux 预览）中注入红果短剧、Emby、代理状态与任务看板。
-不修改 app.asar 或应用签名：launchd 常驻 agent 监听 Codex 启动，刚打开且未带调试参数的 Codex
-在安全条件下被正常退出、以 loopback 随机端口重开，再经 CDP 注入卡片；设置页在 Codex 内（卡片区齿轮）。
+Agent Companion — 在 Codex 桌面端（macOS、Windows；Linux 预览）中注入红果短剧、Emby、代理状态与任务看板。
+不修改 app.asar 或应用签名：常驻 agent（macOS `launchd` / Windows 计划任务 + 无窗口 `agent-runner.exe`）监听 Codex 启动，
+刚打开且未带调试参数的 Codex 在安全条件下被温和退出（`NSRunningApplication.terminate()` / `WM_CLOSE`）、以 loopback 随机端口重开，
+再经 CDP 注入卡片；设置页在 Codex 内（卡片区齿轮）。
 Linux 不自动重开：用户级 `chatgpt.desktop` 覆盖菜单入口（`open-codex` 带调试参数启动），
 systemd 用户服务常驻发现并注入；主进程 cmdline 被 Chromium setproctitle 改写成空格拼接的一行。
 官方插件（MCP Apps）链路已彻底放弃并删除，不要再加回来。
-Antigravity（预览，macOS）是第二个宿主：后台 agent 里的 `antigravity-host.mjs` 经原生助手监听 Antigravity 启动，
-刚打开且未带调试参数（含后台启动与自动更新重启）的实例在安全条件下被正常退出、以 loopback 随机端口重开并注入，
+Antigravity（预览，macOS / Windows）是第二个宿主：后台 agent 里的 `antigravity-host.mjs` 经原生助手监听 Antigravity 启动，
+刚打开且未带调试参数（含后台启动与自动更新重启）的实例在安全条件下被温和退出、以 loopback 随机端口重开并注入，
 用户也可以随时用 `agent-companion antigravity [--restart]` 带调试端口打开；注入、卡片平台、设置页与 Codex 共用，
 按 `host` 区分页面适配器、会话定位与任务看板的数据源。
 
@@ -23,9 +24,9 @@ Antigravity（预览，macOS）是第二个宿主：后台 agent 里的 `antigra
   `launch-agent.mjs` 安装/卸载/状态/重启命令、`native-bridge.mjs` 原生助手封装、
   `linux-service.mjs` systemd 用户服务与菜单入口覆盖、`open-codex.mjs` Linux 菜单入口启动器、
   `antigravity-host.mjs` 发现并接上带调试端口的 Antigravity、`open-antigravity.mjs` 带端口打开 Antigravity
-- `packaging/mac-app/Native/` — 原生助手源码；`scripts/smoke-native.mjs` 只对 dummy app 冒烟
+- `packaging/mac-app/Native/` — macOS 原生助手源码；`packaging/win-app/Native/` — Windows 原生助手（`companion-native.exe`）与无窗口后台守护壳（`agent-runner.exe`）源码；`scripts/smoke-native.mjs` 只对 dummy app 冒烟
 - `src/platform/` — 平台差异集中处：`paths.mjs` 数据目录/PATH 查找/路径包含判断、
-  `processes.mjs` Linux `/proc` 进程发现、
+  `processes.mjs` Linux `/proc` 与 Windows 进程发现、
   `secret-store.mjs` 凭证存储（钥匙串 / DPAPI / Secret Service）
 - `src/platform/cards/` — 卡片插件：`catalog.mjs` 运行时从磁盘发现卡片（内置目录 + 用户目录）、
   `build.mjs` 把 `renderer.mjs` 打成 `renderer.js`、`manage.mjs` 安装/更新/卸载/链接、`scaffold.mjs` 骨架；

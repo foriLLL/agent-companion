@@ -333,28 +333,38 @@ test("提示开关：写进 Codex 实际读取的文件，跟随符号链接、�
   await assert.rejects(stat(join(codexHome, "AGENTS.md")), { code: "ENOENT" }, "文件是开关新建的，关掉后删除");
   await assert.rejects(stat(join(codexHome, "config.toml")), { code: "ENOENT" }, "config.toml 也是开关新建的");
 
-  // 用户的 AGENTS.md 是指向 dotfiles 的链接，权限 0600。
+  // 用户的 AGENTS.md 是指向 dotfiles 的链接，权限 0600（非管理员 Windows 默认无文件符号链接权限时跳过链接分支）。
   const real = join(codexHome, "dotfiles.md");
   await writeFile(real, "我的规则\n", { mode: 0o600 });
-  await symlink(real, join(codexHome, "AGENTS.md"));
+  let linkedAgents = true;
+  try {
+    await symlink(real, join(codexHome, "AGENTS.md"));
+  } catch (error) {
+    if (process.platform === "win32" && error?.code === "EPERM") linkedAgents = false;
+    else throw error;
+  }
+  const agentsTarget = linkedAgents ? real : join(codexHome, "AGENTS.md");
+  if (!linkedAgents) await writeFile(agentsTarget, "我的规则\n", { mode: 0o600 });
   await hint.set(true);
-  assert.ok(hasHint(await readFile(real, "utf8")));
-  assertMode(await stat(real), 0o600);
+  assert.ok(hasHint(await readFile(agentsTarget, "utf8")));
+  assertMode(await stat(agentsTarget), 0o600);
   await hint.set(false);
-  assert.equal(await readFile(real, "utf8"), "我的规则\n");
+  assert.equal(await readFile(agentsTarget, "utf8"), "我的规则\n");
 
-  // 链接指向的文件只有提示段：关掉后清空它，不删除用户的源文件、不留下断开的链接。
-  await writeFile(real, "");
-  await hint.set(true);
-  await hint.set(false);
-  assert.equal(await readFile(join(codexHome, "AGENTS.md"), "utf8"), "");
-  await writeFile(real, "我的规则\n");
+  if (linkedAgents) {
+    // 链接指向的文件只有提示段：关掉后清空它，不删除用户的源文件、不留下断开的链接。
+    await writeFile(real, "");
+    await hint.set(true);
+    await hint.set(false);
+    assert.equal(await readFile(join(codexHome, "AGENTS.md"), "utf8"), "");
+    await writeFile(real, "我的规则\n");
+  }
 
   // AGENTS.override.md 非空时 Codex 只读它。
   await writeFile(join(codexHome, "AGENTS.override.md"), "覆盖\n");
   await hint.set(true);
   assert.ok(hasHint(await readFile(join(codexHome, "AGENTS.override.md"), "utf8")));
-  assert.equal(await readFile(real, "utf8"), "我的规则\n");
+  assert.equal(await readFile(agentsTarget, "utf8"), "我的规则\n");
   await hint.set(false);
   assert.equal(await readFile(join(codexHome, "AGENTS.override.md"), "utf8"), "覆盖\n");
 });
@@ -405,33 +415,43 @@ test("config.toml 开关：保留原内容与 0600 权限、跟随符号链接�
   const hint = createPlanHint({ codexHome });
   const real = join(codexHome, "dotfiles-config.toml");
   await writeFile(real, CODEX_CONFIG, { mode: 0o600 });
-  await symlink(real, join(codexHome, "config.toml"));
+  let linkedConfig = true;
+  try {
+    await symlink(real, join(codexHome, "config.toml"));
+  } catch (error) {
+    if (process.platform === "win32" && error?.code === "EPERM") linkedConfig = false;
+    else throw error;
+  }
+  const configTarget = linkedConfig ? real : join(codexHome, "config.toml");
+  if (!linkedConfig) await writeFile(configTarget, CODEX_CONFIG, { mode: 0o600 });
   assert.equal(await hint.set(true), true);
-  assert.equal(await readFile(real, "utf8"), `${CODEX_CONFIG}\n${BLOCK}`);
-  assertMode(await stat(real), 0o600);
+  assert.equal(await readFile(configTarget, "utf8"), `${CODEX_CONFIG}\n${BLOCK}`);
+  assertMode(await stat(configTarget), 0o600);
   assert.equal((await hint.status()).planTool, "companion");
   await hint.set(false);
-  assert.equal(await readFile(real, "utf8"), CODEX_CONFIG);
+  assert.equal(await readFile(configTarget, "utf8"), CODEX_CONFIG);
   assert.equal((await hint.status()).planTool, "off");
 
   const own = `${CODEX_CONFIG}\n[tools.update_plan]\nenabled = false\n`;
-  await writeFile(real, own);
+  await writeFile(configTarget, own);
   await hint.set(true);
-  assert.equal(await readFile(real, "utf8"), own, "以用户的设置为准");
+  assert.equal(await readFile(configTarget, "utf8"), own, "以用户的设置为准");
   assert.equal((await hint.status()).planTool, "user");
   await hint.set(false);
-  assert.equal(await readFile(real, "utf8"), own);
+  assert.equal(await readFile(configTarget, "utf8"), own);
 
   const fresh = await withDir(t);
   const created = createPlanHint({ codexHome: fresh });
   await created.set(true);
   assertMode(await stat(join(fresh, "config.toml")), 0o600);
 
-  const broken = await withDir(t);
-  await symlink(join(broken, "missing.toml"), join(broken, "config.toml"));
-  const partial = createPlanHint({ codexHome: broken });
-  await assert.rejects(partial.set(true), { code: "PLAN_TOOL_CONFIG" });
-  assert.ok(hasHint(await readFile(join(broken, "AGENTS.md"), "utf8")), "提示照常写入");
+  if (linkedConfig) {
+    const broken = await withDir(t);
+    await symlink(join(broken, "missing.toml"), join(broken, "config.toml"));
+    const partial = createPlanHint({ codexHome: broken });
+    await assert.rejects(partial.set(true), { code: "PLAN_TOOL_CONFIG" });
+    assert.ok(hasHint(await readFile(join(broken, "AGENTS.md"), "utf8")), "提示照常写入");
+  }
 });
 
 test("任务看板服务：只在配置明确给出开关时动文件，看板或 Companion 停用时删除；平台把配置转给卡片服务", async () => {

@@ -259,8 +259,9 @@ test("单张用户卡片读不了（符号链接成环）只记成问题，内�
   await writeCard(builtin, "alpha");
   await writeCard(user, "good");
   await mkdir(user, { recursive: true });
-  await symlink(join(user, "loop-b"), join(user, "loop-a"));
-  await symlink(join(user, "loop-a"), join(user, "loop-b"));
+  const linkType = process.platform === "win32" ? "junction" : undefined;
+  await symlink(join(user, "loop-b"), join(user, "loop-a"), linkType);
+  await symlink(join(user, "loop-a"), join(user, "loop-b"), linkType);
   const catalog = new CardCatalog({ roots: [{ dir: builtin, source: "builtin" }, { dir: user, source: "user" }], logger: quiet });
   await catalog.load();
   assert.deepEqual(catalog.list().map(card => card.id).sort(), ["alpha", "good"]);
@@ -300,7 +301,7 @@ test("--path 不能借同前缀目录或符号链接指向仓库之外", async t
   await writeCard(join(repo, "cards"), "inside");
   await writeCard(join(root, "repo2"), "sibling");
   const outside = await writeCard(join(root, "outside"), "outside");
-  await symlink(outside, join(repo, "escape"));
+  await symlink(outside, join(repo, "escape"), process.platform === "win32" ? "junction" : undefined);
   const userDir = join(root, "user");
   assert.equal((await installCard({ source: repo, path: "cards/inside", userDir })).id, "inside");
   await assert.rejects(installCard({ source: repo, path: "../repo2", userDir }), { code: "INVALID_SOURCE" });

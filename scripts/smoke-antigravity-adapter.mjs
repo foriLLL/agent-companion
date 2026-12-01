@@ -9,13 +9,14 @@ import { reserveLoopbackPort } from "../src/launcher.mjs";
 import { listCdpTargets } from "../src/targets.mjs";
 import { createAntigravityAdapter } from "../src/renderer/adapters/antigravity.mjs";
 import { createAntigravityThreads } from "../src/renderer/adapters/antigravity-threads.mjs";
+import { resolveSmokeChrome } from "./smoke-chrome-path.mjs";
 
 const repoRoot = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
 
 // 只启动独立临时 Chrome profile；不访问用户 Antigravity 的 CDP 端口或数据。
 const port = await reserveLoopbackPort();
 const profile = await mkdtemp(path.join(os.tmpdir(), "companion-antigravity-adapter-"));
-const chrome = spawn("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome", [
+const chrome = spawn(resolveSmokeChrome(), [
   "--headless=new", "--disable-gpu", "--no-first-run", "--no-default-browser-check", "--window-size=1200,800",
   "--remote-debugging-address=127.0.0.1", `--remote-debugging-port=${port}`, `--user-data-dir=${profile}`, "about:blank"
 ], { stdio: "ignore" });
@@ -33,13 +34,15 @@ try {
     if (!connection) await new Promise((resolve) => setTimeout(resolve, 100));
   }
   assert.ok(connection, "独立 Chromium 必须启动");
+  await connection.send("Emulation.setDeviceMetricsOverride", { width: 1200, height: 800, deviceScaleFactor: 1, mobile: false });
   // pushState 需要同源的 http 页面，起一个只回空白页的本机服务。
   const evaluate = async (expression) => {
     const result = await connection.send("Runtime.evaluate", { expression, awaitPromise: true, returnByValue: true });
     if (result.exceptionDetails) throw new Error(result.exceptionDetails.exception?.description ?? result.exceptionDetails.text);
     return result.result.value;
   };
-  const key = async (type, extra = {}) => connection.send("Input.dispatchKeyEvent", { type, code: "KeyJ", key: "j", windowsVirtualKeyCode: 74, modifiers: 1 | 4, ...extra });
+  const toggleModifiers = process.platform === "darwin" ? (1 | 4) : (1 | 2);
+  const key = async (type, extra = {}) => connection.send("Input.dispatchKeyEvent", { type, code: "KeyJ", key: "j", windowsVirtualKeyCode: 74, modifiers: toggleModifiers, ...extra });
   const http = await import("node:http");
   const server = http.createServer(async (request, response) => {
     if (request.url?.startsWith("/src/")) {

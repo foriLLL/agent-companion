@@ -9,7 +9,7 @@ Inject an extensible card workbench into **ChatGPT** and **Antigravity** — shi
 <p>
   <a href="https://github.com/foriLLL/agent-companion/releases/latest"><img src="https://img.shields.io/github/v/release/foriLLL/agent-companion?style=flat-square&color=2f9e6e" alt="Latest Release" /></a>
   <a href="https://github.com/foriLLL/agent-companion/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/foriLLL/agent-companion/ci.yml?branch=main&style=flat-square&label=CI" alt="CI" /></a>
-  <img src="https://img.shields.io/badge/platform-macOS%20%7C%20Linux%20(preview)-555?style=flat-square" alt="Platform" />
+  <img src="https://img.shields.io/badge/platform-macOS%20%7C%20Windows%20%7C%20Linux%20(preview)-555?style=flat-square" alt="Platform" />
   <a href="LICENSE"><img src="https://img.shields.io/github/license/foriLLL/agent-companion?style=flat-square" alt="License" /></a>
   <a href="https://github.com/topics/agent-companion-card"><img src="https://img.shields.io/badge/plugins-agent--companion--card-0ea5e9?style=flat-square" alt="Card Plugins" /></a>
 </p>
@@ -39,10 +39,10 @@ When running multiple AI Agent sessions in parallel, two everyday moments stand 
 
 ## Supported Hosts & Platforms
 
-| Host | macOS (Apple Silicon / Intel) | Linux (x64 / ARM64) | Windows |
+| Host | macOS (Apple Silicon / Intel) | Windows (x64 / ARM64) | Linux (x64 / ARM64) |
 |---|---|---|---|
-| **ChatGPT Desktop** | **Supported** — `launchd` agent auto-reopens fresh launches (≤ 30s, foreground or background) with a loopback CDP port | **Preview** — overrides `chatgpt.desktop` menu entry + `systemd --user` service (no auto-quit) | Not yet |
-| **Antigravity** | **Preview** — same native auto-reopen on fresh launch & updates (≤ 30s, foreground or background), or `agent-companion antigravity [--restart]` | — | Not yet |
+| **ChatGPT Desktop** | **Supported** — `launchd` agent auto-reopens fresh launches (≤ 30s, foreground or background) with a loopback CDP port | **Supported** — Task Scheduler background service + `companion-native.exe` safe auto-reopen for Store/desktop fresh launches (≤ 30s) | **Preview** — overrides `chatgpt.desktop` menu entry + `systemd --user` service (no auto-quit) |
+| **Antigravity** | **Preview** — same native auto-reopen on fresh launch & updates (≤ 30s, foreground or background), or `agent-companion antigravity [--restart]` | **Preview** — same native auto-reopen on fresh launch (≤ 30s), or `node src/cli.mjs antigravity [--restart]` (toggle with `Ctrl+Alt+J`) | — |
 
 ---
 
@@ -59,7 +59,7 @@ agent-companion agent install
 
 Homebrew installs Node.js and FFmpeg automatically, builds the native macOS helper, and keeps the background service updated on new releases. Reopen **ChatGPT** or **Antigravity** once after installing to load the card workbench.
 
-### From Source (macOS / Linux)
+### From Source (macOS / Windows / Linux)
 
 ```sh
 git clone https://github.com/foriLLL/agent-companion.git
@@ -68,17 +68,18 @@ npm ci
 npm start
 ```
 
-`npm start` generates card bundles, compiles the macOS native helper (requires Xcode Command Line Tools), checks FFmpeg, and registers the login background service (`launchd` on macOS, `systemd --user` + desktop entry on Linux). Keep the repository in place after installing; update anytime with `git pull && npm ci && npm start`.
+`npm start` generates card bundles, compiles the native helper (Xcode Command Line Tools on macOS; built-in `.NET Framework` `csc.exe` on Windows, zero extra SDK required), checks FFmpeg, and registers the login background service (`launchd` on macOS, Task Scheduler + windowless `agent-runner.exe` on Windows, `systemd --user` + desktop entry on Linux). Keep the repository in place after installing; update anytime with `git pull && npm ci && npm start`.
 
 <details>
-<summary><strong>Requirements, Linux notes &amp; optional FFmpeg / HDR setup</strong></summary>
+<summary><strong>Requirements, Windows / Linux notes &amp; optional FFmpeg / HDR setup</strong></summary>
 
-- **Hosts**: ChatGPT desktop app on macOS (`/Applications/ChatGPT.app`) or official deb/rpm on Linux (`/usr/lib/chatgpt/ChatGPT`, override with `AGENT_COMPANION_CODEX_EXECUTABLE`), and Google Antigravity on macOS (`2.35+`).
-- **Source builds**: `git`, Node.js `22+`, npm (pinned Bun is included in devDependencies), and Xcode Command Line Tools (`xcode-select --install`) on macOS.
+- **Hosts**: ChatGPT desktop app on macOS (`/Applications/ChatGPT.app`), Windows Store/MSIX ChatGPT/Codex (`%LOCALAPPDATA%\Microsoft\WindowsApps\chatgpt-desktop.exe`, override with `AGENT_COMPANION_CODEX_APP`), or official deb/rpm on Linux (`/usr/lib/chatgpt/ChatGPT`, override with `AGENT_COMPANION_CODEX_EXECUTABLE`), and Google Antigravity on macOS / Windows (`2.35+`).
+- **Source builds**: `git`, Node.js `22+`, npm (pinned Bun is included in devDependencies), and Xcode Command Line Tools (`xcode-select --install`) on macOS; Windows compiles natively via built-in `csc.exe`.
+- **Windows**: registers a least-privilege logon Scheduled Task (`Agent Companion`) hosted by windowless `agent-runner.exe` (no admin required); Emby tokens are protected with Windows DPAPI; notifications use WinRT Toast; Antigravity popover toggle shortcut is `Ctrl+Alt+J` (`⌥⌘J` on macOS).
 - **Linux**: requires `systemd --user`; optional `notify-send` (reopen notifications) and `secret-tool` (Emby token storage; falls back to a `0600` file). Writes `~/.config/systemd/user/agent-companion-agent.service` and `~/.local/share/applications/chatgpt.desktop` (refuses to overwrite a custom entry). Always launch from the application menu; `chatgpt` from a terminal will not carry debugging flags.
-- **FFmpeg**: required for Hongguo playback and for Emby HEVC, EC-3, MKV, very high-bitrate streams, or image-based subtitles (not required for Task Board, Usage, Proxy, or Emby HLS/compatible MP4). Not bundled; resolved from `AGENT_COMPANION_FFMPEG`, `PATH`, or standard package-manager paths.
-  - macOS Dolby Vision (P5/P8 RPU → BT.709 SDR) and HDR10/HLG tone-mapping require `brew install ffmpeg-full molten-vk`.
-- **Data directories**: `~/Library/Application Support/agent-companion/` (macOS) · `~/.config/agent-companion/` (Linux).
+- **FFmpeg**: required for Hongguo playback and for Emby HEVC, EC-3, MKV, very high-bitrate streams, or image-based subtitles (not required for Task Board, Usage, Proxy, or Emby HLS/compatible MP4). Not bundled; resolved from `AGENT_COMPANION_FFMPEG`, `PATH`, or standard package-manager paths (`npm start` auto-installs via Homebrew on macOS and WinGet `Gyan.FFmpeg` on Windows when available; Windows uses `D3D11VA` + `NVENC`/`AMF`/`QSV`/`MediaFoundation` hardware acceleration automatically).
+  - Dolby Vision (P5/P8 RPU → BT.709 SDR) and HDR10/HLG tone-mapping require `libplacebo`: `brew install ffmpeg-full molten-vk` on macOS, or full-build `winget install Gyan.FFmpeg` (not `Essentials`) on Windows.
+- **Data directories**: `~/Library/Application Support/agent-companion/` (macOS) · `%APPDATA%\agent-companion\` (Windows) · `~/.config/agent-companion/` (Linux).
 - **Disable Antigravity host**: set `AGENT_COMPANION_ANTIGRAVITY=0`.
 
 </details>
@@ -245,7 +246,7 @@ flowchart LR
   Services -.->|"Sessions & Proxy"| Local["Local Disk &<br/>OS Keychain"]
 ```
 
-- **Safe auto-reopen (macOS)**: `companion-native` observes app launches via `NSWorkspace` and only requests a graceful `NSRunningApplication.terminate()` for fresh single instances within 30 seconds of launch (foreground or background; never `SIGKILL`), then reopens with a random loopback debugging port (using `--background` for background launches). Already-running baseline sessions and previously handled instances are persisted in `runtime.json` and never interrupted.
+- **Safe auto-reopen (macOS / Windows)**: `companion-native` (via `NSWorkspace` on macOS; Win32 PEB/window inspection and MSIX `AppExecutionAlias` resolution on Windows) only requests a graceful exit (`NSRunningApplication.terminate()` / `WM_CLOSE`, never `SIGKILL`/`TerminateProcess`) for fresh single instances within 30 seconds of launch (foreground or background), then reopens with a random loopback debugging port (without stealing focus on background launches). Already-running baseline sessions and previously handled instances are persisted in `runtime.json` and never interrupted.
 - **Adaptive host DOM integration**: Entry buttons and layout hooks degrade gracefully across host UI updates; run `npm run check:host` after a ChatGPT update to inspect adapter tiers.
 - **Automatic updates**: Homebrew installations check GitHub Releases every 6 hours and upgrade the background service without restarting ChatGPT or Antigravity (deferring restarts while media is playing).
 
@@ -267,8 +268,8 @@ Please report vulnerabilities privately via **[SECURITY.md](SECURITY.md)**.
 ## Known Limitations
 
 - The card UI is currently in **Simplified Chinese only**.
-- **Linux** is a preview (logged-in session layout is unverified); **Windows** is not supported yet.
-- **Antigravity** is a macOS preview; its task board decodes the local protobuf summary database and may need updates when Antigravity changes its schema.
+- **Linux** is a preview (logged-in session layout is unverified); on **Windows**, `Alt+Tab` is OS-reserved so the keyboard task switcher stays macOS-only.
+- **Antigravity** is a macOS / Windows preview; its task board decodes the local protobuf summary database and may need updates when Antigravity changes its schema.
 - Host apps already running without debugging flags before installation need one manual reopen (or `agent-companion antigravity --restart`).
 - Emby does not support Emby Connect, Live TV, audio libraries, DRM, or self-signed HTTPS certificates.
 - Host DOM updates may occasionally degrade layout placement until adapted (`npm run check:host`).
