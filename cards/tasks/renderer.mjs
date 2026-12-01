@@ -281,10 +281,10 @@ ${ROW_STYLE}
       color:inherit;background:var(--cc-card-bg,Canvas);font:inherit;font-size:13px;line-height:1.4;
       box-shadow:0 0 0 1px var(--cc-card-border,color-mix(in srgb,currentColor 14%,transparent)),0 12px 32px rgba(0,0,0,.14),0 2px 6px rgba(0,0,0,.05);
       opacity:0;transform:translateX(6px);transition:opacity .16s ease,transform .2s var(--ease),overlay .2s allow-discrete,display .2s allow-discrete}
-    @supports not selector(::-webkit-scrollbar){.peek{scrollbar-width:thin}}
-    .peek::-webkit-scrollbar{width:4px}
-    .peek::-webkit-scrollbar-thumb{background:color-mix(in srgb,currentColor 26%,transparent);border-radius:2px}
-    .peek::-webkit-scrollbar-track{background:transparent}
+    /* Windows 上换成 4px 细条；macOS 保持系统悬浮滚动条 */
+    :host([data-companion-os=windows]) .peek::-webkit-scrollbar{width:4px}
+    :host([data-companion-os=windows]) .peek::-webkit-scrollbar-thumb{background:color-mix(in srgb,currentColor 26%,transparent);border-radius:2px}
+    :host([data-companion-os=windows]) .peek::-webkit-scrollbar-track{background:transparent}
     .peek:popover-open{opacity:1;transform:none}
     @starting-style{.peek:popover-open{opacity:0;transform:translateX(6px)}}
 ${TRACE_STYLE}

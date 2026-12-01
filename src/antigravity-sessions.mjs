@@ -358,15 +358,19 @@ async function queryViaNodeSqlite(DatabaseSync, filePath, sql, platform) {
   try {
     return execute(filePath);
   } catch (error) {
-    if (!/\(14\)|unable to open|CANTOPEN/i.test(String(error?.message ?? error))) throw error;
+    // 建不了 -wal/-shm 时 node:sqlite 报 CANTOPEN(14)，或在 prepare 时报 READONLY_CANTINIT(1544，低 8 位为 8)。
+    const primary = Number(error?.errcode) & 0xff;
+    if (primary !== 14 && primary !== 8 && !/\(14\)|unable to open|CANTOPEN/i.test(String(error?.message ?? error))) throw error;
     return execute(sqliteImmutableUri(filePath, platform));
   }
 }
 
 // 库是 WAL 模式；Hub 关着、没有 -wal/-shm 时，只读连接建不了 shm 会报 CANTOPEN(14)，退回 immutable=1 快照读。
-// 默认优先使用 Node 内置 node:sqlite（无需额外安装 sqlite3.exe，Windows 开箱即用）；若运行环境不支持则退回 sqlite3 CLI。
+// Windows 没有自带 sqlite3 命令行，用 Node 内置的 node:sqlite（Node 22.13+）；macOS / Linux 保持原来的 sqlite3 CLI：
+// 异步子进程不占 agent 主线程，Bun 编译的 .app / Linux 版也没有 node:sqlite。node:sqlite 不可用时同样退回 CLI。
 export async function querySqlite(path, sql, {
-  execFileImpl, binary, platform = process.platform, useNodeSqlite = execFileImpl === undefined && binary === undefined
+  execFileImpl, binary, platform = process.platform,
+  useNodeSqlite = platform === "win32" && execFileImpl === undefined && binary === undefined
 } = {}) {
   if (useNodeSqlite) {
     const DatabaseSync = await loadNodeSqlite();

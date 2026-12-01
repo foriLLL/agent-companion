@@ -257,6 +257,10 @@ export function createHlsPlayer(scope, ui) {
     };
     const emitDiagnostics = () => onDiagnostics({ ...diagnostics });
 
+    // 后台明确报告、重试也不会好的配置问题（没装 FFmpeg、FFmpeg 缺 libplacebo 处理不了 HDR）：立刻停止并展示原因。
+    // 其它后台错误（FFmpeg 中途退出、到达末尾的 404 等）仍交给 hls.js 自己重试与恢复，最后失败时才带上后台原因，
+    // 并保留「重试」入口。MediaError 默认 retryable=false，不能据此判断是否该立刻放弃。
+    const TERMINAL_BACKEND_CODES = new Set(["FFMPEG_UNAVAILABLE", "HDR_TONEMAPPING_UNAVAILABLE"]);
     let lastBackendError = null;
     const readProxyHeader = (networkDetails, name) => {
       try {
@@ -412,9 +416,9 @@ export function createHlsPlayer(scope, ui) {
           const ErrorDetails = HlsClass.ErrorDetails || {};
           const backendError = data?.type === ErrorTypes.NETWORK_ERROR ? extractBackendError(data) : null;
 
-          // 本地代理或 RPC 已明确返回不可重试的诊断错误（如缺 libplacebo / FFmpeg 不可用）：
+          // 本地代理或 RPC 报告了重试无用的配置问题（如缺 libplacebo / FFmpeg 不可用）：
           // 立刻终止 hls.js 内部重试并把原始可读原因直接呈给用户，不回退、不覆盖成笼统文案。
-          if (backendError && backendError.retryable === false) {
+          if (backendError && TERMINAL_BACKEND_CODES.has(backendError.code)) {
             diagnostics.lastError = backendError.code || data.details || "HLS_FATAL";
             emitDiagnostics();
             try { hls.stopLoad?.(); } catch {}
@@ -481,7 +485,7 @@ export function createHlsPlayer(scope, ui) {
           onFailure(rpcError(
             backendError?.code || "HLS_FATAL",
             backendError?.message || "视频流播放失败，请返回后重试",
-            backendError ? backendError.retryable : true
+            true
           ));
         });
       }

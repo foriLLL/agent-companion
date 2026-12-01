@@ -34,10 +34,19 @@ function sanitizeHeaderText(value) {
   return compact.length > HEADER_TEXT_LIMIT ? `${compact.slice(0, HEADER_TEXT_LIMIT - 1)}…` : compact;
 }
 
+// Windows 的 Chromium 滚动条常驻且偏宽：在外框与每张卡片的宿主上标 data-companion-os="windows"，
+// 卡片与设置页的样式据此换成 4px 细条；其它平台不标记，保持系统滚动条。
+function isWindowsPage(win) {
+  const navigatorRef = win?.navigator;
+  return /^win/i.test(String(navigatorRef?.userAgentData?.platform || navigatorRef?.platform || ""));
+}
+
 // 外框属于平台；业务只能在内层 ShadowRoot 内渲染。
 export function createCardShell({ document: doc = document, hostId = "agent-companion-root", storage = null } = {}) {
+  const windowsPage = isWindowsPage(doc.defaultView);
   const host = doc.createElement("div");
   host.id = hostId;
+  if (windowsPage) host.setAttribute("data-companion-os", "windows");
   host.setAttribute("aria-label", "Companion 卡片");
   host.style.cssText = "display:block;width:100%;min-width:0;flex:none;color-scheme:light dark;pointer-events:auto";
   const root = host.attachShadow({ mode: "open" });
@@ -395,6 +404,7 @@ export function createCardShell({ document: doc = document, hostId = "agent-comp
       // 通知卡片内部 Shadow DOM 已有平台吸顶标题栏，允许卡片按需隐藏重复大标题。
       content.setAttribute("data-has-slot-bar", "true");
     }
+    if (windowsPage) content.setAttribute("data-companion-os", "windows");
     const cardRoot = content.attachShadow({ mode: "open" });
 
     const topGlow = doc.createElement("div");
