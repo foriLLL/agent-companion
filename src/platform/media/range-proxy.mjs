@@ -3,7 +3,8 @@ import { once } from "node:events";
 import { createServer } from "node:http";
 import { MediaError } from "./errors.mjs";
 
-const RANGE_CHUNK_BYTES = 1024 * 1024;
+const INITIAL_RANGE_CHUNK_BYTES = 1024 * 1024;
+const STREAM_RANGE_CHUNK_BYTES = 2 * 1024 * 1024;
 
 function cancelled(cause) {
   return new MediaError("CANCELLED", "FFmpeg 媒体处理已取消", { cause });
@@ -41,7 +42,8 @@ function readableStreamFrom(iterable) {
 
 // 为本机 FFmpeg 进程提供 127.0.0.1 HTTP Range 代理桥：
 // 凭据（X-Emby-Token）与 SSRF 校验全留在 Node/Bun 侧，不放进 FFmpeg 命令行参数；
-// 支持持续流（openRangeStream）断流自动续接与分块 Range（readRange）兼容路径。
+// 支持持续流（openRangeStream）断流自动续接、分块 Range（readRange）双缓冲预取，
+// 以及跨平台流级背压暂停（pause/resume），在无 SIGSTOP 的 Windows 上同样阻止 FFmpeg 失控满转。
 export class RangeProxy {
   constructor({ readRange = null, openRangeStream = null, onError, randomUUIDImpl = randomUUID }) {
     if (typeof readRange !== "function" && typeof openRangeStream !== "function") {
@@ -55,6 +57,38 @@ export class RangeProxy {
     this.serverRuntime = null;
     this.url = null;
     this.controllers = new Set();
+    this.paused = false;
+    this.resumeWaiters = new Set();
+  }
+
+  pause() {
+    this.paused = true;
+  }
+
+  resume() {
+    if (!this.paused) return;
+    this.paused = false;
+    for (const waiter of [...this.resumeWaiters]) waiter.resolve();
+    this.resumeWaiters.clear();
+  }
+
+  #waitIfPaused(signal) {
+    if (!this.paused) return Promise.resolve();
+    if (signal?.aborted) return Promise.reject(signal.reason ?? cancelled());
+    return new Promise((resolve, reject) => {
+      const onAbort = () => {
+        this.resumeWaiters.delete(entry);
+        reject(signal.reason ?? cancelled());
+      };
+      const entry = {
+        resolve: () => {
+          signal?.removeEventListener("abort", onAbort);
+          resolve();
+        }
+      };
+      this.resumeWaiters.add(entry);
+      signal?.addEventListener("abort", onAbort, { once: true });
+    });
   }
 
   async start() {
@@ -102,6 +136,7 @@ export class RangeProxy {
   }
 
   async close() {
+    this.resume();
     for (const controller of this.controllers) controller.abort(cancelled());
     this.controllers.clear();
     const server = this.server;
@@ -138,9 +173,10 @@ export class RangeProxy {
         await this.#pipeRangeStream(request, response, requested, controller.signal);
         return;
       }
+      await this.#waitIfPaused(controller.signal);
       const firstEnd = requested.end === null
-        ? requested.start + RANGE_CHUNK_BYTES - 1
-        : Math.min(requested.end, requested.start + RANGE_CHUNK_BYTES - 1);
+        ? requested.start + INITIAL_RANGE_CHUNK_BYTES - 1
+        : Math.min(requested.end, requested.start + INITIAL_RANGE_CHUNK_BYTES - 1);
       const first = await this.readRange({
         start: requested.start,
         end: firstEnd,
@@ -171,19 +207,52 @@ export class RangeProxy {
         return;
       }
 
-      let result = first;
-      let offset = requested.start;
-      while (!controller.signal.aborted) {
-        const bytes = result.bytes;
-        if (!(bytes instanceof Uint8Array) || bytes.byteLength === 0) break;
-        // FFmpeg 断开时 drain 永远不会来；带上 signal，连接关闭（controller 被 abort）就结束等待。
-        if (!response.write(Buffer.from(bytes))) await once(response, "drain", { signal: controller.signal });
-        offset = result.end + 1;
-        if (finalEnd !== null && offset > finalEnd) break;
-        const nextEnd = finalEnd === null
-          ? offset + RANGE_CHUNK_BYTES - 1
-          : Math.min(finalEnd, offset + RANGE_CHUNK_BYTES - 1);
-        result = await this.readRange({ start: offset, end: nextEnd, signal: controller.signal });
+      if (!(first.bytes instanceof Uint8Array) || first.bytes.byteLength === 0) {
+        response.end();
+        return;
+      }
+      // FFmpeg 断开时 drain 永远不会来；带上 signal，连接关闭（controller 被 abort）就结束等待。
+      if (!response.write(Buffer.from(first.bytes))) await once(response, "drain", { signal: controller.signal });
+      let offset = first.end + 1;
+      if (finalEnd !== null && offset > finalEnd) {
+        response.end();
+        return;
+      }
+
+      const fetchChunk = (chunkStart) => {
+        const chunkEnd = finalEnd === null
+          ? chunkStart + STREAM_RANGE_CHUNK_BYTES - 1
+          : Math.min(finalEnd, chunkStart + STREAM_RANGE_CHUNK_BYTES - 1);
+        return this.readRange({ start: chunkStart, end: chunkEnd, signal: controller.signal });
+      };
+
+      // 首块之后进入顺序流阶段：切到 2 MB 分块并保留至多 1 块预取，把公网 RTT 与 FFmpeg 编解码重叠。
+      let pending = null;
+      try {
+        await this.#waitIfPaused(controller.signal);
+        pending = fetchChunk(offset);
+        pending.catch(() => {});
+        while (!controller.signal.aborted) {
+          const result = await pending;
+          pending = null;
+          const bytes = result.bytes;
+          if (!(bytes instanceof Uint8Array) || bytes.byteLength === 0) break;
+          offset = result.end + 1;
+          const hasMore = finalEnd === null || offset <= finalEnd;
+          if (hasMore && !this.paused && !controller.signal.aborted) {
+            pending = fetchChunk(offset);
+            pending.catch(() => {});
+          }
+          if (!response.write(Buffer.from(bytes))) await once(response, "drain", { signal: controller.signal });
+          if (!hasMore) break;
+          if (!pending) {
+            await this.#waitIfPaused(controller.signal);
+            pending = fetchChunk(offset);
+            pending.catch(() => {});
+          }
+        }
+      } finally {
+        pending?.catch?.(() => {});
       }
       response.end();
     } catch (error) {
@@ -237,6 +306,7 @@ export class RangeProxy {
   }
 
   async #bunStreamResponse(request, requested, signal, cleanup) {
+    await this.#waitIfPaused(signal);
     const first = await this.openRangeStream({
       start: requested.start,
       end: request.method === "HEAD" ? requested.start : requested.end,
@@ -279,10 +349,13 @@ export class RangeProxy {
       try {
         while (!signal.aborted) {
           let received = 0;
+          const iterator = active.body[Symbol.asyncIterator]();
           try {
-            for await (const chunkValue of active.body) {
-              if (signal.aborted) throw signal.reason ?? cancelled();
-              let chunk = Buffer.from(chunkValue);
+            while (!signal.aborted) {
+              await owner.#waitIfPaused(signal);
+              const next = await iterator.next();
+              if (next.done) break;
+              let chunk = Buffer.from(next.value);
               if (finalEnd !== null) {
                 const remaining = finalEnd - offset + 1;
                 if (remaining <= 0) break;
@@ -299,6 +372,7 @@ export class RangeProxy {
             await cancelActive(error);
             if (received > 0) retries = 0;
             else if (++retries > 2) throw error;
+            await owner.#waitIfPaused(signal);
             active = await owner.openRangeStream({ start: offset, end: finalEnd, signal });
             continue;
           }
@@ -308,6 +382,7 @@ export class RangeProxy {
             throw new MediaError("MEDIA_STREAM_TRUNCATED", "媒体 CDN 流提前结束", { retryable: true });
           }
           retries = 0;
+          await owner.#waitIfPaused(signal);
           active = await owner.openRangeStream({ start: offset, end: finalEnd, signal });
         }
         throw signal.reason ?? cancelled();
@@ -323,9 +398,10 @@ export class RangeProxy {
   }
 
   async #bunChunkedResponse(request, requested, signal, cleanup) {
+    await this.#waitIfPaused(signal);
     const firstEnd = requested.end === null
-      ? requested.start + RANGE_CHUNK_BYTES - 1
-      : Math.min(requested.end, requested.start + RANGE_CHUNK_BYTES - 1);
+      ? requested.start + INITIAL_RANGE_CHUNK_BYTES - 1
+      : Math.min(requested.end, requested.start + INITIAL_RANGE_CHUNK_BYTES - 1);
     const first = await this.readRange({ start: requested.start, end: firstEnd, signal });
     const total = Number.isSafeInteger(first.total) ? first.total : null;
     const finalEnd = requested.end === null
@@ -349,25 +425,46 @@ export class RangeProxy {
 
     const owner = this;
     const body = readableStreamFrom((async function* () {
-      let result = first;
-      let offset = requested.start;
+      let pending = null;
+      const fetchChunk = (chunkStart) => {
+        const chunkEnd = finalEnd === null
+          ? chunkStart + STREAM_RANGE_CHUNK_BYTES - 1
+          : Math.min(finalEnd, chunkStart + STREAM_RANGE_CHUNK_BYTES - 1);
+        return owner.readRange({ start: chunkStart, end: chunkEnd, signal });
+      };
       try {
+        if (!(first.bytes instanceof Uint8Array) || first.bytes.byteLength === 0) return;
+        yield Buffer.from(first.bytes);
+        let offset = first.end + 1;
+        if (finalEnd !== null && offset > finalEnd) return;
+        await owner.#waitIfPaused(signal);
+        pending = fetchChunk(offset);
+        pending.catch(() => {});
         while (!signal.aborted) {
+          const result = await pending;
+          pending = null;
           const bytes = result.bytes;
           if (!(bytes instanceof Uint8Array) || bytes.byteLength === 0) return;
-          yield Buffer.from(bytes);
           offset = result.end + 1;
-          if (finalEnd !== null && offset > finalEnd) return;
-          const nextEnd = finalEnd === null
-            ? offset + RANGE_CHUNK_BYTES - 1
-            : Math.min(finalEnd, offset + RANGE_CHUNK_BYTES - 1);
-          result = await owner.readRange({ start: offset, end: nextEnd, signal });
+          const hasMore = finalEnd === null || offset <= finalEnd;
+          if (hasMore && !owner.paused && !signal.aborted) {
+            pending = fetchChunk(offset);
+            pending.catch(() => {});
+          }
+          yield Buffer.from(bytes);
+          if (!hasMore) return;
+          if (!pending) {
+            await owner.#waitIfPaused(signal);
+            pending = fetchChunk(offset);
+            pending.catch(() => {});
+          }
         }
         throw signal.reason ?? cancelled();
       } catch (error) {
         if (!["CANCELLED", "ABORTED"].includes(error?.code)) owner.onError?.(error);
         throw error;
       } finally {
+        pending?.catch?.(() => {});
         cleanup();
       }
     })());
@@ -411,6 +508,7 @@ export class RangeProxy {
 
     try {
       while (!signal.aborted) {
+        await this.#waitIfPaused(signal);
         const streamEnd = request.method === "HEAD" ? offset : finalEnd;
         active = await this.openRangeStream({
           start: offset,
@@ -425,10 +523,13 @@ export class RangeProxy {
         }
 
         let received = 0;
+        const iterator = active.body[Symbol.asyncIterator]();
         try {
-          for await (const chunkValue of active.body) {
-            if (signal.aborted) throw signal.reason ?? cancelled();
-            let chunk = Buffer.from(chunkValue);
+          while (!signal.aborted) {
+            await this.#waitIfPaused(signal);
+            const next = await iterator.next();
+            if (next.done) break;
+            let chunk = Buffer.from(next.value);
             if (finalEnd !== null) {
               const remaining = finalEnd - offset + 1;
               if (remaining <= 0) break;

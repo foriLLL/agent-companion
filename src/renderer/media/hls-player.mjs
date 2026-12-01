@@ -122,7 +122,7 @@ export function createHlsPlayer(scope, ui) {
 
   // 通用 hls.js RPC Loader：既可加载 Emby 远端 HLS（resource.load），
   // 也可加载本地 LocalHlsSession 分片（playback.hls.fetch）。
-  const createRpcLoaderClass = ({ method, buildParams }) => class CompanionHlsRpcLoader {
+  const createRpcLoaderClass = ({ method, buildParams, onRpcSuccess = null, onRpcError = null }) => class CompanionHlsRpcLoader {
     constructor() {
       this.context = null;
       this.callbacks = null;
@@ -179,6 +179,7 @@ export function createHlsPlayer(scope, ui) {
         this.stats.loading.end = end;
         this.settled = true;
         this.requestId = null;
+        onRpcSuccess?.();
         callbacks.onSuccess(
           { url: result?.url || context.url, data },
           this.stats,
@@ -190,6 +191,7 @@ export function createHlsPlayer(scope, ui) {
         this.settled = true;
         this.requestId = null;
         const normalized = toRpcError(errorValue);
+        onRpcError?.(normalized);
         const code = ["HLS_SEGMENT_EOF", "HLS_SEGMENT_OUT_OF_RANGE", "INVALID_HLS_RESOURCE"].includes(normalized.code) ? 404 : 0;
         callbacks.onError(
           { code, text: normalized.message },
@@ -255,6 +257,32 @@ export function createHlsPlayer(scope, ui) {
     };
     const emitDiagnostics = () => onDiagnostics({ ...diagnostics });
 
+    let lastBackendError = null;
+    const readProxyHeader = (networkDetails, name) => {
+      try {
+        if (typeof networkDetails?.getResponseHeader === "function") return networkDetails.getResponseHeader(name);
+        if (typeof networkDetails?.headers?.get === "function") return networkDetails.headers.get(name);
+      } catch {}
+      return null;
+    };
+    const extractBackendError = (data) => {
+      const headerCode = readProxyHeader(data?.networkDetails, "X-Companion-Error-Code");
+      const rawMessage = readProxyHeader(data?.networkDetails, "X-Companion-Error-Message");
+      const rawRetryable = readProxyHeader(data?.networkDetails, "X-Companion-Error-Retryable");
+      if (headerCode || rawMessage) {
+        let message = "";
+        if (rawMessage) {
+          try { message = decodeURIComponent(rawMessage); } catch { message = rawMessage; }
+        }
+        return {
+          code: headerCode || "HLS_FATAL",
+          message: message || "视频流播放失败，请返回后重试",
+          retryable: rawRetryable === "false" ? false : true
+        };
+      }
+      return lastBackendError;
+    };
+
     const rpcLoader = createRpcLoaderClass({
       method: rpcMethod,
       buildParams: buildRpcParams ?? (isLocalFmp4
@@ -263,7 +291,19 @@ export function createHlsPlayer(scope, ui) {
             url: context.url,
             responseType: context.responseType === "arraybuffer" ? "arraybuffer" : "text",
             resourceType: "hls"
-          }))
+          })),
+      onRpcSuccess: () => {
+        lastBackendError = null;
+      },
+      onRpcError: (normalized) => {
+        if (normalized?.code || normalized?.message) {
+          lastBackendError = {
+            code: normalized.code || "HLS_FATAL",
+            message: normalized.message || "视频流播放失败，请返回后重试",
+            retryable: normalized.retryable !== false
+          };
+        }
+      }
     });
 
     let activeHls = null;
@@ -370,11 +410,23 @@ export function createHlsPlayer(scope, ui) {
           if (data?.event === "demuxerWorker") reportWorkerFallback();
           const ErrorTypes = HlsClass.ErrorTypes || {};
           const ErrorDetails = HlsClass.ErrorDetails || {};
+          const backendError = data?.type === ErrorTypes.NETWORK_ERROR ? extractBackendError(data) : null;
+
+          // 本地代理或 RPC 已明确返回不可重试的诊断错误（如缺 libplacebo / FFmpeg 不可用）：
+          // 立刻终止 hls.js 内部重试并把原始可读原因直接呈给用户，不回退、不覆盖成笼统文案。
+          if (backendError && backendError.retryable === false) {
+            diagnostics.lastError = backendError.code || data.details || "HLS_FATAL";
+            emitDiagnostics();
+            try { hls.stopLoad?.(); } catch {}
+            onFailure(rpcError(backendError.code || "HLS_FATAL", backendError.message, false));
+            return;
+          }
 
           // 宿主若意外拦截了 127.0.0.1 loopback，首次清单加载网络失败时自动无缝降级到 RPC Loader。
           if (
             useProxy
             && !proxyFallbackUsed
+            && !backendError
             && data?.type === ErrorTypes.NETWORK_ERROR
             && !data?.frag
           ) {
@@ -424,9 +476,13 @@ export function createHlsPlayer(scope, ui) {
             try { hls.recoverMediaError(); return; } catch {}
           }
 
-          diagnostics.lastError = data.details || data.type || "HLS_FATAL";
+          diagnostics.lastError = backendError?.code || data.details || data.type || "HLS_FATAL";
           emitDiagnostics();
-          onFailure(rpcError("HLS_FATAL", "视频流播放失败，请返回后重试", true));
+          onFailure(rpcError(
+            backendError?.code || "HLS_FATAL",
+            backendError?.message || "视频流播放失败，请返回后重试",
+            backendError ? backendError.retryable : true
+          ));
         });
       }
 

@@ -25,15 +25,99 @@ const MIN_TRAILING_SEGMENT_SECONDS = 0.25;
 
 const execFileAsync = promisify(execFile);
 const colorSupport = new Map();
+const hardwareSupport = new Map();
 
-export async function requireToneMappingSupport(ffmpegPath, { execFileImpl = execFileAsync } = {}) {
+export const HARDWARE_VIDEO_PROFILES = Object.freeze({
+  videotoolbox: Object.freeze({ name: "videotoolbox", hwaccel: "videotoolbox", encoder: "h264_videotoolbox" }),
+  nvenc: Object.freeze({ name: "nvenc", hwaccel: "d3d11va", encoder: "h264_nvenc" }),
+  amf: Object.freeze({ name: "amf", hwaccel: "d3d11va", encoder: "h264_amf" }),
+  qsv: Object.freeze({ name: "qsv", hwaccel: "d3d11va", encoder: "h264_qsv" }),
+  mf: Object.freeze({ name: "mf", hwaccel: "d3d11va", encoder: "h264_mf" })
+});
+
+// Windows 硬件编码探测顺序：独立/核显原厂 SDK 优先，MediaFoundation 硬件 MFT 兜底。
+const WINDOWS_HARDWARE_CANDIDATES = Object.freeze([
+  { profile: HARDWARE_VIDEO_PROFILES.nvenc, probeArgs: ["-c:v", "h264_nvenc", "-preset", "p4", "-rc", "vbr"] },
+  { profile: HARDWARE_VIDEO_PROFILES.amf, probeArgs: ["-c:v", "h264_amf", "-usage", "transcoding", "-quality", "speed", "-rc", "vbr_peak"] },
+  { profile: HARDWARE_VIDEO_PROFILES.qsv, probeArgs: ["-c:v", "h264_qsv", "-preset", "veryfast"] },
+  { profile: HARDWARE_VIDEO_PROFILES.mf, probeArgs: ["-c:v", "h264_mf", "-hw_encoding", "true"] }
+]);
+
+function resolveHardwareProfile(hardwareVideo) {
+  if (!hardwareVideo) return null;
+  if (hardwareVideo === true) return HARDWARE_VIDEO_PROFILES.videotoolbox;
+  if (typeof hardwareVideo === "string") return HARDWARE_VIDEO_PROFILES[hardwareVideo] ?? null;
+  if (typeof hardwareVideo === "object" && typeof hardwareVideo.encoder === "string" && hardwareVideo.encoder) {
+    return hardwareVideo;
+  }
+  return null;
+}
+
+export async function detectHardwareVideoProfile(ffmpegPath, {
+  platform = process.platform,
+  execFileImpl = execFileAsync
+} = {}) {
+  if (!ffmpegPath) return null;
+  if (platform === "darwin") return HARDWARE_VIDEO_PROFILES.videotoolbox;
+  if (platform !== "win32") return null;
+
+  const useCache = execFileImpl === execFileAsync;
+  const cacheKey = `${platform}:${ffmpegPath}`;
+  if (useCache && hardwareSupport.has(cacheKey)) return hardwareSupport.get(cacheKey);
+
+  const probe = (async () => {
+    let encoderList = "";
+    try {
+      const { stdout } = await execFileImpl(ffmpegPath, ["-hide_banner", "-loglevel", "error", "-encoders"], {
+        timeout: 5_000,
+        maxBuffer: 512 * 1024,
+        windowsHide: true
+      });
+      encoderList = String(stdout ?? "");
+    } catch {
+      return null;
+    }
+
+    for (const candidate of WINDOWS_HARDWARE_CANDIDATES) {
+      const encoderPattern = new RegExp(`\\b${candidate.profile.encoder}\\b`);
+      if (!encoderPattern.test(encoderList)) continue;
+      try {
+        await execFileImpl(ffmpegPath, [
+          "-hide_banner", "-loglevel", "error", "-nostdin",
+          "-f", "lavfi", "-i", "color=size=128x128:rate=24:duration=0.1",
+          "-frames:v", "2", "-pix_fmt", "yuv420p",
+          ...candidate.probeArgs,
+          "-f", "null", "-"
+        ], {
+          timeout: 8_000,
+          maxBuffer: 64 * 1024,
+          windowsHide: true
+        });
+        return candidate.profile;
+      } catch {
+        // 该 GPU/驱动不可用，继续尝试下一个候选硬件编码器。
+      }
+    }
+    return null;
+  })();
+
+  if (useCache) hardwareSupport.set(cacheKey, probe);
+  return probe;
+}
+
+export async function requireToneMappingSupport(ffmpegPath, { execFileImpl = execFileAsync, platform = process.platform } = {}) {
   if (!colorSupport.has(ffmpegPath)) {
     const probe = execFileImpl(ffmpegPath, [
       "-hide_banner", "-loglevel", "error", "-nostdin", "-f", "lavfi", "-i", "color=size=16x16:duration=0.04",
       "-vf", SDR_TONE_MAP_FILTER, "-frames:v", "1", "-f", "null", "-"
-    ], { timeout: 15_000, maxBuffer: 32 * 1024 }).then(() => true).catch(() => {
+    ], { timeout: 15_000, maxBuffer: 32 * 1024, windowsHide: true }).then(() => true).catch(() => {
       colorSupport.delete(ffmpegPath);
-      throw new MediaError("HDR_TONEMAPPING_UNAVAILABLE", "当前 FFmpeg 无法处理杜比视界/HDR 色彩；请安装 brew install ffmpeg-full molten-vk（含 libplacebo 与 macOS Vulkan 驱动），或通过 AGENT_COMPANION_FFMPEG 指定支持该滤镜的 FFmpeg");
+      const installHint = platform === "darwin"
+        ? "请安装 brew install ffmpeg-full molten-vk（含 libplacebo 与 macOS Vulkan 驱动）"
+        : platform === "win32"
+          ? "请安装包含 libplacebo 的 FFmpeg full 版本（如 winget install Gyan.FFmpeg）"
+          : "请安装包含 libplacebo 的 FFmpeg 版本";
+      throw new MediaError("HDR_TONEMAPPING_UNAVAILABLE", `当前 FFmpeg 无法处理杜比视界/HDR 色彩；${installHint}，或通过 AGENT_COMPANION_FFMPEG 指定支持该滤镜的 FFmpeg`);
     });
     colorSupport.set(ffmpegPath, probe);
   }
@@ -159,6 +243,12 @@ function redactFfmpegDetail(line) {
     .slice(0, 300);
 }
 
+// FFmpeg 的 hls 封装器与字幕滤镜内部按 "/" 拆分目录：在 Windows 上必须把反斜杠转为正斜杠，
+// 否则 -hls_fmp4_init_filename init.mp4 会被写到进程当前工作目录而非 outputDir。
+function toFfmpegPath(filePath) {
+  return String(filePath).replace(/\\/g, "/");
+}
+
 // 滤镜参数要过 FFmpeg 的两层解析：先按选项值转义（\ ' :），再按滤镜图转义（\ ' [ ] , ;）。
 function filterValue(value) {
   const text = String(value);
@@ -232,7 +322,8 @@ export function buildLocalHlsArguments({
   if (!subtitleTrack) {
     args.push("-probesize", "1048576", "-analyzeduration", "1000000");
   }
-  const hardwareEncode = hardwareVideo && !strategy.copyVideo;
+  const hwProfile = strategy.copyVideo ? null : resolveHardwareProfile(hardwareVideo);
+  const hardwareEncode = Boolean(hwProfile);
   const color = videoColorInfo(mediaSource);
   const colorFilter = color.requiresToneMapping ? `${SDR_TONE_MAP_FILTER},` : "";
   const sourceHeight = Number(videoStreamOf(mediaSource)?.Height);
@@ -249,7 +340,7 @@ export function buildLocalHlsArguments({
   const subtitleFromFile = Boolean(subtitleTrack && subtitleFile);
   const externalGraphicSubtitle = subtitleFromFile && !styledText;
 
-  if (hardwareEncode) args.push("-hwaccel", "videotoolbox");
+  if (hardwareEncode && hwProfile.hwaccel) args.push("-hwaccel", hwProfile.hwaccel);
   if (decryptionKey) args.push("-decryption_key", decryptionKey);
   if (startTimeSeconds > 0) args.push("-ss", startTimeSeconds.toFixed(3));
   if (subtitleTrack && !subtitleTrack.isExternal && needsDurationFix) args.push("-fix_sub_duration");
@@ -262,7 +353,7 @@ export function buildLocalHlsArguments({
 
   if (subtitleTrack) {
     if (styledText) {
-      const subtitleInput = subtitleFromFile ? subtitleFile : inputUrl;
+      const subtitleInput = subtitleFromFile ? toFfmpegPath(subtitleFile) : inputUrl;
       if (!subtitleInput) {
         throw new MediaError("SUBTITLE_SOURCE_MISSING", "外挂字幕缺少可供 FFmpeg 使用的数据");
       }
@@ -306,17 +397,79 @@ export function buildLocalHlsArguments({
   if (strategy.copyVideo) {
     args.push("-c:v", "copy");
   } else if (hardwareEncode) {
-    args.push(
-      "-c:v", "h264_videotoolbox",
-      "-b:v", profile.bitrate,
-      "-maxrate", profile.maxrate,
-      "-bufsize", profile.bufsize,
-      "-realtime", "true",
-      "-allow_sw", "true",
-      "-pix_fmt", "yuv420p",
-      "-g", String(gopFrames),
-      "-force_key_frames", keyframeExpr
-    );
+    if (hwProfile.encoder === "h264_videotoolbox") {
+      args.push(
+        "-c:v", "h264_videotoolbox",
+        "-b:v", profile.bitrate,
+        "-maxrate", profile.maxrate,
+        "-bufsize", profile.bufsize,
+        "-realtime", "true",
+        "-allow_sw", "true",
+        "-pix_fmt", "yuv420p",
+        "-g", String(gopFrames),
+        "-force_key_frames", keyframeExpr
+      );
+    } else if (hwProfile.encoder === "h264_nvenc") {
+      args.push(
+        "-c:v", "h264_nvenc",
+        "-preset", "p4",
+        "-rc", "vbr",
+        "-b:v", profile.bitrate,
+        "-maxrate", profile.maxrate,
+        "-bufsize", profile.bufsize,
+        "-pix_fmt", "yuv420p",
+        "-g", String(gopFrames),
+        "-forced-idr", "1",
+        "-force_key_frames", keyframeExpr
+      );
+    } else if (hwProfile.encoder === "h264_amf") {
+      args.push(
+        "-c:v", "h264_amf",
+        "-usage", "transcoding",
+        "-quality", "speed",
+        "-rc", "vbr_peak",
+        "-b:v", profile.bitrate,
+        "-maxrate", profile.maxrate,
+        "-bufsize", profile.bufsize,
+        "-pix_fmt", "yuv420p",
+        "-g", String(gopFrames),
+        "-forced_idr", "true",
+        "-force_key_frames", keyframeExpr
+      );
+    } else if (hwProfile.encoder === "h264_qsv") {
+      args.push(
+        "-c:v", "h264_qsv",
+        "-preset", "veryfast",
+        "-b:v", profile.bitrate,
+        "-maxrate", profile.maxrate,
+        "-bufsize", profile.bufsize,
+        "-pix_fmt", "yuv420p",
+        "-g", String(gopFrames),
+        "-forced_idr", "1",
+        "-force_key_frames", keyframeExpr
+      );
+    } else if (hwProfile.encoder === "h264_mf") {
+      args.push(
+        "-c:v", "h264_mf",
+        "-hw_encoding", "true",
+        "-b:v", profile.bitrate,
+        "-maxrate", profile.maxrate,
+        "-bufsize", profile.bufsize,
+        "-pix_fmt", "yuv420p",
+        "-g", String(gopFrames),
+        "-force_key_frames", keyframeExpr
+      );
+    } else {
+      args.push(
+        "-c:v", hwProfile.encoder,
+        "-b:v", profile.bitrate,
+        "-maxrate", profile.maxrate,
+        "-bufsize", profile.bufsize,
+        "-pix_fmt", "yuv420p",
+        "-g", String(gopFrames),
+        "-force_key_frames", keyframeExpr
+      );
+    }
   } else {
     args.push(
       "-c:v", "libx264",
@@ -347,11 +500,11 @@ export function buildLocalHlsArguments({
     "-hls_time", String(segmentSeconds),
     "-hls_segment_type", "fmp4",
     "-hls_fmp4_init_filename", "init.mp4",
-    "-hls_segment_filename", join(outputDir, "seg_%d.m4s"),
+    "-hls_segment_filename", toFfmpegPath(join(outputDir, "seg_%d.m4s")),
     "-hls_flags", "independent_segments+temp_file",
     "-start_number", String(Math.max(0, startSegmentIndex)),
     "-hls_list_size", "0",
-    join(outputDir, "live.m3u8")
+    toFfmpegPath(join(outputDir, "live.m3u8"))
   );
   return args;
 }
@@ -385,6 +538,7 @@ export class LocalHlsSession {
     subtitleData = null,
     ffmpegPathImpl = resolveFfmpegPath({ preferFull: videoColorInfo(mediaSource).requiresToneMapping }),
     toneMappingSupportImpl = requireToneMappingSupport,
+    hardwareProbeImpl = undefined,
     spawnImpl = spawn,
     randomUUIDImpl = randomUUID,
     platform = process.platform,
@@ -394,9 +548,14 @@ export class LocalHlsSession {
       throw new TypeError("inputUrl 或 readRange/openRangeStream 必须至少提供一个");
     }
     if (!ffmpegPathImpl) {
+      const hint = platform === "win32"
+        ? "请运行 winget install Gyan.FFmpeg"
+        : platform === "linux"
+          ? "请运行 sudo apt install ffmpeg"
+          : "请运行 brew install ffmpeg";
       throw new MediaError(
         "FFMPEG_UNAVAILABLE",
-        "未找到系统 FFmpeg；请运行 brew install ffmpeg，或设置 AGENT_COMPANION_FFMPEG"
+        `未找到系统 FFmpeg；${hint}，或设置 AGENT_COMPANION_FFMPEG`
       );
     }
     this.ffmpegPath = ffmpegPathImpl;
@@ -425,7 +584,16 @@ export class LocalHlsSession {
     const forceSoftware = ["1", "true", "yes", "on"]
       .includes(String(env?.AGENT_COMPANION_FORCE_SW_ENCODE ?? "").trim().toLowerCase());
     this.platform = platform;
-    this.hardwareVideo = platform === "darwin" && !forceSoftware;
+    this.forceSoftware = forceSoftware;
+    this.hardwareFallbackToSw = false;
+    this.hardwareProfile = !forceSoftware && platform === "darwin"
+      ? HARDWARE_VIDEO_PROFILES.videotoolbox
+      : null;
+    this.hardwareVideo = Boolean(this.hardwareProfile);
+    this.hardwareProbeImpl = hardwareProbeImpl !== undefined
+      ? hardwareProbeImpl
+      : (spawnImpl === spawn ? detectHardwareVideoProfile : null);
+    this.hardwareProbeDone = forceSoftware || platform !== "win32" || typeof this.hardwareProbeImpl !== "function";
     this.proxy = inputUrl ? null : new RangeProxy({
       readRange,
       openRangeStream,
@@ -544,7 +712,7 @@ export class LocalHlsSession {
     const dir = this.workDir;
     this.workDir = null;
     this.subtitleFile = null;
-    if (dir) void rm(dir, { recursive: true, force: true });
+    if (dir) void rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 20 }).catch(() => {});
   }
 
   async #prepareWorkspace(signal) {
@@ -553,6 +721,15 @@ export class LocalHlsSession {
       this.workDirPromise = (async () => {
         if (this.color.requiresToneMapping) {
           await this.toneMappingSupportImpl(this.ffmpegPath);
+        }
+        if (!this.hardwareProbeDone && !this.hardwareFallbackToSw && !this.strategy.copyVideo) {
+          this.hardwareProbeDone = true;
+          try {
+            this.hardwareProfile = await this.hardwareProbeImpl(this.ffmpegPath, { platform: this.platform });
+          } catch {
+            this.hardwareProfile = null;
+          }
+          this.hardwareVideo = Boolean(this.hardwareProfile);
         }
         this.#assertAlive();
         const dir = await mkdtemp(join(tmpdir(), "agent-companion-hls-"));
@@ -636,11 +813,18 @@ export class LocalHlsSession {
     this.#assertAlive();
     if (signal?.aborted) throw signal.reason ?? cancelled();
 
-    this.generation += 1;
-    const generation = this.generation;
     const previousDir = this.activeRun?.dir ?? null;
     this.#stopActiveRun(cancelled());
     if (previousDir) void rm(previousDir, { recursive: true, force: true }).catch(() => {});
+
+    const hardwareProfile = this.hardwareFallbackToSw ? null : this.hardwareProfile;
+    return this.#launchRun(startSegmentIndex, { workDir, inputUrl, hardwareProfile });
+  }
+
+  async #launchRun(startSegmentIndex, { workDir, inputUrl, hardwareProfile, replacingRun = null }) {
+    this.proxy?.resume();
+    this.generation += 1;
+    const generation = this.generation;
 
     const runDir = join(workDir, `run-${generation}`);
     await mkdir(runDir, { recursive: true });
@@ -661,24 +845,33 @@ export class LocalHlsSession {
       segmentSeconds: this.segmentSeconds,
       outputDir: runDir,
       maxHeight: this.maxHeight,
-      hardwareVideo: this.hardwareVideo,
+      hardwareVideo: hardwareProfile ?? false,
       decryptionKey: this.decryptionKey
     });
 
     const child = this.spawnImpl(this.ffmpegPath, args, {
+      cwd: runDir,
       stdio: ["ignore", "ignore", "pipe"],
       windowsHide: true
     });
 
+    const waiters = new Map();
+    if (replacingRun) {
+      for (const [index, set] of replacingRun.waiters) waiters.set(index, set);
+      replacingRun.waiters.clear();
+    }
+
     const run = {
       generation,
       dir: runDir,
+      inputUrl,
       playlistPath: join(runDir, "live.m3u8"),
       initPath: join(runDir, "init.mp4"),
       startIndex: startSegmentIndex,
       highestProduced: startSegmentIndex - 1,
+      hardwareAttempt: Boolean(hardwareProfile && !this.strategy.copyVideo),
       segments: new Map(),
-      waiters: new Map(),
+      waiters,
       child,
       stderr: "",
       paused: false,
@@ -713,6 +906,20 @@ export class LocalHlsSession {
           this.#settleEndedRunWaiters(run);
           return;
         }
+        // 硬件编解码在极少数特殊片源/驱动限制下首片前即退出时，自动无感降级到 libx264 软编重试一次，
+        // 保留在途 init/segment 等待者，绝不直接向用户甩错。
+        if (
+          run.hardwareAttempt
+          && run.highestProduced < run.startIndex
+          && !this.hardwareFallbackToSw
+          && !run.failed
+        ) {
+          this.hardwareFallbackToSw = true;
+          this.hardwareProfile = null;
+          this.hardwareVideo = false;
+          void this.#fallbackToSoftwareRun(run);
+          return;
+        }
         const detail = redactFfmpegDetail(run.stderr.trim().split(/\r?\n/).slice(-1)[0]);
         const suffix = detail ? `：${detail}` : "";
         const error = run.failed ?? new MediaError(
@@ -729,6 +936,23 @@ export class LocalHlsSession {
     }, POLL_INTERVAL_MS);
 
     return run;
+  }
+
+  async #fallbackToSoftwareRun(failedRun) {
+    if (this.destroyed || failedRun.generation !== this.generation || !this.workDir) return;
+    const failedDir = failedRun.dir;
+    try {
+      await this.#launchRun(failedRun.startIndex, {
+        workDir: this.workDir,
+        inputUrl: failedRun.inputUrl,
+        hardwareProfile: null,
+        replacingRun: failedRun
+      });
+      if (failedDir) void rm(failedDir, { recursive: true, force: true }).catch(() => {});
+    } catch (error) {
+      if (this.destroyed || error?.code === "CANCELLED") return;
+      if (this.activeRun === failedRun) this.#failRun(failedRun, error);
+    }
   }
 
   // 串行扫描清单：如果轮询扫描仍在进行时进程退出（close）触发补扫，
@@ -753,12 +977,21 @@ export class LocalHlsSession {
 
   async #scanRunOnce(run) {
     if (run.generation !== this.generation || this.destroyed) return;
-    let playlistText;
-    try {
-      playlistText = await readFile(run.playlistPath, "utf8");
-    } catch {
-      return;
+    let playlistText = null;
+    for (let attempt = 0; attempt < 4; attempt += 1) {
+      try {
+        playlistText = await readFile(run.playlistPath, "utf8");
+        break;
+      } catch (error) {
+        if (attempt < 3 && ["EPERM", "EBUSY", "EACCES"].includes(error?.code)) {
+          await new Promise((resolve) => setTimeout(resolve, 15));
+          if (run.generation !== this.generation || this.destroyed) return;
+          continue;
+        }
+        return;
+      }
     }
+    if (playlistText === null) return;
     if (run.generation !== this.generation || this.destroyed) return;
 
     const produced = parseProducedSegments(playlistText);
@@ -810,8 +1043,16 @@ export class LocalHlsSession {
   }
 
   #maybePauseRun(run) {
-    if (this.platform === "win32" || !run.child || run.paused || run.ended) return;
+    if (!run.child || run.paused || run.ended || !this.initBytes) return;
     if (run.highestProduced >= this.lastRequestedIndex + MAX_AHEAD_SEGMENTS) {
+      if (this.platform === "win32") {
+        // Windows 无 POSIX SIGSTOP：改为暂停本机 RangeProxy 供流，FFmpeg 消费完缓冲后自然阻塞在 recv()，
+        // CPU / GPU / 网络占用立刻归零，等播放器消耗缓冲后再恢复供流。
+        if (!this.proxy) return;
+        this.proxy.pause();
+        run.paused = true;
+        return;
+      }
       try {
         run.child.kill("SIGSTOP");
         run.paused = true;
@@ -819,13 +1060,24 @@ export class LocalHlsSession {
     }
   }
 
+  #resumeRun(run) {
+    if (!run?.paused || run.ended) return;
+    if (this.platform === "win32") {
+      this.proxy?.resume();
+      run.paused = false;
+      return;
+    }
+    if (!run.child) return;
+    try {
+      run.child.kill("SIGCONT");
+      run.paused = false;
+    } catch {}
+  }
+
   #maybeResumeRun(run) {
-    if (!run?.child || !run.paused || run.ended) return;
+    if (!run?.paused || run.ended) return;
     if (run.highestProduced < this.lastRequestedIndex + MAX_AHEAD_SEGMENTS) {
-      try {
-        run.child.kill("SIGCONT");
-        run.paused = false;
-      } catch {}
+      this.#resumeRun(run);
     }
   }
 
@@ -845,6 +1097,7 @@ export class LocalHlsSession {
     const run = this.activeRun;
     if (!run) return Promise.reject(cancelled());
     if (run.segments.has(index)) return readFile(run.segments.get(index));
+    if (run.paused) this.#resumeRun(run);
     if (run.failed) return Promise.reject(run.failed);
     if (run.ended) {
       return Promise.reject(new MediaError("HLS_SEGMENT_EOF", "已到达媒体末尾", { status: 404 }));
@@ -933,6 +1186,7 @@ export class LocalHlsSession {
   }
 
   #stopActiveRun(reason) {
+    this.proxy?.resume();
     const run = this.activeRun;
     this.activeRun = null;
     if (!run) return;
@@ -952,6 +1206,10 @@ export class LocalHlsSession {
   #killChild(run) {
     const child = run.child;
     run.child = null;
+    if (run.paused && this.platform === "win32") {
+      this.proxy?.resume();
+      run.paused = false;
+    }
     if (!child) return;
     child.stderr?.destroy?.();
     if (child.exitCode === null && child.signalCode === null) {

@@ -48,6 +48,7 @@ export function resolveFfmpegPath({
     paths.join(execDir, binary),
     ...(platform === "darwin" ? [paths.join(execDir, "..", "Resources", "ffmpeg")] : []),
     ...(preferFull && platform === "darwin" ? ["/opt/homebrew/opt/ffmpeg-full/bin/ffmpeg", "/usr/local/opt/ffmpeg-full/bin/ffmpeg"] : []),
+    ...(preferFull && platform === "win32" && env.LOCALAPPDATA ? [paths.join(env.LOCALAPPDATA, "Microsoft", "WinGet", "Links", "ffmpeg.exe")] : []),
     ...searchPathCandidates([binary], { platform, env }),
     ...platformCandidates(platform, env, paths)
   ];
