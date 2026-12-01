@@ -319,7 +319,11 @@ export class HlsProxy {
         : error?.code === "INVALID_HLS_RESOURCE" || error?.code === "HLS_SEGMENT_OUT_OF_RANGE" || error?.code === "HLS_SEGMENT_EOF"
           ? 404
           : 502;
-      this.#sendError(response, status, status === 404 ? "not found" : "bad gateway");
+      this.#sendError(response, status, status === 404 ? "not found" : "bad gateway", {
+        code: typeof error?.code === "string" ? error.code : null,
+        detail: typeof error?.message === "string" ? error.message : null,
+        retryable: typeof error?.retryable === "boolean" ? error.retryable : null
+      });
       return;
     }
     if (signal.aborted || response.destroyed) return;
@@ -469,15 +473,28 @@ export class HlsProxy {
     response.end();
   }
 
-  #sendError(response, status, message) {
+  #sendError(response, status, message, meta = null) {
     if (response.writableEnded || response.destroyed) return;
     const body = String(message);
-    response.writeHead(status, {
+    const headers = {
       "Content-Type": "text/plain; charset=utf-8",
       "Content-Length": String(Buffer.byteLength(body)),
       "Access-Control-Allow-Origin": "*",
       "Cache-Control": "no-store"
-    });
+    };
+    if (meta?.code || meta?.detail) {
+      headers["Access-Control-Expose-Headers"] = "X-Companion-Error-Code, X-Companion-Error-Message, X-Companion-Error-Retryable";
+      if (meta.code && /^[A-Z0-9_:-]{1,80}$/i.test(meta.code)) {
+        headers["X-Companion-Error-Code"] = meta.code;
+      }
+      if (meta.detail) {
+        headers["X-Companion-Error-Message"] = encodeURIComponent(String(meta.detail).slice(0, 400));
+      }
+      if (typeof meta.retryable === "boolean") {
+        headers["X-Companion-Error-Retryable"] = meta.retryable ? "true" : "false";
+      }
+    }
+    response.writeHead(status, headers);
     response.end(body);
   }
 }

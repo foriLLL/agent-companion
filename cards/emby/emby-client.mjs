@@ -335,7 +335,8 @@ function parseIncludedCurlResponse(output) {
 
 function directCurlRequest(url, { method = "GET", headers = {}, signal } = {}) {
   return new Promise((resolve, reject) => {
-    const child = spawn("/usr/bin/curl", ["--config", "-"], {
+    const curlBin = process.platform === "win32" ? "curl.exe" : "/usr/bin/curl";
+    const child = spawn(curlBin, ["--config", "-"], {
       stdio: ["pipe", "pipe", "pipe"],
       windowsHide: true
     });

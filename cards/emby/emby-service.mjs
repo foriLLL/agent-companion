@@ -2034,7 +2034,20 @@ export class EmbyService {
     try {
       await this.hlsProxy.start();
       return this.hlsProxy.registerLocal({
-        readResource: (resource, options) => localHlsSession.readResource(resource, options)
+        readResource: async (resource, options) => {
+          try {
+            return await localHlsSession.readResource(resource, options);
+          } catch (error) {
+            if (!options?.signal?.aborted && !["CANCELLED", "PLAYBACK_NOT_FOUND", "HLS_SEGMENT_EOF", "HLS_SEGMENT_OUT_OF_RANGE"].includes(error?.code)) {
+              this.#log("warn", "Emby 本地 HLS 资源读取失败", {
+                resource,
+                code: error?.code,
+                message: error?.message
+              });
+            }
+            throw error;
+          }
+        }
       });
     } catch (error) {
       this.#log("warn", "本地 HLS 回环代理不可用，回退到有界 RPC 加载通道", {
