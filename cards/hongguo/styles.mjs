@@ -105,8 +105,12 @@ export const cardStyles = `
           overflow-y: auto;
           /* 内层滚到底不再链式带动外层 rail（此前 y:auto 会把 Emby 卡顶走） */
           overscroll-behavior: contain;
-          scrollbar-width: thin;
-          scrollbar-color: rgba(127,127,127,.34) transparent;
+        }
+        @supports not selector(::-webkit-scrollbar) {
+          .hg-scroll {
+            scrollbar-width: thin;
+            scrollbar-color: rgba(127,127,127,.34) transparent;
+          }
         }
         .hg-scroll::-webkit-scrollbar { width: 4px; }
         .hg-scroll::-webkit-scrollbar-thumb { background: rgba(127,127,127,.34); border-radius: 2px; }

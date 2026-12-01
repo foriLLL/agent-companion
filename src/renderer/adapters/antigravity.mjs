@@ -67,6 +67,10 @@ export function createAntigravityAdapter({ host, placement = "standalone-button"
   const document = host.ownerDocument;
   const window = document.defaultView;
   const { MutationObserver } = window;
+  const isMac = /mac|darwin/i.test(String(window.navigator?.userAgentData?.platform ?? window.navigator?.platform ?? ""));
+  const TOGGLE_HINT = isMac ? "⌥⌘J" : "Ctrl+Alt+J";
+  const isToggleShortcut = (event) => event.code === "KeyJ" && event.altKey && !event.shiftKey
+    && (isMac ? (event.metaKey && !event.ctrlKey) : (event.ctrlKey && !event.metaKey));
   const reportError = (error) => { try { onError?.(error); } catch {} };
   let disposed = false;
   let open = false;
@@ -144,7 +148,7 @@ export function createAntigravityAdapter({ host, placement = "standalone-button"
     button{all:unset;box-sizing:border-box;width:34px;height:34px;border-radius:10px;display:grid;place-items:center;cursor:pointer;
       background:var(--hg-panel-bg,#fff);color:var(--hg-panel-color,#1f1f1f);box-shadow:var(--hg-panel-shadow)}
     button:hover{filter:brightness(.96)} button[aria-expanded=true]{outline:2px solid color-mix(in srgb,currentColor 30%,transparent)}
-  </style><button type="button" aria-label="Agent Companion" title="Agent Companion  ⌥⌘J" aria-expanded="false">${ICON}</button>`;
+  </style><button type="button" aria-label="Agent Companion" title="Agent Companion  ${TOGGLE_HINT}" aria-expanded="false">${ICON}</button>`;
   const floatingButton = floatingRoot.querySelector("button");
   document.documentElement.append(floating);
 
@@ -592,7 +596,7 @@ export function createAntigravityAdapter({ host, placement = "standalone-button"
     button.type = "button";
     button.setAttribute(ENTRY_MARK, tier);
     button.setAttribute("aria-label", "Agent Companion");
-    button.title = "Agent Companion  ⌥⌘J";
+    button.title = `Agent Companion  ${TOGGLE_HINT}`;
     // 尺寸、圆角、悬停色都来自原生按钮；它若正处于选中态，换回普通态的两个 class。
     button.className = reference.className;
     button.classList.remove(...SELECTED_CLASSES);
@@ -1129,9 +1133,9 @@ export function createAntigravityAdapter({ host, placement = "standalone-button"
   // 面板打开后点对话、点输入框都不收起；只由入口按钮、⌥⌘J 或打开原生 Overview 开关收起。
   // Esc 只在焦点落在卡片里时收起：输入框里的 Esc 是 Antigravity 自己的（例如停止生成）。
   const ownsEvent = (event) => event.composedPath().some((node) => isOwnNode(node));
-  // ⌥⌘J 在 window 捕获阶段处理，先于页面里的任何快捷键。
+  // macOS 用 ⌥⌘J，Windows / Linux 用 Ctrl+Alt+J，在 window 捕获阶段处理，先于页面里的任何快捷键。
   const onToggleKeyDown = (event) => {
-    if (event.code !== "KeyJ" || !event.metaKey || !event.altKey || event.shiftKey || event.ctrlKey) return;
+    if (!isToggleShortcut(event)) return;
     event.preventDefault();
     event.stopPropagation();
     setOpen(!open);
@@ -1238,7 +1242,7 @@ export function createAntigravityAdapter({ host, placement = "standalone-button"
   const onShortcutActivity = (event) => {
     if (disposed || rail.hidden || ownsEvent(event)) return;
     if (!(event.metaKey || event.ctrlKey || event.altKey)) return;
-    if (event.code === "KeyJ" && event.metaKey && event.altKey && !event.shiftKey && !event.ctrlKey) return;
+    if (isToggleShortcut(event)) return;
     trackMotion(MOTION_BURST_MS);
   };
   const isOwnChildList = (record) => record.type === "childList"

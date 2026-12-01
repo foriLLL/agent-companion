@@ -69,7 +69,7 @@ export function createCodexAdapter({ host, placement = "standalone-button", onVi
   const scrollRootStyleProperties = [
     "width", "min-width", "max-width", "height", "min-height", "max-height",
     "margin-left", "padding-left", "box-sizing", "overflow-x", "overflow-y",
-    "overscroll-behavior", "pointer-events"
+    "overscroll-behavior", "scrollbar-width", "pointer-events"
   ];
 
   const restorePopoverPanel = () => {
@@ -166,6 +166,7 @@ export function createCodexAdapter({ host, placement = "standalone-button", onVi
     scrollRoot.style.setProperty("overflow-x", "hidden", "important");
     scrollRoot.style.setProperty("overflow-y", "auto", "important");
     scrollRoot.style.setProperty("overscroll-behavior", "contain", "important");
+    scrollRoot.style.setProperty("scrollbar-width", "none", "important");
     scrollRoot.style.setProperty("pointer-events", "auto", "important");
     if (summary.mode === "animated-summary") {
       const bounds = summary.floatingRoot.getBoundingClientRect();
@@ -522,9 +523,10 @@ export function createCodexAdapter({ host, placement = "standalone-button", onVi
       .drawer {
         position:absolute; top:88px; right:0; max-height:calc(100% - 88px);
         width:min(${PANEL_WIDTH + 24}px, 100%); padding:12px 8px 16px 16px;
-        overflow:auto; overscroll-behavior:contain; pointer-events:auto;
+        overflow:auto; overscroll-behavior:contain; scrollbar-width:none; pointer-events:auto;
         -webkit-app-region:no-drag; transform-origin:top right;
       }
+      .drawer::-webkit-scrollbar { display:none; }
       .drawer[hidden] { display:none; }
       @media (prefers-color-scheme:dark) {
         button { color:var(--color-token-text-primary, #ececec); background:var(--color-token-dropdown-background, #252525); }
@@ -637,17 +639,29 @@ export function createCodexAdapter({ host, placement = "standalone-button", onVi
       if (toolbarHost.style.getPropertyValue("--cc-entry-opacity") !== opacity) toolbarHost.style.setProperty("--cc-entry-opacity", opacity);
     } else toolbarHost.style.removeProperty("--cc-entry-opacity");
   };
+  // Windows 版 Codex 顶部有一条系统菜单栏（role="menubar"，高度约 36px），真正的内容工具栏位于其下方。
+  const measureTitlebarCeiling = () => {
+    const menubar = document.querySelector('[role="menubar"]');
+    if (!menubar) return 0;
+    const rect = menubar.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0 || rect.top < 0 || rect.bottom > 48) return 0;
+    const bar = menubar.parentElement?.getBoundingClientRect();
+    const bottom = bar && bar.top >= 0 && bar.bottom <= 48 && bar.height >= rect.height ? bar.bottom : rect.bottom;
+    return Math.ceil(bottom);
+  };
   const placeToolbarEntry = () => {
     // Summary 优先；按钮改名或移走时仍可放在 Share 后面。只借位置，不驱动原生按钮。
     // 容器由实际 flex 布局确定，不依赖类名、固定祖先层数或一定存在 header 标签。
-    const inTitlebar = (rect) => rect.width > 0 && rect.height > 0 && rect.top >= 0 && rect.bottom <= 64 && rect.left >= window.innerWidth / 2;
-    let candidates = Array.from(document.querySelectorAll('header button, [role="toolbar"] button'));
-    // 标题栏不再用 header / toolbar 标签时，只按位置取窗口顶部右半边的按钮。
+    const ceiling = measureTitlebarCeiling();
+    const inTitlebar = (rect) => rect.width > 0 && rect.height > 0 && rect.top >= ceiling && rect.bottom <= ceiling + 64 && rect.left >= window.innerWidth / 2;
+    let candidates = Array.from(document.querySelectorAll('header button, [role="toolbar"] button'))
+      .filter((button) => inTitlebar(button.getBoundingClientRect()));
+    // 标题栏不再用 header / toolbar 标签（或 header 里只有左侧按钮）时，按位置取顶部右半边的按钮。
     if (!candidates.length) candidates = Array.from(document.querySelectorAll("button")).filter((button) => inTitlebar(button.getBoundingClientRect()));
     const shareLabel = /^(?:share|分享|共享|共有|공유|compartir|partager|teilen)$/i;
     const isShare = (button) => [button.getAttribute("aria-label"), button.getAttribute("title"), button.textContent]
       .some((text) => shareLabel.test((text ?? "").trim()));
-    // 新版标题栏右侧可能只剩一个按钮（如 New tab），所在分组也只有它一个：
+    // 新版标题栏右侧可能只剩一个按钮（如 New tab / 显示标签页），所在分组也只有它一个：
     // 兜底放在最右侧按钮的左边，不按文案匹配，原生按钮仍贴窗口边缘。
     const trailing = candidates
       .map((trigger) => ({ trigger, rect: trigger.getBoundingClientRect() }))
@@ -666,7 +680,19 @@ export function createCodexAdapter({ host, placement = "standalone-button", onVi
       while (group) {
         const style = getComputedStyle(group);
         if ((style.display === "flex" || style.display === "inline-flex")
-          && style.flexDirection === "row" && group.querySelectorAll("button").length >= minButtons) break;
+          && style.flexDirection === "row" && group.querySelectorAll("button").length >= minButtons) {
+          // 跳过贴身包裹单个图标按钮的胶囊容器（与按钮同宽），把入口放到外层带间距的工具栏 flex 容器里。
+          const parent = group.parentElement;
+          const parentStyle = parent ? getComputedStyle(parent) : null;
+          const tightWrapper = minButtons === 1
+            && group.children.length === 1
+            && group.getBoundingClientRect().width <= anchor.getBoundingClientRect().width + 4
+            && parent && parent !== header
+            && (parentStyle.display === "flex" || parentStyle.display === "inline-flex")
+            && parentStyle.flexDirection === "row"
+            && parent.getBoundingClientRect().height <= 64;
+          if (!tightWrapper) break;
+        }
         // 没有 header 作边界时，不能一路爬到整页的横向布局里去。
         if (group === header || (!header && group.getBoundingClientRect().height > 64)) { group = null; break; }
         anchor = group;
@@ -1207,11 +1233,16 @@ export function createCodexAdapter({ host, placement = "standalone-button", onVi
     restoreAnimationColumn();
     restoreOuterScroller();
     const inToolbar = placeToolbarEntry();
+    const ceiling = measureTitlebarCeiling();
     // Codex 启动画面只有 logo、没有任何按钮（入口在 ShadowRoot 内不计入）；此时不显示悬浮入口，
     // 等界面渲染出按钮后由 observer 重新放置。
     const appReady = Boolean(document.querySelector("button"));
     companionButton.hidden = inToolbar || !appReady;
-    const drawerTop = inToolbar ? "48px" : "88px";
+    companionButton.style.top = `${48 + ceiling}px`;
+    const toolbarBottom = inToolbar ? Math.ceil(toolbarHost.getBoundingClientRect().bottom) : 0;
+    const drawerTop = inToolbar
+      ? `${toolbarBottom > 48 ? toolbarBottom + 6 : 48}px`
+      : `${88 + ceiling}px`;
     ownedRail.style.top = drawerTop;
     ownedRail.style.maxHeight = `calc(100% - ${drawerTop})`;
     const nativeOpen = openSummaryTrigger();

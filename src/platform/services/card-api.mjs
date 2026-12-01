@@ -14,10 +14,17 @@ export { CARD_API_VERSION };
 
 const execFileAsync = promisify(execFile);
 
-// Codex 的会话深链由 ChatGPT.app 注册，只在 macOS 可用；侧栏里找不到条目时作为兜底。
+// Codex 的会话深链由桌面端注册（macOS / Windows 可用）；侧栏里找不到条目时作为兜底。
 async function openCodexThread(id, { platform = process.platform, execFileImpl = execFileAsync } = {}) {
-  if (platform !== "darwin") throw rpcError("UNSUPPORTED", "此系统暂不支持从看板打开会话");
-  await execFileImpl("/usr/bin/open", [`codex://threads/${id}`], { timeout: 5000 });
+  if (platform === "darwin") {
+    await execFileImpl("/usr/bin/open", [`codex://threads/${id}`], { timeout: 5000 });
+    return;
+  }
+  if (platform === "win32") {
+    await execFileImpl("rundll32.exe", ["url.dll,FileProtocolHandler", `codex://threads/${id}`], { timeout: 5000, windowsHide: true });
+    return;
+  }
+  throw rpcError("UNSUPPORTED", "此系统暂不支持从看板打开会话");
 }
 
 // Antigravity 的会话由页面里的路由直接打开（ctx.threads.reveal），没有可用的深链。
