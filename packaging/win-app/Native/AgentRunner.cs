@@ -51,6 +51,40 @@ namespace AgentCompanionRunner {
       return list;
     }
 
+    private static string RegistryPath(EnvironmentVariableTarget target) {
+      try {
+        return Environment.GetEnvironmentVariable("Path", target);
+      } catch {
+        return null;
+      }
+    }
+
+    // 安装时记下的 PATH 在前，再补上注册表里当前的系统 + 用户 PATH 中缺少的条目。
+    // service.json 里的 PATH 是 npm start 那一刻的快照，计划任务服务给的环境也可能是旧的：
+    // npm start 期间 winget 新装的 FFmpeg、之后用户自己加进 PATH 的工具，都要靠这里在 agent
+    // 重新拉起（重启、崩溃恢复、自动更新）后被找到，不必重新安装 Companion。
+    private static string MergePath(string recorded) {
+      var parts = new List<string>();
+      var seen = new Dictionary<string, bool>(StringComparer.OrdinalIgnoreCase);
+      string[] sources = new string[] {
+        recorded,
+        RegistryPath(EnvironmentVariableTarget.Machine),
+        RegistryPath(EnvironmentVariableTarget.User)
+      };
+      foreach (string source in sources) {
+        if (string.IsNullOrEmpty(source)) continue;
+        foreach (string raw in source.Split(';')) {
+          string entry = Environment.ExpandEnvironmentVariables(raw.Trim());
+          if (entry.Length == 0) continue;
+          string key = entry.TrimEnd('\\');
+          if (seen.ContainsKey(key)) continue;
+          seen[key] = true;
+          parts.Add(entry);
+        }
+      }
+      return string.Join(";", parts.ToArray());
+    }
+
     private static readonly object LogLock = new object();
 
     private static void AppendLog(string path, string line) {
@@ -157,6 +191,8 @@ namespace AgentCompanionRunner {
               }
             }
           }
+          string mergedPath = MergePath(psi.EnvironmentVariables["PATH"]);
+          if (mergedPath.Length > 0) psi.EnvironmentVariables["PATH"] = mergedPath;
           psi.EnvironmentVariables["AGENT_COMPANION_PARENT_STDIN_SHUTDOWN"] = "1";
 
           int exitCode = 1;
