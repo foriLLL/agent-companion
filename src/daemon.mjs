@@ -20,11 +20,45 @@ export async function notifyMacos(title, message, { execFileImpl = execFileAsync
   }
 }
 
+const WINDOWS_TOAST_SCRIPT = [
+  "$null = [Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime]",
+  "$null = [Windows.Data.Xml.Dom.XmlDocument, Windows.Data.Xml.Dom.XmlDocument, ContentType = WindowsRuntime]",
+  "$title = [System.Security.SecurityElement]::Escape($env:AGENT_COMPANION_NOTIFY_TITLE)",
+  "$body = [System.Security.SecurityElement]::Escape($env:AGENT_COMPANION_NOTIFY_BODY)",
+  "$xml = New-Object Windows.Data.Xml.Dom.XmlDocument",
+  "$xml.LoadXml(\"<toast><visual><binding template='ToastText02'><text id='1'>$title</text><text id='2'>$body</text></binding></visual></toast>\")",
+  "$appId = '{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\\WindowsPowerShell\\v1.0\\powershell.exe'",
+  "[Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier($appId).Show([Windows.UI.Notifications.ToastNotification]::new($xml))"
+].join("; ");
+
 /**
- * 按平台发桌面通知：macOS 用 osascript，Linux 用 notify-send（libnotify，未安装时静默失败）。
+ * Windows 原生 Toast 通知（零依赖，走环境变量传参避免脚本注入）。失败静默。
+ */
+export async function notifyWindows(title, message, { execFileImpl = execFileAsync, env = process.env } = {}) {
+  try {
+    await execFileImpl("powershell.exe", [
+      "-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", WINDOWS_TOAST_SCRIPT
+    ], {
+      timeout: 5000,
+      windowsHide: true,
+      env: {
+        ...env,
+        AGENT_COMPANION_NOTIFY_TITLE: String(title),
+        AGENT_COMPANION_NOTIFY_BODY: String(message)
+      }
+    });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * 按平台发桌面通知：macOS 用 osascript，Windows 用 WinRT Toast，Linux 用 notify-send（失败静默）。
  */
 export async function notifyDesktop(title, message, { platform = process.platform, execFileImpl = execFileAsync } = {}) {
   if (platform === "darwin") return notifyMacos(title, message, { execFileImpl });
+  if (platform === "win32") return notifyWindows(title, message, { execFileImpl });
   if (platform !== "linux") return false;
   try {
     await execFileImpl("notify-send", ["--app-name=Agent Companion", "--", String(title), String(message)]);

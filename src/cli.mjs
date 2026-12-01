@@ -384,8 +384,8 @@ if (import.meta.main ?? (process.argv[1] && import.meta.url === pathToFileURL(pr
       (error) => console.error(`[agent-companion] 旧数据目录迁移失败，继续使用新目录：${error.message}`))
     .then(() => runCli(process.argv.slice(2), {
       mainThreadWatchdog: process.env.AGENT_COMPANION_WATCHDOG !== "0",
-      // 后台服务顺带接管带调试端口启动的 Antigravity（目前只有 macOS 版）。
-      antigravity: process.platform === "darwin" && process.env.AGENT_COMPANION_ANTIGRAVITY !== "0"
+      // 后台服务顺带接管带调试端口启动的 Antigravity（macOS 与 Windows）。
+      antigravity: (process.platform === "darwin" || process.platform === "win32") && process.env.AGENT_COMPANION_ANTIGRAVITY !== "0"
     })).catch((error) => {
     console.error(JSON.stringify({ error: { code: error.code ?? "CLI_ERROR", message: error.message, ...(error.revision === undefined ? {} : { revision: error.revision }) } }));
     process.exitCode = 1;

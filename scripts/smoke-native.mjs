@@ -7,6 +7,7 @@ import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { buildNative } from "./build-native.mjs";
+import { runWindowsNativeSmoke } from "./smoke-native-windows.mjs";
 import { createNativeBridge } from "../src/agent/native-bridge.mjs";
 
 const execFileAsync = promisify(execFile);
@@ -46,7 +47,11 @@ async function main() {
     await assertSafeSmokeApp(suppliedApp);
     throw new Error("冒烟只运行脚本在临时目录编译的 dummy app，不接管已有应用");
   }
-  if (process.platform !== "darwin") throw new Error("原生冒烟需要 macOS GUI 会话");
+  if (process.platform === "win32") {
+    await runWindowsNativeSmoke({ interactive });
+    return;
+  }
+  if (process.platform !== "darwin") throw new Error("原生冒烟需要 macOS 或 Windows GUI 会话");
   const root = await mkdtemp(join(tmpdir(), "companion-native-smoke-"));
   const appPath = join(root, "Companion Native Dummy.app");
   const helperPath = join(root, "companion-native");

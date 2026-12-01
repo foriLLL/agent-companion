@@ -8,13 +8,34 @@ const execFileAsync = promisify(execFile);
 const maxOutputBytes = 1024 * 1024;
 
 export function resolveNativeHelperPath({
-  env = process.env, execPath = process.execPath, cwd = process.cwd(), arch = process.arch
+  env = process.env, execPath = process.execPath, cwd = process.cwd(), arch = process.arch, platform = process.platform
 } = {}) {
   const override = env.AGENT_COMPANION_NATIVE_HELPER;
+  const candidates = platform === "win32"
+    ? [
+      typeof override === "string" && override.trim() ? resolve(cwd, override) : null,
+      resolve(dirname(execPath), "companion-native.exe"),
+      ["x64", "arm64"].includes(arch) ? join(cwd, "dist", "native", `win32-${arch}`, "companion-native.exe") : null
+    ]
+    : [
+      typeof override === "string" && override.trim() ? resolve(cwd, override) : null,
+      resolve(dirname(execPath), "../Helpers/companion-native"),
+      ["arm64", "x64"].includes(arch) ? join(cwd, "dist", "native", `darwin-${arch}`, "companion-native") : null
+    ];
+  return candidates.find((candidate) => {
+    try { return candidate !== null && statSync(candidate).isFile(); }
+    catch { return false; }
+  }) ?? null;
+}
+
+export function resolveWindowsRunnerPath({
+  env = process.env, execPath = process.execPath, cwd = process.cwd(), arch = process.arch
+} = {}) {
+  const override = env.AGENT_COMPANION_WINDOWS_RUNNER;
   const candidates = [
     typeof override === "string" && override.trim() ? resolve(cwd, override) : null,
-    resolve(dirname(execPath), "../Helpers/companion-native"),
-    ["arm64", "x64"].includes(arch) ? join(cwd, "dist", "native", `darwin-${arch}`, "companion-native") : null
+    resolve(dirname(execPath), "agent-runner.exe"),
+    ["x64", "arm64"].includes(arch) ? join(cwd, "dist", "native", `win32-${arch}`, "agent-runner.exe") : null
   ];
   return candidates.find((candidate) => {
     try { return candidate !== null && statSync(candidate).isFile(); }
@@ -66,7 +87,7 @@ function appendOptional(args, entries) {
 
 // execFileImpl 与仓库其他包装器一致，使用 Promise<{stdout, stderr}>；spawnImpl 使用 Node ChildProcess 接口。
 export function createNativeBridge({
-  helperPath, appPath, execFileImpl = execFileAsync, spawnImpl = spawn, timeoutMs = 35_000
+  helperPath, appPath, execFileImpl = execFileAsync, spawnImpl = spawn, timeoutMs = 35_000, platform = process.platform
 } = {}) {
   if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) throw new TypeError("timeoutMs 必须为正数");
   const commandArgs = (action, args = []) => (action === "version" ? ["--version"] : [action, "--app", appPath, ...args]);
@@ -88,7 +109,8 @@ export function createNativeBridge({
     let timedOut = false;
     try {
       const pending = execFileImpl(helperPath, commandArgs(action, args), {
-        encoding: "utf8", timeout: timeoutMs, killSignal: "SIGTERM", maxBuffer: maxOutputBytes
+        encoding: "utf8", timeout: timeoutMs, killSignal: "SIGTERM", maxBuffer: maxOutputBytes,
+        ...(platform === "win32" ? { windowsHide: true } : {})
       });
       const { stdout } = await Promise.race([
         pending,
@@ -160,7 +182,10 @@ export function createNativeBridge({
     };
     try {
       requirePaths();
-      child = spawnImpl(helperPath, commandArgs("watch"), { stdio: ["pipe", "pipe", "pipe"] });
+      child = spawnImpl(helperPath, commandArgs("watch"), {
+        stdio: ["pipe", "pipe", "pipe"],
+        ...(platform === "win32" ? { windowsHide: true } : {})
+      });
       child.stdout.on("data", (chunk) => consume(typeof chunk === "string" ? chunk : decoder.write(chunk)));
       child.stderr.resume();
       child.stdin.on("error", (cause) => finish(failure("NATIVE_FAILED", "原生助手 watch 输入管道失败", cause), { stop: true }));

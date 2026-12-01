@@ -4,6 +4,7 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { promisify } from "node:util";
 import { notifyDesktop } from "../daemon.mjs";
 import { buildProxyLaunchEnv, buildProxyServerArgs, configuredProxyPort, reserveLoopbackPort } from "../launcher.mjs";
+import { defaultWindowsAntigravityExecutable, findWindowsProcesses } from "../platform/processes.mjs";
 import { waitForCodexTargets } from "../targets.mjs";
 import { parseCodexDebugArgs } from "./codex-args.mjs";
 import { AgentController } from "./controller.mjs";
@@ -32,8 +33,10 @@ export const ANTIGRAVITY_NOTIFICATIONS = Object.freeze({
 const NOTIFICATION_COOLDOWN_MS = Object.freeze({ reopening: 15_000, "reopening-background": 15_000 });
 
 export function resolveAntigravityAppPath({ env = process.env, platform = process.platform } = {}) {
-  const paths = platform === "win32" ? path.win32 : path.posix;
-  return paths.resolve(env.AGENT_COMPANION_ANTIGRAVITY_APP || DEFAULT_ANTIGRAVITY_APP);
+  if (platform === "win32") {
+    return path.win32.resolve(env.AGENT_COMPANION_ANTIGRAVITY_APP || defaultWindowsAntigravityExecutable({ env }));
+  }
+  return path.posix.resolve(env.AGENT_COMPANION_ANTIGRAVITY_APP || DEFAULT_ANTIGRAVITY_APP);
 }
 
 /** 接受本机监听地址（含省略地址，Chromium 默认只监听 127.0.0.1）的调试实例。 */
@@ -65,8 +68,20 @@ export function buildAntigravityLaunchArgs(port, proxyPort = null) {
   return [`--remote-debugging-port=${port}`, "--remote-debugging-address=127.0.0.1", ...buildProxyServerArgs(proxyPort)];
 }
 
-/** 列出正在运行的 Antigravity 主进程（不含 Helper 子进程）。 */
-export function createAntigravitySnapshot({ executable = DEFAULT_ANTIGRAVITY_EXECUTABLE, execFileImpl = execFileAsync } = {}) {
+/** 列出正在运行的 Antigravity 主进程（不含 Helper 子进程与 Node sidecar）。 */
+export function createAntigravitySnapshot({
+  executable, execFileImpl = execFileAsync, platform = process.platform, findWindowsImpl = findWindowsProcesses
+} = {}) {
+  const targetExecutable = executable ?? (platform === "win32" ? defaultWindowsAntigravityExecutable() : DEFAULT_ANTIGRAVITY_EXECUTABLE);
+  if (platform === "win32") {
+    return async () => {
+      const processes = await findWindowsImpl(targetExecutable, { execFileImpl });
+      return processes.map(({ pid, arguments: args }) => ({
+        pid,
+        ...parseAntigravityDebugArgs(Array.isArray(args) ? args : [])
+      }));
+    };
+  }
   return async () => {
     const { stdout } = await execFileImpl("/bin/ps", ["-axo", "pid=,command="], { timeout: 2000, encoding: "utf8" });
     const apps = [];
@@ -74,8 +89,8 @@ export function createAntigravitySnapshot({ executable = DEFAULT_ANTIGRAVITY_EXE
       const match = /^\s*(\d+)\s+(.+)$/.exec(line);
       if (!match) continue;
       const [, pid, command] = match;
-      if (command !== executable && !command.startsWith(`${executable} `)) continue;
-      apps.push({ pid: Number(pid), ...parseAntigravityDebugArgs(command.slice(executable.length).trim().split(/\s+/).filter(Boolean)) });
+      if (command !== targetExecutable && !command.startsWith(`${targetExecutable} `)) continue;
+      apps.push({ pid: Number(pid), ...parseAntigravityDebugArgs(command.slice(targetExecutable.length).trim().split(/\s+/).filter(Boolean)) });
     }
     return apps;
   };
@@ -95,11 +110,13 @@ export function createAntigravityHost({
   setTimer = setTimeout, clearTimer = clearTimeout, sleepImpl = (ms, signal) => sleep(ms, undefined, { signal })
 } = {}) {
   const bridge = nativeBridge !== undefined ? nativeBridge
-    : (!snapshot && hostPlatform === "darwin" && helperPath)
-      ? createNativeBridge({ helperPath, appPath, execFileImpl, spawnImpl })
+    : (!snapshot && (hostPlatform === "darwin" || hostPlatform === "win32") && helperPath)
+      ? createNativeBridge({ helperPath, appPath, execFileImpl, spawnImpl, platform: hostPlatform })
       : null;
   const fallbackSnapshot = snapshot ?? createAntigravitySnapshot({
-    executable: `${appPath}/Contents/MacOS/Antigravity`, execFileImpl
+    executable: hostPlatform === "win32" ? appPath : `${appPath}/Contents/MacOS/Antigravity`,
+    execFileImpl,
+    platform: hostPlatform
   });
 
   let config = initialConfig;
@@ -323,7 +340,7 @@ export function createAntigravityHost({
     },
     /** 正在运行的 Antigravity 是否带本机代理启动：{ supported, running, proxyPort }。只读进程参数，不碰状态机。 */
     async inspectProxy() {
-      if (hostPlatform !== "darwin") return { supported: false, running: null, proxyPort: null };
+      if (hostPlatform !== "darwin" && hostPlatform !== "win32") return { supported: false, running: null, proxyPort: null };
       if (bridge) {
         const apps = (await bridge.snapshot())?.apps ?? [];
         const app = apps.find((entry) => entry.key === current?.key) ?? apps[0];

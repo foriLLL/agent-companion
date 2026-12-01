@@ -11,8 +11,9 @@ import { CodexInjector } from "../injector.mjs";
 import { createAgentAdapter } from "./adapter.mjs";
 import { createAgentDependencies, readAgentStatus, runAgent } from "./main.mjs";
 import { isCompanionDebugInstance, parseCodexDebugArgs } from "./codex-args.mjs";
-import { resolveNativeHelperPath } from "./native-bridge.mjs";
+import { resolveNativeHelperPath, resolveWindowsRunnerPath } from "./native-bridge.mjs";
 import { installLinuxAgent, uninstallLinuxAgent } from "./linux-service.mjs";
+import { installWindowsAgent, uninstallWindowsAgent } from "./windows-service.mjs";
 
 const execFileAsync = promisify(execFile);
 export const AGENT_LABEL = "com.agentcompanion.agent";
@@ -159,9 +160,24 @@ export async function handoffLegacyAgent(options = {}) {
   return true;
 }
 
+function windowsEnvironment(options, env, helperPath) {
+  const environment = {};
+  const currentPath = Object.entries(env).find(([key]) => key.toUpperCase() === "PATH")?.[1];
+  if (currentPath) environment.PATH = currentPath;
+  if (helperPath) environment.AGENT_COMPANION_NATIVE_HELPER = resolve(helperPath);
+  if (env.AGENT_COMPANION_CODEX_APP) environment.AGENT_COMPANION_CODEX_APP = resolve(env.AGENT_COMPANION_CODEX_APP);
+  if (env.AGENT_COMPANION_CODEX_EXECUTABLE) environment.AGENT_COMPANION_CODEX_EXECUTABLE = resolve(env.AGENT_COMPANION_CODEX_EXECUTABLE);
+  if (env.AGENT_COMPANION_ANTIGRAVITY_APP) environment.AGENT_COMPANION_ANTIGRAVITY_APP = resolve(env.AGENT_COMPANION_ANTIGRAVITY_APP);
+  if (options.configPath ?? env.AGENT_COMPANION_CONFIG_PATH) {
+    environment.AGENT_COMPANION_CONFIG_PATH = resolve(options.configPath ?? env.AGENT_COMPANION_CONFIG_PATH);
+  }
+  return environment;
+}
+
 export async function installAgent(options = {}) {
   options = withProgram(options, options.env ?? process.env);
-  if ((options.hostPlatform ?? process.platform) === "linux") {
+  const hostPlatform = options.hostPlatform ?? process.platform;
+  if (hostPlatform === "linux") {
     const env = options.env ?? process.env;
     const environment = linuxEnvironment(options, env);
     const launcher = launcherProgramArguments(options);
@@ -169,6 +185,25 @@ export async function installAgent(options = {}) {
       programArguments: agentProgramArguments(options), environment,
       launcherArguments: Object.keys(environment).length
         ? ["/usr/bin/env", ...Object.entries(environment).map(([key, value]) => `${key}=${value}`), ...launcher] : launcher });
+  }
+  if (hostPlatform === "win32") {
+    const env = options.env ?? process.env;
+    const helperPath = options.helperPath === undefined ? resolveNativeHelperPath({
+      env, execPath: options.execPath, cwd: options.cwd, arch: options.arch, platform: "win32"
+    }) : options.helperPath;
+    const runnerPath = options.runnerPath === undefined ? resolveWindowsRunnerPath({
+      env, execPath: options.execPath, cwd: options.cwd, arch: options.arch
+    }) : options.runnerPath;
+    return installWindowsAgent({
+      home: options.home,
+      env: options.env,
+      label: options.label,
+      execFileImpl: options.execFileImpl,
+      programArguments: agentProgramArguments(options),
+      environment: windowsEnvironment(options, env, helperPath),
+      runnerPath,
+      workingDirectory: options.cwd ?? process.cwd()
+    });
   }
   const { label, uid } = location(options);
   // 升级时先卸载旧 job（含改名前的旧标签），再替换声明；不能把 bootstrap 的任意失败当作重复安装。
@@ -180,13 +215,16 @@ export async function installAgent(options = {}) {
 }
 
 export async function uninstallAgent(options = {}) {
-  const linux = (options.hostPlatform ?? process.platform) === "linux";
+  const hostPlatform = options.hostPlatform ?? process.platform;
   const deps = createAgentDependencies(options);
   // 停止服务会触发 agent 清空 attachment，因此提前保留端口，并在卸载前重新核对实例。
   const state = await deps.runtimeState.load();
   let removed;
-  if (linux) removed = await uninstallLinuxAgent({ home: options.home, env: options.env, execFileImpl: options.execFileImpl });
-  else {
+  if (hostPlatform === "linux") {
+    removed = await uninstallLinuxAgent({ home: options.home, env: options.env, execFileImpl: options.execFileImpl });
+  } else if (hostPlatform === "win32") {
+    removed = await uninstallWindowsAgent({ home: options.home, env: options.env, label: options.label, execFileImpl: options.execFileImpl });
+  } else {
     const { label, uid, plistPath } = location(options);
     await bootoutAgent(options, { uid, label });
     await unlink(plistPath).catch(error => { if (error.code !== "ENOENT") throw error; });

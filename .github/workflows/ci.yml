@@ -47,6 +47,10 @@ jobs:
             sudo apt-get install -y ffmpeg
           fi
 
+      - name: Build Windows native helpers
+        if: runner.os == 'Windows'
+        run: node scripts/build-native.mjs
+
       - name: Run tests
         run: npm test
 

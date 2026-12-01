@@ -1,17 +1,32 @@
+import { execFile } from "node:child_process";
+import { promisify } from "node:util";
 import { DEFAULT_CODEX_EXECUTABLE, inspectRunningCodex } from "./launcher.mjs";
+
+const execFileAsync = promisify(execFile);
+
+const WINDOWS_CLOSE_SCRIPT = [
+  "$targetPid = [int]$env:AGENT_COMPANION_CLOSE_PID",
+  "$proc = Get-Process -Id $targetPid -ErrorAction SilentlyContinue",
+  "if (-not $proc) { 'ESRCH'; exit 0 }",
+  "if ($proc.CloseMainWindow()) { 'OK'; exit 0 }",
+  "'REFUSED'; exit 1"
+].join("; ");
 
 /**
  * Codex 进程生命周期控制（供 CLI 子命令与配置界面调用）。
  *
  * 安全约定：
- *   - 只对 `ps` 交叉验证过“确实是 Codex 可执行文件”的 pid 发信号；
- *   - 只发 SIGTERM（等价于正常退出），绝不 SIGKILL；
+ *   - 只对交叉验证过“确实是 Codex 可执行文件”的 pid 发温和关闭请求；
+ *   - POSIX 只发 SIGTERM，Windows 只发 WM_CLOSE（CloseMainWindow），绝不强杀（SIGKILL / TerminateProcess）；
  *   - pid 失效（进程已退出）视为成功的幂等结果。
  */
 export async function stopCodex({
   executable = DEFAULT_CODEX_EXECUTABLE,
   inspectImpl = inspectRunningCodex,
-  killImpl = process.kill.bind(process)
+  killImpl,
+  execFileImpl = execFileAsync,
+  platform = process.platform,
+  env = process.env
 } = {}) {
   const processes = await inspectImpl(executable);
   if (processes.length === 0) {
@@ -21,10 +36,20 @@ export async function stopCodex({
   const pids = [];
   for (const entry of processes) {
     try {
-      killImpl(entry.pid, "SIGTERM");
+      if (platform === "win32" && !killImpl) {
+        await execFileImpl("powershell.exe", [
+          "-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", WINDOWS_CLOSE_SCRIPT
+        ], {
+          timeout: 5000,
+          windowsHide: true,
+          env: { ...env, AGENT_COMPANION_CLOSE_PID: String(entry.pid) }
+        });
+      } else {
+        (killImpl ?? process.kill.bind(process))(entry.pid, "SIGTERM");
+      }
       pids.push(entry.pid);
     } catch (error) {
-      // ESRCH：进程在 ps 与 kill 之间退出了，幂等忽略；其余（如 EPERM）如实上报。
+      // ESRCH：进程在扫描与关闭之间退出了，幂等忽略；其余（如 EPERM）如实上报。
       if (error?.code !== "ESRCH") {
         return { stopped: false, reason: "kill-failed", error: error.message, pids };
       }

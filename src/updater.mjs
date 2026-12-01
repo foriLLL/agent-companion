@@ -1,12 +1,13 @@
 import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { access, chmod, mkdir, readFile, realpath, rename, unlink, writeFile } from "node:fs/promises";
+import { access, chmod, mkdir, readFile, realpath, unlink, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { changelogSection } from "./changelog.mjs";
 import { companionDataDir } from "./platform/paths.mjs";
+import { replaceFile } from "./platform/replace-file.mjs";
 
 // 自动更新：版本以 GitHub 上打了 vX.Y.Z tag 的正式 Release 为准。
 // - Homebrew（macOS）：发现新版本后在后台 brew update + brew upgrade，等卡片里没有媒体在播时
@@ -202,7 +203,7 @@ export function createUpdater({
       try {
         await writeFileImpl(temporary, `${snapshot}\n`, { mode: 0o600, flag: "wx" });
         await chmod(temporary, 0o600);
-        await rename(temporary, statePath);
+        await replaceFile(temporary, statePath);
       } finally { await unlink(temporary).catch(() => {}); }
     });
     writes = operation.catch(error => warn(`保存状态失败：${error.message}`));
@@ -211,7 +212,13 @@ export function createUpdater({
 
   function manualCommand() {
     if (install?.channel === "homebrew") return `brew upgrade ${install.head ? "--fetch-HEAD " : ""}${FORMULA}`;
-    if (install?.channel === "source") return `cd ${JSON.stringify(install.root)} && git pull && npm ci && npm start`;
+    if (install?.channel === "source") {
+      if (hostPlatform === "win32") {
+        const escaped = String(install.root).replaceAll("'", "''");
+        return `Set-Location '${escaped}'; git pull; npm ci; npm start`;
+      }
+      return `cd ${JSON.stringify(install.root)} && git pull && npm ci && npm start`;
+    }
     return null;
   }
 

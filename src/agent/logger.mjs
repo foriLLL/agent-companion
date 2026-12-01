@@ -1,7 +1,8 @@
-import { appendFile, chmod, mkdir, rename, stat } from "node:fs/promises";
+import { appendFile, chmod, mkdir, stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import { format } from "node:util";
+import { replaceFile } from "../platform/replace-file.mjs";
 
 export const AGENT_LOG_MAX_BYTES = 5 * 1024 * 1024;
 
@@ -16,8 +17,8 @@ export async function createAgentFileLogger({ logDir, home = homedir(), now = Da
     await chmod(path, 0o600);
   };
   const rotate = async () => {
-    // rename 原子替换上一份备份，只保留 .1；新文件重新设置私有权限。
-    await rename(path, backupPath);
+    // 原子替换上一份备份，只保留 .1；新文件重新设置私有权限。
+    await replaceFile(path, backupPath);
     await ensureFile();
   };
   await ensureFile();
