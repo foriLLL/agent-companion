@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
-import { mkdtemp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdtemp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import test from "node:test";
@@ -164,17 +164,19 @@ test("Windows agent 文件锁：独占互斥、死进程恢复、坏文件拒绝
   const lockPath = join(root, "agent.lock");
   const alive = new Set([1001]);
 
-  const first = await acquireAgentLock({ path: lockPath, pid: 1001, now: () => 5000, isAlive: (pid) => alive.has(pid), platform: "win32" });
+  // 「claim 文件 + PID 存活」后备：在非 Windows 上测 Windows 分支时使用。
+  const fallback = { platform: "win32", holdImpl: null };
+  const first = await acquireAgentLock({ ...fallback, path: lockPath, pid: 1001, now: () => 5000, isAlive: (pid) => alive.has(pid) });
   assert.ok(first);
   assert.equal(first.pid, 1001);
 
-  const second = await acquireAgentLock({ path: lockPath, pid: 1002, now: () => 5001, isAlive: (pid) => alive.has(pid), platform: "win32" });
+  const second = await acquireAgentLock({ ...fallback, path: lockPath, pid: 1002, now: () => 5001, isAlive: (pid) => alive.has(pid) });
   assert.equal(second, null, "存活持有者存在时不能重复获取锁");
 
   // 模拟旧持有者崩溃（进程已死）
   alive.delete(1001);
   alive.add(1002);
-  const recovered = await acquireAgentLock({ path: lockPath, pid: 1002, now: () => 6000, isAlive: (pid) => alive.has(pid), platform: "win32" });
+  const recovered = await acquireAgentLock({ ...fallback, path: lockPath, pid: 1002, now: () => 6000, isAlive: (pid) => alive.has(pid) });
   assert.ok(recovered);
   assert.equal(recovered.pid, 1002);
   await recovered.release();
@@ -182,7 +184,45 @@ test("Windows agent 文件锁：独占互斥、死进程恢复、坏文件拒绝
 
   // 损坏的锁文件绝不静默覆盖
   await writeFile(lockPath, "{broken");
-  await assert.rejects(acquireAgentLock({ path: lockPath, pid: 1003, isAlive: () => false, platform: "win32" }), /损坏/);
+  await assert.rejects(acquireAgentLock({ ...fallback, path: lockPath, pid: 1003, isAlive: () => false }), /损坏/);
+});
+
+test("Windows agent 文件锁以独占句柄为准：重启后旧 PID 被别的进程复用也能重新获取", async (t) => {
+  const root = await temporary(t);
+  const lockPath = join(root, "agent.lock");
+  // 模拟系统的独占句柄：同一路径同时只能有一个持有者，进程消失时由系统收回。
+  const held = new Set();
+  const holdImpl = async (filePath) => {
+    if (held.has(filePath)) return null;
+    held.add(filePath);
+    return { close: async () => { held.delete(filePath); } };
+  };
+  const everyPidAlive = () => true;
+
+  const first = await acquireAgentLock({ path: lockPath, pid: 2001, now: () => 1, isAlive: everyPidAlive, platform: "win32", holdImpl });
+  assert.ok(first);
+  assert.equal(await acquireAgentLock({ path: lockPath, pid: 2002, now: () => 2, isAlive: everyPidAlive, platform: "win32", holdImpl }), null);
+
+  // 重启：句柄随进程消失，锁记录还留着旧 PID，而这个 PID 现在属于别的进程。
+  held.clear();
+  const afterReboot = await acquireAgentLock({ path: lockPath, pid: 2001, now: () => 3, isAlive: everyPidAlive, platform: "win32", holdImpl });
+  assert.ok(afterReboot, "独占句柄空闲时，锁记录里的 PID 是否存活都不该挡住新 agent");
+  assert.equal(afterReboot.startedAt, 3);
+  await afterReboot.release();
+  assert.equal(held.size, 0, "释放时关闭独占句柄");
+  assert.equal((await readFile(lockPath, "utf8")).trim(), "");
+});
+
+test("Windows 真机：agent 锁的独占句柄互斥，释放后可重新获取", { skip: process.platform !== "win32" }, async (t) => {
+  const root = await temporary(t);
+  const lockPath = join(root, "agent.lock");
+  const first = await acquireAgentLock({ path: lockPath, pid: 3001, isAlive: () => true, platform: "win32" });
+  assert.ok(first);
+  assert.equal(await acquireAgentLock({ path: lockPath, pid: 3002, isAlive: () => false, platform: "win32" }), null);
+  await first.release();
+  const second = await acquireAgentLock({ path: lockPath, pid: 3002, isAlive: () => true, platform: "win32" });
+  assert.ok(second, "上一个持有者释放后，即使记录里的 PID 仍「存活」也能获取");
+  await second.release();
 });
 
 test("Windows 计划任务 XML 生成与 install/uninstall 服务流程", async (t) => {
@@ -322,17 +362,26 @@ test("Windows 宿主依赖、Antigravity inspectProxy、codex-usage 发现与会
   });
   assert.deepEqual(await agHost.inspectProxy(), { supported: true, running: true, proxyPort: 7890 });
 
-  const binDir = join(root, "OpenAI", "Codex", "bin");
-  const older = await touch(join(binDir, "aaa", "codex.exe"));
-  const newer = await touch(join(binDir, "bbb", "codex.exe"));
+  // Windows 路径按 win32 语义拼接：用假目录列表驱动，任何宿主上结果都与真机一致。
+  const localAppData = "C:\\Users\\me\\AppData\\Local";
+  const binDir = `${localAppData}\\OpenAI\\Codex\\bin`;
+  const older = `${binDir}\\aaa\\codex.exe`;
+  const newer = `${binDir}\\bbb\\codex.exe`;
+  const dirent = (name) => ({ name, isDirectory: () => true });
+  const readdirImpl = (dir) => {
+    if (dir === binDir) return [dirent("aaa"), dirent("bbb")];
+    throw Object.assign(new Error("ENOENT"), { code: "ENOENT" });
+  };
+  const statImpl = (p) => ({ mtimeMs: p.includes("bbb") ? 200 : 100 });
   const candidates = codexCliCandidates({
     platform: "win32",
-    env: { LOCALAPPDATA: root, PATH: "C:\\bin" },
-    statImpl: (p) => ({ mtimeMs: p.includes("bbb") ? 200 : 100 })
+    env: { LOCALAPPDATA: localAppData, PATH: "C:\\bin" },
+    readdirImpl,
+    statImpl
   });
   assert.equal(candidates[0], newer);
   assert.equal(candidates[1], older);
-  assert.equal(resolveCodexCli({ platform: "win32", env: { LOCALAPPDATA: root }, exists: (p) => p === newer, statImpl: (p) => ({ mtimeMs: p.includes("bbb") ? 200 : 100 }) }), newer);
+  assert.equal(resolveCodexCli({ platform: "win32", env: { LOCALAPPDATA: localAppData }, exists: (p) => p === newer, readdirImpl, statImpl }), newer);
 
   const deepLinkCalls = [];
   const hostApi = createHostApi({
@@ -372,8 +421,17 @@ test("Windows FFmpeg HLS 路径转正斜杠、node:sqlite 读 WAL 库、源码�
   const db = new DatabaseSync(dbPath);
   db.exec("PRAGMA journal_mode=WAL; CREATE TABLE items (id TEXT, raw BLOB); INSERT INTO items VALUES ('abc', X'0A026869');");
   db.close();
-  const rows = await querySqlite(dbPath, "SELECT id, hex(raw) AS raw FROM items");
+  const rows = await querySqlite(dbPath, "SELECT id, hex(raw) AS raw FROM items", { platform: "win32" });
   assert.deepEqual(rows, [{ id: "abc", raw: "0A026869" }]);
+  // Hub 没开、目录又不可写（建不了 -wal/-shm）时退回 immutable=1 快照读。
+  if (process.platform !== "win32" && process.getuid?.() !== 0) {
+    await chmod(root, 0o555);
+    try {
+      assert.deepEqual(await querySqlite(dbPath, "SELECT id FROM items", { platform: "win32" }), [{ id: "abc" }]);
+    } finally {
+      await chmod(root, 0o755);
+    }
+  }
 
   // prepare-source-install Windows 支持
   const builds = [];
@@ -411,7 +469,7 @@ test("Windows FFmpeg HLS 路径转正斜杠、node:sqlite 读 WAL 库、源码�
     runImpl: async (...args) => { wingetRuns.push(args); winInstalled = true; return true; }
   });
   assert.deepEqual(winFfmpegResult, { status: "installed", path: wingetFfmpeg });
-  assert.deepEqual(wingetRuns[0], ["C:\\winget.exe", ["install", "--id", "Gyan.FFmpeg", "--exact", "--accept-source-agreements", "--accept-package-agreements"]]);
+  assert.deepEqual(wingetRuns[0], ["C:\\winget.exe", ["install", "--id", "Gyan.FFmpeg", "--exact", "--source", "winget", "--accept-source-agreements", "--accept-package-agreements"]]);
 
   // CRLF config.toml 往返保留换行风格
   const crlf = 'model = "gpt-5"\r\n';
