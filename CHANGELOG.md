@@ -4,6 +4,8 @@
 
 ## Unreleased
 
+## 0.6.0 - 2026-12-01
+
 - Windows 支持（ChatGPT / Codex 正式，Antigravity 预览）：`npm start` 用系统自带 `.NET Framework` `csc.exe` 编译原生助手 `companion-native.exe` 与无窗口 `agent-runner.exe`，注册最小权限的登录计划任务；刚启动（30 秒内）、单实例、未带调试端口的 Store / 桌面版实例经 `WM_CLOSE` 正常退出后以 loopback 随机端口重开并注入（不强杀）；Emby 凭据用 DPAPI 保护，提醒走 WinRT Toast，Antigravity 弹层快捷键为 `Ctrl+Alt+J`。
 - Windows 播放：FFmpeg 从 `PATH`、WinGet（含未建 Links 时的 Packages 目录）、Scoop、Chocolatey 查找，`npm start` 缺失时用 WinGet 安装 `Gyan.FFmpeg`；转码自动用 `D3D11VA` + `NVENC` / `AMF` / `QSV` / `MediaFoundation` 硬件加速，失败回落 `libx264`；后台服务启动时合并系统与用户 PATH，装完 FFmpeg 不用重新登录。
 - Windows 稳定性：单实例锁改用独占句柄，重启后残留锁不再挡住后台服务；Antigravity 会话库用内置 `node:sqlite` 只读打开（需 Node.js 22.15+），WAL 文件不可写时回退 `immutable`；红果 / Emby 播放失败时保留可重试状态，只有 FFmpeg 缺失等终态错误直接停止；Windows 上卡片滚动条换成细条，macOS 保持系统悬浮滚动条。
