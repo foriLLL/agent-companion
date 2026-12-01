@@ -1,7 +1,7 @@
 import { execFile } from "node:child_process";
 import { existsSync } from "node:fs";
-import { mkdir, rename, unlink } from "node:fs/promises";
-import { dirname, join, resolve } from "node:path";
+import { mkdir, readdir, rename, unlink } from "node:fs/promises";
+import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 
@@ -19,8 +19,12 @@ async function compileWindowsExe({ csc, flags, sources, output, execFileImpl }) 
     return;
   }
   const staged = `${output}.${process.pid}.tmp.exe`;
-  const oldBackup = `${output}.old`;
-  await unlink(oldBackup).catch(() => {});
+  // 上次换下来的旧文件若仍被没退出的旧进程占着就删不掉；每次用新名字，删得掉的旧备份顺手清理。
+  const oldBackup = `${output}.${process.pid}.${Date.now()}.old`;
+  const prefix = `${basename(output)}.`;
+  for (const name of await readdir(dirname(output)).catch(() => [])) {
+    if (name.startsWith(prefix) && name.endsWith(".old")) await unlink(join(dirname(output), name)).catch(() => {});
+  }
   try {
     await execAsync(csc, [...flags, `/out:${staged}`, ...sources], { timeout: 120_000, maxBuffer: 1024 * 1024, windowsHide: true });
     try {

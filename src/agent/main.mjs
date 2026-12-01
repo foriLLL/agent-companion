@@ -1,4 +1,5 @@
 import { spawn, execFile } from "node:child_process";
+import { constants as fsConstants } from "node:fs";
 import { mkdir, open, readFile, stat, unlink, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
@@ -32,9 +33,41 @@ export function resolveCodexAppPath({ env = process.env, platform = process.plat
   return resolve(env.AGENT_COMPANION_CODEX_APP || defaultCodexExecutable("darwin").replace(/\/Contents\/MacOS\/[^/]+$/, ""));
 }
 
-async function acquireWindowsAgentLock({ path, pid, now, isAlive }) {
-  const claimPath = `${path}.claim`;
+// Windows 没有 lockf：用共享模式为 0 的独占句柄（UV_FS_O_EXLOCK）占住 <锁>.held。持有进程无论正常退出、
+// 被结束还是随注销 / 重启消失，句柄都由系统收回。不能只凭锁记录里的 PID 判断：Windows 的 PID 复用很快，
+// 重启后旧 PID 常被别的进程占着，agent 会误判「已在运行」以退出码 0 结束，守护壳也就不再拉起它。
+const UV_FS_O_EXLOCK = 0x10000000;
+export async function holdWindowsLockFile(filePath) {
+  try {
+    return await open(filePath, fsConstants.O_RDWR | fsConstants.O_CREAT | (fsConstants.UV_FS_O_EXLOCK ?? UV_FS_O_EXLOCK), 0o600);
+  } catch (error) {
+    // 共享冲突（ERROR_SHARING_VIOLATION）在 libuv 里是 EBUSY。
+    if (["EBUSY", "EPERM", "EACCES"].includes(error?.code)) return null;
+    throw error;
+  }
+}
+
+async function acquireWindowsAgentLock({ path, pid, now, isAlive, holdImpl }) {
   await mkdir(dirname(path), { recursive: true });
+  // 只有真在 Windows 上才能用独占句柄；在其它系统上测 Windows 分支时退回「claim 文件 + PID 存活」。
+  const hold = holdImpl === undefined ? (process.platform === "win32" ? holdWindowsLockFile : null) : holdImpl;
+  let held = null;
+  if (hold) {
+    held = await hold(`${path}.held`);
+    if (!held) return null;
+  }
+  try {
+    const lock = await claimWindowsAgentLock({ path, pid, now, isAlive: held ? () => false : isAlive, held });
+    if (!lock) await held?.close().catch(() => {});
+    return lock;
+  } catch (error) {
+    await held?.close().catch(() => {});
+    throw error;
+  }
+}
+
+async function claimWindowsAgentLock({ path, pid, now, isAlive, held }) {
+  const claimPath = `${path}.claim`;
   let claimHandle = null;
   for (let attempt = 0; attempt < 25; attempt += 1) {
     try {
@@ -87,6 +120,8 @@ async function acquireWindowsAgentLock({ path, pid, now, isAlive }) {
           }
         } catch {
           // 退出清理阶段锁文件已被移除或无法读写时不阻断退出。
+        } finally {
+          await held?.close().catch(() => {});
         }
       }
     };
@@ -97,14 +132,14 @@ async function acquireWindowsAgentLock({ path, pid, now, isAlive }) {
 }
 
 // lockf/flock 锁随父进程 FD 的关闭自动释放。文件不删除，避免并发打开不同 inode。
-// Windows 使用原子 claim 文件 + 锁记录 + PID 存活核验实现等价单实例保护。
+// Windows 用独占句柄（见 holdWindowsLockFile）实现等价的单实例保护，锁记录仍写在同一路径供 status 读取。
 // PID 检查兼容已有锁记录；只有明确死亡的持有者可被覆盖。
 export async function acquireAgentLock({
   path = defaultAgentLockPath(), pid = process.pid, now = Date.now,
-  isAlive = pidIsAlive, spawnImpl = spawn, platform = process.platform
+  isAlive = pidIsAlive, spawnImpl = spawn, platform = process.platform, holdImpl
 } = {}) {
   if (platform === "win32") {
-    return acquireWindowsAgentLock({ path, pid, now, isAlive });
+    return acquireWindowsAgentLock({ path, pid, now, isAlive, holdImpl });
   }
   await mkdir(dirname(path), { recursive: true, mode: 0o700 });
   const file = await open(path, "a+", 0o600);
