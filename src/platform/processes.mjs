@@ -1,7 +1,7 @@
 import { execFile } from "node:child_process";
 import { existsSync } from "node:fs";
 import { readdir, readFile } from "node:fs/promises";
-import { basename, join } from "node:path";
+import path, { basename, join } from "node:path";
 import { promisify } from "node:util";
 
 const execFileAsync = promisify(execFile);
@@ -66,17 +66,20 @@ export async function findLinuxCodexProcesses(executable, {
   return processes.sort((left, right) => left.pid - right.pid);
 }
 
+// Windows 路径一律按 win32 语义拼接，在其它平台上测试时结果也与真机一致。
+const winJoin = path.win32.join;
+
 /**
  * Windows 默认 Codex 桌面端可执行路径：
  * 优先使用 MSIX AppExecutionAlias（商店自动升级后路径不变），其次回退常规安装目录。
  */
 export function defaultWindowsCodexExecutable({ env = process.env, exists = existsSync } = {}) {
-  const localAppData = env.LOCALAPPDATA?.trim() || (env.USERPROFILE ? join(env.USERPROFILE, "AppData", "Local") : "");
-  const aliasPath = localAppData ? join(localAppData, "Microsoft", "WindowsApps", "chatgpt-desktop.exe") : "chatgpt-desktop.exe";
+  const localAppData = env.LOCALAPPDATA?.trim() || (env.USERPROFILE ? winJoin(env.USERPROFILE, "AppData", "Local") : "");
+  const aliasPath = localAppData ? winJoin(localAppData, "Microsoft", "WindowsApps", "chatgpt-desktop.exe") : "chatgpt-desktop.exe";
   const candidates = [
     aliasPath,
-    localAppData ? join(localAppData, "Programs", "ChatGPT", "ChatGPT.exe") : null,
-    localAppData ? join(localAppData, "Programs", "Codex", "Codex.exe") : null
+    localAppData ? winJoin(localAppData, "Programs", "ChatGPT", "ChatGPT.exe") : null,
+    localAppData ? winJoin(localAppData, "Programs", "Codex", "Codex.exe") : null
   ].filter(Boolean);
   return candidates.find((candidate) => {
     try { return exists(candidate); } catch { return false; }
@@ -87,12 +90,12 @@ export function defaultWindowsCodexExecutable({ env = process.env, exists = exis
  * Windows 默认 Antigravity 桌面端可执行路径。
  */
 export function defaultWindowsAntigravityExecutable({ env = process.env, exists = existsSync } = {}) {
-  const localAppData = env.LOCALAPPDATA?.trim() || (env.USERPROFILE ? join(env.USERPROFILE, "AppData", "Local") : "");
+  const localAppData = env.LOCALAPPDATA?.trim() || (env.USERPROFILE ? winJoin(env.USERPROFILE, "AppData", "Local") : "");
   const programFiles = env.ProgramFiles?.trim() || "C:\\Program Files";
-  const primary = localAppData ? join(localAppData, "Programs", "antigravity", "Antigravity.exe") : join(programFiles, "Antigravity", "Antigravity.exe");
+  const primary = localAppData ? winJoin(localAppData, "Programs", "antigravity", "Antigravity.exe") : winJoin(programFiles, "Antigravity", "Antigravity.exe");
   const candidates = [
     primary,
-    join(programFiles, "Antigravity", "Antigravity.exe")
+    winJoin(programFiles, "Antigravity", "Antigravity.exe")
   ];
   return candidates.find((candidate) => {
     try { return exists(candidate); } catch { return false; }
@@ -163,6 +166,8 @@ function windowsTargetFileNames(executable) {
 }
 
 const WINDOWS_CIM_QUERY_SCRIPT = [
+  // Windows PowerShell 5.1 重定向输出默认用 OEM 代码页：中文用户名等非 ASCII 路径会乱码、与可执行路径对不上。
+  "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)",
   "$names = ($env:AGENT_COMPANION_PROC_NAMES -split '\\|') | Where-Object { $_ }",
   "if (-not $names) { '[]'; exit 0 }",
   "$filter = ($names | ForEach-Object { \"Name='\" + ($_.Replace(\"'\", \"''\")) + \"'\" }) -join ' OR '",

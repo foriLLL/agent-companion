@@ -55,7 +55,8 @@ export function codexCliCandidates({ env = process.env, platform = process.platf
   } else if (platform === "win32") {
     candidates.push(...windowsCodexBinCandidates({ env, readdirImpl, statImpl }));
   }
-  candidates.push(...searchPathCandidates(platform === "win32" ? ["codex.exe", "codex.cmd"] : ["codex"], { platform, env }));
+  // Windows 不收 npm 装的 codex.cmd：Node 18.20.2 / 20.12.2 起不经 shell 启动 .cmd 会抛 EINVAL（CVE-2024-27980）。
+  candidates.push(...searchPathCandidates([platform === "win32" ? "codex.exe" : "codex"], { platform, env }));
   if (platform !== "win32") candidates.push("/opt/homebrew/bin/codex", "/usr/local/bin/codex");
   return [...new Set(candidates)];
 }
