@@ -24,7 +24,7 @@ Inject an extensible card workbench into **ChatGPT** and **Antigravity** — shi
 
 ![Agent Companion inside ChatGPT: multi-session task board, hover Trace timeline, and one-click session jump](assets/readme/demo-task-board.gif)
 
-> **Note:** The injected UI is currently in Simplified Chinese.
+> **Languages:** Built-in English & Simplified Chinese UI — auto-detects host language by default, and can be switched anytime in Companion Settings.
 
 ---
 
@@ -58,6 +58,8 @@ agent-companion agent install
 ```
 
 Homebrew installs Node.js and FFmpeg automatically, builds the native macOS helper, and keeps the background service updated on new releases. Reopen **ChatGPT** or **Antigravity** once after installing to load the card workbench.
+
+> **Why is `brew trust` safe & how does injection work?** Agent Companion **never modifies `app.asar` or breaks app signatures** — it opens a loopback-only (`127.0.0.1`) ephemeral CDP port, stores Emby tokens in the OS credential store, sends zero telemetry, and is 100% MIT open source (Homebrew 7 requires `brew trust` for any third-party tap). See [Security & Privacy](#security--privacy) for details.
 
 ### From Source (macOS / Windows / Linux)
 
@@ -267,7 +269,6 @@ Please report vulnerabilities privately via **[SECURITY.md](SECURITY.md)**.
 
 ## Known Limitations
 
-- The card UI is currently in **Simplified Chinese only**.
 - **Linux** is a preview (logged-in session layout is unverified); on **Windows**, `Alt+Tab` is OS-reserved so the keyboard task switcher stays macOS-only.
 - **Antigravity** is a macOS / Windows preview; its task board decodes the local protobuf summary database and may need updates when Antigravity changes its schema.
 - Host apps already running without debugging flags before installation need one manual reopen (or `agent-companion antigravity --restart`).
@@ -310,7 +311,7 @@ See [AGENTS.md](AGENTS.md) and [CONTRIBUTING.md](CONTRIBUTING.md) for architectu
   node src/cli.mjs agent uninstall
   ```
   Then delete the cloned repository directory.
-- **Clean up saved data (optional, irreversible)**: delete `~/Library/Application Support/agent-companion/` (macOS) or `~/.config/agent-companion/` (Linux), and remove `agent-companion.emby` from Keychain Access.
+- **Clean up saved data (optional, irreversible)**: delete `~/Library/Application Support/agent-companion/` (macOS), `%APPDATA%\agent-companion\` (Windows, including the DPAPI-protected Emby token), or `~/.config/agent-companion/` (Linux); on macOS also remove `agent-companion.emby` from Keychain Access.
 
 </details>
 

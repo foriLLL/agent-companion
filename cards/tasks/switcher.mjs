@@ -4,6 +4,8 @@
 // 顺序按最近在 Codex 里打开的先后；面板放在平台的顶层浮层里，卡片抽屉收起时也能弹出。
 // 只在 macOS 上启用：Linux 桌面环境自己占用 Alt+Tab 切窗口，Ctrl+Tab 又是 Codex 的切换标签页。
 
+import { createTranslator } from "../../sdk/renderer.mjs";
+
 // 按住超过这么久才弹出面板，快速点按时不闪一下。
 export const SHOW_DELAY_MS = 150;
 const MAX_RECENT = 100;
@@ -225,7 +227,8 @@ const FLASH_MS = 1600;
  * style 是条目共用的样式（含 .panel 上要用的颜色变量）；renderItem(task, item) 往 li 里填条目内容。
  * 返回的 notice(text) 在面板底部临时换成一句说明（面板关闭即清除）；flash(text) 在窗口上方短暂提示一句。
  */
-export function createSwitcher({ doc, overlay, effects, style = "", renderItem, platform, ...options }) {
+export function createSwitcher({ doc, overlay, effects, style = "", renderItem, platform, locale = "zh-CN", ...options }) {
+  const t = createTranslator(locale);
   const view = doc.defaultView;
   const nav = view?.navigator;
   let panel = null;
@@ -239,8 +242,9 @@ export function createSwitcher({ doc, overlay, effects, style = "", renderItem, 
 
   function build() {
     const root = overlay.root;
-    root.innerHTML = `<style>${style}${PANEL_STYLE}</style><div class="backdrop" hidden>
-      <div class="panel" role="listbox" aria-label="切换看板会话"><ul></ul><footer></footer></div></div>
+    const stateWidth = locale === "en" ? ".panel{--sw-state-w:60px}" : "";
+    root.innerHTML = `<style>${style}${PANEL_STYLE}${stateWidth}</style><div class="backdrop" hidden>
+      <div class="panel" role="listbox" aria-label="${t("切换看板会话", "Switch task sessions")}"><ul></ul><footer></footer></div></div>
       <div class="flash" role="status" hidden></div>`;
     const backdrop = root.querySelector(".backdrop");
     const list = root.querySelector("ul");
@@ -264,7 +268,13 @@ export function createSwitcher({ doc, overlay, effects, style = "", renderItem, 
 
   function paintFooter() {
     const symbol = MODIFIERS[controller.modifier].symbol;
-    const hints = notice ? [] : [[symbol, " 松开切换"], ["⇧Tab", " 反向"], ["1–9", " 直达"], ["W", " 移出看板"], ["Esc", " 取消"]];
+    const hints = notice ? [] : [
+      [symbol, t(" 松开切换", " Release")],
+      ["⇧Tab", t(" 反向", " Prev")],
+      ["1–9", t(" 直达", " Jump")],
+      ["W", t(" 移出看板", " Remove")],
+      ["Esc", t(" 取消", " Cancel")]
+    ];
     const signature = notice || hints.map(([key]) => key).join();
     if (panel.footer.dataset.signature === signature) return;
     panel.footer.dataset.signature = signature;

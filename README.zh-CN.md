@@ -57,6 +57,8 @@ agent-companion agent install
 
 Homebrew 会自动装好 Node.js 与 FFmpeg、在本地编译原生助手，并在后续有新正式版时自动后台更新。装好后重新打开一次 **ChatGPT** 或 **Antigravity** 即可看到卡片入口。
 
+> **关于 `brew trust` 与安全性**：Agent Companion **绝不修改 `app.asar`、不破坏应用签名**；CDP 调试端口强制只绑本机 `127.0.0.1` 随机端口，Emby 凭据存入系统凭证库，零遥测，MIT 全开源（Homebrew 7 对所有第三方 tap 均要求显式执行 `brew trust`）。详见 [安全与隐私](#安全与隐私)。
+
 ### 从源码安装（macOS / Windows / Linux）
 
 ```sh
@@ -264,7 +266,6 @@ flowchart LR
 
 ## 已知边界
 
-- 界面目前仅提供**简体中文**。
 - **Linux** 为预览版（登录后会话页的卡片布局尚未完整验证）；**Windows** `Alt+Tab` 由系统保留，任务看板键盘切换器仅在 macOS 启用。
 - **Antigravity** 为 macOS / Windows 预览版；任务看板按字段号解析本地 protobuf 摘要库，Antigravity 升级改动格式时可能需要跟进适配。
 - 安装前已在运行且未带调试参数的宿主，需要手动重开一次（Antigravity 可用 `agent-companion antigravity --restart`）。
@@ -307,7 +308,7 @@ npm run release -- X.Y.Z                         # 发版：改版本号、整�
   node src/cli.mjs agent uninstall
   ```
   之后删除仓库目录即可。
-- **彻底清除数据（可选，不可恢复）**：手动删除 `~/Library/Application Support/agent-companion/`（macOS）或 `~/.config/agent-companion/`（Linux），并在「钥匙串访问」中删除 `agent-companion.emby`。
+- **彻底清除数据（可选，不可恢复）**：手动删除 `~/Library/Application Support/agent-companion/`（macOS）、`%APPDATA%\agent-companion\`（Windows，DPAPI 加密的 Emby 凭据也在其中）或 `~/.config/agent-companion/`（Linux）；macOS 另需在「钥匙串访问」中删除 `agent-companion.emby`。
 
 </details>
 

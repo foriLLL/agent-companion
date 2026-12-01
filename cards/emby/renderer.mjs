@@ -5,7 +5,10 @@ import {
   probeMediaCapabilities,
   requireInterceptMediaUrl
 } from "../../sdk/renderer-media.mjs";
+import { createTranslator } from "../../sdk/renderer.mjs";
 import { cardStyles } from "./styles.mjs";
+
+export const titles = Object.freeze({ en: "Emby" });
 
 // <video> 回到应有位置之前 currentTime 不可信（还是 0）：首次续播的 seek 要等 MANIFEST_PARSED /
 // loadedmetadata 才应用（慢启动的 HLS 可能超过 10 秒），字幕重启与缓存恢复也要等 restore 落地。
@@ -20,20 +23,22 @@ export function pendingPlaybackPosition(playback) {
 }
 
 export function mount(ctx) {
+  const locale = ctx.locale ?? "zh-CN";
+  const t = ctx.t ?? createTranslator(locale);
   const scope = createMediaScope(ctx);
   const { rpc, requestRpc, cancelRpc, listen, unlisten, setTimeout, clearTimeout, setInterval, clearInterval, requestAnimationFrame, queueMicrotask, createObjectURL, revokeObjectURL, isDisposed } = scope;
-  const ui = createMediaUi(scope);
+  const ui = createMediaUi(scope, { locale });
   const { makeElement, makeToolbarIcon, makeFullscreenButton, rpcError, toRpcError, decodeBase64, responseBytes } = ui;
   const hlsPlayer = createHlsPlayer(scope, ui);
   const shadow = ctx.root;
-  shadow.innerHTML = `<style>${cardStyles}</style><section class="panel emby-card" data-card="emby" aria-label="Emby 媒体库"><div class="emby-app" aria-live="polite"></div></section>`;
+  shadow.innerHTML = `<style>${cardStyles}</style><section class="panel emby-card" data-card="emby" aria-label="${t("Emby 媒体库", "Emby Library")}"><div class="emby-app" aria-live="polite"></div></section>`;
   const embyApp = shadow.querySelector(".emby-app");
   let refreshEmbyImages = () => {};
   const embyState = {
     view: "loading",
     connected: false,
     config: { baseUrl: "", username: "", serverId: "", userId: "" },
-    loadingLabel: "正在检查 Emby 连接…",
+    loadingLabel: t("正在检查 Emby 连接…", "Checking Emby connection…"),
     inlineError: "",
     home: { views: [], resume: [], latest: [] },
     servers: [],
@@ -369,7 +374,7 @@ export function mount(ctx) {
 
   const itemMeta = (item) => {
     const parts = [];
-    if (item.type) parts.push(item.type === "Series" ? "剧集" : item.type === "Movie" ? "电影" : item.type === "Episode" ? "单集" : "视频");
+    if (item.type) parts.push(item.type === "Series" ? t("剧集", "Series") : item.type === "Movie" ? t("电影", "Movie") : item.type === "Episode" ? t("单集", "Episode") : t("视频", "Video"));
     if (item.productionYear) parts.push(String(item.productionYear));
     const duration = formatDuration(item.runtimeTicks);
     if (duration) parts.push(duration);
@@ -393,10 +398,10 @@ export function mount(ctx) {
     form.setAttribute("role", "search");
     const input = makeElement("input", "emby-search-input");
     input.type = "search";
-    input.placeholder = options.placeholder || "搜索电影、剧集或单集";
-    input.setAttribute("aria-label", "搜索 Emby 媒体");
+    input.placeholder = options.placeholder || t("搜索电影、剧集或单集", "Search movies, shows, or episodes");
+    input.setAttribute("aria-label", t("搜索 Emby 媒体", "Search Emby media"));
     input.value = options.value || "";
-    const submit = makeIconButton("搜索媒体", "search", () => {});
+    const submit = makeIconButton(t("搜索媒体", "Search media"), "search", () => {});
     submit.type = "submit";
     submit.classList.add("emby-search-submit");
     form.append(input, submit);
@@ -429,15 +434,15 @@ export function mount(ctx) {
 
   const makeToolbar = (title, options = {}) => {
     const toolbar = makeElement("header", "emby-toolbar");
-    if (options.back) toolbar.append(makeIconButton("返回", "back", options.back));
+    if (options.back) toolbar.append(makeIconButton(t("返回", "Back"), "back", options.back));
     if (options.searchField) toolbar.append(makeSearchField(options.searchField).form);
     else {
       toolbar.append(makeElement("h2", "emby-toolbar-title", title));
-      if (options.search) toolbar.append(makeIconButton("搜索媒体", "search", options.search));
+      if (options.search) toolbar.append(makeIconButton(t("搜索媒体", "Search media"), "search", options.search));
     }
     if (options.serverAvatar) toolbar.append(makeServerAvatar(options.serverAvatar));
-    if (options.servers) toolbar.append(makeIconButton("切换 Emby 服务器", "servers", options.servers));
-    if (options.logout) toolbar.append(makeIconButton("退出 Emby", "logout", options.logout));
+    if (options.servers) toolbar.append(makeIconButton(t("切换 Emby 服务器", "Switch Emby server"), "servers", options.servers));
+    if (options.logout) toolbar.append(makeIconButton(t("退出 Emby", "Sign out of Emby"), "logout", options.logout));
     return toolbar;
   };
 
@@ -456,10 +461,10 @@ export function mount(ctx) {
     const form = makeElement("form", "emby-login");
     const brand = makeElement("div", "emby-brand");
     const brandCopy = makeElement("div");
-    brandCopy.append(makeElement("strong", "", "Emby"), makeElement("span", "emby-muted", "连接你的个人媒体库"));
+    brandCopy.append(makeElement("strong", "", "Emby"), makeElement("span", "emby-muted", t("连接你的个人媒体库", "Connect to your media server")));
     brand.append(makeElement("div", "emby-mark", "E"), brandCopy);
 
-    const serverLabel = makeElement("label", "emby-field", "服务器地址");
+    const serverLabel = makeElement("label", "emby-field", t("服务器地址", "Server URL"));
     const serverInput = makeElement("input", "emby-input");
     serverInput.name = "server";
     serverInput.type = "url";
@@ -471,7 +476,7 @@ export function mount(ctx) {
       : (embyState.config.baseUrl || "");
     serverLabel.append(serverInput);
 
-    const usernameLabel = makeElement("label", "emby-field", "用户名");
+    const usernameLabel = makeElement("label", "emby-field", t("用户名", "Username"));
     const usernameInput = makeElement("input", "emby-input");
     usernameInput.name = "username";
     usernameInput.required = true;
@@ -481,7 +486,7 @@ export function mount(ctx) {
       : (embyState.config.username || "");
     usernameLabel.append(usernameInput);
 
-    const passwordLabel = makeElement("label", "emby-field", "密码");
+    const passwordLabel = makeElement("label", "emby-field", t("密码", "Password"));
     const passwordInput = makeElement("input", "emby-input");
     passwordInput.name = "password";
     passwordInput.type = "password";
@@ -489,11 +494,11 @@ export function mount(ctx) {
     passwordLabel.append(passwordInput);
 
     const error = makeElement("p", "emby-inline-error", embyState.inlineError || "");
-    const submit = makeElement("button", "emby-button primary", "连接");
+    const submit = makeElement("button", "emby-button primary", t("连接", "Connect"));
     submit.type = "submit";
     form.append(brand, serverLabel, usernameLabel, passwordLabel, error, submit);
     if (embyState.servers.length > 0) {
-      const cancel = makeElement("button", "emby-button", embyState.connected ? "取消" : "查看已保存服务器");
+      const cancel = makeElement("button", "emby-button", embyState.connected ? t("取消", "Cancel") : t("查看已保存服务器", "Saved servers"));
       cancel.type = "button";
       listen(cancel, "click", () => {
         embyState.addingServer = false;
@@ -511,7 +516,7 @@ export function mount(ctx) {
       const baseUrl = serverInput.value.trim();
       const username = usernameInput.value.trim();
       submit.disabled = true;
-      submit.textContent = "连接中…";
+      submit.textContent = t("连接中…", "Connecting…");
       try {
         const result = await rpc("auth.login", {
           baseUrl,
@@ -524,7 +529,7 @@ export function mount(ctx) {
         embyState.pendingServerInput = "";
         embyState.pendingUsernameInput = "";
         embyState.connected = Boolean(result?.connected);
-        if (!embyState.connected) throw rpcError("AUTH_FAILED", "服务器未确认登录状态");
+        if (!embyState.connected) throw rpcError("AUTH_FAILED", t("服务器未确认登录状态", "Server did not confirm sign-in"));
         await loadServers();
         await loadHome(true);
       } catch (errorValue) {
@@ -536,7 +541,7 @@ export function mount(ctx) {
           embyState.pendingUsernameInput = username;
         }
         embyState.connected = false;
-        embyState.inlineError = errorObject.message || "连接失败，请检查地址和账号";
+        embyState.inlineError = errorObject.message || t("连接失败，请检查地址和账号", "Connection failed. Check URL and credentials.");
         if (!isDisposed()) renderEmby();
       }
     });
@@ -546,10 +551,10 @@ export function mount(ctx) {
 
   // 首页右上角的服务器头像：用户名首字母 + 稳定配色，悬停可见完整的 主机 · 用户。
   const makeServerAvatar = ({ server, onClick }) => {
-    const label = server ? `${serverTitle(server)}${server.username ? ` · ${server.username}` : ""}` : "Emby 服务器";
+    const label = server ? `${serverTitle(server)}${server.username ? ` · ${server.username}` : ""}` : t("Emby 服务器", "Emby Server");
     const button = makeElement("button", "emby-server-avatar");
     button.type = "button";
-    button.setAttribute("aria-label", `切换 Emby 服务器（当前：${label}）`);
+    button.setAttribute("aria-label", t("切换 Emby 服务器（当前：{label}）", "Switch Emby server (current: {label})", { label }));
     button.title = label;
     const seed = [...(server?.key || server?.baseUrl || "emby")].reduce((sum, char) => sum + char.charCodeAt(0), 0);
     // 只从饱和度适中的几种色相里取，避免算出橄榄、土黄等发灰的颜色。
@@ -574,14 +579,16 @@ export function mount(ctx) {
     if (!runtime) return "";
     const position = Number(item.positionTicks || 0) || runtime * safePercent(item.progressPercent) / 100;
     const minutes = Math.max(1, Math.round((runtime - position) / 600_000_000));
-    return minutes >= 60 ? `剩余 ${Math.floor(minutes / 60)} 小时 ${minutes % 60} 分` : `剩余 ${minutes} 分钟`;
+    return minutes >= 60
+      ? t("剩余 {h} 小时 {m} 分", "{h}h {m}m left", { h: Math.floor(minutes / 60), m: minutes % 60 })
+      : t("剩余 {m} 分钟", "{m}m left", { m: minutes });
   };
 
   // 继续观看：16:9 横滑卡片，底部渐变上叠剧名、集数与剩余时长，底边为进度条。
   const makeResumeCard = (item) => {
     const button = makeElement("button", "emby-media-button emby-resume");
     button.type = "button";
-    const title = item.seriesName || item.name || "继续播放";
+    const title = item.seriesName || item.name || t("继续播放", "Resume");
     button.title = item.seriesName && item.name ? `${item.seriesName} · ${item.name}` : title;
     const image = makeElement("img");
     image.alt = "";
@@ -605,27 +612,27 @@ export function mount(ctx) {
   const makeLibraryTile = (item) => {
     const button = makeElement("button", "emby-library-tile");
     button.type = "button";
-    button.title = item.name || "媒体库";
+    button.title = item.name || t("媒体库", "Library");
     if (imageReference(item, "primary")) {
       const image = makeElement("img");
       image.alt = "";
       bindImage(image, item, "tile");
       button.append(image);
     }
-    button.append(makeElement("span", "emby-library-name", item.name || "媒体库"));
+    button.append(makeElement("span", "emby-library-name", item.name || t("媒体库", "Library")));
     listen(button, "click", () => openItem(item));
     return button;
   };
 
   const posterMeta = (item) => [
     item.productionYear ? String(item.productionYear) : "",
-    item.type === "Series" ? "剧集" : item.type === "Movie" ? "电影" : ""
+    item.type === "Series" ? t("剧集", "Series") : item.type === "Movie" ? t("电影", "Movie") : ""
   ].filter(Boolean).join(" · ");
 
   const makePosterButton = (item, options = {}) => {
     const button = makeElement("button", "emby-poster-button");
     button.type = "button";
-    button.title = item.name || "打开媒体";
+    button.title = item.name || t("打开媒体", "Open media");
     const poster = makeElement("div", "emby-poster");
     if (imageReference(item, "primary")) {
       const image = makeElement("img");
@@ -639,8 +646,8 @@ export function mount(ctx) {
       fallback.append(makeToolbarIcon(folderish ? "folder" : "film"));
       poster.append(fallback);
     }
-    if (item.played) poster.append(makeElement("span", "emby-badge", "已看"));
-    button.append(poster, makeElement("span", "emby-poster-name", item.name || "未命名"));
+    if (item.played) poster.append(makeElement("span", "emby-badge", t("已看", "Watched")));
+    button.append(poster, makeElement("span", "emby-poster-name", item.name || t("未命名", "Untitled")));
     const meta = options.meta ? posterMeta(item) : "";
     if (meta) button.append(makeElement("span", "emby-poster-meta", meta));
     listen(button, "click", () => openItem(item));
@@ -677,30 +684,30 @@ export function mount(ctx) {
 
     // 继续观看最常用，放在最上方；没有记录时整段不显示。
     if (embyState.home.resume.length) {
-      const resumeSection = makeSection("继续观看");
+      const resumeSection = makeSection(t("继续观看", "Continue Watching"));
       const row = makeElement("div", "emby-row emby-resume-row");
       for (const item of embyState.home.resume) row.append(makeResumeCard(item));
       resumeSection.append(row);
       scroll.append(resumeSection);
     }
 
-    const librariesSection = makeSection("媒体库");
+    const librariesSection = makeSection(t("媒体库", "Libraries"));
     if (embyState.home.views.length) {
       // 超过 4 个时改为两行横滑，避免媒体库多时把下方内容推出首屏。
       const tiles = makeElement("div", embyState.home.views.length > 4 ? "emby-row emby-library-tiles" : "emby-library-tiles");
       for (const item of embyState.home.views) tiles.append(makeLibraryTile(item));
       librariesSection.append(tiles);
     } else {
-      librariesSection.append(makeEmpty("服务器没有可浏览的媒体库"));
+      librariesSection.append(makeEmpty(t("服务器没有可浏览的媒体库", "No browsable libraries on this server")));
     }
 
-    const recentSection = makeSection("最近添加");
+    const recentSection = makeSection(t("最近添加", "Recently Added"));
     if (embyState.home.latest.length) {
       const row = makeElement("div", "emby-row emby-poster-row");
       for (const item of embyState.home.latest) row.append(makePosterButton(item, { meta: true }));
       recentSection.append(row);
     } else {
-      recentSection.append(makeEmpty("媒体库暂无视频内容"));
+      recentSection.append(makeEmpty(t("媒体库暂无视频内容", "No videos in library yet")));
     }
     scroll.append(librariesSection, recentSection);
     view.append(scroll);
@@ -709,9 +716,9 @@ export function mount(ctx) {
 
   const serverTitle = (server) => {
     try {
-      return new URL(server?.baseUrl).host || server?.baseUrl || "Emby 服务器";
+      return new URL(server?.baseUrl).host || server?.baseUrl || t("Emby 服务器", "Emby Server");
     } catch {
-      return server?.baseUrl || "Emby 服务器";
+      return server?.baseUrl || t("Emby 服务器", "Emby Server");
     }
   };
 
@@ -741,7 +748,7 @@ export function mount(ctx) {
 
   const switchEmbyServer = async (server) => {
     if (!server?.key) return;
-    embyState.loadingLabel = `正在切换到 ${serverTitle(server)}…`;
+    embyState.loadingLabel = t("正在切换到 {server}…", "Switching to {server}…", { server: serverTitle(server) });
     resetEmbyBrowseState();
     embyState.view = "loading";
     renderEmby();
@@ -753,7 +760,7 @@ export function mount(ctx) {
       if (embyState.connected) await loadHome(false);
       else {
         embyState.addingServer = false;
-        embyState.inlineError = "这个服务器的登录已失效，请重新输入密码";
+        embyState.inlineError = t("这个服务器的登录已失效，请重新输入密码", "Session expired for this server. Enter your password again.");
         embyState.view = "disconnected";
         renderEmby();
       }
@@ -765,12 +772,12 @@ export function mount(ctx) {
   const removeCurrentEmbyServer = async () => {
     const server = embyState.servers.find((entry) => entry.active);
     if (!server?.key) return;
-    const message = `移除 ${serverTitle(server)}（${server.username || "未知用户"}）？`;
+    const message = t("移除 {server}（{user}）？", "Remove {server} ({user})?", { server: serverTitle(server), user: server.username || t("未知用户", "Unknown user") });
     const confirmed = typeof ctx.confirmAction === "function"
-      ? await ctx.confirmAction({ title: "移除服务器？", message, confirmLabel: "移除", destructive: true })
+      ? await ctx.confirmAction({ title: t("移除服务器？", "Remove server?"), message, confirmLabel: t("移除", "Remove"), destructive: true })
       : confirm(message);
     if (!confirmed || isDisposed()) return;
-    embyState.loadingLabel = `正在移除 ${serverTitle(server)}…`;
+    embyState.loadingLabel = t("正在移除 {server}…", "Removing {server}…", { server: serverTitle(server) });
     resetEmbyBrowseState();
     embyState.view = "loading";
     renderEmby();
@@ -792,7 +799,7 @@ export function mount(ctx) {
   const renderServers = () => {
     const view = makeElement("div", "emby-view");
     view.dataset.view = "servers";
-    view.append(makeToolbar("Emby 服务器", {
+    view.append(makeToolbar(t("Emby 服务器", "Emby Servers"), {
       back: () => {
         embyState.view = embyState.connected ? "home" : "disconnected";
         renderEmby();
@@ -807,15 +814,15 @@ export function mount(ctx) {
       const copy = makeElement("span", "emby-list-copy");
       copy.append(
         makeElement("span", "emby-list-name", serverTitle(server)),
-        makeElement("span", "emby-list-meta", `${server.username || "未知用户"}${server.active ? " · 当前" : ""}${server.connected ? "" : " · 需登录"}`)
+        makeElement("span", "emby-list-meta", `${server.username || t("未知用户", "Unknown user")}${server.active ? t(" · 当前", " · Active") : ""}${server.connected ? "" : t(" · 需登录", " · Sign in required")}`)
       );
       button.append(dot, copy);
       listen(button, "click", () => switchEmbyServer(server));
       scroll.append(button);
     }
-    if (!embyState.servers.length) scroll.append(makeEmpty("还没有保存的 Emby 服务器"));
+    if (!embyState.servers.length) scroll.append(makeEmpty(t("还没有保存的 Emby 服务器", "No saved Emby servers yet")));
     const actions = makeElement("div", "emby-server-actions");
-    const add = makeElement("button", "emby-button primary", "添加 Emby 服务器");
+    const add = makeElement("button", "emby-button primary", t("添加 Emby 服务器", "Add Emby Server"));
     add.type = "button";
     listen(add, "click", () => {
       embyState.addingServer = true;
@@ -827,13 +834,13 @@ export function mount(ctx) {
     });
     actions.append(add);
     if (embyState.connected) {
-      const disconnect = makeElement("button", "emby-button", "退出当前服务器");
+      const disconnect = makeElement("button", "emby-button", t("退出当前服务器", "Sign out"));
       disconnect.type = "button";
       listen(disconnect, "click", logoutEmby);
       actions.append(disconnect);
     }
     if (embyState.servers.some((server) => server.active)) {
-      const remove = makeElement("button", "emby-button danger", "移除当前服务器");
+      const remove = makeElement("button", "emby-button danger", t("移除当前服务器", "Remove server"));
       remove.type = "button";
       listen(remove, "click", removeCurrentEmbyServer);
       actions.append(remove);
@@ -857,7 +864,7 @@ export function mount(ctx) {
       renderEmby();
     } else {
       embyState.libraryLoadingMore = false;
-      embyState.loadingLabel = `正在加载 ${folder.name || "媒体库"}…`;
+      embyState.loadingLabel = t("正在加载 {name}…", "Loading {name}…", { name: folder.name || t("媒体库", "library") });
       embyState.view = "loading";
       renderEmby();
     }
@@ -888,7 +895,7 @@ export function mount(ctx) {
     const view = makeElement("div", "emby-view");
     view.dataset.view = "library";
     const folder = embyState.libraryStack.at(-1);
-    view.append(makeToolbar(folder?.name || "媒体库", {
+    view.append(makeToolbar(folder?.name || t("媒体库", "Library"), {
       back: () => {
         rememberScroll();
         if (embyState.libraryStack.length <= 1) {
@@ -910,9 +917,9 @@ export function mount(ctx) {
     const grid = makeElement("div", "emby-scroll emby-library-grid");
     grid.dataset.scrollKey = `library:${folder?.id || "unknown"}`;
     for (const item of embyState.libraryItems) grid.append(makePosterButton(item));
-    if (!embyState.libraryItems.length) grid.append(makeEmpty("这个媒体库暂无内容"));
+    if (!embyState.libraryItems.length) grid.append(makeEmpty(t("这个媒体库暂无内容", "This library is empty")));
     if (embyState.libraryItems.length < embyState.libraryTotal) {
-      const more = makeElement("button", "emby-button emby-load-more", embyState.libraryLoadingMore ? "加载中…" : "加载更多");
+      const more = makeElement("button", "emby-button emby-load-more", embyState.libraryLoadingMore ? t("加载中…", "Loading…") : t("加载更多", "Load more"));
       more.type = "button";
       more.disabled = embyState.libraryLoadingMore;
       listen(more, "click", () => loadLibrary(folder, { append: true }));
@@ -932,7 +939,7 @@ export function mount(ctx) {
     poster.append(image);
     const copy = makeElement("span", "emby-list-copy");
     copy.append(
-      makeElement("span", "emby-list-name", item.name || "未命名"),
+      makeElement("span", "emby-list-name", item.name || t("未命名", "Untitled")),
       makeElement("span", "emby-list-meta", itemMeta(item))
     );
     button.append(poster, copy);
@@ -955,15 +962,15 @@ export function mount(ctx) {
     }
     if (status) {
       status.textContent = embyState.searching
-        ? "搜索中…"
+        ? t("搜索中…", "Searching…")
         : embyState.searchQuery.trim().length < 2
-          ? "输入至少 2 个字符"
-          : `${embyState.searchItems.length} 条结果`;
+          ? t("输入至少 2 个字符", "Type at least 2 characters")
+          : t("{n} 条结果", "{n} results", { n: embyState.searchItems.length });
     }
     results.dataset.scrollKey = `search:${embyState.searchQuery}`;
     const children = embyState.searchItems.map((item) => makeResultButton(item));
     if (embyState.searchQuery.trim().length >= 2 && !embyState.searching && !embyState.searchItems.length) {
-      children.push(makeEmpty("没有找到匹配内容"));
+      children.push(makeEmpty(t("没有找到匹配内容", "No matching results")));
     }
     results.replaceChildren(...children);
   };
@@ -982,7 +989,7 @@ export function mount(ctx) {
     }
     embyState.searching = true;
     const status = embyApp.querySelector(".emby-search-status");
-    if (status) status.textContent = "搜索中…";
+    if (status) status.textContent = t("搜索中…", "Searching…");
     const request = requestRpc("search", { query: query.trim(), limit: 30 });
     searchRequestId = request.id;
     try {
@@ -1027,12 +1034,12 @@ export function mount(ctx) {
       const status = embyApp.querySelector(".emby-search-status");
       if (query.trim().length < 2) {
         embyState.searchItems = [];
-        if (status) status.textContent = "输入至少 2 个字符";
+        if (status) status.textContent = t("输入至少 2 个字符", "Type at least 2 characters");
         const results = embyApp.querySelector(".emby-results");
         results?.replaceChildren();
         return;
       }
-      if (status) status.textContent = "等待输入完成…";
+      if (status) status.textContent = t("等待输入完成…", "Waiting for input…");
       searchTimer = setTimeout(() => runSearch(embyState.searchQuery), 300);
     };
     const { form } = makeSearchField({
@@ -1045,23 +1052,23 @@ export function mount(ctx) {
       },
       onEscape: goBack
     });
-    toolbar.append(makeIconButton("返回首页", "back", goBack), form);
+    toolbar.append(makeIconButton(t("返回首页", "Back to home"), "back", goBack), form);
     view.append(toolbar);
     const status = makeElement(
       "div",
       "emby-search-status emby-muted",
       embyState.searching
-        ? "搜索中…"
+        ? t("搜索中…", "Searching…")
         : embyState.searchQuery.trim().length < 2
-          ? "输入至少 2 个字符"
-          : `${embyState.searchItems.length} 条结果`
+          ? t("输入至少 2 个字符", "Type at least 2 characters")
+          : t("{n} 条结果", "{n} results", { n: embyState.searchItems.length })
     );
     view.append(status);
     const scroll = makeElement("div", "emby-scroll emby-results");
     scroll.dataset.scrollKey = `search:${embyState.searchQuery}`;
     for (const item of embyState.searchItems) scroll.append(makeResultButton(item));
     if (embyState.searchQuery.trim().length >= 2 && !embyState.searching && !embyState.searchItems.length) {
-      scroll.append(makeEmpty("没有找到匹配内容"));
+      scroll.append(makeEmpty(t("没有找到匹配内容", "No matching results")));
     }
     view.append(scroll);
     return view;
@@ -1073,7 +1080,7 @@ export function mount(ctx) {
     if (!seasonId && ["home", "search", "library"].includes(previousView)) {
       embyState.seriesReturnView = previousView;
     }
-    embyState.loadingLabel = seasonId ? "正在加载选集…" : "正在加载剧集…";
+    embyState.loadingLabel = seasonId ? t("正在加载选集…", "Loading episodes…") : t("正在加载剧集…", "Loading series…");
     embyState.view = "loading";
     renderEmby();
     try {
@@ -1098,7 +1105,7 @@ export function mount(ctx) {
   const renderSeries = () => {
     const view = makeElement("div", "emby-view");
     view.dataset.view = "series";
-    view.append(makeToolbar("剧集与选集", {
+    view.append(makeToolbar(t("剧集与选集", "Series & Episodes"), {
       back: () => {
         rememberScroll();
         embyState.view = ["search", "library"].includes(embyState.seriesReturnView)
@@ -1111,11 +1118,11 @@ export function mount(ctx) {
     const image = makeElement("img");
     image.alt = "";
     bindImage(image, embyState.seriesItem, "backdrop");
-    visual.append(image, makeElement("div", "emby-series-title", embyState.seriesItem?.name || "剧集"));
+    visual.append(image, makeElement("div", "emby-series-title", embyState.seriesItem?.name || t("剧集", "Series")));
     view.append(visual);
     const chips = makeElement("div", "emby-chips");
     for (const season of embyState.seasons) {
-      const chip = makeElement("button", "emby-chip", season.name || `第 ${season.indexNumber || "?"} 季`);
+      const chip = makeElement("button", "emby-chip", season.name || t("第 {n} 季", "Season {n}", { n: season.indexNumber || "?" }));
       chip.type = "button";
       chip.setAttribute("aria-selected", String(season.id === embyState.selectedSeasonId));
       listen(chip, "click", () => {
@@ -1138,7 +1145,7 @@ export function mount(ctx) {
         chip.type = "button";
         chip.dataset.sourceKey = option.sourceKey;
         chip.setAttribute("aria-selected", String(option.sourceKey === activeKey));
-        if (!option.hasSubtitles) chip.title = "该源没有字幕";
+        if (!option.hasSubtitles) chip.title = t("该源没有字幕", "No subtitles for this source");
         listen(chip, "click", () => {
           if (preferredSourceKey(seriesId) === option.sourceKey) return;
           rememberSourcePreference(seriesId, option.sourceKey);
@@ -1150,15 +1157,15 @@ export function mount(ctx) {
     }
     const scroll = makeElement("div", "emby-scroll emby-episodes");
     scroll.dataset.scrollKey = `series:${embyState.seriesItem?.id || "unknown"}:${embyState.selectedSeasonId || "all"}`;
-    if (!embyState.episodes.length) scroll.append(makeEmpty("这一季暂无可播放单集"));
+    if (!embyState.episodes.length) scroll.append(makeEmpty(t("这一季暂无可播放单集", "No playable episodes in this season")));
     for (const episode of embyState.episodes) {
       const button = makeElement("button", "emby-list-button emby-episode-button");
       button.type = "button";
       button.append(makeElement("span", "emby-episode-index", episode.indexNumber ? `E${episode.indexNumber}` : "▶"));
       const copy = makeElement("span", "emby-list-copy");
       copy.append(
-        makeElement("span", "emby-list-name", episode.name || `第 ${episode.indexNumber || "?"} 集`),
-        makeElement("span", "emby-list-meta", [formatDuration(episode.runtimeTicks), episode.played ? "已看" : ""].filter(Boolean).join(" · "))
+        makeElement("span", "emby-list-name", episode.name || t("第 {n} 集", "Episode {n}", { n: episode.indexNumber || "?" })),
+        makeElement("span", "emby-list-meta", [formatDuration(episode.runtimeTicks), episode.played ? t("已看", "Watched") : ""].filter(Boolean).join(" · "))
       );
       if (safePercent(episode.progressPercent) > 0) {
         const progress = makeElement("span", "emby-episode-progress");
@@ -1208,7 +1215,7 @@ export function mount(ctx) {
     status.textContent = message;
     status.hidden = !message;
     if (retry) {
-      const button = makeElement("button", "emby-subtitle-retry", "重试");
+      const button = makeElement("button", "emby-subtitle-retry", t("重试", "Retry"));
       button.type = "button";
       button.style.cssText = "margin-left:8px;color:inherit;text-decoration:underline;cursor:pointer";
       listen(button, "click", retry);
@@ -1299,9 +1306,9 @@ export function mount(ctx) {
 
   const subtitleDescription = (subtitle) => {
     const flags = [];
-    if (subtitle?.isForced) flags.push("强制");
-    if (subtitle?.isHearingImpaired) flags.push("听障");
-    if (subtitle?.isExternal) flags.push("外挂");
+    if (subtitle?.isForced) flags.push(t("强制", "Forced"));
+    if (subtitle?.isHearingImpaired) flags.push(t("听障", "SDH"));
+    if (subtitle?.isExternal) flags.push(t("外挂", "External"));
     return flags.join(" · ");
   };
 
@@ -1342,10 +1349,10 @@ export function mount(ctx) {
     const button = embyApp.querySelector(".emby-subtitle-button");
     const track = playback?.subtitles?.find((subtitle) => subtitle.index === selected);
     if (button) {
-      button.title = track ? `字幕：${track.label}` : "字幕：关闭";
+      button.title = track ? t("字幕：{label}", "Subtitles: {label}", { label: track.label }) : t("字幕：关闭", "Subtitles: Off");
       button.setAttribute("aria-label", button.title);
       const value = button.querySelector(".emby-subtitle-value");
-      if (value) value.textContent = track?.label || "关闭";
+      if (value) value.textContent = track?.label || t("关闭", "Off");
     }
     for (const option of embyApp.querySelectorAll(".emby-subtitle-option")) {
       const value = option.dataset.subtitleIndex === "off"
@@ -1371,7 +1378,7 @@ export function mount(ctx) {
       playback.subtitleFull = false;
       playback.subtitleLoadedIndex = subtitle.index;
     }
-    if (!hasActiveSubtitleTrack(video)) setSubtitleStatus("正在加载字幕…");
+    if (!hasActiveSubtitleTrack(video)) setSubtitleStatus(t("正在加载字幕…", "Loading subtitles…"));
     const request = requestRpc("playback.subtitle.load", {
       playbackId: playback.playbackId,
       subtitleStreamIndex: subtitle.index,
@@ -1437,7 +1444,7 @@ export function mount(ctx) {
           syncSubtitleControls(playback);
           return;
         }
-        setSubtitleStatus("字幕轨道加载失败", () => {
+        setSubtitleStatus(t("字幕轨道加载失败", "Failed to load subtitle track"), () => {
           playback.subtitleRetryAfter = 0;
           void applyExternalSubtitle(video, playback);
         });
@@ -1451,7 +1458,7 @@ export function mount(ctx) {
       if (isDisposed() || embyState.playback !== playback || subtitleRequestId !== request.id) return;
       subtitleRequestId = null;
       playback.subtitleRetryAfter = Date.now() + 30_000;
-      setSubtitleStatus(`字幕暂未就绪：${toRpcError(errorValue).message}`, () => {
+      setSubtitleStatus(t("字幕暂未就绪：{msg}", "Subtitles unavailable: {msg}", { msg: toRpcError(errorValue).message }), () => {
         playback.subtitleRetryAfter = 0;
         void applyExternalSubtitle(video, playback);
       });
@@ -1489,7 +1496,7 @@ export function mount(ctx) {
     if (playback.mediaReady !== true) {
       playback.pendingSubtitleSelection = subtitleStreamIndex;
       playback.pendingSubtitlePaused = playback.restorePlaybackState?.paused ?? false;
-      setSubtitleStatus("视频准备完成后切换字幕…");
+      setSubtitleStatus(t("视频准备完成后切换字幕…", "Switching subtitles once video is ready…"));
       return;
     }
     const previous = {
@@ -1507,8 +1514,8 @@ export function mount(ctx) {
     delete playback.pendingSubtitlePaused;
     subtitleSwitching = true;
     setSubtitleStatus(subtitle?.mode === "burn-in" || previous.mode === "burn-in"
-      ? "正在切换字幕并恢复播放…"
-      : "正在切换字幕…");
+      ? t("正在切换字幕并恢复播放…", "Switching subtitles and resuming…")
+      : t("正在切换字幕…", "Switching subtitles…"));
     try {
       const result = await rpc("playback.subtitle.select", {
         playbackId: playback.playbackId,
@@ -1536,7 +1543,7 @@ export function mount(ctx) {
       if (isDisposed() || embyState.playback !== playback) return;
       playback.selectedSubtitleIndex = previous.index;
       playback.subtitleMode = previous.mode;
-      setSubtitleStatus(`字幕切换失败：${toRpcError(errorValue).message}`);
+      setSubtitleStatus(t("字幕切换失败：{msg}", "Failed to switch subtitles: {msg}", { msg: toRpcError(errorValue).message }));
       syncSubtitleControls(playback);
     } finally {
       if (embyState.playback === playback) subtitleSwitching = false;
@@ -1626,7 +1633,7 @@ export function mount(ctx) {
         resolve();
         return;
       }
-      const timeout = setTimeout(() => finish(reject, rpcError("MEDIA_METADATA_TIMEOUT", "视频元数据加载超时", true)), 15_000);
+      const timeout = setTimeout(() => finish(reject, rpcError("MEDIA_METADATA_TIMEOUT", t("视频元数据加载超时", "Timed out loading video metadata"), true)), 15_000);
       const finish = (callback, value) => {
         clearTimeout(timeout);
         unlisten(video, "loadedmetadata", onMetadata);
@@ -1636,7 +1643,7 @@ export function mount(ctx) {
       const onMetadata = () => finish(resolve);
       const onError = () => finish(
         reject,
-        rpcError("MEDIA_LOAD_FAILED", video.error?.message || "原生视频加载失败", true)
+        rpcError("MEDIA_LOAD_FAILED", video.error?.message || t("原生视频加载失败", "Failed to load video"), true)
       );
       listen(video, "loadedmetadata", onMetadata, { once: true });
       listen(video, "error", onError, { once: true });
@@ -1727,7 +1734,7 @@ export function mount(ctx) {
       ? embyState.seriesItem
       : {
           id: item.seriesId,
-          name: item.seriesName || "剧集",
+          name: item.seriesName || t("剧集", "Series"),
           type: "Series"
         };
     embyState.seasons = Array.isArray(result.seasons) ? result.seasons : [];
@@ -1769,7 +1776,7 @@ export function mount(ctx) {
     const seasonNumber = Number(item?.parentIndexNumber);
     const episodeNumber = Number(item?.indexNumber);
     if (seasonNumber > 0 && episodeNumber > 0) return `S${seasonNumber} · E${episodeNumber}`;
-    if (episodeNumber > 0) return `第 ${episodeNumber} 集`;
+    if (episodeNumber > 0) return t("第 {n} 集", "Episode {n}", { n: episodeNumber });
     return "";
   };
 
@@ -1808,7 +1815,7 @@ export function mount(ctx) {
     if (next) next.disabled = !adjacent.next;
     if (endedNext) endedNext.disabled = !adjacent.next;
     if (pickerLabel) {
-      pickerLabel.textContent = hasContext && embyState.episodes.length ? `共 ${embyState.episodes.length} 集` : "";
+      pickerLabel.textContent = hasContext && embyState.episodes.length ? t("共 {n} 集", "{n} eps", { n: embyState.episodes.length }) : "";
     }
     if (!pickerHeader || !pickerGrid) return;
 
@@ -1817,7 +1824,7 @@ export function mount(ctx) {
     pickerHeader.hidden = seasons.length <= 1;
     pickerHeader.replaceChildren();
     for (const season of seasons) {
-      const chip = makeElement("button", "emby-episode-season", season.name || `第 ${season.indexNumber || "?"} 季`);
+      const chip = makeElement("button", "emby-episode-season", season.name || t("第 {n} 季", "Season {n}", { n: season.indexNumber || "?" }));
       chip.type = "button";
       chip.setAttribute("aria-selected", String(season.id === embyState.selectedSeasonId));
       listen(chip, "click", () => {
@@ -1832,7 +1839,7 @@ export function mount(ctx) {
       pickerGrid.append(makeElement(
         "div",
         "emby-episode-picker-empty",
-        episodeContextRequestId ? "正在加载选集…" : "暂无可播放单集"
+        episodeContextRequestId ? t("正在加载选集…", "Loading episodes…") : t("暂无可播放单集", "No playable episodes")
       ));
       return;
     }
@@ -1850,15 +1857,15 @@ export function mount(ctx) {
       );
       if (useListLayout) {
         const displayIndex = hasIndex ? String(episode.indexNumber) : String(index + 1);
-        const displayName = episode.name || `第 ${displayIndex} 集`;
+        const displayName = episode.name || t("第 {n} 集", "Episode {n}", { n: displayIndex });
         button.append(
           makeElement("span", "emby-episode-picker-index", displayIndex),
           makeElement("span", "emby-episode-picker-name", displayName)
         );
       }
       button.type = "button";
-      button.title = [hasIndex ? `第 ${episode.indexNumber} 集` : "", episode.name].filter(Boolean).join(" · ");
-      button.setAttribute("aria-label", button.title || "播放");
+      button.title = [hasIndex ? t("第 {n} 集", "Episode {n}", { n: episode.indexNumber }) : "", episode.name].filter(Boolean).join(" · ");
+      button.setAttribute("aria-label", button.title || t("播放", "Play"));
       button.setAttribute("aria-current", String(episode.id === playback.itemId));
       if (episode.played) button.dataset.played = "true";
       if (episode.id === playback.itemId) current = button;
@@ -1880,7 +1887,7 @@ export function mount(ctx) {
   const loadPlaybackSeason = async (seasonId, playback = embyState.playback) => {
     if (!playback?.item?.seriesId || embyState.playback !== playback) return null;
     const pickerLabel = embyApp.querySelector(".emby-episode-picker-button");
-    if (pickerLabel) pickerLabel.textContent = "正在加载…";
+    if (pickerLabel) pickerLabel.textContent = t("正在加载…", "Loading…");
     try {
       const result = await fetchPlaybackEpisodeContext(playback.item, seasonId);
       if (isDisposed() || embyState.playback !== playback) return null;
@@ -1889,7 +1896,7 @@ export function mount(ctx) {
       return result;
     } catch (errorValue) {
       if (!isDisposed() && embyState.playback === playback) {
-        setSubtitleStatus(toRpcError(errorValue).message || "加载选集失败");
+        setSubtitleStatus(toRpcError(errorValue).message || t("加载选集失败", "Failed to load episodes"));
         setTimeout(() => {
           if (embyState.playback === playback) setSubtitleStatus("");
         }, 2_500);
@@ -1923,7 +1930,7 @@ export function mount(ctx) {
     }
     // 相邻季存在但没有可播放的单集：给出明确反馈而不是静默失败（否则按钮看似可点却无反应）。
     if (!isDisposed() && embyState.playback === playback) {
-      setSubtitleStatus(direction > 0 ? "下一季暂无可播放的单集" : "上一季暂无可播放的单集");
+      setSubtitleStatus(direction > 0 ? t("下一季暂无可播放的单集", "No playable episodes in next season") : t("上一季暂无可播放的单集", "No playable episodes in previous season"));
       setTimeout(() => {
         if (embyState.playback === playback) setSubtitleStatus("");
       }, 2_500);
@@ -1952,7 +1959,7 @@ export function mount(ctx) {
     // 不再遮挡画面。全屏时信息区隐藏，舞台铺满。
     const stage = makeElement("div", "emby-stage");
     const chrome = makeElement("div", "emby-playback-chrome");
-    const back = makeIconButton("返回媒体列表", "back", () => stopPlayback(true));
+    const back = makeIconButton(t("返回媒体列表", "Back to media list"), "back", () => stopPlayback(true));
     back.classList.add("emby-playback-back");
     chrome.append(back, makeElement("span", "emby-playback-spacer"));
     const playbackItem = embyState.playback?.item || {};
@@ -1961,7 +1968,7 @@ export function mount(ctx) {
     if (playbackItem.type === "Episode" && playbackItem.seriesName) {
       heading.append(makeElement("div", "emby-playback-kicker", playbackItem.seriesName));
     }
-    heading.append(makeElement("div", "emby-playback-title", playbackItem.name || "正在播放"));
+    heading.append(makeElement("div", "emby-playback-title", playbackItem.name || t("正在播放", "Now playing")));
     const tags = makeElement("div", "emby-playback-tags");
     const codeLabel = playbackItem.type === "Episode"
       ? playbackEpisodeLabel(playbackItem)
@@ -1978,29 +1985,29 @@ export function mount(ctx) {
     const episodeNav = makeElement("div", "emby-playback-episode-nav");
     episodeNav.hidden = true;
     episodeNav.setAttribute("role", "group");
-    episodeNav.setAttribute("aria-label", "切换剧集");
+    episodeNav.setAttribute("aria-label", t("切换剧集", "Switch episodes"));
     const makeEpisodeNavButton = (direction, label, icon) => {
       const button = makeElement("button", "emby-episode-nav-button");
       button.type = "button";
       button.dataset.episodeDirection = String(direction);
-      button.setAttribute("aria-label", `播放${label}`);
+      button.setAttribute("aria-label", t("播放{label}", "Play {label}", { label }));
       const text = makeElement("span", "", label);
       button.append(...(direction < 0 ? [makeToolbarIcon(icon), text] : [text, makeToolbarIcon(icon)]));
       listen(button, "click", () => void playAdjacentEpisode(direction));
       return button;
     };
     episodeNav.append(
-      makeEpisodeNavButton(-1, "上一集", "previous"),
-      makeEpisodeNavButton(1, "下一集", "next")
+      makeEpisodeNavButton(-1, t("上一集", "Prev"), "previous"),
+      makeEpisodeNavButton(1, t("下一集", "Next"), "next")
     );
     info.append(episodeNav);
     // 选集直接内嵌在信息区：季切换 + 横滑集数，不再弹出遮挡画面的对话框。
     const episodePicker = makeElement("section", "emby-episode-picker");
     episodePicker.hidden = true;
-    episodePicker.setAttribute("aria-label", "剧集与选集");
+    episodePicker.setAttribute("aria-label", t("剧集与选集", "Series & Episodes"));
     const pickerTitle = makeElement("div", "emby-section-title");
     pickerTitle.append(
-      makeElement("span", "", "选集"),
+      makeElement("span", "", t("选集", "Episodes")),
       makeElement("span", "emby-episode-picker-button", "")
     );
     episodePicker.append(
@@ -2014,7 +2021,7 @@ export function mount(ctx) {
       subtitleButton.type = "button";
       subtitleButton.append(
         makeToolbarIcon("subtitles"),
-        makeElement("span", "emby-playback-row-label", "字幕"),
+        makeElement("span", "emby-playback-row-label", t("字幕", "Subtitles")),
         makeElement("span", "emby-playback-row-value emby-subtitle-value", ""),
         makeToolbarIcon("chevron")
       );
@@ -2032,7 +2039,7 @@ export function mount(ctx) {
         check.classList.add("emby-subtitle-check");
         option.append(
           check,
-          makeElement("span", "emby-subtitle-label", subtitle?.label || "关闭字幕"),
+          makeElement("span", "emby-subtitle-label", subtitle?.label || t("关闭字幕", "Off")),
           makeElement("span", "emby-subtitle-meta", subtitleDescription(subtitle))
         );
         listen(option, "click", (event) => {
@@ -2089,13 +2096,13 @@ export function mount(ctx) {
     const endedCard = makeElement("div", "emby-ended-card");
     const endedCopy = makeElement("div", "emby-ended-copy");
     endedCopy.append(
-      makeElement("span", "emby-ended-label", "即将播放"),
+      makeElement("span", "emby-ended-label", t("即将播放", "Up next")),
       makeElement("span", "emby-ended-name", "")
     );
     const endedNext = makeElement("button", "emby-ended-next");
     endedNext.type = "button";
     endedNext.hidden = true;
-    endedNext.setAttribute("aria-label", "立即播放下一集");
+    endedNext.setAttribute("aria-label", t("立即播放下一集", "Play next episode now"));
     const ring = document.createElementNS("http://www.w3.org/2000/svg", "svg");
     ring.setAttribute("viewBox", "0 0 36 36");
     ring.setAttribute("aria-hidden", "true");
@@ -2113,9 +2120,9 @@ export function mount(ctx) {
     nextIcon.classList.add("emby-ended-next-icon");
     endedNext.append(ring, nextIcon);
     const endedActions = makeElement("div", "emby-ended-actions");
-    const cancelAutoNext = makeElement("button", "emby-ended-action emby-ended-cancel", "取消");
+    const cancelAutoNext = makeElement("button", "emby-ended-action emby-ended-cancel", t("取消", "Cancel"));
     cancelAutoNext.type = "button";
-    const replay = makeElement("button", "emby-ended-action", "重播");
+    const replay = makeElement("button", "emby-ended-action", t("重播", "Replay"));
     replay.type = "button";
     replay.prepend(makeToolbarIcon("replay"));
     endedActions.append(cancelAutoNext, replay);
@@ -2137,8 +2144,8 @@ export function mount(ctx) {
       const canAdvance = !endedNext.hidden && !endedNext.disabled;
       ended.dataset.hasNext = String(canAdvance);
       endedCopy.querySelector(".emby-ended-name").textContent = nextEpisode
-        ? ([playbackEpisodeLabel(nextEpisode), /^第\s*\d+\s*集$/.test(nextEpisode.name || "") ? "" : nextEpisode.name].filter(Boolean).join(" · ") || "下一集")
-        : adjacentSeason(1) && playback?.item && episodeContextMatches(playback.item) ? "下一季第一集" : "下一集";
+        ? ([playbackEpisodeLabel(nextEpisode), /^第\s*\d+\s*集$/.test(nextEpisode.name || "") ? "" : nextEpisode.name].filter(Boolean).join(" · ") || t("下一集", "Next episode"))
+        : adjacentSeason(1) && playback?.item && episodeContextMatches(playback.item) ? t("下一季第一集", "Next season · Ep 1") : t("下一集", "Next episode");
       ended.hidden = false;
       if (!canAdvance) return;
       cancelAutoNext.hidden = false;
@@ -2356,7 +2363,7 @@ export function mount(ctx) {
     const episodeContextPromise = item.type === "Episode" && item.seriesId && !episodeContextMatches(item)
       ? fetchPlaybackEpisodeContext(item).catch(() => null)
       : Promise.resolve(null);
-    embyState.loadingLabel = `正在准备 ${item.name || "视频"}…`;
+    embyState.loadingLabel = t("正在准备 {name}…", "Preparing {name}…", { name: item.name || t("视频", "video") });
     embyState.view = "loading";
     renderEmby();
     try {
@@ -2375,10 +2382,10 @@ export function mount(ctx) {
       if (isDisposed()) return;
       const streamMode = result?.streamMode || (result?.hlsUrl ? "hls" : null);
       if ((streamMode === "hls" || streamMode === "local-hls") && !result.hlsUrl) {
-        throw rpcError("PLAYBACK_SOURCE_MISSING", "服务器没有返回可播放的 HLS 视频流");
+        throw rpcError("PLAYBACK_SOURCE_MISSING", t("服务器没有返回可播放的 HLS 视频流", "The server returned no playable HLS stream"));
       }
       if (!["hls", "local-hls", "direct-mp4"].includes(streamMode)) {
-        throw rpcError("PLAYBACK_SOURCE_MISSING", "服务器没有返回受支持的视频流");
+        throw rpcError("PLAYBACK_SOURCE_MISSING", t("服务器没有返回受支持的视频流", "The server returned no supported video stream"));
       }
       const playback = {
         ...result,
@@ -2428,17 +2435,17 @@ export function mount(ctx) {
     const view = makeElement("div", "emby-view emby-center");
     view.dataset.view = "error";
     view.append(
-      makeElement("div", "emby-error-title", "Emby 暂时不可用"),
-      makeElement("div", "emby-muted", embyState.error?.message || "请求失败，请稍后重试")
+      makeElement("div", "emby-error-title", t("Emby 暂时不可用", "Emby unavailable")),
+      makeElement("div", "emby-muted", embyState.error?.message || t("请求失败，请稍后重试", "Request failed. Please retry."))
     );
     const actions = makeElement("div", "emby-error-actions");
     if (embyState.retry) {
-      const retry = makeElement("button", "emby-button", "重试");
+      const retry = makeElement("button", "emby-button", t("重试", "Retry"));
       retry.type = "button";
       listen(retry, "click", embyState.retry);
       actions.append(retry);
     }
-    const back = makeElement("button", "emby-button", "返回");
+    const back = makeElement("button", "emby-button", t("返回", "Back"));
     back.type = "button";
     listen(back, "click", () => {
       embyState.view = embyState.error?.returnView === "playback"
@@ -2460,7 +2467,7 @@ export function mount(ctx) {
     if (errorObject.code === "UNAUTHORIZED" || errorObject.code === "AUTH_EXPIRED" || errorObject.code === "HTTP_401") {
       cleanupPlayback(false);
       embyState.connected = false;
-      embyState.inlineError = "登录已失效，请重新连接";
+      embyState.inlineError = t("登录已失效，请重新连接", "Session expired. Please sign in again.");
       embyState.view = "disconnected";
       renderEmby();
       return;
@@ -2476,7 +2483,7 @@ export function mount(ctx) {
     const generation = ++homeGeneration;
     const stale = () => isDisposed() || generation !== homeGeneration;
     if (showLoading) {
-      embyState.loadingLabel = "正在加载媒体库…";
+      embyState.loadingLabel = t("正在加载媒体库…", "Loading library…");
       embyState.view = "loading";
       renderEmby();
     }
@@ -2571,12 +2578,12 @@ export function mount(ctx) {
     restoreScroll();
     const playbackItem = embyState.view === "playback" ? embyState.playback?.item : null;
     const playingTitle = playbackItem
-      ? [playbackItem.type === "Episode" ? playbackItem.seriesName : "", playbackItem.name].filter(Boolean).join(" · ") || "播放中"
+      ? [playbackItem.type === "Episode" ? playbackItem.seriesName : "", playbackItem.name].filter(Boolean).join(" · ") || t("播放中", "Playing")
       : "";
     ctx.setHeader?.(playingTitle
       ? { summary: `▶ ${playingTitle}`, tone: "ok", collapsedOnly: false }
       : embyState.home.resume.length > 0
-        ? { summary: `继续观看 ${embyState.home.resume.length} 部`, tone: "", collapsedOnly: true }
+        ? { summary: t("继续观看 {n} 部", "{n} to resume", { n: embyState.home.resume.length }), tone: "", collapsedOnly: true }
         : { summary: "", tone: "", collapsedOnly: true });
     if (options.focusSearch) {
       requestAnimationFrame(() => {

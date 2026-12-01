@@ -2,7 +2,8 @@
  * Codex 原生布局适配器。只拥有挂载轨道、入口和原生布局补偿，不拥有卡片生命周期。
  * DOM 发现逻辑提取自 injection.mjs；Shell 提供稳定的 host 和内部 ShadowRoot。
  */
-export function createCodexAdapter({ host, placement = "standalone-button", onVisibilityChange, onError, hasCards = true, hasSettings = false } = {}) {
+export function createCodexAdapter({ host, placement = "standalone-button", onVisibilityChange, onError, hasCards = true, hasSettings = false, locale = "zh-CN" } = {}) {
+  const t = (zh, en) => (locale === "en" ? en : zh);
   if (!host?.shadowRoot) throw new TypeError("Codex adapter requires a host with an open ShadowRoot");
   const document = host.ownerDocument;
   const window = document.defaultView;
@@ -445,7 +446,7 @@ export function createCodexAdapter({ host, placement = "standalone-button", onVi
     const rail = document.createElement("div");
     rail.id = railId;
     rail.dataset.mode = summary.mode;
-    rail.setAttribute("aria-label", "Companion 卡片侧栏");
+    rail.setAttribute("aria-label", t("Companion 卡片侧栏", "Companion Card Rail"));
     const sharedStyles = [
       "display:block", "width:332px", "min-width:332px", "max-width:332px",
       "padding:12px 16px 16px", "overflow:visible", "pointer-events:auto",
@@ -532,8 +533,8 @@ export function createCodexAdapter({ host, placement = "standalone-button", onVi
         button { color:var(--color-token-text-primary, #ececec); background:var(--color-token-dropdown-background, #252525); }
       }
     </style>
-    <button type="button" aria-label="Companion 卡片" aria-expanded="false" aria-controls="companion-drawer" title="Companion（Esc 关闭）">${ENTRY_ICON}</button>
-    <div id="companion-drawer" class="drawer" role="region" aria-label="Companion 卡片" hidden></div>
+    <button type="button" aria-label="${t("Companion 卡片", "Companion Cards")}" aria-expanded="false" aria-controls="companion-drawer" title="${t("Companion（Esc 关闭）", "Companion (Esc to close)")}">${ENTRY_ICON}</button>
+    <div id="companion-drawer" class="drawer" role="region" aria-label="${t("Companion 卡片", "Companion Cards")}" hidden></div>
   `;
   const companionButton = shellShadow.querySelector("button");
   const ownedRail = shellShadow.querySelector(".drawer");
@@ -601,7 +602,7 @@ export function createCodexAdapter({ host, placement = "standalone-button", onVi
       /* 线宽与透明度对齐原生顶栏线性图标 */
       svg { width:16px;height:16px;fill:none;stroke:currentColor;stroke-width:1.15;stroke-linecap:round;stroke-linejoin:round;opacity:var(--cc-entry-opacity, 1); }
     </style>
-    <button type="button" aria-label="Companion 卡片" title="Companion" aria-expanded="false">${ENTRY_ICON}</button>
+    <button type="button" aria-label="${t("Companion 卡片", "Companion Cards")}" title="Companion" aria-expanded="false">${ENTRY_ICON}</button>
   `;
   const toolbarButton = toolbarShadow.querySelector("button");
   // 诊断：入口落在哪一级锚点上（summary / share / trailing / floating）。

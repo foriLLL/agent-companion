@@ -1,6 +1,7 @@
 import { createSettingsPanel } from "./settings-panel.mjs";
 import { createCardNav } from "./card-nav.mjs";
 import { createScrollHandoff, forwardOuterWheel } from "./scroll-handoff.mjs";
+import { createTranslator, localizeTitle } from "../platform/i18n.mjs";
 
 const COLLAPSE_STORAGE_KEY = "agent-companion.shell.collapsed";
 const VALID_HEADER_TONES = new Set(["", "muted", "warn", "danger", "ok"]);
@@ -42,12 +43,13 @@ function isWindowsPage(win) {
 }
 
 // 外框属于平台；业务只能在内层 ShadowRoot 内渲染。
-export function createCardShell({ document: doc = document, hostId = "agent-companion-root", storage = null } = {}) {
+export function createCardShell({ document: doc = document, hostId = "agent-companion-root", storage = null, locale = "zh-CN" } = {}) {
+  const t = createTranslator(locale);
   const windowsPage = isWindowsPage(doc.defaultView);
   const host = doc.createElement("div");
   host.id = hostId;
   if (windowsPage) host.setAttribute("data-companion-os", "windows");
-  host.setAttribute("aria-label", "Companion 卡片");
+  host.setAttribute("aria-label", t("Companion 卡片", "Companion Cards"));
   host.style.cssText = "display:block;width:100%;min-width:0;flex:none;color-scheme:light dark;pointer-events:auto";
   const root = host.attachShadow({ mode: "open" });
   const style = doc.createElement("style");
@@ -226,11 +228,11 @@ export function createCardShell({ document: doc = document, hostId = "agent-comp
   const settingsButton = doc.createElement("button");
   settingsButton.className = "settings-entry";
   settingsButton.type = "button";
-  settingsButton.setAttribute("aria-label", "Companion 设置");
+  settingsButton.setAttribute("aria-label", t("Companion 设置", "Companion Settings"));
   settingsButton.setAttribute("aria-expanded", "false");
   settingsButton.setAttribute("aria-controls", "companion-settings");
-  settingsButton.title = "Companion 设置";
-  settingsButton.innerHTML = '<span>卡片配置</span><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M2.5 5h5.25m3.5 0h2.25M2.5 11h2.25m3.5 0h5.25"/><circle cx="9.5" cy="5" r="1.75"/><circle cx="6.5" cy="11" r="1.75"/></svg>';
+  settingsButton.title = t("Companion 设置", "Companion Settings");
+  settingsButton.innerHTML = `<span>${t("卡片配置", "Settings")}</span><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M2.5 5h5.25m3.5 0h2.25M2.5 11h2.25m3.5 0h5.25"/><circle cx="9.5" cy="5" r="1.75"/><circle cx="6.5" cy="11" r="1.75"/></svg>`;
   platformBar.append(brand, empty, settingsButton);
   const stack = doc.createElement("div");
   stack.className = "stack";
@@ -281,6 +283,7 @@ export function createCardShell({ document: doc = document, hostId = "agent-comp
     document: doc,
     host,
     stack,
+    locale,
     getItems: () => orderedVisibleSlots().map((entry) => ({
       id: entry.id,
       title: entry.headerTitle,
@@ -315,8 +318,8 @@ export function createCardShell({ document: doc = document, hostId = "agent-comp
     const manual = status?.available && (!status.canApply || !status.auto || status.error) && !status.pending;
     const kind = status?.notice ? "updated" : manual ? "available" : "";
     if (kind) settingsButton.dataset.update = kind; else delete settingsButton.dataset.update;
-    settingsButton.title = kind === "updated" ? `Companion 已更新到 ${status.notice.to}` : kind === "available"
-      ? `Companion 有新版本 ${status.latest.version}` : "Companion 设置";
+    settingsButton.title = kind === "updated" ? t("Companion 已更新到 {version}", "Companion updated to {version}", { version: status.notice.to }) : kind === "available"
+      ? t("Companion 有新版本 {version}", "Companion {version} available", { version: status.latest.version }) : t("Companion 设置", "Companion Settings");
   }
   const toggleSettings = () => {
     if (!settings) return;
@@ -335,13 +338,14 @@ export function createCardShell({ document: doc = document, hostId = "agent-comp
 
   function add(manifest, retry) {
     const id = manifest.id;
+    const cardTitle = localizeTitle(manifest, locale);
     // 默认 opt-in：避免给尚未适配 data-has-slot-bar 的既有第三方插件增加重复标题栏。
     const collapsible = manifest.layout?.collapsible === true;
     const outer = doc.createElement("section");
     outer.className = "slot";
     outer.dataset.card = id;
     outer.dataset.collapsible = String(collapsible);
-    outer.setAttribute("aria-label", manifest.title);
+    outer.setAttribute("aria-label", cardTitle);
 
     const ACTION_ICONS = {
       refresh: '<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M13.2 8a5.2 5.2 0 1 1-1.3-3.45"/><path d="M13.2 2.8v2.3h-2.3"/></svg>'
@@ -368,7 +372,7 @@ export function createCardShell({ document: doc = document, hostId = "agent-comp
       bar.innerHTML = '<svg class="slot-chev" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>';
       titleEl = doc.createElement("span");
       titleEl.className = "slot-title";
-      titleEl.textContent = manifest.title;
+      titleEl.textContent = cardTitle;
       hintEl = doc.createElement("span");
       hintEl.className = "slot-hint";
       summaryEl = doc.createElement("span");
@@ -422,11 +426,11 @@ export function createCardShell({ document: doc = document, hostId = "agent-comp
     errorBox.hidden = true;
     errorBox.setAttribute("role", "alert");
     const title = doc.createElement("strong");
-    title.textContent = `${manifest.title} 暂时不可用`;
+    title.textContent = t("{title} 暂时不可用", "{title} unavailable", { title: cardTitle });
     const message = doc.createElement("p");
     const button = doc.createElement("button");
     button.type = "button";
-    button.textContent = "重试";
+    button.textContent = t("重试", "Retry");
     button.addEventListener("click", retry);
     errorBox.append(title, message, button);
 
@@ -457,7 +461,7 @@ export function createCardShell({ document: doc = document, hostId = "agent-comp
       bottomGlow,
       collapsible,
       collapsed: false,
-      headerTitle: manifest.title,
+      headerTitle: cardTitle,
       headerHint: "",
       headerSummary: "",
       headerCollapsedSummary: null,
@@ -488,7 +492,7 @@ export function createCardShell({ document: doc = document, hostId = "agent-comp
         if (!next || typeof next !== "object") return;
         let changed = false;
         if (Object.hasOwn(next, "title")) {
-          const text = sanitizeHeaderText(next.title) || manifest.title;
+          const text = sanitizeHeaderText(next.title) || cardTitle;
           if (text !== entry.headerTitle) {
             entry.headerTitle = text;
             if (titleEl) titleEl.textContent = text;
@@ -546,7 +550,7 @@ export function createCardShell({ document: doc = document, hostId = "agent-comp
               actionEl.dataset.icon = act.icon || "refresh";
               actionEl.innerHTML = svg;
             }
-            actionEl.setAttribute("aria-label", sanitizeHeaderText(act.label) || "操作");
+            actionEl.setAttribute("aria-label", sanitizeHeaderText(act.label) || t("操作", "Action"));
             actionEl.title = sanitizeHeaderText(act.title || act.label) || "";
             actionEl.disabled = Boolean(act.disabled);
             if (act.busy) actionEl.setAttribute("data-busy", "");
@@ -560,7 +564,7 @@ export function createCardShell({ document: doc = document, hostId = "agent-comp
         body.hidden = true;
         content.hidden = true;
         errorBox.hidden = false;
-        message.textContent = error?.message || "卡片加载失败，请重试";
+        message.textContent = error?.message || t("卡片加载失败，请重试", "Failed to load card. Please retry.");
         nav.scheduleSync();
       },
       clearError() {
@@ -622,9 +626,9 @@ export function createCardShell({ document: doc = document, hostId = "agent-comp
         if (entry.collapsible) entry.setCollapsed(collapsedIds.has(entry.id));
       }
     },
-    configureSettings({ call, connection, cardSettings }) {
+    configureSettings({ call, connection, cardSettings, cardTitles, locale: settingsLocale = locale }) {
       if (settings) return;
-      settings = createSettingsPanel({ document: doc, call, connection, cardSettings, onUpdateStatus: markUpdate, onClose() {
+      settings = createSettingsPanel({ document: doc, call, connection, cardSettings, cardTitles, locale: settingsLocale, onUpdateStatus: markUpdate, onClose() {
         settingsButton.setAttribute("aria-expanded", "false");
         settingsButton.focus({ preventScroll: true });
         nav.scheduleSync();
@@ -652,9 +656,10 @@ export function createCardShell({ document: doc = document, hostId = "agent-comp
     },
     // 后送来的卡片带着自己的设置时，在设置面板里补上它那一节。
     addCardSettings(entry) { settings?.addCard(entry); },
+    setCardTitles(id, titles) { settings?.setCardTitles?.(id, titles); },
     setEmptyState({ enabled, count }) {
       empty.hidden = count > 0;
-      empty.textContent = enabled ? "暂无启用的卡片" : "卡片已关闭";
+      empty.textContent = enabled ? t("暂无启用的卡片", "No cards enabled") : t("卡片已关闭", "Cards disabled");
       nav.scheduleSync();
     },
     setVisible(next) {

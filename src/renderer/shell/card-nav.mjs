@@ -1,5 +1,6 @@
 import { createThemeMirror } from "./mirror-theme.mjs";
 import { findOuterScroller, forwardOuterWheel } from "./scroll-handoff.mjs";
+import { createTranslator } from "../platform/i18n.mjs";
 
 // 左侧纯中性圆点快速定位条（D1）：
 // - 仅在可见卡片 ≥ 2 且外层容器高度超过一屏（> 24px）时平滑显示，一屏能看完时自动隐身；
@@ -143,8 +144,10 @@ export function createCardNav({
   stack,
   getItems,
   isSuppressed = () => false,
-  onJump = () => {}
+  onJump = () => {},
+  locale = "zh-CN"
 } = {}) {
+  const t = createTranslator(locale);
   const win = doc?.defaultView ?? null;
   const supported = Boolean(doc?.documentElement?.append && win?.getComputedStyle);
   const mirror = supported ? createThemeMirror({ doc, source: host }) : null;
@@ -247,7 +250,7 @@ export function createCardNav({
     railEl = doc.createElement("nav");
     railEl.className = "rail";
     railEl.dataset.hidden = "true";
-    railEl.setAttribute("aria-label", "卡片快速定位");
+    railEl.setAttribute("aria-label", t("卡片快速定位", "Quick jump to cards"));
     railEl.addEventListener("wheel", (event) => {
       clearPin();
       forwardOuterWheel(event, host);
@@ -282,7 +285,7 @@ export function createCardNav({
       button.dataset.card = item.id;
       button.dataset.collapsed = String(Boolean(item.collapsed));
       button.dataset.active = String(item.id === activeId);
-      button.setAttribute("aria-label", `定位到 ${item.title}`);
+      button.setAttribute("aria-label", t("定位到 {title}", "Jump to {title}", { title: item.title }));
       const mark = doc.createElement("span");
       mark.className = "mark";
       const tip = doc.createElement("span");

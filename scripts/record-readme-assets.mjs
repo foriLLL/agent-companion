@@ -1475,6 +1475,7 @@ async function bootScene({ chromePath, serverUrl, videoUrl, postersBase64, artif
 
   const config = {
     enabled: true,
+    locale: "zh-CN",
     placement: "standalone-button",
     order,
     cards: Object.fromEntries(artifact.manifests.map((m) => [m.id, { enabled: enabledCards.includes(m.id), settings: {} }]))

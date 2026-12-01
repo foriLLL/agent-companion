@@ -1,3 +1,7 @@
+import { createTranslator } from "../../sdk/renderer.mjs";
+
+export const titles = Object.freeze({ en: "Proxy Status" });
+
 const REFRESH_MS = 30_000;
 // 取消、实例替换和卡片关闭都不是需要提示用户的失败。
 const SILENT_CODES = new Set(["ABORTED", "RPC_CANCELLED", "RPC_STALE_GENERATION", "CARD_DISABLED"]);
@@ -7,19 +11,20 @@ const RESTART_ICON = '<svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><p
 const WARN_ICON = '<svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3"/><path d="M12 9v4"/><path d="M12 17h.01"/></svg>';
 // 平台拒绝重启时返回机器原因码，这里只展示对用户有意义的说明；{app} 换成宿主名。
 const RESTART_REFUSALS = {
-  "proxy-unreachable": "本机代理端口没有响应，请先打开代理软件",
-  busy: "后台正在处理其他操作，请稍后再试",
-  "rate-limited": "刚刚重启过，请稍后再试",
-  "not-running": "{app} 未运行",
-  "multiple-instances": "检测到多个 {app} 实例，请手动退出后重新打开",
-  "foreign-debug": "{app} 由其他工具以调试模式启动，请手动重启",
-  unknown: "无法确认当前 {app} 进程",
-  stopped: "后台服务正在停止",
-  "native-helper-missing": "缺少原生助手，请在设置里打开「通过代理启动」后手动重启 {app}",
-  unsupported: "此系统暂不支持一键重启"
+  "proxy-unreachable": ["本机代理端口没有响应，请先打开代理软件", "Local proxy port is not responding. Start your proxy app first."],
+  busy: ["后台正在处理其他操作，请稍后再试", "Background service is busy. Please try again later."],
+  "rate-limited": ["刚刚重启过，请稍后再试", "Recently restarted. Please try again later."],
+  "not-running": ["{app} 未运行", "{app} is not running"],
+  "multiple-instances": ["检测到多个 {app} 实例，请手动退出后重新打开", "Multiple {app} instances detected. Quit and reopen manually."],
+  "foreign-debug": ["{app} 由其他工具以调试模式启动，请手动重启", "{app} was launched in debug mode by another tool. Please restart manually."],
+  unknown: ["无法确认当前 {app} 进程", "Unable to identify the current {app} process"],
+  stopped: ["后台服务正在停止", "Background service is stopping"],
+  "native-helper-missing": ["缺少原生助手，请在设置里打开「通过代理启动」后手动重启 {app}", 'Native helper is missing. Enable "Launch with proxy" in Settings and restart {app} manually.'],
+  unsupported: ["此系统暂不支持一键重启", "One-click restart is not supported on this platform"]
 };
 
-export function mount({ root, rpc, effects, signal }) {
+export function mount({ root, rpc, effects, signal, locale = "zh-CN" }) {
+  const t = createTranslator(locale);
   root.innerHTML = `<style>
     :host{display:block;--text:var(--cc-card-fg-muted,color-mix(in srgb,currentColor 52%,transparent));
       --hover:var(--cc-card-hover,color-mix(in srgb,currentColor 5%,transparent));
@@ -64,7 +69,7 @@ export function mount({ root, rpc, effects, signal }) {
     [hidden]{display:none!important}
     @keyframes spin{to{transform:rotate(360deg)}}
     @media (prefers-reduced-motion:reduce){*,*::before,*::after{animation:none!important;transition:none!important}}
-  </style><div class="row"><span class="dot" aria-hidden="true"></span><div class="text" role="status"><strong>读取代理…</strong><span class="meta"></span></div><button type="button" class="text-button restart" hidden>以代理重启</button><button type="button" class="refresh" aria-label="刷新代理状态" title="刷新">${REFRESH_ICON}</button></div><div class="confirm" role="group" aria-label="确认以代理重启" tabindex="-1" hidden><div class="confirm-head">${RESTART_ICON}<span class="confirm-title"></span></div><p></p><div class="confirm-actions"><button type="button" class="text-button cancel">取消</button><button type="button" class="text-button primary confirm-restart">重启</button></div></div><p class="notice" role="status" hidden><span class="notice-ico" aria-hidden="true">${WARN_ICON}</span><span class="notice-text"></span></p>`;
+  </style><div class="row"><span class="dot" aria-hidden="true"></span><div class="text" role="status"><strong>${t("读取代理…", "Checking proxy…")}</strong><span class="meta"></span></div><button type="button" class="text-button restart" hidden>${t("以代理重启", "Restart with proxy")}</button><button type="button" class="refresh" aria-label="${t("刷新代理状态", "Refresh proxy status")}" title="${t("刷新", "Refresh")}">${REFRESH_ICON}</button></div><div class="confirm" role="group" aria-label="${t("确认以代理重启", "Confirm restart with proxy")}" tabindex="-1" hidden><div class="confirm-head">${RESTART_ICON}<span class="confirm-title"></span></div><p></p><div class="confirm-actions"><button type="button" class="text-button cancel">${t("取消", "Cancel")}</button><button type="button" class="text-button primary confirm-restart">${t("重启", "Restart")}</button></div></div><p class="notice" role="status" hidden><span class="notice-ico" aria-hidden="true">${WARN_ICON}</span><span class="notice-text"></span></p>`;
   const row = root.querySelector(".row");
   const dot = root.querySelector(".dot");
   const title = root.querySelector("strong");
@@ -113,17 +118,19 @@ export function mount({ root, rpc, effects, signal }) {
     appName = app;
     const offerRestart = canOfferRestart(status);
     restartButton.hidden = !offerRestart || restarting;
-    restartButton.title = `正常退出并重新打开 ${app}，让对话与界面请求都走本机代理`;
+    restartButton.title = t("正常退出并重新打开 {app}，让对话与界面请求都走本机代理", "Quit and reopen {app} gracefully to route traffic through the local proxy", { app });
     if (!offerRestart && !restarting) closeConfirm();
     if (!supported) {
-      show("off", "暂不检测代理", "", `请在系统或 ${app} 设置中配置网络代理`);
+      show("off", t("暂不检测代理", "Proxy check unsupported"), "", t("请在系统或 {app} 设置中配置网络代理", "Configure proxy in system or {app} settings", { app }));
     } else if (proxyPort === null) {
-      show("off", "未开启代理", running ? "直连" : `${app} 未运行`,
-        !running ? `未找到 ${app} 进程` : canRestart ? `点「以代理重启」让 ${app} 走本机代理` : `在设置里打开「通过代理启动」后重启 ${app}`);
+      show("off", t("未开启代理", "Proxy off"), running ? t("直连", "Direct") : t("{app} 未运行", "{app} not running", { app }),
+        !running ? t("未找到 {app} 进程", "{app} process not found", { app })
+          : canRestart ? t("点「以代理重启」让 {app} 走本机代理", 'Click "Restart with proxy" to route {app} through the local proxy', { app })
+            : t("在设置里打开「通过代理启动」后重启 {app}", 'Enable "Launch with proxy" in Settings and restart {app}', { app }));
     } else if (reachable) {
-      show("ok", "代理已开启", `127.0.0.1:${proxyPort}`, `已通过代理启动（127.0.0.1:${proxyPort}），对话与界面请求均走此代理`);
+      show("ok", t("代理已开启", "Proxy active"), `127.0.0.1:${proxyPort}`, t("已通过代理启动（127.0.0.1:{port}），对话与界面请求均走此代理", "Launched with proxy (127.0.0.1:{port})", { port: proxyPort }));
     } else {
-      show("warn", "代理无响应", `127.0.0.1:${proxyPort}`, "请检查代理软件是否在运行");
+      show("warn", t("代理无响应", "Proxy unreachable"), `127.0.0.1:${proxyPort}`, t("请检查代理软件是否在运行", "Check whether your proxy app is running"));
     }
   }
 
@@ -137,7 +144,7 @@ export function mount({ root, rpc, effects, signal }) {
         if (!signal.aborted) render(status);
       } catch (error) {
         if (signal.aborted || SILENT_CODES.has(error?.code)) return;
-        show("off", "代理状态未知", "读取失败", error?.message || "读取失败，请稍后重试");
+        show("off", t("代理状态未知", "Proxy unknown"), t("读取失败", "Failed"), error?.message || t("读取失败，请稍后重试", "Failed to read status. Please retry."));
       } finally {
         pending = null;
         if (!signal.aborted) {
@@ -156,7 +163,7 @@ export function mount({ root, rpc, effects, signal }) {
     // 禁用按钮前把焦点稳在确认区，避免键盘焦点掉到宿主 document.body。
     confirm.focus({ preventScroll: true });
     confirmButton.disabled = cancelButton.disabled = true;
-    say("正在请求重启…");
+    say(t("正在请求重启…", "Requesting restart…"));
     try {
       const result = await rpc("restart");
       if (signal.aborted) return;
@@ -165,14 +172,14 @@ export function mount({ root, rpc, effects, signal }) {
         // 宿主马上会退出，页面随之销毁；万一没退（例如弹了确认框），按钮保持隐藏，下次刷新再按实际状态显示。
         closeConfirm();
         restartButton.hidden = true;
-        say(`正在以代理（127.0.0.1:${result.proxyPort}）重启 ${appName}…`);
+        say(t("正在以代理（127.0.0.1:{port}）重启 {app}…", "Restarting {app} with proxy (127.0.0.1:{port})…", { port: result.proxyPort, app: appName }));
         return;
       }
-      const reason = RESTART_REFUSALS[result?.reason] ?? "请求未被接受";
-      say(`无法重启：${reason.replaceAll("{app}", appName)}`, "warn");
+      const pair = RESTART_REFUSALS[result?.reason] ?? ["请求未被接受", "Request was rejected"];
+      say(t("无法重启：{reason}", "Unable to restart: {reason}", { reason: t(pair[0], pair[1], { app: appName }) }), "warn");
     } catch (error) {
       if (signal.aborted || SILENT_CODES.has(error?.code)) return;
-      say(`无法重启：${error?.message || "后台服务出错"}`, "warn");
+      say(t("无法重启：{msg}", "Unable to restart: {msg}", { msg: error?.message || t("后台服务出错", "Background service error") }), "warn");
     } finally {
       if (!signal.aborted) {
         restarting = false;
@@ -188,8 +195,8 @@ export function mount({ root, rpc, effects, signal }) {
   effects.listen(refreshButton, "click", () => { void refresh(); });
   effects.listen(restartButton, "click", () => {
     say();
-    confirmTitle.textContent = `确认以代理重启 ${appName}？`;
-    confirmText.textContent = `将正常退出并重新打开 ${appName}，未发送的输入可能丢失`;
+    confirmTitle.textContent = t("确认以代理重启 {app}？", "Restart {app} with proxy?", { app: appName });
+    confirmText.textContent = t("将正常退出并重新打开 {app}，未发送的输入可能丢失", "{app} will quit and reopen gracefully. Unsent input may be lost.", { app: appName });
     confirm.hidden = false;
     cancelButton.focus();
   });

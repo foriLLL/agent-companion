@@ -56,7 +56,8 @@ const STYLE = `
   @media (prefers-reduced-motion:reduce){*,*::before,*::after{animation:none!important;transition:none!important}}
 `;
 
-export function createAttentionLayer({ document: doc, source = null, onError = () => {}, autoDismissMs = AUTO_DISMISS_MS }) {
+export function createAttentionLayer({ document: doc, source = null, onError = () => {}, autoDismissMs = AUTO_DISMISS_MS, locale = "zh-CN" }) {
+  const t = (zh, en, vars) => String(locale === "en" ? en : zh).replace(/\{([a-zA-Z0-9_]+)\}/g, (m, k) => (vars && Object.hasOwn(vars, k) ? String(vars[k]) : m));
   const win = doc?.defaultView ?? globalThis;
   const items = new Map();
   const roots = new Set();
@@ -132,9 +133,9 @@ export function createAttentionLayer({ document: doc, source = null, onError = (
     mirror.attach(host);
     const shadow = host.attachShadow({ mode: "open" });
     shadow.innerHTML = `<style>${STYLE}</style>`
-      + '<section class="panel" popover="manual" aria-label="Companion 提醒"><ul aria-live="polite"></ul><p class="more" hidden></p>'
-      + '<footer><span class="state"></span><button type="button" class="resume" hidden>继续播放</button>'
-      + '<button type="button" class="close">知道了</button></footer></section>';
+      + `<section class="panel" popover="manual" aria-label="${t("Companion 提醒", "Companion Alerts")}"><ul aria-live="polite"></ul><p class="more" hidden></p>`
+      + `<footer><span class="state"></span><button type="button" class="resume" hidden>${t("继续播放", "Resume")}</button>`
+      + `<button type="button" class="close">${t("知道了", "Got it")}</button></footer></section>`;
     panel = shadow.querySelector(".panel");
     panel.addEventListener("click", onPanelClick);
     doc.documentElement.append(host);
@@ -164,7 +165,7 @@ export function createAttentionLayer({ document: doc, source = null, onError = (
       const go = doc.createElement("button");
       go.type = "button";
       go.className = "go";
-      go.textContent = item.action.label || "去处理";
+      go.textContent = item.action.label || t("去处理", "Open");
       li.append(go);
     } else li.append(doc.createElement("span"));
     return li;
@@ -186,11 +187,11 @@ export function createAttentionLayer({ document: doc, source = null, onError = (
     panel.querySelector("ul").setAttribute("aria-live", list.some((item) => item.tone === "attention") ? "assertive" : "polite");
     const more = panel.querySelector(".more");
     more.hidden = list.length <= MAX_VISIBLE;
-    more.textContent = `还有 ${list.length - MAX_VISIBLE} 条提醒`;
+    more.textContent = t("还有 {count} 条提醒", "{count} more alerts", { count: list.length - MAX_VISIBLE });
     const held = pausedMedia().length > 0;
-    panel.querySelector(".state").textContent = held ? "已暂停播放" : "";
+    panel.querySelector(".state").textContent = held ? t("已暂停播放", "Playback paused") : "";
     panel.querySelector(".resume").hidden = !held;
-    panel.querySelector(".close").textContent = held ? "关闭" : "知道了";
+    panel.querySelector(".close").textContent = held ? t("关闭", "Dismiss") : t("知道了", "Got it");
     if (!panel.matches(":popover-open")) {
       try { panel.showPopover(); } catch (error) { report(error); }
     }

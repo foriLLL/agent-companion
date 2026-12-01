@@ -144,7 +144,7 @@ test("设置页首次打开才读取，渲染全部区块与 catalog 标题，�
   await f.panel.open();
   const root = f.panel.element;
   assert.deepEqual(f.calls.map(item => item.method), ["companion.settings.get", "companion.agent.status"]);
-  assert.deepEqual(descendants(root).filter(item => item.tagName === "legend").map(item => item.textContent), ["卡片", "插件", "显示方式", "任务看板", "启动", "自动加载", "更新", "状态"]);
+  assert.deepEqual(descendants(root).filter(item => item.tagName === "legend").map(item => item.textContent), ["卡片", "插件", "显示方式", "语言", "任务看板", "启动", "自动加载", "更新", "状态"]);
   assert.equal(descendants(root).find(item => item.tagName === "legend" && item.textContent === "插件").parentNode.hidden, true, "没装插件时隐藏");
   assert.ok(bySetting(root, "enabled").checked);
   assert.ok(bySetting(root, "card-alpha").parentNode.textContent.includes("甲卡片"));
@@ -1002,7 +1002,7 @@ test("更新：源码安装主推 Homebrew 迁移并折叠源码命令；无 bre
 
 test("更新：有新版本或刚更新完时整组提到最上面并换强调色，已是最新时回到「状态」上方", async () => {
   const legends = root => descendants(root).filter(item => item.tagName === "legend").map(item => item.textContent);
-  const usual = ["卡片", "插件", "显示方式", "任务看板", "启动", "自动加载", "更新", "状态"];
+  const usual = ["卡片", "插件", "显示方式", "语言", "任务看板", "启动", "自动加载", "更新", "状态"];
   let status = updateStatus();
   const f = fixture(null, { updates: method => {
     if (method === "companion.update.check") status = updateStatus({ available: false, latest: null, current: "0.2.1" });

@@ -1,24 +1,24 @@
 import { completeCardOrder } from "../../platform/config/runtime-config.mjs";
 import { PLAN_HINT_BODY, PLAN_TOOL_SNIPPET } from "../../codex-plan-hint-text.mjs";
+import { createTranslator, localizeTitle } from "../platform/i18n.mjs";
 
 // agent 拒绝重启时返回机器原因码，这里只展示对用户有意义的说明；{app} 换成当前宿主名。
 const RESTART_REFUSALS = {
-  busy: "后台正在处理其他操作，请稍后再试",
-  "rate-limited": "操作过于频繁，请稍后再试",
-  "not-running": "{app} 未运行",
-  "multiple-instances": "检测到多个 {app} 实例",
-  "foreign-debug": "当前 {app} 由其他工具以调试模式启动",
-  unknown: "无法确认当前 {app} 进程",
-  stopped: "后台服务正在停止",
-  error: "后台服务出错",
-  "native-helper-missing": "缺少原生助手，请手动退出并重新打开 {app}"
+  busy: ["后台正在处理其他操作，请稍后再试", "Background service is busy. Please try again later."],
+  "rate-limited": ["操作过于频繁，请稍后再试", "Too many requests. Please try again later."],
+  "not-running": ["{app} 未运行", "{app} is not running"],
+  "multiple-instances": ["检测到多个 {app} 实例", "Multiple {app} instances detected"],
+  "foreign-debug": ["当前 {app} 由其他工具以调试模式启动", "{app} was launched in debug mode by another tool"],
+  unknown: ["无法确认当前 {app} 进程", "Unable to identify the current {app} process"],
+  stopped: ["后台服务正在停止", "Background service is stopping"],
+  error: ["后台服务出错", "Background service error"],
+  "native-helper-missing": ["缺少原生助手，请手动退出并重新打开 {app}", "Native helper is missing. Please quit and reopen {app} manually."]
 };
 
 // 宿主集成的说明文字，供卡片设置展示：「长任务先列计划」写进 Codex 的规则全文与 config.toml 片段，
 // 与后台 createPlanHint 写入的内容同源。
 const CODEX_INFO = Object.freeze({ planHint: Object.freeze({ body: PLAN_HINT_BODY, toolSnippet: PLAN_TOOL_SNIPPET }) });
 
-const DISCONNECTED_MESSAGE = "后台连接已断开，正在自动恢复…";
 // 这些错误表示请求根本没有得到后台回音，可能是连接断了。
 const NO_REPLY_CODES = new Set(["BRIDGE_UNAVAILABLE", "RPC_TIMEOUT", "TIMEOUT"]);
 
@@ -37,14 +37,18 @@ const ICONS = {
 // platform 缺省取页面 navigator，测试显式传入。
 // connection 来自 rpc-client：断开时说明正在自动恢复，恢复后自动重新读取，不用手动点重试。
 // cardSettings：[{ id, title, settings }]，settings 是卡片 renderer 导出的 settings(kit)，见 cardSection。
-export function createSettingsPanel({ document: doc, call, connection, onClose = () => {}, onUpdateStatus = () => {}, platform, cardSettings = [] }) {
+export function createSettingsPanel({ document: doc, call, connection, onClose = () => {}, onUpdateStatus = () => {}, platform, cardSettings = [], cardTitles = null, locale = "zh-CN" }) {
+  const t = createTranslator(locale);
+  const titleMap = new Map(cardTitles ?? []);
+  const cardDisplayTitle = (card) => localizeTitle({ title: card?.title, titles: card?.titles ?? titleMap.get(card?.id) }, locale);
+  const DISCONNECTED_MESSAGE = t("后台连接已断开，正在自动恢复…", "Background connection lost, reconnecting…");
   const nav = doc.defaultView?.navigator;
   const mac = /mac|darwin/i.test(String(platform ?? nav?.userAgentData?.platform ?? nav?.platform ?? ""));
   const element = doc.createElement("section");
   element.className = "cc-settings";
   element.hidden = true;
   element.setAttribute("role", "region");
-  element.setAttribute("aria-label", "Companion 设置");
+  element.setAttribute("aria-label", t("Companion 设置", "Companion Settings"));
   let config = null;
   let catalog = [];
   let busy = false;
@@ -193,12 +197,12 @@ export function createSettingsPanel({ document: doc, call, connection, onClose =
     }
     if (destroyed) return;
     if (!copied) {
-      showMessage("无法访问剪贴板，请手动选中命令复制", true);
+      showMessage(t("无法访问剪贴板，请手动选中命令复制", "Clipboard unavailable. Select and copy the command manually."), true);
       return;
     }
-    btn.textContent = "已复制";
+    btn.textContent = t("已复制", "Copied");
     btn.dataset.copied = "true";
-    showMessage("已复制命令到剪贴板");
+    showMessage(t("已复制命令到剪贴板", "Command copied to clipboard"));
     const timer = setTimeout(() => {
       copyTimers.delete(timer);
       if (destroyed) return;
@@ -302,15 +306,15 @@ export function createSettingsPanel({ document: doc, call, connection, onClose =
   // kit 只提供与面板一致的控件、本卡设置的读写（一律写进 cards.<id>.settings）和宿主信息；
   // 控件的 data-setting 自动加上「<id>-」前缀；卡片未启用时由各控件的 disabled 判断禁用。
   // settings(kit) 返回 { render() }，每次读到或保存配置后调用。卡片代码出错只影响它自己这一节。
-  function cardSection({ id, title, settings: contribute }) {
-    const group = section(title);
+  function cardSection({ id, title, titles, settings: contribute }) {
+    const group = section(localizeTitle({ title, titles }, locale));
     const fieldset = group.parentNode;
     fieldset.dataset.cardSettings = id;
     const firstControl = controls.length;
     const failure = node("p", null, "cc-settings-note cc-settings-error");
     failure.hidden = true;
     const fail = (error) => {
-      failure.textContent = `设置加载失败：${error?.message || String(error)}`;
+      failure.textContent = t("设置加载失败：{msg}", "Failed to load settings: {msg}", { msg: error?.message || String(error) });
       failure.hidden = false;
       group.append(failure);
     };
@@ -319,7 +323,7 @@ export function createSettingsPanel({ document: doc, call, connection, onClose =
     // 先确认面板可写再让卡片算补丁：卡片可能借这一步弹确认框。
     const guarded = (patch) => (value) => (busy || !config || destroyed ? null : scoped(patch(value)));
     const kit = Object.freeze({
-      id, group, mac, node, codex: CODEX_INFO,
+      id, group, mac, node, codex: CODEX_INFO, locale, t,
       host: () => host,
       hostName,
       settings: () => config?.cards?.[id]?.settings ?? {},
@@ -428,6 +432,7 @@ export function createSettingsPanel({ document: doc, call, connection, onClose =
     .cc-list[data-sorting] .cc-handle { cursor:grabbing; }
     .cc-seg { display:grid;grid-template-columns:1fr 1fr;gap:2px;padding:2px;margin:0;border-radius:10px;
       background:var(--color-background-segmented-form-track,color-mix(in srgb,currentColor 7%,transparent)); }
+    .cc-seg.cc-seg-3 { grid-template-columns:repeat(3,1fr); }
     .cc-fieldset-seg .cc-group { border:0;background:transparent;border-radius:0; }
     .cc-seg label { position:relative;display:flex;align-items:center;justify-content:center;min-height:28px;
       padding:4px 8px;border-radius:8px;color:var(--fg2);cursor:pointer;transition:background-color .15s,color .15s; }
@@ -552,23 +557,23 @@ export function createSettingsPanel({ document: doc, call, connection, onClose =
     @media (prefers-reduced-motion:reduce) { .cc-settings *, .cc-settings *::before, .cc-settings *::after { transition:none !important; animation:none !important; } }
   `;
   const header = node("header");
-  const closeButton = button("", close, "关闭 Companion 设置", "cc-ghost");
+  const closeButton = button("", close, t("关闭 Companion 设置", "Close Companion Settings"), "cc-ghost");
   closeButton.innerHTML = ICONS.close;
-  closeButton.title = "关闭";
-  header.append(node("h2", "Companion 设置"), closeButton);
+  closeButton.title = t("关闭", "Close");
+  header.append(node("h2", t("Companion 设置", "Companion Settings")), closeButton);
   element.append(style, header);
 
-  const general = section("卡片");
-  const enabled = checkbox(general, "启用卡片", "enabled", value => ({ enabled: value }));
+  const general = section(t("卡片", "Cards"));
+  const enabled = checkbox(general, t("启用卡片", "Enable cards"), "enabled", value => ({ enabled: value }));
   const cardList = node("div", null, "cc-list");
   general.append(cardList);
   // 自己安装的插件：显示来源，可以卸载（内置卡片只能关闭）。没有装插件时整节隐藏。
-  const pluginSection = section("插件");
+  const pluginSection = section(t("插件", "Plugins"));
   const pluginList = node("div", null, "cc-list");
   pluginSection.append(pluginList);
   const pluginRows = new Map();
   let removalTarget = null;
-  const removal = confirmationBox({ label: "确认卸载插件", className: "cc-plugin-confirm", onCancel(restoreFocus) {
+  const removal = confirmationBox({ label: t("确认卸载插件", "Confirm plugin uninstall"), className: "cc-plugin-confirm", onCancel(restoreFocus) {
     const target = removalTarget;
     removalTarget = null;
     if (target) pluginRows.get(target.id)?.element.removeAttribute("data-confirming");
@@ -583,20 +588,20 @@ export function createSettingsPanel({ document: doc, call, connection, onClose =
   const purgeInput = control(node("input"));
   purgeInput.type = "checkbox";
   purgeInput.dataset.setting = "plugin-purge";
-  purgeLabel.append(purgeInput, node("span", "同时删除数据"));
-  const cancelRemoval = control(button("取消", () => removal.cancel()));
-  const confirmRemoval = control(button("卸载", () => { void uninstall(); }, null, "cc-primary"));
+  purgeLabel.append(purgeInput, node("span", t("同时删除数据", "Also delete saved data")));
+  const cancelRemoval = control(button(t("取消", "Cancel"), () => removal.cancel()));
+  const confirmRemoval = control(button(t("卸载", "Uninstall"), () => { void uninstall(); }, null, "cc-primary"));
   const removalBar = node("div", null, "cc-plugin-confirm-bar");
   const removalActions = node("div", null, "cc-plugin-confirm-actions");
   removalActions.append(cancelRemoval, confirmRemoval);
   removalBar.append(purgeLabel, removalActions);
   removal.element.append(removalHead, removalText, removalBar);
   pluginSection.append(removal.element);
-  const placementSection = section("显示方式");
+  const placementSection = section(t("显示方式", "Placement"));
   placementSection.parentNode.className = "cc-fieldset-seg";
   placementSection.className = "cc-seg";
   const placements = new Map();
-  for (const [value, title] of [["standalone-button", "独立按钮"], ["inline-in-summary", "摘要下方"]]) {
+  for (const [value, title] of [["standalone-button", t("独立按钮", "Drawer")], ["inline-in-summary", t("摘要下方", "In Summary")]]) {
     const label = node("label");
     const input = control(node("input"));
     input.type = "radio";
@@ -608,11 +613,27 @@ export function createSettingsPanel({ document: doc, call, connection, onClose =
     placements.set(value, input);
     listen(input, "change", () => { if (input.checked) void save({ placement: value }); });
   }
+  const localeSection = section(t("语言", "Language"));
+  localeSection.parentNode.className = "cc-fieldset-seg";
+  localeSection.className = "cc-seg cc-seg-3";
+  const locales = new Map();
+  for (const [value, title] of [["auto", t("自动", "Auto")], ["zh-CN", "简体中文"], ["en", "English"]]) {
+    const label = node("label");
+    const input = control(node("input"));
+    input.type = "radio";
+    input.name = "companion-locale";
+    input.value = value;
+    input.dataset.setting = "locale";
+    label.append(input, node("span", title));
+    localeSection.append(label);
+    locales.set(value, input);
+    listen(input, "change", () => { if (input.checked) void save({ locale: value }); });
+  }
   // id → 卡片设置节；之后送到页面的卡片经 addCard 补进来，位置固定在「启动」之前。
   const cardSections = new Map();
   for (const entry of cardSettings) cardSections.set(entry.id, cardSection(entry));
-  const proxySection = section("启动");
-  const proxyEnabled = checkbox(proxySection, "通过代理启动", "proxy-enabled", value => ({ launch: { proxy: { enabled: value } } }));
+  const proxySection = section(t("启动", "Launch"));
+  const proxyEnabled = checkbox(proxySection, t("通过代理启动", "Launch with proxy"), "proxy-enabled", value => ({ launch: { proxy: { enabled: value } } }));
   const portForm = node("form", null, "cc-settings-row");
   const portLabel = node("label", null, "cc-settings-inline");
   const portInput = control(node("input"));
@@ -622,9 +643,9 @@ export function createSettingsPanel({ document: doc, call, connection, onClose =
   portInput.dataset.setting = "proxy-port";
   portInput.setAttribute("aria-describedby", "companion-port-error");
   portLabel.append(portInput);
-  const savePort = control(node("button", "保存端口"));
+  const savePort = control(node("button", t("保存端口", "Save")));
   savePort.type = "submit";
-  portForm.append(node("span", "代理端口"), portLabel, savePort);
+  portForm.append(node("span", t("代理端口", "Proxy port")), portLabel, savePort);
   const portError = node("p", null, "cc-settings-error");
   portError.id = "companion-port-error";
   portError.setAttribute("role", "alert");
@@ -639,7 +660,7 @@ export function createSettingsPanel({ document: doc, call, connection, onClose =
     const raw = portInput.value.trim();
     const port = Number(raw);
     if (!/^\d+$/.test(raw) || !Number.isInteger(port) || port < 1 || port > 65535) {
-      portError.textContent = "端口须为 1–65535 的整数";
+      portError.textContent = t("端口须为 1–65535 的整数", "Port must be an integer between 1 and 65535");
       portError.hidden = false;
       portInput.setAttribute("aria-invalid", "true");
       portInput.focus();
@@ -647,11 +668,11 @@ export function createSettingsPanel({ document: doc, call, connection, onClose =
     }
     void save({ launch: { proxy: { port } } });
   });
-  const restartButton = control(button(`立即重启 ${hostName()}`, () => {
+  const restartButton = control(button(t("立即重启 {app}", "Restart {app}", { app: hostName() }), () => {
     if (busy || !config || destroyed) return;
     activeConfirmation?.cancel(false);
     if (menuReopen) {
-      showMessage("请退出 ChatGPT 后从应用菜单重新打开，新的代理设置即可生效");
+      showMessage(t("请退出 ChatGPT 后从应用菜单重新打开，新的代理设置即可生效", "Quit ChatGPT and reopen it from the app menu to apply the new proxy settings."));
       return;
     }
     confirming = true;
@@ -661,37 +682,37 @@ export function createSettingsPanel({ document: doc, call, connection, onClose =
   const confirmation = node("div", null, "cc-settings-confirm");
   confirmation.hidden = true;
   confirmation.setAttribute("role", "group");
-  confirmation.setAttribute("aria-label", `确认重启 ${hostName()}`);
-  const confirmationTitle = node("strong", `确认重启 ${hostName()}？`);
+  confirmation.setAttribute("aria-label", t("确认重启 {app}", "Confirm restarting {app}", { app: hostName() }));
+  const confirmationTitle = node("strong", t("确认重启 {app}？", "Restart {app}?", { app: hostName() }));
   const confirmationHead = node("div", null, "cc-confirm-head");
   confirmationHead.append(iconSpan("restart", "warn"), confirmationTitle);
-  const confirmRestart = control(button("确认重启", () => { void restart(); }, null, "cc-primary"));
-  const cancelRestart = control(button("取消", cancelConfirmation));
+  const confirmRestart = control(button(t("确认重启", "Restart"), () => { void restart(); }, null, "cc-primary"));
+  const cancelRestart = control(button(t("取消", "Cancel"), cancelConfirmation));
   const restartActions = node("div", null, "cc-settings-actions");
   restartActions.append(cancelRestart, confirmRestart);
-  const confirmationText = node("p", `将正常退出并重新打开 ${hostName()}，未保存的输入可能丢失`);
+  const confirmationText = node("p", t("将正常退出并重新打开 {app}，未保存的输入可能丢失", "{app} will quit and reopen gracefully. Unsaved input may be lost.", { app: hostName() }));
   confirmation.append(confirmationHead, confirmationText, restartActions);
   const restartRow = node("div", null, "cc-settings-actions");
-  const restartHint = node("p", `修改代理后需重启 ${hostName()} 生效`);
+  const restartHint = node("p", t("修改代理后需重启 {app} 生效", "Restart {app} to apply proxy changes", { app: hostName() }));
   restartRow.append(restartHint, restartButton);
   proxySection.append(portForm, portError, restartRow, confirmation);
-  const autoSection = section("自动加载");
-  const autoRelaunchHint = node("small", "刚打开的 Codex 会自动重开一次以加载卡片");
-  const autoRelaunch = checkbox(autoSection, "打开应用时自动加载", "auto-relaunch", value => ({ agent: { autoRelaunch: value } }),
+  const autoSection = section(t("自动加载", "Auto-load"));
+  const autoRelaunchHint = node("small", t("刚打开的 Codex 会自动重开一次以加载卡片", "Freshly opened Codex instances reopen once to load cards"));
+  const autoRelaunch = checkbox(autoSection, t("打开应用时自动加载", "Auto-load on app launch"), "auto-relaunch", value => ({ agent: { autoRelaunch: value } }),
     autoRelaunchHint);
   // 更新：Homebrew 安装可以自动或一键更新；macOS 源码安装主推 Homebrew 迁移命令，原源码命令折叠在下方；其它方式给命令或 Release 地址。
-  const updateSection = section("更新");
+  const updateSection = section(t("更新", "Updates"));
   const updateRow = node("div", null, "cc-status");
   const updateText = node("p");
-  const checkUpdateButton = control(button("检查更新", () => { void checkForUpdates(); }),
+  const checkUpdateButton = control(button(t("检查更新", "Check"), () => { void checkForUpdates(); }),
     () => ["checking", "updating", "waiting-restart", "restarting"].includes(updateStatus?.phase));
   updateRow.append(updateText, checkUpdateButton);
   updateSection.append(updateRow);
-  const autoUpdate = checkbox(updateSection, "自动更新", "auto-update", value => ({ updates: { auto: value } }),
-    "有新版本时自动安装并重启后台服务，不会重启 Codex；视频播放中会等播完再生效");
+  const autoUpdate = checkbox(updateSection, t("自动更新", "Auto-update"), "auto-update", value => ({ updates: { auto: value } }),
+    t("有新版本时自动安装并重启后台服务，不会重启 Codex；视频播放中会等播完再生效", "Automatically install new releases and restart the background service without restarting Codex (waits if media is playing)"));
   const updateActions = node("div", null, "cc-settings-actions");
   const updateHint = node("p");
-  const applyUpdateButton = control(button("立即更新", () => { void startUpdate(); }, null, "cc-primary"),
+  const applyUpdateButton = control(button(t("立即更新", "Update now"), () => { void startUpdate(); }, null, "cc-primary"),
     () => !updateStatus?.canApply || !updateStatus.available || updateStatus.phase !== "idle" || Boolean(updateStatus.pending));
   updateActions.append(updateHint, applyUpdateButton);
   let primaryCopyText = "";
@@ -699,8 +720,9 @@ export function createSettingsPanel({ document: doc, call, connection, onClose =
   const updateCommandCard = node("div", null, "cc-cmd-card cc-update-command");
   const updateCommandHead = node("div", null, "cc-cmd-head");
   const updateCommandTitle = node("span", null, "cc-cmd-title");
-  const updateCommandBadge = node("span", "后续自动更新", "cc-mini-badge");
-  const updateCommandCopy = button("复制命令", () => { void copyCommandText(primaryCopyText, updateCommandCopy, "复制命令"); }, null, "cc-copy");
+  const updateCommandBadge = node("span", t("后续自动更新", "Auto-updates"), "cc-mini-badge");
+  const copyCmdLabel = t("复制命令", "Copy");
+  const updateCommandCopy = button(copyCmdLabel, () => { void copyCommandText(primaryCopyText, updateCommandCopy, copyCmdLabel); }, null, "cc-copy");
   updateCommandHead.append(updateCommandTitle, updateCommandCopy);
   const updateCommandCode = node("pre", null, "cc-code-box");
   const updateCommandDesc = node("p", null, "cc-cmd-desc");
@@ -708,28 +730,29 @@ export function createSettingsPanel({ document: doc, call, connection, onClose =
   const sourceFallback = node("details", null, "cc-clean-details cc-source-fallback");
   const sourceFallbackBody = node("div", null, "cc-source-fallback-body");
   const sourceFallbackCode = node("pre", null, "cc-code-box");
-  const sourceFallbackCopy = button("复制源码命令", () => { void copyCommandText(sourceCopyText, sourceFallbackCopy, "复制源码命令"); }, null, "cc-copy");
+  const copySourceLabel = t("复制源码命令", "Copy source command");
+  const sourceFallbackCopy = button(copySourceLabel, () => { void copyCommandText(sourceCopyText, sourceFallbackCopy, copySourceLabel); }, null, "cc-copy");
   const sourceFallbackActions = node("div", null, "cc-source-fallback-actions");
   sourceFallbackActions.append(sourceFallbackCopy);
   sourceFallbackBody.append(sourceFallbackCode, sourceFallbackActions);
-  sourceFallback.append(summaryRow("仍从源码手动更新"), sourceFallbackBody);
+  sourceFallback.append(summaryRow(t("仍从源码手动更新", "Update from source instead")), sourceFallbackBody);
   const updateNotes = node("details", null, "cc-clean-details cc-update-notes");
   const updateNotesBody = node("div", null, "cc-update-notes-body");
-  updateNotes.append(summaryRow("更新内容"), updateNotesBody);
+  updateNotes.append(summaryRow(t("更新内容", "Release notes")), updateNotesBody);
   updateSection.append(updateActions, updateCommandCard, sourceFallback, updateNotes);
-  const statusSection = section("状态");
+  const statusSection = section(t("状态", "Status"));
   const statusRow = node("div", null, "cc-status");
   const statusText = node("p");
   const statusDetails = node("dl");
-  const refresh = control(button("", () => { void refreshStatus(); }, "刷新状态", "cc-ghost"));
+  const refresh = control(button("", () => { void refreshStatus(); }, t("刷新状态", "Refresh status"), "cc-ghost"));
   refresh.innerHTML = ICONS.refresh;
-  refresh.title = "刷新状态";
+  refresh.title = t("刷新状态", "Refresh status");
   statusRow.append(statusText, refresh);
   statusSection.append(statusRow, statusDetails);
   const message = node("p", null, "cc-settings-message");
   message.setAttribute("role", "status");
   message.setAttribute("aria-live", "polite");
-  const retry = button("重试", () => { void load(); }, null, "cc-retry");
+  const retry = button(t("重试", "Retry"), () => { void load(); }, null, "cc-retry");
   retry.hidden = true;
   element.append(message, retry);
 
@@ -830,17 +853,19 @@ export function createSettingsPanel({ document: doc, call, connection, onClose =
     if (config.enabled) cardList.removeAttribute("data-off");
     else cardList.setAttribute("data-off", "");
     for (const [value, input] of placements) input.checked = value === config.placement;
+    const currentLocale = config.locale === "zh-CN" || config.locale === "en" ? config.locale : "auto";
+    for (const [value, input] of locales) input.checked = value === currentLocale;
     proxyEnabled.checked = config.launch?.proxy?.enabled ?? false;
     // 显示方式只作用于 Codex；启动代理两个宿主共用，重启的是当前宿主。
     const codexHost = host === "codex";
     placementSection.parentNode.hidden = !codexHost;
-    restartButton.textContent = `立即重启 ${hostName()}`;
-    confirmation.setAttribute("aria-label", `确认重启 ${hostName()}`);
-    confirmationTitle.textContent = `确认重启 ${hostName()}？`;
-    confirmationText.textContent = `将正常退出并重新打开 ${hostName()}，未保存的输入可能丢失`;
-    restartHint.textContent = `修改代理后需重启 ${hostName()} 生效`;
+    restartButton.textContent = t("立即重启 {app}", "Restart {app}", { app: hostName() });
+    confirmation.setAttribute("aria-label", t("确认重启 {app}", "Confirm restarting {app}", { app: hostName() }));
+    confirmationTitle.textContent = t("确认重启 {app}？", "Restart {app}?", { app: hostName() });
+    confirmationText.textContent = t("将正常退出并重新打开 {app}，未保存的输入可能丢失", "{app} will quit and reopen gracefully. Unsaved input may be lost.", { app: hostName() });
+    restartHint.textContent = t("修改代理后需重启 {app} 生效", "Restart {app} to apply proxy changes", { app: hostName() });
     autoSection.parentElement.hidden = menuReopen;
-    autoRelaunchHint.textContent = `刚打开的 ${hostName()} 会自动重开一次以加载卡片`;
+    autoRelaunchHint.textContent = t("刚打开的 {app} 会自动重开一次以加载卡片", "Freshly opened {app} instances reopen once to load cards", { app: hostName() });
     for (const item of cardSections.values()) item.render();
     autoRelaunch.checked = config.agent?.autoRelaunch ?? true;
     autoUpdate.checked = config.updates?.auto !== false;
@@ -860,13 +885,14 @@ export function createSettingsPanel({ document: doc, call, connection, onClose =
     const order = knownOrder().filter(id => catalog.some(card => card.id === id));
     for (const [index, id] of order.entries()) {
       const card = catalog.find(item => item.id === id);
+      const cardTitle = cardDisplayTitle(card);
       let row = rows.get(id);
       if (!row) {
         const outer = node("div", null, "cc-settings-card");
         outer.dataset.cardSetting = id;
         const handle = control(button("", () => {}, null, "cc-handle"));
         handle.innerHTML = ICONS.grip;
-        handle.title = "拖动调整顺序（也可用 ↑ ↓ 键）";
+        handle.title = t("拖动调整顺序（也可用 ↑ ↓ 键）", "Drag to reorder (or use ↑ ↓ keys)");
         listen(handle, "pointerdown", event => startDrag(id, event));
         listen(handle, "pointermove", moveDrag);
         listen(handle, "pointerup", () => endDrag(true));
@@ -878,14 +904,14 @@ export function createSettingsPanel({ document: doc, call, connection, onClose =
           moveCardTo(id, rows.get(id).index + delta);
         });
         outer.append(handle);
-        const input = checkbox(outer, card.title, `card-${id}`, value => ({ cards: { [id]: { enabled: value } } }));
+        const input = checkbox(outer, cardTitle, `card-${id}`, value => ({ cards: { [id]: { enabled: value } } }));
         row = { element: outer, input, handle, title: input.parentNode.children[0], controls: [handle, input] };
         rows.set(id, row);
       }
       row.index = index;
       row.input.checked = config.cards?.[id]?.enabled ?? card.defaultEnabled;
-      row.title.textContent = card.title;
-      row.handle.setAttribute("aria-label", `调整 ${card.title} 的顺序`);
+      row.title.textContent = cardTitle;
+      row.handle.setAttribute("aria-label", t("调整 {title} 的顺序", "Reorder {title}", { title: cardTitle }));
       if (cardList.children[index] !== row.element) {
         const focused = element.getRootNode().activeElement;
         cardList.insertBefore(row.element, cardList.children[index] ?? null);
@@ -908,8 +934,10 @@ export function createSettingsPanel({ document: doc, call, connection, onClose =
   function pluginOrigin(plugin = {}, { compact = false } = {}) {
     const raw = typeof plugin.from === "string" && plugin.from ? plugin.from : "";
     const from = compact ? compactOriginPath(raw) : raw;
-    const text = plugin.kind === "link" ? `开发链接 → ${from}` : from ? `安装自 ${from}` : "手动放进卡片目录";
-    return plugin.overridesBuiltin ? `${text} · 覆盖内置版本` : text;
+    const text = plugin.kind === "link"
+      ? t("开发链接 → {from}", "Linked → {from}", { from })
+      : from ? t("安装自 {from}", "Installed from {from}", { from }) : t("手动放进卡片目录", "Added manually to cards folder");
+    return plugin.overridesBuiltin ? t("{text} · 覆盖内置版本", "{text} · Overrides built-in", { text }) : text;
   }
   // 行节点按 id 复用，保存其它设置后不丢焦点；来源与标题只作为文本插入。
   function renderPlugins() {
@@ -922,6 +950,7 @@ export function createSettingsPanel({ document: doc, call, connection, onClose =
       controls.splice(controls.findIndex(item => item.value === row.button), 1);
     }
     for (const [index, card] of plugins.entries()) {
+      const cardTitle = cardDisplayTitle(card);
       let row = pluginRows.get(card.id);
       if (!row) {
         const rowElement = node("div", null, "cc-settings-row cc-plugin-row");
@@ -937,11 +966,12 @@ export function createSettingsPanel({ document: doc, call, connection, onClose =
       }
       const restores = card.plugin?.overridesBuiltin === true;
       const fullOrigin = pluginOrigin(card.plugin);
-      row.name.textContent = card.title;
+      row.name.textContent = cardTitle;
       row.origin.textContent = pluginOrigin(card.plugin, { compact: true });
       row.origin.title = fullOrigin;
-      row.button.textContent = restores ? "恢复内置版本" : "卸载";
-      row.button.setAttribute("aria-label", `${restores ? "恢复内置版本" : "卸载"} ${card.title}`);
+      const actionLabel = restores ? t("恢复内置版本", "Restore built-in") : t("卸载", "Uninstall");
+      row.button.textContent = actionLabel;
+      row.button.setAttribute("aria-label", `${actionLabel} ${cardTitle}`);
       if (restores) row.button.removeAttribute("data-danger");
       else row.button.setAttribute("data-danger", "");
       if (pluginList.children[index] !== row.element) pluginList.insertBefore(row.element, pluginList.children[index] ?? null);
@@ -951,17 +981,22 @@ export function createSettingsPanel({ document: doc, call, connection, onClose =
     if (busy || !config || destroyed) return;
     const card = catalog.find(item => item.id === id && item.source === "user");
     if (!card) return;
+    const cardTitle = cardDisplayTitle(card);
     if (removalTarget) pluginRows.get(removalTarget.id)?.element.removeAttribute("data-confirming");
     removalTarget = card;
     const restores = card.plugin?.overridesBuiltin === true;
     const linked = card.plugin?.kind === "link";
     removalIcon.innerHTML = restores ? ICONS.restart : ICONS.trash;
     removalIcon.dataset.tone = restores ? "warn" : "danger";
-    removalTitle.textContent = restores ? `恢复内置「${card.title}」` : linked ? `删除「${card.title}」开发链接` : `卸载「${card.title}」`;
-    removalText.textContent = restores ? `删除你安装的「${card.title}」，恢复使用内置版本？`
-      : linked ? `删除「${card.title}」的开发链接？源码目录不会被删除。`
-        : `卸载「${card.title}」？会删除它的插件目录。`;
-    confirmRemoval.textContent = restores ? "恢复内置版本" : linked ? "删除链接" : "卸载";
+    removalTitle.textContent = restores
+      ? t("恢复内置「{title}」", 'Restore built-in "{title}"', { title: cardTitle })
+      : linked ? t("删除「{title}」开发链接", 'Unlink "{title}"', { title: cardTitle })
+        : t("卸载「{title}」", 'Uninstall "{title}"', { title: cardTitle });
+    removalText.textContent = restores
+      ? t("删除你安装的「{title}」，恢复使用内置版本？", 'Remove your installed "{title}" and restore the built-in version?', { title: cardTitle })
+      : linked ? t("删除「{title}」的开发链接？源码目录不会被删除。", 'Remove the dev link for "{title}"? The source folder will not be deleted.', { title: cardTitle })
+        : t("卸载「{title}」？会删除它的插件目录。", 'Uninstall "{title}"? Its plugin directory will be deleted.', { title: cardTitle });
+    confirmRemoval.textContent = restores ? t("恢复内置版本", "Restore built-in") : linked ? t("删除链接", "Unlink") : t("卸载", "Uninstall");
     if (restores) confirmRemoval.removeAttribute("data-danger");
     else confirmRemoval.setAttribute("data-danger", "");
     purgeInput.checked = false;
@@ -972,14 +1007,17 @@ export function createSettingsPanel({ document: doc, call, connection, onClose =
   async function uninstall() {
     const card = removalTarget;
     if (!card || !removal.isOpen() || busy || !config || destroyed) return;
+    const cardTitle = cardDisplayTitle(card);
     const purgeData = purgeInput.checked;
     setBusy(true);
-    showMessage(`正在卸载 ${card.title}…`);
+    showMessage(t("正在卸载 {title}…", "Uninstalling {title}…", { title: cardTitle }));
     try {
       const result = await call("companion.cards.remove", { id: card.id, purgeData });
       if (destroyed) return;
       removal.cancel(false);
-      await readSettings(result?.restoresBuiltin ? `已恢复内置的 ${card.title}` : `已卸载 ${card.title}`);
+      await readSettings(result?.restoresBuiltin
+        ? t("已恢复内置的 {title}", "Restored built-in {title}", { title: cardTitle })
+        : t("已卸载 {title}", "Uninstalled {title}", { title: cardTitle }));
     } catch (error) {
       if (destroyed) return;
       showMessage(errorMessage(error), true);
@@ -991,21 +1029,21 @@ export function createSettingsPanel({ document: doc, call, connection, onClose =
     menuReopen = agent?.reopen === "menu";
     autoSection.parentElement.hidden = menuReopen;
     if (agent?.available !== true) {
-      statusText.textContent = "后台服务未运行";
+      statusText.textContent = t("后台服务未运行", "Background service stopped");
       statusRow.dataset.state = "bad";
       return;
     }
-    statusText.textContent = "后台服务运行中";
+    statusText.textContent = t("后台服务运行中", "Background service running");
     statusRow.dataset.state = "ok";
     if (host === "antigravity") {
       const antigravity = agent.antigravity ?? {};
       const details = [
-        ["版本", agent.version],
-        ["Antigravity", antigravity.attached ? "已连接" : "未连接"],
-        ["调试端口", antigravity.port],
-        ["代理端口", antigravity.proxyPort],
-        ["原生助手", agent.nativeHelper ? (agent.nativeHelper === "ok" ? "正常" : "缺失") : null],
-        ["最近事件", antigravity.lastEvent ? `${antigravity.lastEvent.event} · ${new Date(antigravity.lastEvent.at).toLocaleTimeString()}` : null]
+        [t("版本", "Version"), agent.version],
+        ["Antigravity", antigravity.attached ? t("已连接", "Connected") : t("未连接", "Disconnected")],
+        [t("调试端口", "Debug port"), antigravity.port],
+        [t("代理端口", "Proxy port"), antigravity.proxyPort],
+        [t("原生助手", "Native helper"), agent.nativeHelper ? (agent.nativeHelper === "ok" ? t("正常", "OK") : t("缺失", "Missing")) : null],
+        [t("最近事件", "Last event"), antigravity.lastEvent ? `${antigravity.lastEvent.event} · ${new Date(antigravity.lastEvent.at).toLocaleTimeString()}` : null]
       ];
       for (const [label, value] of details) {
         if (value !== null && value !== undefined) statusDetails.append(node("dt", label), node("dd", String(value)));
@@ -1014,12 +1052,12 @@ export function createSettingsPanel({ document: doc, call, connection, onClose =
     }
     const codex = agent.codex ?? {};
     const details = [
-      ["版本", agent.version],
-      ["Codex", codex.attached ? "已连接" : codex.running ? "等待连接" : "未运行"],
-      ["调试端口", codex.port],
-      ["代理端口", codex.proxyPort],
-      ["原生助手", menuReopen ? null : agent.nativeHelper === "ok" ? "正常" : "缺失"],
-      ["最近事件", agent.lastEvent ? `${agent.lastEvent.event} · ${new Date(agent.lastEvent.at).toLocaleTimeString()}` : "无"]
+      [t("版本", "Version"), agent.version],
+      ["Codex", codex.attached ? t("已连接", "Connected") : codex.running ? t("等待连接", "Waiting") : t("未运行", "Not running")],
+      [t("调试端口", "Debug port"), codex.port],
+      [t("代理端口", "Proxy port"), codex.proxyPort],
+      [t("原生助手", "Native helper"), menuReopen ? null : agent.nativeHelper === "ok" ? t("正常", "OK") : t("缺失", "Missing")],
+      [t("最近事件", "Last event"), agent.lastEvent ? `${agent.lastEvent.event} · ${new Date(agent.lastEvent.at).toLocaleTimeString()}` : t("无", "None")]
     ];
     for (const [label, value] of details) {
       if (value === null || value === undefined) continue;
@@ -1053,27 +1091,27 @@ export function createSettingsPanel({ document: doc, call, connection, onClose =
     const { current, latest, notice, pending, phase, error, canApply, available, command, brewCommand, releasesUrl, lastCheckAt } = updateStatus;
     const installing = Boolean(pending) || (phase !== "checking" && UPDATE_BUSY.includes(phase));
     placeUpdate(notice ? "updated" : available || installing ? "new" : "");
-    let label = `已是最新版本 ${current}`;
+    let label = t("已是最新版本 {version}", "Up to date ({version})", { version: current });
     let versionPill = "";
     let state = "ok";
-    if (notice) { label = "已更新到"; versionPill = notice.to; }
-    else if (phase === "restarting") { label = "正在重启后台服务…"; state = "busy"; }
-    else if (pending) { label = `${pending.version} 已装好，卡片里的视频播放结束后自动生效`; state = "busy"; }
-    else if (phase === "updating") { label = `正在更新到 ${latest?.version ?? "新版本"}…`; state = "busy"; }
-    else if (phase === "checking") { label = "正在检查更新…"; state = ""; }
-    else if (available) { label = "发现新版本"; versionPill = latest.version; state = "new"; }
+    if (notice) { label = t("已更新到", "Updated to"); versionPill = notice.to; }
+    else if (phase === "restarting") { label = t("正在重启后台服务…", "Restarting background service…"); state = "busy"; }
+    else if (pending) { label = t("{version} 已装好，卡片里的视频播放结束后自动生效", "{version} installed; will apply when media playback stops", { version: pending.version }); state = "busy"; }
+    else if (phase === "updating") { label = t("正在更新到 {version}…", "Updating to {version}…", { version: latest?.version ?? t("新版本", "latest") }); state = "busy"; }
+    else if (phase === "checking") { label = t("正在检查更新…", "Checking for updates…"); state = ""; }
+    else if (available) { label = t("发现新版本", "Update available"); versionPill = latest.version; state = "new"; }
     else if (error) { label = error.message; state = "bad"; }
-    else if (!lastCheckAt) { label = `当前版本 ${current}`; state = ""; }
-    const suffix = error && (available || notice) ? `（${error.message}）` : "";
+    else if (!lastCheckAt) { label = t("当前版本 {version}", "Version {version}", { version: current }); state = ""; }
+    const suffix = error && (available || notice) ? t("（{msg}）", " ({msg})", { msg: error.message }) : "";
     setUpdateHeading(label, versionPill, suffix);
     if (state) updateRow.dataset.state = state; else delete updateRow.dataset.state;
     autoUpdate.parentNode.hidden = !canApply;
     autoUpdate.checked = config?.updates?.auto !== false;
-    const checked = lastCheckAt ? `上次检查 ${new Date(lastCheckAt).toLocaleString([], { month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit" })}` : "";
+    const checked = lastCheckAt ? t("上次检查 {time}", "Checked {time}", { time: new Date(lastCheckAt).toLocaleString([], { month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit" }) }) : "";
     const showApply = canApply && available && phase === "idle" && !pending;
     applyUpdateButton.hidden = !showApply;
-    const channelHint = canApply ? "通过 Homebrew 更新"
-      : available ? (brewCommand ? `当前 ${current} · 源码安装` : "这种安装方式需要手动更新") : "";
+    const channelHint = canApply ? t("通过 Homebrew 更新", "Managed by Homebrew")
+      : available ? (brewCommand ? t("当前 {version} · 源码安装", "Current {version} · Source install", { version: current }) : t("这种安装方式需要手动更新", "Manual update required")) : "";
     updateHint.textContent = [channelHint, checked].filter(Boolean).join(" · ");
     updateActions.hidden = !updateHint.textContent && !showApply;
     const showManual = !canApply && available;
@@ -1082,24 +1120,24 @@ export function createSettingsPanel({ document: doc, call, connection, onClose =
     if (showManual) {
       updateCommandTitle.replaceChildren();
       if (brewCommand) {
-        updateCommandTitle.append(node("span", "改用 Homebrew 安装"), updateCommandBadge);
+        updateCommandTitle.append(node("span", t("改用 Homebrew 安装", "Switch to Homebrew")), updateCommandBadge);
         primaryCopyText = brewCommand;
         updateCommandCode.textContent = brewCommand;
         updateCommandCopy.hidden = false;
-        updateCommandDesc.textContent = "粘贴到终端执行即可切换并自动接管后台服务，现有设置与数据完整保留。";
+        updateCommandDesc.textContent = t("粘贴到终端执行即可切换并自动接管后台服务，现有设置与数据完整保留。", "Run this in Terminal to migrate to Homebrew with automatic updates. Existing settings and data are preserved.");
         updateCommandDesc.hidden = false;
         if (command) {
           sourceCopyText = command;
           sourceFallbackCode.textContent = command;
         }
       } else if (command) {
-        updateCommandTitle.append(node("span", "在终端执行"));
+        updateCommandTitle.append(node("span", t("在终端执行", "Run in Terminal")));
         primaryCopyText = command;
         updateCommandCode.textContent = command;
         updateCommandCopy.hidden = false;
         updateCommandDesc.hidden = true;
       } else {
-        updateCommandTitle.append(node("span", "到 Release 页面下载"));
+        updateCommandTitle.append(node("span", t("到 Release 页面下载", "Download from Releases")));
         primaryCopyText = releasesUrl ?? "";
         updateCommandCode.textContent = releasesUrl ?? "";
         updateCommandCopy.hidden = !primaryCopyText;
@@ -1128,12 +1166,12 @@ export function createSettingsPanel({ document: doc, call, connection, onClose =
   async function checkForUpdates() {
     if (busy || destroyed) return;
     setBusy(true);
-    showMessage("正在检查更新…");
+    showMessage(t("正在检查更新…", "Checking for updates…"));
     try {
       const status = await call("companion.update.check", {});
       if (destroyed) return;
       renderUpdate(status);
-      showMessage(status.error ? "" : status.available ? `发现新版本 ${status.latest.version}` : "已是最新版本");
+      showMessage(status.error ? "" : status.available ? t("发现新版本 {version}", "Update {version} available", { version: status.latest.version }) : t("已是最新版本", "Already up to date"));
     } catch (error) { if (!destroyed) showMessage(errorMessage(error), true); }
     finally { if (!destroyed) setBusy(false); }
   }
@@ -1144,19 +1182,19 @@ export function createSettingsPanel({ document: doc, call, connection, onClose =
       const status = await call("companion.update.apply", {});
       if (destroyed) return;
       renderUpdate(status);
-      showMessage("正在后台更新，完成后自动重启后台服务");
+      showMessage(t("正在后台更新，完成后自动重启后台服务", "Updating in background. Service will restart automatically."));
     } catch (error) { if (!destroyed) showMessage(errorMessage(error), true); }
     finally { if (!destroyed) setBusy(false); }
   }
   function acceptConfig(value) {
-    if (!Number.isSafeInteger(value?.revision) || value.revision < 0) throw new Error("设置响应缺少有效版本，请重试");
+    if (!Number.isSafeInteger(value?.revision) || value.revision < 0) throw new Error(t("设置响应缺少有效版本，请重试", "Invalid config revision. Please retry."));
     config = value;
   }
   function errorMessage(error) {
     if (connection?.isConnected() === false && NO_REPLY_CODES.has(error?.code)) return DISCONNECTED_MESSAGE;
-    if (error?.code === "BRIDGE_UNAVAILABLE") return "后台连接不可用，请重试";
-    if (["RPC_TIMEOUT", "TIMEOUT"].includes(error?.code)) return "请求超时，请重试";
-    return error?.message || "请求失败，请重试";
+    if (error?.code === "BRIDGE_UNAVAILABLE") return t("后台连接不可用，请重试", "Background connection unavailable. Please retry.");
+    if (["RPC_TIMEOUT", "TIMEOUT"].includes(error?.code)) return t("请求超时，请重试", "Request timed out. Please retry.");
+    return error?.message || t("请求失败，请重试", "Request failed. Please retry.");
   }
   async function readSettings(notice = "") {
     const [settings, status, update] = await Promise.allSettled([
@@ -1173,10 +1211,10 @@ export function createSettingsPanel({ document: doc, call, connection, onClose =
     // 打开设置即算看过「已更新」提示；本次面板里仍然显示，下次不再标红点。
     if (updateStatus?.notice) void call("companion.update.acknowledge", {}).then(next => { if (!destroyed) onUpdateStatus(next); }, () => {});
     if (status.status === "fulfilled") renderStatus(status.value);
-    else { statusText.textContent = "状态读取失败"; statusRow.dataset.state = "bad"; statusDetails.replaceChildren(); }
+    else { statusText.textContent = t("状态读取失败", "Failed to load status"); statusRow.dataset.state = "bad"; statusDetails.replaceChildren(); }
     if (settings.status === "rejected") throw settings.reason;
     if (status.status === "rejected") {
-      showMessage([notice, errorMessage(status.reason)].filter(Boolean).join("；"), true);
+      showMessage([notice, errorMessage(status.reason)].filter(Boolean).join(t("；", "; ")), true);
       return;
     }
     showMessage(notice);
@@ -1195,7 +1233,7 @@ export function createSettingsPanel({ document: doc, call, connection, onClose =
   async function load(notice = "") {
     if (busy || destroyed) return;
     setBusy(true);
-    showMessage("正在读取…");
+    showMessage(t("正在读取…", "Loading…"));
     try {
       await readSettings(typeof notice === "string" ? notice : "");
       autoReloaded = false;
@@ -1208,13 +1246,13 @@ export function createSettingsPanel({ document: doc, call, connection, onClose =
   async function refreshStatus() {
     if (busy || destroyed) return;
     setBusy(true);
-    showMessage("正在读取…");
+    showMessage(t("正在读取…", "Loading…"));
     try {
       const status = await call("companion.agent.status", {});
       if (!destroyed) { renderStatus(status); showMessage(); }
     } catch (error) {
       if (!destroyed) {
-        statusText.textContent = "状态读取失败";
+        statusText.textContent = t("状态读取失败", "Failed to load status");
         statusRow.dataset.state = "bad";
         statusDetails.replaceChildren();
         showMessage(errorMessage(error), true);
@@ -1225,18 +1263,18 @@ export function createSettingsPanel({ document: doc, call, connection, onClose =
     if (busy || !config || destroyed) return;
     activeConfirmation?.cancel(false);
     setBusy(true);
-    showMessage("正在保存…");
+    showMessage(t("正在保存…", "Saving…"));
     try {
       const result = await call("companion.settings.patch", { expectedRevision: config.revision, patch });
       if (destroyed) return;
       acceptConfig(result.config);
       renderConfig(patch.launch?.proxy?.port !== undefined);
-      showMessage("已保存");
+      showMessage(t("已保存", "Saved"));
     } catch (error) {
       if (destroyed) return;
       if (error?.code === "CONFIG_CONFLICT") {
         config = null;
-        try { await readSettings("配置已在别处修改，已刷新"); }
+        try { await readSettings(t("配置已在别处修改，已刷新", "Settings changed elsewhere and were refreshed")); }
         catch (refreshError) { if (!destroyed) showMessage(errorMessage(refreshError), true); }
       } else {
         renderConfig(false);
@@ -1255,14 +1293,18 @@ export function createSettingsPanel({ document: doc, call, connection, onClose =
   async function restart() {
     if (!confirming || busy || !config || destroyed) return;
     setBusy(true);
-    showMessage("正在请求重启…");
+    showMessage(t("正在请求重启…", "Requesting restart…"));
     try {
       const result = await call("companion.codex.restart", { reason: "settings" });
       if (destroyed) return;
       if (!result.accepted) {
-        throw new Error(`无法重启 ${hostName()}：${(RESTART_REFUSALS[result.reason] ?? "请求未接受").replaceAll("{app}", hostName())}`);
+        const pair = RESTART_REFUSALS[result.reason] ?? ["请求未接受", "Request was rejected"];
+        throw new Error(t("无法重启 {app}：{reason}", "Unable to restart {app}: {reason}", {
+          app: hostName(),
+          reason: t(pair[0], pair[1], { app: hostName() })
+        }));
       }
-      showMessage(`已请求重启 ${hostName()}`);
+      showMessage(t("已请求重启 {app}", "Restart requested for {app}", { app: hostName() }));
     } catch (error) { if (!destroyed) showMessage(errorMessage(error), true); }
     finally {
       if (!destroyed) {
@@ -1314,6 +1356,11 @@ export function createSettingsPanel({ document: doc, call, connection, onClose =
     },
     close,
     addCard,
+    setCardTitles(id, titles) {
+      if (!id || !titles) return;
+      titleMap.set(id, titles);
+      if (config && !destroyed) renderConfig(false);
+    },
     // 当前的提示文字（错误与进行中的提示不算），页面重建时带给新面板。
     notice: () => (busy || message.getAttribute("role") !== "status" ? "" : message.textContent),
     destroy() {

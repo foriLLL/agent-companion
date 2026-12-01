@@ -4,7 +4,7 @@
   "private": true,
   "type": "module",
   "license": "MIT",
-  "description": "在 Codex 桌面端（macOS、Windows；Linux 预览）注入红果短剧、Emby、代理状态与任务看板卡片",
+  "description": "A customizable card platform for ChatGPT (Codex) and Antigravity desktop apps: Task Board, Live Trace, Usage, Proxy, Hongguo & Emby",
   "repository": {
     "type": "git",
     "url": "git+https://github.com/foriLLL/agent-companion.git"
@@ -14,7 +14,11 @@
     "url": "https://github.com/foriLLL/agent-companion/issues"
   },
   "keywords": [
+    "agent-companion",
     "codex",
+    "chatgpt",
+    "antigravity",
+    "ai-agent",
     "emby",
     "macos",
     "linux"

@@ -32,9 +32,11 @@ export function normalizeRuntimeConfig(value = {}, manifests = []) {
     }];
   }));
   const order = completeCardOrder(input.order ?? input.cardOrder, manifests, ids);
+  const locale = input.locale === "zh-CN" || input.locale === "en" ? input.locale : "auto";
   return {
     enabled: input.enabled !== false,
     placement: input.placement === "inline-in-summary" ? "inline-in-summary" : "standalone-button",
+    locale,
     revision: Number.isSafeInteger(input.revision) ? input.revision : null,
     order,
     cards,

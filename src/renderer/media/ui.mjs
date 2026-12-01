@@ -1,4 +1,7 @@
-export function createMediaUi(scope) {
+import { createTranslator } from "../platform/i18n.mjs";
+
+export function createMediaUi(scope, { locale = "zh-CN" } = {}) {
+  const t = createTranslator(locale);
   const { listen, unlisten, setTimeout, clearTimeout } = scope;
   const makeElement = (tag, className, text) => {
     const element = document.createElement(tag);
@@ -47,7 +50,7 @@ export function createMediaUi(scope) {
     const sync = () => {
       const isFullscreen = view.matches(":fullscreen");
       button.replaceChildren(makeToolbarIcon(isFullscreen ? "fullscreenExit" : "fullscreen"));
-      const label = isFullscreen ? "退出全屏" : "全屏";
+      const label = isFullscreen ? t("退出全屏", "Exit fullscreen") : t("全屏", "Fullscreen");
       button.title = label;
       button.setAttribute("aria-label", label);
       button.setAttribute("aria-pressed", String(isFullscreen));
@@ -111,5 +114,5 @@ export function createMediaUi(scope) {
     return new TextEncoder().encode(String(result.data ?? ""));
   };
 
-  return { makeElement, makeToolbarIcon, makeFullscreenButton, rpcError, toRpcError, decodeBase64, responseBytes };
+  return { t, makeElement, makeToolbarIcon, makeFullscreenButton, rpcError, toRpcError, decodeBase64, responseBytes };
 }

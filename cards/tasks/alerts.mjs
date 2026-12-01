@@ -12,6 +12,17 @@ export const ALERT_TEXT = Object.freeze({
   idle: "已完成"
 });
 
+export const ALERT_TEXT_EN = Object.freeze({
+  asking: "Waiting for your reply",
+  interrupted: "Interrupted, needs attention",
+  stalled: "No activity for a while",
+  idle: "Completed"
+});
+
+export function alertText(status, locale = "zh-CN") {
+  return (locale === "en" ? ALERT_TEXT_EN : ALERT_TEXT)[status] ?? null;
+}
+
 export function alertLevel(settings, key) {
   const value = settings?.[key];
   return ALERT_LEVELS.includes(value) ? value : ALERT_DEFAULTS[key];

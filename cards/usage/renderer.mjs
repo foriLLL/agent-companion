@@ -1,34 +1,45 @@
 // 额度卡片：各时间窗口（5 小时 / 每周 …）的剩余额度与重置时间。
 // 在 Codex 里显示 Codex 账号的额度（后台经官方 app-server 读）；在 Antigravity 里显示 Antigravity 自己的
 // 模型额度（ctx.host.quota()，即 Hub「模型额度」面板的数据，按 Gemini / Claude·GPT 分组）。
+import { createTranslator } from "../../sdk/renderer.mjs";
+
+export const titles = Object.freeze({ en: "Usage" });
+
 const POLL_MS = 60_000;
 const TICK_MS = 30_000;
 // 取消、实例替换和卡片关闭都不是需要提示用户的失败。
 const SILENT_CODES = new Set(["ABORTED", "RPC_CANCELLED", "RPC_STALE_GENERATION", "CARD_DISABLED"]);
 const WEEKDAYS = ["周日", "周一", "周二", "周三", "周四", "周五", "周六"];
+const WEEKDAYS_EN = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
 
-export function windowLabel(minutes) {
-  if (!Number.isFinite(minutes) || minutes <= 0) return "额度";
-  if (minutes === 300) return "5 小时";
-  if (minutes === 10_080) return "每周";
-  if (minutes >= 40_320 && minutes <= 44_640) return "每月";
-  if (minutes % 1440 === 0) return `${minutes / 1440} 天`;
-  if (minutes % 60 === 0) return `${minutes / 60} 小时`;
-  return `${minutes} 分钟`;
+export function windowLabel(minutes, locale = "zh-CN") {
+  const en = locale === "en";
+  if (!Number.isFinite(minutes) || minutes <= 0) return en ? "Quota" : "额度";
+  if (minutes === 300) return en ? "5h" : "5 小时";
+  if (minutes === 10_080) return en ? "Weekly" : "每周";
+  if (minutes >= 40_320 && minutes <= 44_640) return en ? "Monthly" : "每月";
+  if (minutes % 1440 === 0) return en ? `${minutes / 1440}d` : `${minutes / 1440} 天`;
+  if (minutes % 60 === 0) return en ? `${minutes / 60}h` : `${minutes / 60} 小时`;
+  return en ? `${minutes}m` : `${minutes} 分钟`;
 }
 
-export function resetText(resetsAt, now = Date.now()) {
+export function resetText(resetsAt, now = Date.now(), locale = "zh-CN") {
   if (!Number.isFinite(resetsAt)) return "";
+  const en = locale === "en";
   const at = new Date(resetsAt * 1000);
   const minutes = Math.max(0, Math.round((at.getTime() - now) / 60_000));
-  if (minutes < 1) return "即将重置";
-  if (minutes < 60) return `${minutes} 分钟后重置`;
+  if (minutes < 1) return en ? "Resets soon" : "即将重置";
+  if (minutes < 60) return en ? `Resets in ${minutes}m` : `${minutes} 分钟后重置`;
   if (minutes < 24 * 60) {
     const rest = minutes % 60;
-    return `${Math.floor(minutes / 60)} 小时${rest ? ` ${rest} 分` : ""}后重置`;
+    return en
+      ? `Resets in ${Math.floor(minutes / 60)}h${rest ? ` ${rest}m` : ""}`
+      : `${Math.floor(minutes / 60)} 小时${rest ? ` ${rest} 分` : ""}后重置`;
   }
   const time = `${String(at.getHours()).padStart(2, "0")}:${String(at.getMinutes()).padStart(2, "0")}`;
-  return `${at.getMonth() + 1}/${at.getDate()} ${WEEKDAYS[at.getDay()]} ${time} 重置`;
+  return en
+    ? `Resets ${WEEKDAYS_EN[at.getDay()]} ${at.getMonth() + 1}/${at.getDate()} ${time}`
+    : `${at.getMonth() + 1}/${at.getDate()} ${WEEKDAYS[at.getDay()]} ${time} 重置`;
 }
 
 export function remainingTone(remaining) {
@@ -39,55 +50,60 @@ export function remainingTone(remaining) {
 }
 
 // Antigravity 的窗口写法：5h / weekly / daily，或 <数字><s|m|h|d>。
-export function antigravityWindowLabel(window, fallback = "额度") {
+export function antigravityWindowLabel(window, fallback = "额度", locale = "zh-CN") {
+  const en = locale === "en";
   const value = String(window ?? "").trim().toLowerCase();
-  if (value === "weekly") return "每周";
-  if (value === "daily") return "每天";
+  if (value === "weekly") return en ? "Weekly" : "每周";
+  if (value === "daily") return en ? "Daily" : "每天";
   const match = /^(\d+)([smhd])$/.exec(value);
-  if (match) return `${match[1]} ${{ s: "秒", m: "分钟", h: "小时", d: "天" }[match[2]]}`;
-  return fallback || "额度";
+  if (match) return en ? `${match[1]}${match[2]}` : `${match[1]} ${{ s: "秒", m: "分钟", h: "小时", d: "天" }[match[2]]}`;
+  return fallback || (en ? "Quota" : "额度");
 }
 
 // 分组名：按桶 id 前缀认出 Gemini 与第三方模型，其余用 Antigravity 给的名字。
-export function antigravityGroupLabel(group) {
+export function antigravityGroupLabel(group, locale = "zh-CN") {
+  const en = locale === "en";
   const id = group?.buckets?.[0]?.id ?? "";
-  if (id.startsWith("gemini")) return "Gemini 模型";
-  if (id.startsWith("3p")) return "Claude / GPT 模型";
-  return group?.name || "模型";
+  if (id.startsWith("gemini")) return en ? "Gemini Models" : "Gemini 模型";
+  if (id.startsWith("3p")) return en ? "Claude / GPT Models" : "Claude / GPT 模型";
+  return group?.name || (en ? "Models" : "模型");
 }
 
 // 圆环下的短写法：「1h48m 后」「12/1 04:08」；完整说法放在 title 里。
-export function shortResetText(resetsAt, now = Date.now()) {
+export function shortResetText(resetsAt, now = Date.now(), locale = "zh-CN") {
   if (!Number.isFinite(resetsAt)) return "";
+  const en = locale === "en";
   const at = new Date(resetsAt * 1000);
   const minutes = Math.max(0, Math.round((at.getTime() - now) / 60_000));
-  if (minutes < 1) return "即将重置";
-  if (minutes < 60) return `${minutes}m 后`;
+  if (minutes < 1) return en ? "Soon" : "即将重置";
+  if (minutes < 60) return en ? `in ${minutes}m` : `${minutes}m 后`;
   if (minutes < 24 * 60) {
     const rest = minutes % 60;
-    return `${Math.floor(minutes / 60)}h${rest ? `${rest}m` : ""} 后`;
+    return en ? `in ${Math.floor(minutes / 60)}h${rest ? `${rest}m` : ""}` : `${Math.floor(minutes / 60)}h${rest ? `${rest}m` : ""} 后`;
   }
   return `${at.getMonth() + 1}/${at.getDate()} ${String(at.getHours()).padStart(2, "0")}:${String(at.getMinutes()).padStart(2, "0")}`;
 }
 
-function agoText(fetchedAt, now = Date.now()) {
+function agoText(fetchedAt, now = Date.now(), locale = "zh-CN") {
+  const en = locale === "en";
   const minutes = Math.floor((now - fetchedAt) / 60_000);
+  if (en) return minutes < 1 ? "Just now" : minutes < 60 ? `${minutes}m ago` : `${Math.floor(minutes / 60)}h ago`;
   return minutes < 1 ? "刚刚更新" : minutes < 60 ? `${minutes} 分钟前更新` : `${Math.floor(minutes / 60)} 小时前更新`;
 }
 
 // 两家的数据整理成同一种形状：若干组，每组若干窗口（剩余百分比 0..100 或 null）。
-function sectionsOf(data) {
+function sectionsOf(data, locale = "zh-CN") {
   const sections = [];
   for (const group of data.groups ?? []) {
     if (!group.buckets?.length) continue;
-    sections.push({ title: antigravityGroupLabel(group), items: group.buckets.map((bucket) => ({
-      label: antigravityWindowLabel(bucket.window, bucket.name), hint: bucket.description || bucket.name,
+    sections.push({ title: antigravityGroupLabel(group, locale), items: group.buckets.map((bucket) => ({
+      label: antigravityWindowLabel(bucket.window, bucket.name, locale), hint: bucket.description || bucket.name,
       remaining: bucket.remaining === null ? null : Math.round(bucket.remaining * 100), resetsAt: bucket.resetsAt, disabled: bucket.disabled
     })) });
   }
   if (data.limits?.length) {
     sections.push({ title: "", items: data.limits.map((limit) => ({
-      label: windowLabel(limit.windowMinutes), hint: limit.scope ?? "",
+      label: windowLabel(limit.windowMinutes, locale), hint: limit.scope ?? "",
       remaining: limit.usedPercent === null ? null : Math.round(100 - limit.usedPercent), resetsAt: limit.resetsAt, disabled: false
     })) });
   }
@@ -103,20 +119,21 @@ export const shouldUseRings = shouldUseCompactGrid;
 
 // 读取失败（RPC 或宿主接口出错）后要显示的数据：手里有过成功的额度就继续显示并标记 stale。
 // 连续失败时上一份已经是 ok:false + stale:true，仍要保持 stale，不能让旧的额度条看起来像是最新的。
-export function failedUsageData(previous, message) {
+export function failedUsageData(previous, message, locale = "zh-CN") {
   return {
     ...(previous ?? { limits: [] }),
     ok: false,
     stale: Boolean(previous?.ok || previous?.stale),
-    error: message || "读取失败，请稍后重试"
+    error: message || (locale === "en" ? "Failed to load. Please retry." : "读取失败，请稍后重试")
   };
 }
 
 const REFRESH_ICON = '<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M13.2 8a5.2 5.2 0 1 1-1.3-3.45"/><path d="M13.2 2.8v2.3h-2.3"/></svg>';
 
-export function mount({ root, rpc, effects, signal, host, setHeader }) {
+export function mount({ root, rpc, effects, signal, host, setHeader, locale = "zh-CN" }) {
+  const t = createTranslator(locale);
   const antigravity = host?.id === "antigravity" && typeof host.quota === "function";
-  const headerTitle = antigravity ? "模型额度" : "额度";
+  const headerTitle = antigravity ? t("模型额度", "Model Quota") : t("额度", "Usage");
   setHeader?.({ title: headerTitle });
   root.innerHTML = `<style>
     :host{display:block;--text:var(--cc-card-fg-muted,color-mix(in srgb,currentColor 52%,transparent));
@@ -170,8 +187,8 @@ export function mount({ root, rpc, effects, signal, host, setHeader }) {
     .note:empty{display:none}
     @media (prefers-reduced-motion:reduce){*,*::before,*::after{animation:none!important;transition:none!important}}
   </style><div class="wrap">
-    <div class="head"><strong>${antigravity ? "模型额度" : "额度"}</strong><span class="plan"></span><span class="ago" role="status">正在读取额度…</span>
-      <button type="button" class="refresh" aria-label="刷新额度" title="刷新">${REFRESH_ICON}</button></div>
+    <div class="head"><strong>${headerTitle}</strong><span class="plan"></span><span class="ago" role="status">${t("正在读取额度…", "Loading usage…")}</span>
+      <button type="button" class="refresh" aria-label="${t("刷新额度", "Refresh usage")}" title="${t("刷新", "Refresh")}">${REFRESH_ICON}</button></div>
     <div class="sections"></div>
     <div class="note"></div>
   </div>`;
@@ -194,8 +211,8 @@ export function mount({ root, rpc, effects, signal, host, setHeader }) {
     const node = el("div", "bar");
     const remaining = item.disabled ? null : item.remaining;
     node.dataset.tone = item.disabled ? "off" : remainingTone(remaining);
-    const reset = item.disabled ? "不可用" : remaining === 100 ? "未使用" : remaining === 0 ? "已用完"
-      : (compact ? shortResetText(item.resetsAt, now) : resetText(item.resetsAt, now));
+    const reset = item.disabled ? t("不可用", "Unavailable") : remaining === 100 ? t("未使用", "Unused") : remaining === 0 ? t("已用完", "Depleted")
+      : (compact ? shortResetText(item.resetsAt, now, locale) : resetText(item.resetsAt, now, locale));
     const head = el("div", "bar-head");
     head.append(el("span", "bar-name", item.label), el("span", "bar-reset", reset),
       el("span", "bar-pct", item.disabled || remaining === null ? "—" : `${remaining}%`));
@@ -204,8 +221,8 @@ export function mount({ root, rpc, effects, signal, host, setHeader }) {
     fill.style.width = `${Math.max(0, Math.min(100, remaining ?? 0))}%`;
     track.append(fill);
     node.append(head, track);
-    const full = item.disabled ? "不可用" : remaining === null ? "未知" : `剩余 ${remaining}%`;
-    node.title = [item.label + (item.hint ? `（${item.hint}）` : ""), full, remaining === 100 ? "" : resetText(item.resetsAt, now)].filter(Boolean).join(" · ");
+    const full = item.disabled ? t("不可用", "Unavailable") : remaining === null ? t("未知", "Unknown") : t("剩余 {n}%", "{n}% remaining", { n: remaining });
+    node.title = [item.label + (item.hint ? t("（{hint}）", " ({hint})", { hint: item.hint }) : ""), full, remaining === 100 ? "" : resetText(item.resetsAt, now, locale)].filter(Boolean).join(" · ");
     return node;
   }
 
@@ -213,8 +230,8 @@ export function mount({ root, rpc, effects, signal, host, setHeader }) {
     if (!data) return;
     const now = Date.now();
     plan.textContent = data.plan ?? "";
-    ago.textContent = data.fetchedAt && (data.ok || data.stale) ? agoText(data.fetchedAt, now) : "";
-    const sections = sectionsOf(data);
+    ago.textContent = data.fetchedAt && (data.ok || data.stale) ? agoText(data.fetchedAt, now, locale) : "";
+    const sections = sectionsOf(data, locale);
     const compact = shouldUseCompactGrid(sections);
     list.dataset.layout = compact ? "grid" : "bars";
     if (compact) {
@@ -230,10 +247,10 @@ export function mount({ root, rpc, effects, signal, host, setHeader }) {
     }
     const notes = [];
     let tone = "";
-    if (data.limitReached) { notes.push("已用完额度，重置前无法继续使用"); tone = "bad"; }
-    if (data.credits !== null && data.credits !== undefined) notes.push(`积分余额 ${Math.floor(data.credits).toLocaleString()}`);
-    if (!data.ok || data.stale) { notes.push(data.stale ? `刷新失败，显示的是上次结果：${data.error}` : data.error); tone ||= "warn"; }
-    if (data.ok && !sections.length && !notes.length) notes.push("这个账号没有返回额度窗口");
+    if (data.limitReached) { notes.push(t("已用完额度，重置前无法继续使用", "Quota reached. Wait for reset to continue.")); tone = "bad"; }
+    if (data.credits !== null && data.credits !== undefined) notes.push(t("积分余额 {n}", "Credits: {n}", { n: Math.floor(data.credits).toLocaleString() }));
+    if (!data.ok || data.stale) { notes.push(data.stale ? t("刷新失败，显示的是上次结果：{err}", "Refresh failed, showing cached data: {err}", { err: data.error }) : data.error); tone ||= "warn"; }
+    if (data.ok && !sections.length && !notes.length) notes.push(t("这个账号没有返回额度窗口", "No usage windows returned for this account"));
     const message = notes.join(" · ");
     note.dataset.tone = tone;
     note.replaceChildren();
@@ -251,9 +268,9 @@ export function mount({ root, rpc, effects, signal, host, setHeader }) {
     }
     const items = sections.flatMap((section) => section.items).filter((item) => !item.disabled && item.remaining !== null);
     const collapsedSummary = data.limitReached
-      ? "已用完额度"
+      ? t("已用完额度", "Quota reached")
       : items.slice(0, 2).map((item) => `${item.label} ${item.remaining}%`).join(" · ");
-    const updatedLabel = ago.textContent || (pending ? "正在读取…" : "");
+    const updatedLabel = ago.textContent || (pending ? t("正在读取…", "Loading…") : "");
     syncSlotHeader(updatedLabel, collapsedSummary, data.limitReached ? "danger" : tone === "warn" ? "warn" : "");
   }
 
@@ -268,8 +285,8 @@ export function mount({ root, rpc, effects, signal, host, setHeader }) {
       collapsedOnly: false,
       action: {
         icon: "refresh",
-        label: "刷新额度",
-        title: "刷新",
+        label: t("刷新额度", "Refresh usage"),
+        title: t("刷新", "Refresh"),
         busy: Boolean(pending),
         disabled: Boolean(pending),
         onClick: () => { void refresh(true); }
@@ -291,7 +308,7 @@ export function mount({ root, rpc, effects, signal, host, setHeader }) {
         render();
       } catch (error) {
         if (signal.aborted || SILENT_CODES.has(error?.code)) return;
-        data = failedUsageData(data, error?.message);
+        data = failedUsageData(data, error?.message, locale);
         render();
       } finally {
         pending = null;
@@ -302,7 +319,7 @@ export function mount({ root, rpc, effects, signal, host, setHeader }) {
         }
       }
     })();
-    syncSlotHeader(data ? (ago.textContent || "刷新中…") : "正在读取额度…", null, "");
+    syncSlotHeader(data ? (ago.textContent || t("刷新中…", "Refreshing…")) : t("正在读取额度…", "Loading usage…"), null, "");
     return pending;
   }
 

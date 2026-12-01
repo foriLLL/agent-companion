@@ -1,6 +1,7 @@
 // 单个会话的 Trace：模型（思考、回复、组织调用）与各类工具按泳道排在时间轴上。
 // 进行中的最后一段随时间向右生长；回合之间的空闲时间折叠成固定宽度的间隔；
 // 回合内超长的无事件静默区间默认压缩为波浪断口，支持点击单个断口或全局切换回线性比例。
+import { createTranslator } from "../../sdk/renderer.mjs";
 const TRACE_WAIT_MS = 20_000;
 const TRACE_RETRY_MS = 3000;
 const LIVE_TICK_MS = 250;
@@ -173,15 +174,21 @@ export function buildTimelineLayout(turns, current, {
 }
 
 const LANES = [
-  { id: "plan", name: "计划", icon: '<path d="M7 4.5h6M7 8h6M7 11.5h6"/><path d="M2.8 4.6l.9.9 1.6-1.8M2.8 8.1l.9.9 1.6-1.8"/><circle cx="3.9" cy="11.5" r=".8"/>' },
-  { id: "model", name: "模型", icon: '<path d="M8 1.8c.35 3 1.7 4.35 4.7 4.7-3 .35-4.35 1.7-4.7 4.7-.35-3-1.7-4.35-4.7-4.7 3-.35 4.35-1.7 4.7-4.7z"/>' },
-  { id: "shell", name: "命令", icon: '<path d="M3 5l3 3-3 3M8 11h5"/>' },
-  { id: "edit", name: "文件", icon: '<path d="M10.6 3.2l2.2 2.2-7 7H3.6v-2.2z"/>' },
-  { id: "agent", name: "子代理", icon: '<circle cx="5.5" cy="6" r="2"/><circle cx="11" cy="6" r="2"/><path d="M2.5 13c.4-2 1.6-3 3-3s2.6 1 3 3M8 13c.4-2 1.6-3 3-3s2.6 1 3 3"/>' },
-  { id: "you", name: "你", icon: '<circle cx="8" cy="5.5" r="2.5"/><path d="M3.5 13.5c.6-2.5 2.3-3.8 4.5-3.8s3.9 1.3 4.5 3.8"/>' },
-  { id: "other", name: "其它", icon: '<circle cx="3.8" cy="8" r="1.2" fill="currentColor" stroke="none"/><circle cx="8" cy="8" r="1.2" fill="currentColor" stroke="none"/><circle cx="12.2" cy="8" r="1.2" fill="currentColor" stroke="none"/>' }
+  { id: "plan", name: "计划", en: "Plan", icon: '<path d="M7 4.5h6M7 8h6M7 11.5h6"/><path d="M2.8 4.6l.9.9 1.6-1.8M2.8 8.1l.9.9 1.6-1.8"/><circle cx="3.9" cy="11.5" r=".8"/>' },
+  { id: "model", name: "模型", en: "Model", icon: '<path d="M8 1.8c.35 3 1.7 4.35 4.7 4.7-3 .35-4.35 1.7-4.7 4.7-.35-3-1.7-4.35-4.7-4.7 3-.35 4.35-1.7 4.7-4.7z"/>' },
+  { id: "shell", name: "命令", en: "Shell", icon: '<path d="M3 5l3 3-3 3M8 11h5"/>' },
+  { id: "edit", name: "文件", en: "Files", icon: '<path d="M10.6 3.2l2.2 2.2-7 7H3.6v-2.2z"/>' },
+  { id: "agent", name: "子代理", en: "Agents", icon: '<circle cx="5.5" cy="6" r="2"/><circle cx="11" cy="6" r="2"/><path d="M2.5 13c.4-2 1.6-3 3-3s2.6 1 3 3M8 13c.4-2 1.6-3 3-3s2.6 1 3 3"/>' },
+  { id: "you", name: "你", en: "You", icon: '<circle cx="8" cy="5.5" r="2.5"/><path d="M3.5 13.5c.6-2.5 2.3-3.8 4.5-3.8s3.9 1.3 4.5 3.8"/>' },
+  { id: "other", name: "其它", en: "Other", icon: '<circle cx="3.8" cy="8" r="1.2" fill="currentColor" stroke="none"/><circle cx="8" cy="8" r="1.2" fill="currentColor" stroke="none"/><circle cx="12.2" cy="8" r="1.2" fill="currentColor" stroke="none"/>' }
 ];
-const KIND_LABEL = { think: "思考", reply: "回复", call: "组织调用", tool: "工具", step: "计划步骤" };
+const KIND_LABEL = {
+  think: ["思考", "Thinking"],
+  reply: ["回复", "Reply"],
+  call: ["组织调用", "Tool call"],
+  tool: ["工具", "Tool"],
+  step: ["计划步骤", "Plan step"]
+};
 // 计划区最多显示的进度说明条数（没列计划时的推断）。
 const MAX_NOTES = 8;
 const glyph = (body, size = 14) => `<svg viewBox="0 0 16 16" width="${size}" height="${size}" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${body}</svg>`;
@@ -351,7 +358,9 @@ const compact = (value) => (value >= 10_000 ? `${Math.round(value / 1000)}k` : v
 const clock = (ms) => new Date(ms).toLocaleTimeString("zh-CN", { hour: "2-digit", minute: "2-digit", hour12: false });
 const clockSec = (ms) => new Date(ms).toLocaleTimeString("zh-CN", { hour12: false });
 
-export function createTraceView({ rpc, effects, signal, threads, element, fail, isVisible }) {
+export function createTraceView({ rpc, effects, signal, threads, element, fail, isVisible, locale = "zh-CN" }) {
+  const t = createTranslator(locale);
+  const kindText = (kind) => (KIND_LABEL[kind] ? t(KIND_LABEL[kind][0], KIND_LABEL[kind][1]) : kind);
   const root = element("div", "trace");
   let threadId = null;
   let threadTitle = null;
@@ -437,29 +446,34 @@ export function createTraceView({ rpc, effects, signal, threads, element, fail, 
     const busy = turn.segments.filter((segment) => segment.lane === "model" && segment.end !== null).reduce((sum, segment) => sum + segment.end - segment.start, 0);
     const toolMs = turn.segments.filter((segment) => segment.kind === "tool" && segment.end !== null).reduce((sum, segment) => sum + segment.end - segment.start, 0);
     return [
-      [seconds((turn.end ?? now()) - turn.start), "回合用时", "elapsed", turn.end === null ? "本回合到现在的用时" : "本回合从开始到结束的用时"],
-      Number.isFinite(turn.ttftMs) ? [seconds(turn.ttftMs), "首字", null, "从开始到模型输出第一个 token"] : [seconds(busy), "模型", null, "模型思考与输出的总用时"],
-      [compact(tokens.output), "输出 token", null, `输出 ${tokens.output} token，其中推理 ${tokens.reasoning}；工具用时 ${seconds(toolMs)}`],
-      busy > 0 && tokens.output ? [`${Math.round(tokens.output * 1000 / busy)}/s`, "token 速度", null, "输出 token ÷ 模型用时"] : [seconds(toolMs), "工具", null, "工具调用的总用时"]
+      [seconds((turn.end ?? now()) - turn.start), t("回合用时", "Turn"), "elapsed", turn.end === null ? t("本回合到现在的用时", "Elapsed time in current turn") : t("本回合从开始到结束的用时", "Total turn duration")],
+      Number.isFinite(turn.ttftMs) ? [seconds(turn.ttftMs), t("首字", "TTFT"), null, t("从开始到模型输出第一个 token", "Time to first token")] : [seconds(busy), t("模型", "Model"), null, t("模型思考与输出的总用时", "Total model time")],
+      [compact(tokens.output), t("输出 token", "Output"), null, t("输出 {out} token，其中推理 {reason}；工具用时 {tool}", "{out} output tokens ({reason} reasoning); tool time {tool}", { out: tokens.output, reason: tokens.reasoning, tool: seconds(toolMs) })],
+      busy > 0 && tokens.output ? [`${Math.round(tokens.output * 1000 / busy)}/s`, t("token 速度", "Speed"), null, t("输出 token ÷ 模型用时", "Output tokens / model time")] : [seconds(toolMs), t("工具", "Tools"), null, t("工具调用的总用时", "Total tool time")]
     ];
   }
 
   function segmentTitle(segment, current) {
     const duration = (segment.end ?? current) - segment.start;
-    const parts = [segment.kind === "tool" ? segment.label : KIND_LABEL[segment.kind], seconds(duration)];
-    if (segment.kind !== "tool" && segment.label && segment.label !== KIND_LABEL[segment.kind]) parts.push(segment.label);
-    if (segment.tokens) parts.push(`输出 ${segment.tokens.output} token`, segment.tokens.reasoning ? `推理 ${segment.tokens.reasoning}` : "", segment.tokens.perSecond ? `${segment.tokens.perSecond} token/s` : "");
-    if (segment.failed) parts.push("失败");
+    const kind = kindText(segment.kind);
+    const parts = [segment.kind === "tool" ? segment.label : kind, seconds(duration)];
+    if (segment.kind !== "tool" && segment.label && segment.label !== kind && segment.label !== KIND_LABEL[segment.kind]?.[0]) parts.push(segment.label);
+    if (segment.tokens) parts.push(
+      t("输出 {n} token", "{n} output tok", { n: segment.tokens.output }),
+      segment.tokens.reasoning ? t("推理 {n}", "{n} reasoning", { n: segment.tokens.reasoning }) : "",
+      segment.tokens.perSecond ? `${segment.tokens.perSecond} tok/s` : ""
+    );
+    if (segment.failed) parts.push(t("失败", "Failed"));
     return parts.filter(Boolean).join(" · ");
   }
 
   function segmentText(segment) {
     if (segment.kind === "step") return segment.label;
-    if (segment.end === null) return segment.lane === "you" ? "等你回答" : segment.label;
+    if (segment.end === null) return segment.lane === "you" ? t("等你回答", "Waiting for you") : segment.label;
     if (segment.kind === "tool") return segment.label;
     if (segment.kind === "reply") return segment.label;
-    if (segment.kind === "call") return segment.tokens ? `${compact(segment.tokens.output)} tok` : "组织调用";
-    return segment.tokens ? `思考 · ${compact(segment.tokens.output)} tok` : "思考";
+    if (segment.kind === "call") return segment.tokens ? `${compact(segment.tokens.output)} tok` : t("组织调用", "Tool call");
+    return segment.tokens ? t("思考 · {n} tok", "Thinking · {n} tok", { n: compact(segment.tokens.output) }) : t("思考", "Thinking");
   }
 
   function paintSegment(bar, segment, current, liveNow = null) {
@@ -545,19 +559,19 @@ export function createTraceView({ rpc, effects, signal, threads, element, fail, 
       const finished = done === plan.steps.length;
       const lastEnd = Math.max(...plan.steps.map((step) => step.end ?? -Infinity));
       const head = element("div", "plan-head");
-      if (plan.source === "message") head.title = "来源：助手结构化进度消息；状态由模型报告，不代表验证通过";
-      const elapsed = element("span", "plan-elapsed", `${finished ? "共" : "已"}用 ${seconds((finished ? lastEnd : stopAt) - plan.createdAt)}`);
-      head.append(element("b", "", "计划"), element("span", "", finished ? `${done} 步全部完成` : `第 ${Math.min(done + 1, plan.steps.length)}/${plan.steps.length} 步`), elapsed);
-      if (running && !finished) live.push({ kind: "since", node: elapsed, start: plan.createdAt, prefix: "已用 " });
+      if (plan.source === "message") head.title = t("来源：助手结构化进度消息；状态由模型报告，不代表验证通过", "Source: structured assistant progress message (self-reported)");
+      const elapsed = element("span", "plan-elapsed", t(finished ? "共用 {dur}" : "已用 {dur}", finished ? "Total {dur}" : "Elapsed {dur}", { dur: seconds((finished ? lastEnd : stopAt) - plan.createdAt) }));
+      head.append(element("b", "", t("计划", "Plan")), element("span", "", finished ? t("{done} 步全部完成", "All {done} steps done", { done }) : t("第 {cur}/{total} 步", "Step {cur}/{total}", { cur: Math.min(done + 1, plan.steps.length), total: plan.steps.length })), elapsed);
+      if (running && !finished) live.push({ kind: "since", node: elapsed, start: plan.createdAt, prefix: t("已用 ", "Elapsed ") });
       plan.steps.forEach((step, index) => {
         const open = step.status === "in_progress";
         const icon = step.status === "completed" ? SEGMENT_ICONS.done : open ? (running ? SPINNER : SEGMENT_ICONS.paused) : SEGMENT_ICONS.pending;
         const end = open ? stopAt : step.end;
         const span = Number.isFinite(step.start) && Number.isFinite(end) ? Math.max(0, end - step.start) : null;
         // 推断出的起点：不足 1 秒说明是和别的步骤一起标成完成的，单步用时不详，不显示；否则写「约」。
-        const duration = span === null || (step.inferred && span < 1000) ? "" : `${step.inferred ? "约 " : ""}${seconds(span)}`;
+        const duration = span === null || (step.inferred && span < 1000) ? "" : `${step.inferred ? t("约 ", "~") : ""}${seconds(span)}`;
         const time = row(step.status, icon, `${index + 1}. ${step.text}`, duration);
-        if (step.inferred) time.title = "没有单独标记这一步开始，用时按前一步完成时刻推断";
+        if (step.inferred) time.title = t("没有单独标记这一步开始，用时按前一步完成时刻推断", "Start time inferred from previous step completion");
         if (open && running && Number.isFinite(step.start)) live.push({ kind: "since", node: time, start: step.start, prefix: "" });
       });
       box.append(head, list);
@@ -567,7 +581,7 @@ export function createTraceView({ rpc, effects, signal, threads, element, fail, 
     const notes = (lastTurn.notes ?? []).slice(-MAX_NOTES);
     if (!notes.length) return null;
     const head = element("div", "plan-head");
-    head.append(element("b", "", "进展"), element("span", "", "未列计划，按进度说明推断"));
+    head.append(element("b", "", t("进展", "Progress")), element("span", "", t("未列计划，按进度说明推断", "Inferred from progress updates")));
     box.dataset.inferred = "";
     notes.forEach((note, index) => {
       const next = notes[index + 1]?.at ?? (running ? null : lastTurn.end);
@@ -584,17 +598,20 @@ export function createTraceView({ rpc, effects, signal, threads, element, fail, 
     if (!active) return;
     live = [];
     if (!threadId) {
-      root.replaceChildren(element("p", "trace-empty", "把鼠标停在看板的任务上，这里会显示它的 Trace：思考、回复、工具调用各用了多久、输出了多少 token。"));
+      root.replaceChildren(element("p", "trace-empty", t(
+        "把鼠标停在看板的任务上，这里会显示它的 Trace：思考、回复、工具调用各用了多久、输出了多少 token。",
+        "Hover over a task on the board to view its live Trace: thinking, replies, tool calls, and token speed."
+      )));
       return;
     }
     if (!data || data.threadId !== threadId) {
-      root.replaceChildren(element("p", "trace-empty", "正在读取会话记录…"));
+      root.replaceChildren(element("p", "trace-empty", t("正在读取会话记录…", "Loading session trace…")));
       return;
     }
     const turns = data.turns ?? [];
-    const title = threadTitle ?? threads?.title(threadId) ?? "会话";
+    const title = threadTitle ?? threads?.title(threadId) ?? t("会话", "Session");
     if (!turns.length) {
-      root.replaceChildren(element("p", "trace-empty", `「${title}」最近没有可展示的回合。`));
+      root.replaceChildren(element("p", "trace-empty", t("「{title}」最近没有可展示的回合。", 'No recent turns to show for "{title}".', { title })));
       return;
     }
     const scroller = root.querySelector(".tl-scroll");
@@ -618,25 +635,25 @@ export function createTraceView({ rpc, effects, signal, threads, element, fail, 
     const head = element("div", "trace-head");
     head.append(element("span", "trace-title", title));
     if (data.model) head.append(element("span", "trace-model", data.model));
-    head.title = `最近 ${turns.length} 个回合`;
+    head.title = t("最近 {n} 个回合", "Last {n} turns", { n: turns.length });
     const status = element("span", "trace-live");
     if (lastTurn.end === null) {
       const open = lastTurn.segments.findLast((segment) => segment.end === null);
-      if (lastTurn.asking) { status.dataset.tone = "human"; status.textContent = "▲ 需要你"; }
+      if (lastTurn.asking) { status.dataset.tone = "human"; status.textContent = t("▲ 需要你", "▲ Needs you"); }
       else {
         status.innerHTML = glyph(SPINNER, 11);
         const text = element("span", "", "");
         status.append(text);
-        live.push({ kind: "status", node: text, segment: open, label: open?.kind === "tool" ? "工具运行" : open ? KIND_LABEL[open.kind] ?? "进行中" : "进行中" });
+        live.push({ kind: "status", node: text, segment: open, label: open?.kind === "tool" ? t("工具运行", "Running tool") : open ? kindText(open.kind) ?? t("进行中", "Running") : t("进行中", "Running") });
       }
-    } else if (lastTurn.asking) { status.dataset.tone = "human"; status.textContent = "▲ 需要你"; }
+    } else if (lastTurn.asking) { status.dataset.tone = "human"; status.textContent = t("▲ 需要你", "▲ Needs you"); }
     else if (lastTurn.status === "done") {
       status.dataset.tone = "done";
       status.innerHTML = glyph(SEGMENT_ICONS.done, 11);
-      status.append(element("span", "", `已完成 · ${clock(lastTurn.end)}`));
+      status.append(element("span", "", t("已完成 · {time}", "Done · {time}", { time: clock(lastTurn.end) })));
     } else {
       status.dataset.tone = "idle";
-      status.textContent = lastTurn.status === "stopped" ? `已停止 · ${clock(lastTurn.end)}` : "已中断";
+      status.textContent = lastTurn.status === "stopped" ? t("已停止 · {time}", "Stopped · {time}", { time: clock(lastTurn.end) }) : t("已中断", "Interrupted");
     }
     head.append(status);
 
@@ -653,7 +670,7 @@ export function createTraceView({ rpc, effects, signal, threads, element, fail, 
     const labels = element("div", "tl-labels");
     const controls = element("div", "tl-controls");
     const zoom = element("span", "tl-zoom");
-    for (const [text, factor, label] of [["−", 1 / ZOOM, "缩小"], ["+", ZOOM, "放大"]]) {
+    for (const [text, factor, label] of [["−", 1 / ZOOM, t("缩小", "Zoom out")], ["+", ZOOM, t("放大", "Zoom in")]]) {
       const button = element("button", "", text);
       button.type = "button";
       button.title = label;
@@ -669,7 +686,9 @@ export function createTraceView({ rpc, effects, signal, threads, element, fail, 
       const foldButton = element("button", "tl-fold");
       foldButton.type = "button";
       foldButton.setAttribute("aria-pressed", String(foldEnabled));
-      const foldLabel = foldEnabled ? "已开启长段波浪折叠，点击切换为线性展开" : "已关闭长段折叠，点击开启波浪折叠";
+      const foldLabel = foldEnabled
+        ? t("已开启长段波浪折叠，点击切换为线性展开", "Long idle folding on — click for linear scale")
+        : t("已关闭长段折叠，点击开启波浪折叠", "Linear scale — click to fold long idle spans");
       foldButton.title = foldLabel;
       foldButton.setAttribute("aria-label", foldLabel);
       foldButton.innerHTML = WAVE_GLYPH;
@@ -689,9 +708,9 @@ export function createTraceView({ rpc, effects, signal, threads, element, fail, 
       tile.innerHTML = glyph(lane.icon, 13);
       const name = element("span", "tl-name");
       const count = turns.reduce((sum, turn) => sum + turn.segments.filter((segment) => segment.lane === lane.id && segment.kind === "tool").length, 0);
-      name.append(element("b", "", lane.name));
-      if (lane.id === "plan") name.append(element("span", "", `${data.plan.steps.filter((step) => step.status === "completed").length}/${data.plan.steps.length} 步`));
-      else if (lane.id !== "model" && lane.id !== "you") name.append(element("span", "", `${count} 次`));
+      name.append(element("b", "", t(lane.name, lane.en)));
+      if (lane.id === "plan") name.append(element("span", "", t("{done}/{total} 步", "{done}/{total}", { done: data.plan.steps.filter((step) => step.status === "completed").length, total: data.plan.steps.length })));
+      else if (lane.id !== "model" && lane.id !== "you") name.append(element("span", "", t("{n} 次", "{n}x", { n: count })));
       if (lane.id === "model" && data.model) row.title = data.model;
       row.append(tile, name);
       labels.append(row);
@@ -760,7 +779,11 @@ export function createTraceView({ rpc, effects, signal, threads, element, fail, 
         pill.style.left = `${brk.centerX}px`;
         pill.innerHTML = WAVE_GLYPH;
         pill.append(element("span", "", seconds(brk.omittedMs)));
-        pill.title = `折叠静默区间 ${seconds(brk.omittedMs)}（+${seconds(brk.t0 - block.start)} → +${seconds(brk.t1 - block.start)}），点击展开`;
+        pill.title = t(
+          "折叠静默区间 {dur}（+{from} → +{to}），点击展开",
+          "Folded idle gap {dur} (+{from} → +{to}) — click to expand",
+          { dur: seconds(brk.omittedMs), from: seconds(brk.t0 - block.start), to: seconds(brk.t1 - block.start) }
+        );
         pill.addEventListener("click", () => {
           expandedBreaks.add(brk.key);
           draw();
@@ -779,23 +802,23 @@ export function createTraceView({ rpc, effects, signal, threads, element, fail, 
         track.append(gap);
         const idle = element("span", "gap-label", "⋯");
         idle.style.left = `${gapX + (GAP_PX - 8) / 2}px`;
-        idle.title = `空闲 ${seconds(next.start - block.end)}`;
+        idle.title = t("空闲 {dur}", "Idle {dur}", { dur: seconds(next.start - block.end) });
         axis.append(idle);
       }
     });
     if (lastTurn.end === null) {
-      const pill = element("span", "now", "现在");
+      const pill = element("span", "now", t("现在", "Now"));
       pill.style.left = `${layout.toX(current) + 2}px`;
       axis.append(pill);
       live.push({ kind: "now", node: pill });
     }
 
     const defaultFootHint = layout.breaks.length > 0
-      ? "悬停时间段查看详情，点击「≈」可展开折叠区间"
-      : "悬停时间段查看完整耗时与说明";
+      ? t("悬停时间段查看详情，点击「≈」可展开折叠区间", 'Hover any span for details; click "≈" to expand folded gaps')
+      : t("悬停时间段查看完整耗时与说明", "Hover any span for duration and details");
     const footMetaText = layout.breaks.length > 0
-      ? `已折叠 ${layout.breaks.length} 处长段`
-      : (layout.hasFoldable ? "已线性展开" : "");
+      ? t("已折叠 {n} 处长段", "{n} folded", { n: layout.breaks.length })
+      : (layout.hasFoldable ? t("已线性展开", "Linear scale") : "");
     const foot = element("div", "trace-foot");
     const footDetail = element("span", "trace-foot-detail", defaultFootHint);
     const footMeta = element("span", "trace-foot-meta", footMetaText);
@@ -845,15 +868,15 @@ export function createTraceView({ rpc, effects, signal, threads, element, fail, 
       const endX = layout.toX(turn.end ?? current);
       if (turn.asking) {
         // 右边缘对齐回合结束，不越过回合间隔压到下一回合上。
-        const needs = element("span", "needs", "▲ 需要你");
+        const needs = element("span", "needs", t("▲ 需要你", "▲ Needs you"));
         needs.style.left = `${endX}px`;
         needs.style.transform = "translateX(-100%)";
-        needs.title = turn.end === null ? "在等你回答" : `回合以提问结束 · ${clockSec(turn.end)}`;
+        needs.title = turn.end === null ? t("在等你回答", "Waiting for your reply") : t("回合以提问结束 · {time}", "Turn ended asking you · {time}", { time: clockSec(turn.end) });
         rowOf.get("you").append(needs);
       } else if (turn.end !== null) {
         const end = element("span", "turn-end");
         end.dataset.status = turn.status;
-        end.title = `${turn.status === "done" ? "完成" : turn.status === "stopped" ? "你停止了这个回合" : "中断"} · ${clockSec(turn.end)}`;
+        end.title = `${turn.status === "done" ? t("完成", "Done") : turn.status === "stopped" ? t("你停止了这个回合", "Stopped by you") : t("中断", "Interrupted")} · ${clockSec(turn.end)}`;
         end.innerHTML = glyph(SEGMENT_ICONS[turn.status === "done" || turn.status === "stopped" ? turn.status : "failed"], 10);
         end.style.left = `${endX + 4}px`;
         rowOf.get("model").append(end);

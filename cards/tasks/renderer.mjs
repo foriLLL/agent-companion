@@ -1,15 +1,17 @@
 import { TRACE_STYLE, createTraceView } from "./trace.mjs";
 import { MODIFIERS, createSwitcher, isMac, mergeRecent, modifierOf, orderByRecent, touchRecent } from "./switcher.mjs";
-import { ALERT_TEXT, alertLevel, taskAlerts } from "./alerts.mjs";
+import { alertLevel, alertText, taskAlerts } from "./alerts.mjs";
+import { createTranslator } from "../../sdk/renderer.mjs";
 
 // Companion 设置面板里本卡的一节。
 export { settings } from "./settings.mjs";
+export const titles = Object.freeze({ en: "Task Board" });
 
 // 标题栏快捷键提示：随「快捷键切换看板会话」开关与修饰键（⌥ / ⌃）动态变化；关闭或非 macOS 时隐藏。
-export function shortcutHintText({ enabled = true, key = "alt", mac = true } = {}) {
+export function shortcutHintText({ enabled = true, key = "alt", mac = true, locale = "zh-CN" } = {}) {
   if (!enabled || !mac) return "";
   const mod = MODIFIERS[modifierOf(key)];
-  return `${mod.symbol}Tab 切换任务`;
+  return locale === "en" ? `${mod.symbol}Tab switch` : `${mod.symbol}Tab 切换任务`;
 }
 
 // 撤销一批移出时的放回顺序：每个 index 是在前面几个移出之后记下的，必须按移出的逆序（后移出的先放回）
@@ -50,15 +52,15 @@ const SILENT_CODES = new Set(["ABORTED", "RPC_CANCELLED", "RPC_STALE_GENERATION"
 // 左侧状态图标。需要人处理的（提问、中断、无响应）排最前，没看过的会跳动提醒；
 // 其次是没看过的新回复（图标摇晃提醒），进行中的放后面。
 const STATUS = {
-  asking: { label: "在等你回答", icon: "ask", human: true },
-  interrupted: { label: "已中断，需要你处理", icon: "alert", human: true },
-  stalled: { label: "长时间无响应，需要你看看", icon: "alert", human: true },
-  running: { label: "进行中", icon: "spin" },
-  idle: { label: "已回复", icon: "reply" },
+  asking: { label: "在等你回答", en: "Waiting for your reply", icon: "ask", human: true },
+  interrupted: { label: "已中断，需要你处理", en: "Interrupted, needs attention", icon: "alert", human: true },
+  stalled: { label: "长时间无响应，需要你看看", en: "Stalled, please check", icon: "alert", human: true },
+  running: { label: "进行中", en: "Running", icon: "spin" },
+  idle: { label: "已回复", en: "Replied", icon: "reply" },
   // 用户自己点停止：不算需要处理，排在已回复之后。
-  stopped: { label: "已停止", icon: "stopped" },
-  archived: { label: "已归档", icon: "gone" },
-  missing: { label: "找不到记录", icon: "gone" }
+  stopped: { label: "已停止", en: "Stopped", icon: "stopped" },
+  archived: { label: "已归档", en: "Archived", icon: "gone" },
+  missing: { label: "找不到记录", en: "Session not found", icon: "gone" }
 };
 function rankOf(task) {
   const status = STATUS[task.status];
@@ -68,12 +70,15 @@ function rankOf(task) {
   if (task.status === "running") return 3;
   return 5;
 }
-function statusLabel(task) {
-  if (task.status === "idle" && task.unread) return "有新回复，还没看";
-  return STATUS[task.status]?.label ?? task.status;
+function statusLabel(task, locale = "zh-CN") {
+  if (task.status === "idle" && task.unread) return locale === "en" ? "New unread reply" : "有新回复，还没看";
+  const info = STATUS[task.status];
+  if (!info) return task.status;
+  return locale === "en" ? info.en : info.label;
 }
 // 看板颜色名，与 threads.colors 下标一一对应。
 const COLOR_NAMES = ["薄荷", "天空蓝", "杏橙", "樱粉", "薰衣草", "湖青", "柠檬黄", "深靛"];
+const COLOR_NAMES_EN = ["Mint", "Sky", "Amber", "Rose", "Lavender", "Teal", "Lemon", "Indigo"];
 const ICONS = {
   plus: '<path d="M8 3.2v9.6M3.2 8h9.6"/>',
   edit: '<path d="M10.8 3.1l2.1 2.1-6.9 6.9H3.9V10z"/>',
@@ -148,18 +153,25 @@ const ROW_STYLE = `
     @keyframes roll-in{from{opacity:0;transform:translateY(70%);filter:blur(3px)}to{opacity:1;transform:none;filter:none}}
     @keyframes roll-out{from{opacity:1;transform:none;filter:none}to{opacity:0;transform:translateY(-70%);filter:blur(3px)}}`;
 
-function ago(ms, now = Date.now()) {
+function ago(ms, now = Date.now(), locale = "zh-CN") {
   if (!Number.isFinite(ms)) return "";
   const minutes = Math.floor((now - ms) / 60_000);
-  if (minutes < 1) return "刚刚";
+  if (minutes < 1) return locale === "en" ? "now" : "刚刚";
   if (minutes < 60) return `${minutes}m`;
   const hours = Math.floor(minutes / 60);
   if (hours < 24) return `${hours}h`;
   return `${Math.floor(hours / 24)}d`;
 }
-function agoFull(ms, now = Date.now()) {
+function agoFull(ms, now = Date.now(), locale = "zh-CN") {
   if (!Number.isFinite(ms)) return "";
   const minutes = Math.floor((now - ms) / 60_000);
+  if (locale === "en") {
+    if (minutes < 1) return "Just now";
+    if (minutes < 60) return `${minutes}m ago`;
+    const hours = Math.floor(minutes / 60);
+    if (hours < 24) return `${hours}h ago`;
+    return `${Math.floor(hours / 24)}d ago`;
+  }
   if (minutes < 1) return "刚刚";
   if (minutes < 60) return `${minutes} 分钟前`;
   const hours = Math.floor(minutes / 60);
@@ -172,7 +184,8 @@ function agoFull(ms, now = Date.now()) {
 // macOS 上按住 Option（settings.switcherKey 为 ctrl 时是 Control）连按 Tab 在看板会话之间切换，同一修饰键加 J 跳到需要你处理的会话；
 // settings.switcher 为 false 时都关闭，settings.switcherAll 为 true 时切换面板也列出看板外最近打开的会话。
 // 卡片里有视频在播时，任务需要你或完成会经平台提醒层弹出提醒（settings.alertAttention / alertDone）。
-export function mount({ root, rpc, effects, signal, threads, isVisible, overlay, attention, settings, setHeader }) {
+export function mount({ root, rpc, effects, signal, threads, isVisible, overlay, attention, settings, setHeader, locale = "zh-CN" }) {
+  const t = createTranslator(locale);
   const doc = root.ownerDocument;
   root.innerHTML = `<style>
     :host{display:block;${TOKENS};
@@ -291,14 +304,14 @@ ${TRACE_STYLE}
     @keyframes ray{0%{opacity:1}100%{opacity:.18}}
     @keyframes edge-urgent{0%,100%{opacity:.42;transform:scaleY(.8)}14%{opacity:1;transform:scaleY(1.22)}28%{opacity:.45;transform:scaleY(.84)}44%{opacity:1;transform:scaleY(1.22)}60%{opacity:.42;transform:scaleY(.8)}}
     @media (prefers-reduced-motion:reduce){*,*::before,*::after{animation:none!important;transition:none!important}}
-  </style><section class="board" aria-label="任务看板">
-    <header><h2>任务看板</h2><span class="count"></span><span class="hint"></span><span class="chips"></span></header>
-    <button type="button" class="add" hidden>${icon("plus")}<span class="title">加入当前会话 · <b></b></span></button>
+  </style><section class="board" aria-label="${t("任务看板", "Task Board")}">
+    <header><h2>${t("任务看板", "Task Board")}</h2><span class="count"></span><span class="hint"></span><span class="chips"></span></header>
+    <button type="button" class="add" hidden>${icon("plus")}<span class="title">${t("加入当前会话 · ", "Pin current chat · ")}<b></b></span></button>
     <ul></ul>
-    <div class="peek" popover="manual" aria-label="会话 Trace"></div>
+    <div class="peek" popover="manual" aria-label="${t("会话 Trace", "Session Trace")}"></div>
     <p class="empty" hidden></p>
     <p class="note" hidden>${NOTE_ALERT_ICON}<span class="note-text"></span></p>
-    <div class="toast" role="status" hidden><i class="glyph"></i><span></span><button type="button">撤销</button></div>
+    <div class="toast" role="status" hidden><i class="glyph"></i><span></span><button type="button">${t("撤销", "Undo")}</button></div>
   </section>`;
   const count = root.querySelector(".count");
   const hint = root.querySelector(".hint");
@@ -350,13 +363,13 @@ ${TRACE_STYLE}
   function fail(error) {
     if (signal.aborted || SILENT_CODES.has(error?.code)) return;
     syncNote = false;
-    showNote(error?.message || "操作失败，请稍后重试");
+    showNote(error?.message || t("操作失败，请稍后重试", "Action failed. Please retry."));
   }
   // 同步（list/watch）失败的提示在下一次同步成功时自动清除；操作失败的提示留到下一次操作。
   let syncNote = false;
   function failSync(error) {
     // 收不到后台回包时，平台和后台都会自动重连；提示说明正在恢复，而不是一句「watch 请求超时」。
-    fail(DISCONNECTED_CODES.has(error?.code) ? { code: error.code, message: "与后台的连接中断，正在自动重连…" } : error);
+    fail(DISCONNECTED_CODES.has(error?.code) ? { code: error.code, message: t("与后台的连接中断，正在自动重连…", "Background connection lost, reconnecting…") } : error);
     syncNote = !note.hidden;
   }
 
@@ -375,17 +388,24 @@ ${TRACE_STYLE}
     const current = threads?.current();
     const added = current && taskFor(current.id);
     addButton.hidden = !board || !current || added;
-    addTitle.textContent = current?.title ?? "未命名会话";
+    addTitle.textContent = current?.title ?? t("未命名会话", "Untitled session");
     addButton.title = current?.title ?? "";
     const total = board?.tasks.length ?? 0;
     count.textContent = total ? String(total) : "";
-    const hintText = overlay && threads ? shortcutHintText({ enabled: switcherOn, key: switcherKey, mac }) : "";
-    const hintTitle = hintText ? `按住 ${switcherKey === "ctrl" ? "Control" : "Option"} 连按 Tab 快速切换任务（可在设置中修改）` : "";
+    const hintText = overlay && threads ? shortcutHintText({ enabled: switcherOn, key: switcherKey, mac, locale }) : "";
+    const hintTitle = hintText ? t(
+      "按住 {key} 连按 Tab 快速切换任务（可在设置中修改）",
+      "Hold {key} and press Tab to switch tasks (configurable in Settings)",
+      { key: switcherKey === "ctrl" ? "Control" : "Option" }
+    ) : "";
     hint.textContent = hintText;
     if (hintTitle) hint.title = hintTitle; else hint.removeAttribute("title");
     const running = board?.tasks.filter((task) => task.status === "running").length ?? 0;
     const human = board?.tasks.filter((task) => STATUS[task.status]?.human).length ?? 0;
-    const nextChips = [human ? ["human", `${human} 待处理`] : null, running ? ["running", `${running} 进行中`] : null].filter(Boolean);
+    const nextChips = [
+      human ? ["human", t("{n} 待处理", "{n} waiting", { n: human })] : null,
+      running ? ["running", t("{n} 进行中", "{n} running", { n: running })] : null
+    ].filter(Boolean);
     if (chips.dataset.value !== JSON.stringify(nextChips)) {
       chips.dataset.value = JSON.stringify(nextChips);
       chips.replaceChildren(...nextChips.map(([kind, text]) => {
@@ -395,16 +415,16 @@ ${TRACE_STYLE}
       }));
     }
     setHeader?.({
-      title: total ? `任务看板 ${total}` : "任务看板",
+      title: total ? t("任务看板 {n}", "Task Board {n}", { n: total }) : t("任务看板", "Task Board"),
       hint: hintText,
       hintTitle,
       summary: nextChips.map(([, text]) => text).join(" · "),
       tone: human ? "warn" : ""
     });
-    if (!threads) empty.textContent = "任务看板需要在 Codex 注入模式下使用。";
-    else if (autoAdd) empty.textContent = "还没有任务。新开的会话会自动加入看板，也可以把当前会话加进来。";
-    else if (!current) empty.textContent = "还没有任务。打开一个会话，就能把它加入看板。";
-    else empty.textContent = "加入后会一直留在这里，做完点 ✓ 移出。";
+    if (!threads) empty.textContent = t("任务看板需要在 Codex 注入模式下使用。", "Task Board requires injected mode.");
+    else if (autoAdd) empty.textContent = t("还没有任务。新开的会话会自动加入看板，也可以把当前会话加进来。", "No tasks yet. New sessions will be pinned automatically, or pin the current chat.");
+    else if (!current) empty.textContent = t("还没有任务。打开一个会话，就能把它加入看板。", "No tasks yet. Open a conversation to pin it here.");
+    else empty.textContent = t("加入后会一直留在这里，做完点 ✓ 移出。", "Pinned tasks stay here until you click ✓ to remove them.");
     empty.hidden = Boolean(board?.tasks.length) && Boolean(threads);
   }
 
@@ -436,7 +456,7 @@ ${TRACE_STYLE}
     input.value = task.customName ?? "";
     input.placeholder = task.suggestedName ?? displayName(task);
     input.maxLength = 120;
-    input.setAttribute("aria-label", "任务名，留空则使用推荐名");
+    input.setAttribute("aria-label", t("任务名，留空则使用推荐名", "Task name (leave blank for default)"));
     let settled = false;
     const finish = (save) => {
       if (settled) return;
@@ -465,26 +485,28 @@ ${TRACE_STYLE}
   function metaOf(task, { withTime = true } = {}) {
     if (task.status === "running") {
       const step = Number.isInteger(task.plan?.active) ? task.plan.steps[task.plan.active]?.text : null;
-      return { live: true, text: step || task.activity || "思考中" };
+      return { live: true, text: step || task.activity || t("思考中", "Thinking") };
     }
-    if (task.status === "archived" || task.status === "missing") return { text: STATUS[task.status].label };
-    const when = withTime ? ago(task.turnAt ?? task.updatedAt) : "";
-    if (task.status === "stopped") return { text: [when, "已停止"].filter(Boolean).join(" · ") };
+    if (task.status === "archived" || task.status === "missing") return { text: statusLabel(task, locale) };
+    const when = withTime ? ago(task.turnAt ?? task.updatedAt, Date.now(), locale) : "";
+    if (task.status === "stopped") return { text: [when, t("已停止", "Stopped")].filter(Boolean).join(" · ") };
     if (task.status === "interrupted" || task.status === "stalled") {
       // 标题旁已有「已中断 / 没动静」标签；看板第二行改说需要你做什么。
-      const text = !withTime ? STATUS[task.status].label : task.status === "interrupted" ? "已中断" : "长时间没有动静";
+      const text = !withTime ? statusLabel(task, locale) : task.status === "interrupted" ? t("已中断", "Interrupted") : t("长时间没有动静", "Stalled");
       return { text: [text, when].filter(Boolean).join(" · ") };
     }
     // 看板第二行不带时间，没有回复内容也拿不到项目名时写状态，不空出一行。
-    return { text: [when, task.summary || projectName(task.projectId)].filter(Boolean).join(" · ") || statusLabel(task) };
+    return { text: [when, task.summary || projectName(task.projectId)].filter(Boolean).join(" · ") || statusLabel(task, locale) };
   }
   const BOARD_META = { withTime: false };
   // 看板标题行右侧的时间；进行中的第二行本身在实时变化，归档或找不到的没有可信时间，都不显示。
-  const whenOf = (task) => (["running", "archived", "missing"].includes(task.status) ? "" : ago(task.turnAt ?? task.updatedAt));
-  const whenTitleOf = (task) => (["running", "archived", "missing"].includes(task.status) ? "" : agoFull(task.turnAt ?? task.updatedAt));
+  const whenOf = (task) => (["running", "archived", "missing"].includes(task.status) ? "" : ago(task.turnAt ?? task.updatedAt, Date.now(), locale));
+  const whenTitleOf = (task) => (["running", "archived", "missing"].includes(task.status) ? "" : agoFull(task.turnAt ?? task.updatedAt, Date.now(), locale));
   function tagOf(task) {
     if (!STATUS[task.status]?.human) return null;
-    return task.status === "asking" ? { text: task.unread ? "待确认" : "待回复" } : { text: task.status === "stalled" ? "没动静" : "已中断", tone: "danger" };
+    return task.status === "asking"
+      ? { text: task.unread ? t("待确认", "Confirm") : t("待回复", "Reply") }
+      : { text: task.status === "stalled" ? t("没动静", "Stalled") : t("已中断", "Stopped"), tone: "danger" };
   }
   const iconOf = (task) => (task.status === "idle" && task.unread ? "unread" : STATUS[task.status]?.icon ?? "gone");
 
@@ -493,9 +515,9 @@ ${TRACE_STYLE}
   function boardState(task) {
     const node = element("span", "state");
     node.dataset.icon = iconOf(task);
-    node.title = statusLabel(task);
+    node.title = statusLabel(task, locale);
     node.setAttribute("role", "img");
-    node.setAttribute("aria-label", statusLabel(task));
+    node.setAttribute("aria-label", statusLabel(task, locale));
     const beacon = () => {
       const wrap = element("span", "beacon");
       wrap.setAttribute("aria-hidden", "true");
@@ -505,27 +527,27 @@ ${TRACE_STYLE}
     if (task.status === "asking") {
       node.dataset.tone = task.unread ? "warn" : "warn-read";
       if (task.unread) node.append(beacon());
-      node.append(element("span", "state-text", task.unread ? "待确认" : "待回复"));
+      node.append(element("span", "state-text", task.unread ? t("待确认", "Confirm") : t("待回复", "Reply")));
     } else if (task.status === "interrupted" || task.status === "stalled") {
       node.dataset.tone = "danger";
       if (task.unread) node.append(beacon());
-      node.append(element("span", "state-text", task.status === "stalled" ? "没动静" : "已中断"));
+      node.append(element("span", "state-text", task.status === "stalled" ? t("没动静", "Stalled") : t("已中断", "Interrupted")));
     } else if (task.status === "running") {
       node.dataset.tone = "muted";
       const spin = element("span", "spin-glyph");
       spin.innerHTML = SPINNER_THIN;
-      node.append(spin, element("span", "state-text", "进行中"));
+      node.append(spin, element("span", "state-text", t("进行中", "Running")));
     } else if (task.status === "idle" && task.unread) {
       node.dataset.tone = "accent";
       const dot = element("i", "unread-dot");
       dot.setAttribute("aria-hidden", "true");
-      node.append(dot, element("span", "state-text", "新回复"));
+      node.append(dot, element("span", "state-text", t("新回复", "Unread")));
     } else if (task.status === "stopped") {
       node.dataset.tone = "quiet";
-      node.append(element("span", "state-text", "已停止"));
+      node.append(element("span", "state-text", t("已停止", "Stopped")));
     } else if (task.status === "archived" || task.status === "missing") {
       node.dataset.tone = "quiet";
-      node.append(element("span", "state-text", task.status === "archived" ? "已归档" : "找不到"));
+      node.append(element("span", "state-text", task.status === "archived" ? t("已归档", "Archived") : t("找不到", "Missing")));
     }
     return node;
   }
@@ -533,11 +555,12 @@ ${TRACE_STYLE}
   function renderPalette(task) {
     const palette = element("div", "palette");
     palette.setAttribute("role", "radiogroup");
-    palette.setAttribute("aria-label", "任务颜色");
+    palette.setAttribute("aria-label", t("任务颜色", "Task color"));
+    const names = locale === "en" ? COLOR_NAMES_EN : COLOR_NAMES;
     colors.forEach((color, index) => {
       const swatch = element("button");
       swatch.type = "button";
-      swatch.title = COLOR_NAMES[index] ?? "";
+      swatch.title = names[index] ?? "";
       swatch.setAttribute("role", "radio");
       swatch.setAttribute("aria-checked", String(task.color === index));
       swatch.style.setProperty("--swatch", color);
@@ -575,9 +598,15 @@ ${TRACE_STYLE}
       bar.append(cell);
     }
     strip.append(bar, element("span", "progress-count", `${plan.done}/${plan.total}`));
-    strip.title = [`计划 ${plan.done}/${plan.total} 步${plan.source === "message" ? " · 助手进度消息" : ""}`, ...plan.steps.map((step, index) => `${STEP_MARK[step.status] ?? "○"} ${index + 1}. ${step.text}`)].join("\n");
+    strip.title = [
+      t("计划 {done}/{total} 步{src}", "Plan {done}/{total}{src}", {
+        done: plan.done, total: plan.total,
+        src: plan.source === "message" ? t(" · 助手进度消息", " · assistant progress") : ""
+      }),
+      ...plan.steps.map((step, index) => `${STEP_MARK[step.status] ?? "○"} ${index + 1}. ${step.text}`)
+    ].join("\n");
     strip.setAttribute("role", "img");
-    strip.setAttribute("aria-label", `计划进度：完成 ${plan.done} 步，共 ${plan.total} 步`);
+    strip.setAttribute("aria-label", t("计划进度：完成 {done} 步，共 {total} 步", "Plan progress: {done} of {total} steps completed", { done: plan.done, total: plan.total }));
     return strip;
   }
   // 计划变了只换进度条，不重建条目，第二行的扫光和浮层锚点都不受影响。
@@ -611,7 +640,7 @@ ${TRACE_STYLE}
     }
     const main = element("button", "main");
     main.type = "button";
-    main.title = "在左侧定位并打开这个会话";
+    main.title = t("在左侧定位并打开这个会话", "Reveal and open this conversation");
     const line1 = element("span", "line1");
     const whenNode = element("span", "when", whenOf(task));
     const whenTip = whenTitleOf(task);
@@ -627,9 +656,9 @@ ${TRACE_STYLE}
     item.addEventListener("pointerleave", schedulePeekClose);
     const actions = element("span", "actions");
     actions.append(
-      colorToggle(iconButton("color", "换颜色", () => { picking = picking === task.threadId ? null : task.threadId; render(); })),
-      iconButton("edit", "改名", () => { picking = null; editing = task.threadId; render(); }),
-      iconButton("done", "完成，移出看板", () => { void complete(latest()); })
+      colorToggle(iconButton("color", t("换颜色", "Change color"), () => { picking = picking === task.threadId ? null : task.threadId; render(); })),
+      iconButton("edit", t("改名", "Rename"), () => { picking = null; editing = task.threadId; render(); }),
+      iconButton("done", t("完成，移出看板", "Mark done & remove"), () => { void complete(latest()); })
     );
     item.append(main, actions);
     return item;
@@ -714,10 +743,10 @@ ${TRACE_STYLE}
       const level = alertLevels[kind];
       if (level === "off") continue;
       const shown = attention.notify({
-        key: task.threadId, tone: kind, title: displayName(task), text: ALERT_TEXT[task.status] ?? statusLabel(task),
+        key: task.threadId, tone: kind, title: displayName(task), text: alertText(task.status, locale) ?? statusLabel(task, locale),
         detail: typeof task.summary === "string" ? task.summary : "", color: colors[task.color] ?? "",
         pause: level === "pause", sticky: kind === "attention",
-        action: { label: "去处理", run: () => { void reveal(task); } }
+        action: { label: t("去处理", "Open"), run: () => { void reveal(task); } }
       });
       if (shown) alerted.set(task.threadId, task.status);
     }
@@ -864,7 +893,7 @@ ${TRACE_STYLE}
   async function complete(task) {
     const next = await mutate("remove", { threadId: task.threadId });
     if (!next?.removed) return false;
-    offerUndo([next.removed], `已完成「${clipName(displayName(task))}」`);
+    offerUndo([next.removed], t("已完成「{name}」", 'Completed "{name}"', { name: clipName(displayName(task)) }));
     return true;
   }
 
@@ -889,8 +918,13 @@ ${TRACE_STYLE}
     // 保持移出顺序；撤销时由 undoRestoreOrder 倒序放回，各回原位。
     const entries = removed.map(({ task, index }) => ({ task, index }));
     // 与「已完成」同样简短，长名字也能看到动作本身。
-    offerUndo(entries, removed.length === 1 ? `已归档「${clipName(removed[0].name)}」` : `已移出 ${removed.length} 个已归档任务`,
-      { keepArchived: true, glyph: "archive" });
+    offerUndo(
+      entries,
+      removed.length === 1
+        ? t("已归档「{name}」", 'Archived "{name}"', { name: clipName(removed[0].name) })
+        : t("已移出 {n} 个已归档任务", "Removed {n} archived tasks", { n: removed.length }),
+      { keepArchived: true, glyph: "archive" }
+    );
   }
 
   // 撤销最近一批移出；看板提示条的按钮和切换面板里的 Z 共用。没有可撤销的返回 null，否则返回放回的任务。
@@ -941,8 +975,8 @@ ${TRACE_STYLE}
   // 侧栏悬停「加入/移出任务看板」按钮：在 Codex 与 Antigravity 两侧的侧栏条目上与原生动作条同样式显示。
   threads?.setRowAction?.({
     state: (id) => taskFor(id)
-      ? { active: true, title: "移出任务看板", label: "移出任务看板" }
-      : { active: false, title: "加入任务看板", label: "加入任务看板" },
+      ? { active: true, title: t("移出任务看板", "Remove from Task Board"), label: t("移出任务看板", "Remove from Task Board") }
+      : { active: false, title: t("加入任务看板", "Pin to Task Board"), label: t("加入任务看板", "Pin to Task Board") },
     onTrigger: ({ id, title, projectId }) => {
       const existing = taskFor(id);
       if (existing) void complete(existing);
@@ -953,7 +987,7 @@ ${TRACE_STYLE}
   effects.add(stopWatch);
   effects.add(() => threads?.setRowAction?.(null));
   effects.add(() => threads?.setMarks([]));
-  trace = createTraceView({ rpc, effects, signal, threads, element, fail, isVisible });
+  trace = createTraceView({ rpc, effects, signal, threads, element, fail, isVisible, locale });
   peek.append(trace.root);
   effects.add(closePeek);
   // Trace 读到数据后浮层会变高，重新贴位置，避免超出窗口底部。
@@ -977,7 +1011,7 @@ ${TRACE_STYLE}
     if (!node.classList.replace("state", "sw-state")) node.classList.add("sw-state");
     if (!node.childNodes.length) {
       node.dataset.tone = "quiet";
-      node.append(element("span", "state-text", "已回复"));
+      node.append(element("span", "state-text", t("已回复", "Replied")));
     }
     return node;
   }
@@ -997,12 +1031,12 @@ ${TRACE_STYLE}
     item.dataset.outside = "";
     const status = element("span", "sw-state");
     status.dataset.tone = "quiet";
-    status.append(element("span", "state-text", "看板外"));
+    status.append(element("span", "state-text", t("看板外", "Unpinned")));
     const text = element("span", "text");
     const title = element("span", "title");
     title.append(element("span", "name", task.title));
     const meta = element("span", "meta");
-    setLabel(meta, { text: [projectName(task.projectId), "不在看板"].filter(Boolean).join(" · ") });
+    setLabel(meta, { text: [projectName(task.projectId), t("不在看板", "Not on board")].filter(Boolean).join(" · ") });
     text.append(title, meta);
     item.append(status, text);
   }
@@ -1028,14 +1062,14 @@ ${TRACE_STYLE}
     if (signal.aborted) return;
     const task = nextWaiting();
     if (task) void reveal(task);
-    else switcher?.flash("没有需要你处理的会话");
+    else switcher?.flash(t("没有需要你处理的会话", "No tasks need your attention"));
   }
-  const nameOf = (task) => displayName(task) ?? task.suggestedName ?? "未命名会话";
+  const nameOf = (task) => displayName(task) ?? task.suggestedName ?? t("未命名会话", "Untitled session");
 
   // 快捷键：需要平台的顶层浮层（抽屉收起时也能弹出）和侧栏会话列表。
   if (overlay && threads) {
     switcher = createSwitcher({
-      doc, overlay, effects,
+      doc, overlay, effects, locale,
       style: `.panel{${TOKENS}}${ROW_STYLE}`,
       enabled: () => switcherOn,
       modifier: () => switcherKey,
@@ -1061,13 +1095,18 @@ ${TRACE_STYLE}
       pick: (task) => { closePeek(); void reveal(task); },
       jump: () => { void jumpToWaiting(); },
       remove: (task) => {
-        if (task.outside) { switcher.notice("这个会话不在看板上"); return; }
+        if (task.outside) { switcher.notice(t("这个会话不在看板上", "This session is not on the board")); return; }
         const name = nameOf(task);
-        void complete(task).then((done) => { if (done) switcher.notice(`已移出「${name}」，按 Z 撤销`); });
+        void complete(task).then((done) => { if (done) switcher.notice(t("已移出「{name}」，按 Z 撤销", 'Removed "{name}" — press Z to undo', { name })); });
       },
       undo: () => {
         const tasks = undoLast();
-        switcher.notice(tasks ? `已放回「${nameOf(tasks[0])}」${tasks.length > 1 ? ` 等 ${tasks.length} 个` : ""}` : "没有可撤销的移出");
+        switcher.notice(tasks
+          ? t("已放回「{name}」{more}", 'Restored "{name}"{more}', {
+            name: nameOf(tasks[0]),
+            more: tasks.length > 1 ? t(" 等 {n} 个", " (+{n})", { n: tasks.length - 1 }) : ""
+          })
+          : t("没有可撤销的移出", "Nothing to undo"));
       }
     });
   }

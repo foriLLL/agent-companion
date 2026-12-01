@@ -9,6 +9,7 @@ import { createAntigravityThreads } from "../adapters/antigravity-threads.mjs";
 import { createAntigravityHostApi } from "../adapters/antigravity-host-api.mjs";
 import { createOverlayLayer } from "../shell/overlay-layer.mjs";
 import { createAttentionLayer } from "../shell/attention-layer.mjs";
+import { createTranslator, localizeTitle, resolveLocale } from "../platform/i18n.mjs";
 
 import { normalizeRuntimeConfig } from "../../platform/config/runtime-config.mjs";
 export { normalizeRuntimeConfig };
@@ -46,18 +47,31 @@ export function createCardRuntime({
   localStorage: localBackend, sessionStorage: sessionBackend,
   rpcClient = createRpcClient(), onError = () => {},
   // 上一个运行时的界面状态（getUiState）：页面整体重新注入后抽屉与设置保持原样打开。
-  restoreUi = null
+  restoreUi = null,
+  // 有效界面语言变化时通知入口就地重建，让外壳、设置页与全部卡片同步切换语言。
+  onLocaleChange = null
 }) {
   // 只声明了别的宿主的卡片（如只对 Codex 有意义的代理状态）在这个宿主里不出现。
   const manifests = allManifests.filter((manifest) => !manifest.hosts || manifest.hosts.includes(host));
   const modules = new Map(Object.entries(renderers).map(([id, module]) => [id, { module, hash: rendererHashes[id] ?? null }]));
-  const settingsEntry = (manifest) => {
-    const settings = modules.get(manifest.id)?.module?.settings;
-    return typeof settings === "function" ? { id: manifest.id, title: manifest.title, settings } : null;
-  };
+  let config = normalizeRuntimeConfig(initialConfig, manifests);
   const records = new Map();
   const failures = [];
-  const shell = shellFactory();
+  const probeShell = shellFactory({ locale: resolveLocale(config.locale, typeof document !== "undefined" ? document?.defaultView?.navigator : null) });
+  const shell = probeShell;
+  const docNav = shell.host?.ownerDocument?.defaultView?.navigator ?? null;
+  const locale = resolveLocale(config.locale, docNav);
+  const t = createTranslator(locale);
+  const titleOf = (manifest) => {
+    const titles = modules.get(manifest.id)?.module?.titles;
+    return localizeTitle({ title: manifest.title, titles }, locale);
+  };
+  const cardTitles = new Map(manifests.map((manifest) => [manifest.id, modules.get(manifest.id)?.module?.titles]).filter(([, titles]) => Boolean(titles)));
+  const settingsEntry = (manifest) => {
+    const mod = modules.get(manifest.id)?.module;
+    const settings = mod?.settings;
+    return typeof settings === "function" ? { id: manifest.id, title: manifest.title, titles: mod?.titles, settings } : null;
+  };
   const platformController = new AbortController();
   // 设置有独立代次和 signal，关闭业务卡片不能中止平台 RPC。
   const hasSettings = typeof shell.configureSettings === "function";
@@ -65,12 +79,11 @@ export function createCardRuntime({
     const call = rpcClient.scoped("companion", allocateGeneration(), platformController.signal);
     // 卡片 renderer 导出 settings(kit) 时，设置面板为它单独开一节。
     const cardSettings = manifests.map(settingsEntry).filter(Boolean);
-    shell.configureSettings({ call: (method, params) => call(method, params, { timeoutMs: 15_000 }), connection: rpcClient.connection, cardSettings });
+    shell.configureSettings({ call: (method, params) => call(method, params, { timeoutMs: 15_000 }), connection: rpcClient.connection, cardSettings, cardTitles, locale });
   }
   let disposed = false;
   let disposal;
   let visibility = { visible: false, reason: "initial", placement: initialConfig.placement };
-  let config = normalizeRuntimeConfig(initialConfig, manifests);
   // 会话列表属于宿主原生界面，只由平台创建；没有声明 threads 能力的卡片拿不到它。
   let threads = null;
   let hostApi = null;
@@ -152,7 +165,8 @@ export function createCardRuntime({
 
   function createRecord(manifest) {
     const record = { manifest, settings: config.cards[manifest.id].settings, started: false, handle: null };
-    record.slot = shell.add(manifest, () => retry(manifest.id));
+    const modTitles = modules.get(manifest.id)?.module?.titles;
+    record.slot = shell.add(modTitles ? { ...manifest, titles: modTitles } : manifest, () => retry(manifest.id));
     record.unobserveMedia = attention?.observe(record.slot.root) ?? (() => {});
     record.lifecycle = createCardLifecycle({
       createContext({ signal, effects, settings }) {
@@ -162,7 +176,7 @@ export function createCardRuntime({
         record.generation = generation;
         const rpc = rpcClient.scoped(manifest.id, generation, signal);
         return {
-          root: record.slot.root, manifest, settings,
+          root: record.slot.root, manifest, settings, locale, t,
           storage: makeStorage(manifest, signal), rpc, effects,
           reportError: (error) => report(error, { cardId: manifest.id, phase: "card" }),
           isVisible: () => visibility.visible,
@@ -209,7 +223,7 @@ export function createCardRuntime({
     }
   }
 
-  try { attention = attentionFactory({ document: shell.host.ownerDocument, source: shell.host, onError: (error) => report(error, { phase: "attention" }) }); }
+  try { attention = attentionFactory({ document: shell.host.ownerDocument, source: shell.host, locale, onError: (error) => report(error, { phase: "attention" }) }); }
   catch (error) { report(error, { phase: "attention" }); }
   if (hostApiFactory && manifests.some((manifest) => manifest.capabilities.includes("host"))) {
     try { hostApi = hostApiFactory({ document: shell.host.ownerDocument }); }
@@ -220,7 +234,7 @@ export function createCardRuntime({
     catch (error) { report(error, { phase: "threads" }); }
   }
   const adapter = adapterFactory({
-    host: shell.host, placement: config.placement, hasCards: false, hasSettings,
+    host: shell.host, placement: config.placement, hasCards: false, hasSettings, locale,
     onVisibilityChange: visibilityChanged,
     onError: (error) => report(error, { phase: "adapter" })
   });
@@ -244,6 +258,11 @@ export function createCardRuntime({
     if (disposed) return false;
     const normalized = normalizeRuntimeConfig(next, manifests);
     if (normalized.revision !== null && config.revision !== null && normalized.revision < config.revision) return false;
+    const nextLocale = resolveLocale(normalized.locale, docNav);
+    if (nextLocale !== locale && typeof onLocaleChange === "function") {
+      onLocaleChange(normalized);
+      return true;
+    }
     const keepSettingsOpen = normalized.placement !== config.placement && shell.isSettingsOpen?.();
     config = normalized;
     const cleanups = [];
@@ -276,6 +295,7 @@ export function createCardRuntime({
     const previous = modules.get(id);
     if (previous && previous.hash !== null && previous.hash === hash) return false;
     modules.set(id, { module, hash });
+    if (module?.titles) shell.setCardTitles?.(id, module.titles);
     const entry = settingsEntry(manifest);
     if (entry) shell.addCardSettings?.(entry);
     const record = records.get(id);

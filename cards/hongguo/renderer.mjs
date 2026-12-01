@@ -1,5 +1,8 @@
 import { createHlsPlayer, createMediaScope, createMediaUi } from "../../sdk/renderer-media.mjs";
+import { createTranslator } from "../../sdk/renderer.mjs";
 import { cardStyles } from "./styles.mjs";
+
+export const titles = Object.freeze({ en: "Hongguo" });
 
 // 「我的片单」超过这个数时折叠，只列最近打开的几部。
 const LIST_COLLAPSED = 3;
@@ -21,13 +24,15 @@ export function normalizePlaybackRate(value) {
 }
 
 export function mount(ctx) {
+  const locale = ctx.locale ?? "zh-CN";
+  const t = ctx.t ?? createTranslator(locale);
   const scope = createMediaScope(ctx);
   const { rpc, requestRpc, cancelRpc, listen, unlisten, setTimeout, clearTimeout, requestAnimationFrame, queueMicrotask, createObjectURL, revokeObjectURL, isDisposed } = scope;
-  const ui = createMediaUi(scope);
+  const ui = createMediaUi(scope, { locale });
   const { makeElement, makeToolbarIcon, makeFullscreenButton, rpcError, toRpcError, decodeBase64, responseBytes } = ui;
   const hlsPlayer = createHlsPlayer(scope, ui);
   const shadow = ctx.root;
-  shadow.innerHTML = `<style>${cardStyles}</style><section class="panel hg-panel" data-card="hongguo" aria-label="红果短剧播放器"><div class="hg-app" aria-live="polite"></div></section>`;
+  shadow.innerHTML = `<style>${cardStyles}</style><section class="panel hg-panel" data-card="hongguo" aria-label="${t("红果短剧播放器", "Hongguo Player")}"><div class="hg-app" aria-live="polite"></div></section>`;
   const hongguoApp = shadow.querySelector(".hg-app");
   let refreshHongguoImages = () => {};
   let objectUrl = null;
@@ -56,7 +61,7 @@ export function mount(ctx) {
   };
   const hongguoState = {
     view: "loading",
-    loadingLabel: "正在加载短剧内容…",
+    loadingLabel: t("正在加载短剧内容…", "Loading dramas…"),
     featured: [],
     // 推荐是否成功加载过：在途时被打开选集、搜索等取消后，回到首页要重新加载，不能停在「暂无推荐」。
     homeLoaded: false,
@@ -283,8 +288,8 @@ export function mount(ctx) {
     if (back) {
       const button = makeElement("button", "hg-icon-button");
       button.type = "button";
-      button.title = "返回";
-      button.setAttribute("aria-label", "返回");
+      button.title = t("返回", "Back");
+      button.setAttribute("aria-label", t("返回", "Back"));
       button.append(makeToolbarIcon("back"));
       listen(button, "click", (event) => {
         event.preventDefault();
@@ -301,10 +306,10 @@ export function mount(ctx) {
     const form = makeElement("form", "hg-search-form");
     const input = makeElement("input", "hg-search-input");
     input.type = "text";
-    input.placeholder = "搜索短剧，或输入剧集 ID 打开";
+    input.placeholder = t("搜索短剧，或输入剧集 ID 打开", "Search dramas or enter drama ID");
     input.autocomplete = "off";
-    input.setAttribute("aria-label", "搜索短剧或输入剧集 ID");
-    const submit = makeElement("button", "hg-button primary", "搜索");
+    input.setAttribute("aria-label", t("搜索短剧或输入剧集 ID", "Search dramas or enter drama ID"));
+    const submit = makeElement("button", "hg-button primary", t("搜索", "Search"));
     submit.type = "submit";
     form.append(input, submit);
     listen(form, "submit", (event) => {
@@ -320,7 +325,7 @@ export function mount(ctx) {
   };
 
   const makeHongguoPoster = (item, className) => {
-    const poster = makeElement("span", className, "短剧");
+    const poster = makeElement("span", className, t("短剧", "Drama"));
     if (item?.posterUrl) {
       const img = document.createElement("img");
       img.alt = "";
@@ -338,8 +343,10 @@ export function mount(ctx) {
     button.type = "button";
     const copy = makeElement("span", "hg-result-copy");
     copy.append(
-      makeElement("span", "hg-result-name", item.name || `短剧 ${item.id}`),
-      makeElement("span", "hg-muted", item.totalEpisodes ? `${item.totalEpisodes} 集 · ID ${item.id}` : `点击加载选集 · ID ${item.id}`)
+      makeElement("span", "hg-result-name", item.name || t("短剧 {id}", "Drama {id}", { id: item.id })),
+      makeElement("span", "hg-muted", item.totalEpisodes
+        ? t("{n} 集 · ID {id}", "{n} eps · ID {id}", { n: item.totalEpisodes, id: item.id })
+        : t("点击加载选集 · ID {id}", "Click for episodes · ID {id}", { id: item.id }))
     );
     button.append(makeHongguoPoster(item, "hg-result-poster"), copy);
     listen(button, "click", () => void openHongguoDetail(item));
@@ -348,8 +355,8 @@ export function mount(ctx) {
     const row = makeElement("div", "hg-list-row");
     const remove = makeElement("button", "hg-icon-button hg-list-remove");
     remove.type = "button";
-    remove.title = "从片单移除";
-    remove.setAttribute("aria-label", "从片单移除");
+    remove.title = t("从片单移除", "Remove from watchlist");
+    remove.setAttribute("aria-label", t("从片单移除", "Remove from watchlist"));
     remove.append(makeToolbarIcon("close"));
     listen(remove, "click", (event) => {
       event.preventDefault();
@@ -383,26 +390,26 @@ export function mount(ctx) {
     feedStatus.replaceChildren();
     if (hongguoState.feedLoading) {
       const status = makeElement("div", "hg-inline-status");
-      status.append(makeElement("span", "hg-mini-spinner"), makeElement("span", "", "正在加载更多…"));
+      status.append(makeElement("span", "hg-mini-spinner"), makeElement("span", "", t("正在加载更多…", "Loading more…")));
       feedStatus.append(status);
     } else if (hongguoState.feedError) {
-      const retry = makeElement("button", "hg-button", "加载失败，点击重试");
+      const retry = makeElement("button", "hg-button", t("加载失败，点击重试", "Load failed, click to retry"));
       retry.type = "button";
       clearFeedRetryListener = listen(retry, "click", () => void loadMoreHongguo());
       feedStatus.append(retry);
     } else if (hongguoState.feedHasMore) {
-      feedStatus.textContent = "继续下滑加载更多";
+      feedStatus.textContent = t("继续下滑加载更多", "Scroll down for more");
     } else {
       feedStatus.textContent = hongguoState.feedTotal > 0
-        ? `已加载本次推荐的 ${hongguoState.feedTotal} 部短剧`
-        : "已经到底了";
+        ? t("已加载本次推荐的 {n} 部短剧", "Loaded all {n} recommendations", { n: hongguoState.feedTotal })
+        : t("已经到底了", "End of list");
     }
   };
 
   const renderHongguoHome = () => {
     const view = makeElement("div", "hg-view");
     view.dataset.view = "home";
-    view.append(makeHongguoToolbar("红果短剧"));
+    view.append(makeHongguoToolbar(t("红果短剧", "Hongguo")));
     const scroll = makeElement("div", "hg-scroll hg-content");
     scroll.dataset.scrollKey = "home";
     scroll.append(
@@ -411,14 +418,14 @@ export function mount(ctx) {
     // 我的片单：ID 直达打开过的剧留在这里，点一下直接进选集，无需重输
     // 超过 LIST_COLLAPSED 部时默认只列最近的几部，其余折叠。
     if (hongguoState.listItems.length > 0) {
-      scroll.append(makeElement("h3", "hg-section-title", "我的片单"));
+      scroll.append(makeElement("h3", "hg-section-title", t("我的片单", "Watchlist")));
       const total = hongguoState.listItems.length;
       const shown = hongguoState.listExpanded ? hongguoState.listItems : hongguoState.listItems.slice(0, LIST_COLLAPSED);
       for (const item of shown) {
         scroll.append(makeHongguoResult(item, { removable: true }));
       }
       if (total > LIST_COLLAPSED) {
-        const toggle = makeElement("button", "hg-list-toggle", hongguoState.listExpanded ? "收起" : `展开全部 ${total} 部`);
+        const toggle = makeElement("button", "hg-list-toggle", hongguoState.listExpanded ? t("收起", "Collapse") : t("展开全部 {n} 部", "Show all {n}", { n: total }));
         toggle.type = "button";
         toggle.setAttribute("aria-expanded", String(hongguoState.listExpanded));
         listen(toggle, "click", () => {
@@ -430,21 +437,21 @@ export function mount(ctx) {
     }
     if (hongguoState.homeLoading) {
       const status = makeElement("div", "hg-inline-status");
-      status.append(makeElement("span", "hg-mini-spinner"), makeElement("span", "", "正在加载推荐…"));
+      status.append(makeElement("span", "hg-mini-spinner"), makeElement("span", "", t("正在加载推荐…", "Loading feed…")));
       scroll.append(status);
     } else if (hongguoState.homeError) {
       const status = makeElement("div", "hg-feed-status");
       status.dataset.homeError = "true";
-      const retry = makeElement("button", "hg-button", "重试推荐");
+      const retry = makeElement("button", "hg-button", t("重试推荐", "Retry"));
       retry.type = "button";
       listen(retry, "click", () => void loadHongguoHome());
-      status.append(makeElement("div", "hg-muted", "推荐暂不可用，仍可搜索或从片单打开短剧"), retry);
+      status.append(makeElement("div", "hg-muted", t("推荐暂不可用，仍可搜索或从片单打开短剧", "Feed unavailable. You can still search or open from Watchlist.")), retry);
       scroll.append(status);
     }
     if (hongguoState.featured.length === 0 && !hongguoState.homeLoading && !hongguoState.homeError) {
-      scroll.append(makeElement("div", "hg-empty", "暂无推荐内容，可搜索短剧或输入剧集 ID 打开"));
+      scroll.append(makeElement("div", "hg-empty", t("暂无推荐内容，可搜索短剧或输入剧集 ID 打开", "No recommendations. Search or enter a drama ID.")));
     } else if (hongguoState.featured.length > 0) {
-      scroll.append(makeElement("h3", "hg-section-title", "为你推荐"));
+      scroll.append(makeElement("h3", "hg-section-title", t("为你推荐", "Recommended")));
       const grid = makeElement("div", "hg-feature-grid");
       for (const item of hongguoState.featured) {
         grid.append(makeHongguoFeatureButton(item));
@@ -465,7 +472,7 @@ export function mount(ctx) {
   const renderHongguoSearch = () => {
     const view = makeElement("div", "hg-view");
     view.dataset.view = "search";
-    view.append(makeHongguoToolbar(`搜索：${hongguoState.searchQuery}`, {
+    view.append(makeHongguoToolbar(t("搜索：{q}", "Search: {q}", { q: hongguoState.searchQuery }), {
       back: () => {
         cancelHongguoSearch();
         hongguoState.view = "home";
@@ -476,15 +483,15 @@ export function mount(ctx) {
     scroll.dataset.scrollKey = "search";
     if (hongguoState.searchLoading) {
       const status = makeElement("div", "hg-inline-status");
-      status.append(makeElement("span", "hg-mini-spinner"), makeElement("span", "", "正在搜索…"));
+      status.append(makeElement("span", "hg-mini-spinner"), makeElement("span", "", t("正在搜索…", "Searching…")));
       scroll.append(status);
     } else if (hongguoState.searchError) {
-      const retry = makeElement("button", "hg-button", "搜索失败，点击重试");
+      const retry = makeElement("button", "hg-button", t("搜索失败，点击重试", "Search failed, retry"));
       retry.type = "button";
       listen(retry, "click", () => void searchHongguo(hongguoState.searchQuery));
       scroll.append(makeElement("div", "hg-empty", hongguoState.searchError), retry);
     } else if (hongguoState.searchResults.length === 0) {
-      scroll.append(makeElement("div", "hg-empty", "没有找到相关短剧"));
+      scroll.append(makeElement("div", "hg-empty", t("没有找到相关短剧", "No dramas found")));
     } else {
       for (const item of hongguoState.searchResults) {
         scroll.append(makeHongguoResult(item));
@@ -492,7 +499,9 @@ export function mount(ctx) {
     }
     if (hongguoState.searchHasMore) {
       const footer = makeElement("div", "hg-feed-status");
-      const more = makeElement("button", "hg-button", hongguoState.searchMoreLoading ? "正在加载…" : hongguoState.searchMoreError ? "加载失败，点击重试" : "加载更多搜索结果");
+      const more = makeElement("button", "hg-button", hongguoState.searchMoreLoading
+        ? t("正在加载…", "Loading…")
+        : hongguoState.searchMoreError ? t("加载失败，点击重试", "Failed, retry") : t("加载更多搜索结果", "Load more results"));
       more.type = "button";
       more.disabled = hongguoState.searchMoreLoading;
       more.dataset.searchMore = "true";
@@ -509,7 +518,7 @@ export function mount(ctx) {
     const drama = hongguoState.selectedDrama || {};
     const view = makeElement("div", "hg-view");
     view.dataset.view = "detail";
-    view.append(makeHongguoToolbar(drama.name || "选择集数", {
+    view.append(makeHongguoToolbar(drama.name || t("选择集数", "Episodes"), {
       back: () => {
         hongguoState.view = hongguoState.detailReturnView || "home";
         renderHongguo();
@@ -520,13 +529,13 @@ export function mount(ctx) {
     const hero = makeElement("div", "hg-detail-hero");
     const copy = makeElement("div", "hg-detail-copy");
     copy.append(
-      makeElement("h3", "hg-detail-title", drama.name || `短剧 ${drama.id || ""}`),
+      makeElement("h3", "hg-detail-title", drama.name || t("短剧 {id}", "Drama {id}", { id: drama.id || "" })),
       makeElement(
         "div",
         "hg-muted",
         drama.fullEpisodeCount > drama.accessibleEpisodeCount
-          ? `官网开放前 ${drama.accessibleEpisodeCount || 0} 集 · 全 ${drama.fullEpisodeCount} 集`
-          : `${drama.totalEpisodes || 0} 集 · ID ${drama.id || "-"}`
+          ? t("官网开放前 {avail} 集 · 全 {full} 集", "First {avail} of {full} episodes available", { avail: drama.accessibleEpisodeCount || 0, full: drama.fullEpisodeCount })
+          : t("{n} 集 · ID {id}", "{n} episodes · ID {id}", { n: drama.totalEpisodes || 0, id: drama.id || "-" })
       )
     );
     if (drama.description) copy.append(makeElement("div", "hg-muted hg-detail-description", drama.description));
@@ -535,9 +544,9 @@ export function mount(ctx) {
     if (drama.seasons?.length > 1) {
       const picker = makeElement("label", "hg-season-picker");
       const select = makeElement("select", "hg-search-input hg-season-select");
-      select.setAttribute("aria-label", "切换季");
+      select.setAttribute("aria-label", t("切换季", "Switch season"));
       for (const season of drama.seasons) {
-        const option = makeElement("option", "", `${season.seasonIndex ? `第 ${season.seasonIndex} 季` : season.name}${season.totalEpisodes ? ` · ${season.totalEpisodes} 集` : ""}`);
+        const option = makeElement("option", "", `${season.seasonIndex ? t("第 {n} 季", "Season {n}", { n: season.seasonIndex }) : season.name}${season.totalEpisodes ? t(" · {n} 集", " · {n} eps", { n: season.totalEpisodes }) : ""}`);
         option.value = season.id;
         option.selected = season.id === drama.id;
         select.append(option);
@@ -546,11 +555,11 @@ export function mount(ctx) {
         const season = drama.seasons.find(candidate => candidate.id === select.value);
         if (season && season.id !== drama.id) void openHongguoDetail(season);
       });
-      picker.append(makeElement("span", "", "切换季"), select);
+      picker.append(makeElement("span", "", t("切换季", "Season")), select);
       scroll.append(picker);
     } else if (drama.seasonError) {
       const status = makeElement("div", "hg-inline-status");
-      const retry = makeElement("button", "hg-button", "重试季列表");
+      const retry = makeElement("button", "hg-button", t("重试季列表", "Retry seasons"));
       retry.type = "button";
       listen(retry, "click", () => void openHongguoDetail(drama));
       status.append(makeElement("span", "", drama.seasonError.message), retry);
@@ -559,7 +568,7 @@ export function mount(ctx) {
     const grid = makeElement("div", "hg-episode-grid");
     const playable = playableEpisodeCount(drama);
     const total = Math.max(playable, Math.floor(Number(drama.totalEpisodes) || 0));
-    if (playable === 0) grid.append(makeElement("div", "hg-empty", "红果官网当前没有开放可播放剧集"));
+    if (playable === 0) grid.append(makeElement("div", "hg-empty", t("红果官网当前没有开放可播放剧集", "No playable episodes currently available")));
     for (let episode = 1; episode <= total; episode += 1) {
       const button = makeElement("button", "hg-episode", String(episode));
       button.type = "button";
@@ -567,10 +576,10 @@ export function mount(ctx) {
         // 官网未开放的集：显示但不可点，不让用户点进 EPISODE_NOT_AVAILABLE 错误页。
         button.classList.add("locked");
         button.disabled = true;
-        button.title = "红果官网暂未开放这一集";
-        button.setAttribute("aria-label", `第 ${episode} 集，官网暂未开放`);
+        button.title = t("红果官网暂未开放这一集", "Episode not available");
+        button.setAttribute("aria-label", t("第 {n} 集，官网暂未开放", "Episode {n}, unavailable", { n: episode }));
       } else {
-        button.setAttribute("aria-label", `播放第 ${episode} 集`);
+        button.setAttribute("aria-label", t("播放第 {n} 集", "Play episode {n}", { n: episode }));
         listen(button, "click", () => void beginHongguoPlayback(drama, episode));
       }
       grid.append(button);
@@ -677,22 +686,22 @@ export function mount(ctx) {
     const chrome = makeElement("div", "hg-playback-chrome");
     const back = makeElement("button", "hg-icon-button hg-playback-back");
     back.type = "button";
-    back.title = "返回选集";
-    back.setAttribute("aria-label", "返回选集");
+    back.title = t("返回选集", "Back to episodes");
+    back.setAttribute("aria-label", t("返回选集", "Back to episodes"));
     back.append(makeToolbarIcon("back"));
     listen(back, "click", () => {
       stopHongguoPlayback(true);
       hongguoState.view = hongguoState.selectedDrama ? "detail" : "home";
       renderHongguo();
     });
-    chrome.append(back, makeElement("span", "hg-playback-title", playback.title || "正在播放"));
+    chrome.append(back, makeElement("span", "hg-playback-title", playback.title || t("正在播放", "Now playing")));
     chrome.append(makeFullscreenButton(view, "hg-icon-button hg-playback-fullscreen"));
     const status = makeElement("div", "hg-playback-status");
-    status.append(makeElement("div", "hg-spinner"), makeElement("span", "", "正在连接视频源…"));
+    status.append(makeElement("div", "hg-spinner"), makeElement("span", "", t("正在连接视频源…", "Connecting to stream…")));
     const autoplay = makeElement("div", "hg-autoplay");
     autoplay.hidden = true;
     autoplay.setAttribute("role", "dialog");
-    autoplay.setAttribute("aria-label", "自动连播");
+    autoplay.setAttribute("aria-label", t("自动连播", "Autoplay"));
     const autoplayCard = makeElement("div", "hg-autoplay-card");
     const autoplayTitle = makeElement("div", "hg-autoplay-title");
     const autoplayDetail = makeElement("div", "hg-autoplay-detail");
@@ -742,10 +751,10 @@ export function mount(ctx) {
     const showEndedActions = (title, detail, includeNext = false) => {
       autoplayTitle.textContent = title;
       autoplayDetail.textContent = detail;
-      const replay = makeAutoplayButton("重播", false, restartCurrentEpisode);
+      const replay = makeAutoplayButton(t("重播", "Replay"), false, restartCurrentEpisode);
       if (includeNext) {
         autoplayActions.replaceChildren(
-          makeAutoplayButton("播放下一集", true, playNextEpisode),
+          makeAutoplayButton(t("播放下一集", "Play next"), true, playNextEpisode),
           replay
         );
       } else {
@@ -756,13 +765,13 @@ export function mount(ctx) {
     const handleEpisodeEnded = () => {
       if (playbackTransitionStarted || hongguoState.playback !== playback || hongguoState.view !== "playback") return;
       if (!nextEpisode) {
-        showEndedActions("本集已播放完毕", !knownTotal ? "没有更多可播放的选集"
-          : lockedAfter ? `红果官网只开放了前 ${totalEpisodes} 集` : "已经是最后一集");
+        showEndedActions(t("本集已播放完毕", "Episode finished"), !knownTotal ? t("没有更多可播放的选集", "No more episodes available")
+          : lockedAfter ? t("红果官网只开放了前 {n} 集", "Only the first {n} episodes are available", { n: totalEpisodes }) : t("已经是最后一集", "Last episode reached"));
         return;
       }
       if (!autoAdvance) {
         // 集数未知：不自动跳转，改为提供手动续播入口（下一集可能不存在，交由用户决定）。
-        showEndedActions("本集已播放完毕", `可尝试播放第 ${nextEpisode} 集`, true);
+        showEndedActions(t("本集已播放完毕", "Episode finished"), t("可尝试播放第 {n} 集", "Try episode {n}", { n: nextEpisode }), true);
         return;
       }
       playNextEpisode();
@@ -837,12 +846,12 @@ export function mount(ctx) {
     const ffmpegMissing = hongguoState.error?.code === "FFMPEG_UNAVAILABLE";
     view.append(
       makeElement("div", "hg-error-title", ffmpegMissing
-        ? "缺少本机 FFmpeg"
-        : sourceUnavailable ? "该短剧线路暂不可用" : "短剧内容暂时不可用"),
-      makeElement("div", "hg-muted", hongguoState.error?.message || "请稍后重试")
+        ? t("缺少本机 FFmpeg", "FFmpeg not found")
+        : sourceUnavailable ? t("该短剧线路暂不可用", "Stream unavailable") : t("短剧内容暂时不可用", "Content unavailable")),
+      makeElement("div", "hg-muted", hongguoState.error?.message || t("请稍后重试", "Please try again later"))
     );
     const actions = makeElement("div", "hg-error-actions");
-    const retry = makeElement("button", "hg-button primary", "重试");
+    const retry = makeElement("button", "hg-button primary", t("重试", "Retry"));
     retry.type = "button";
     listen(retry, "click", () => {
       const action = hongguoState.retryAction;
@@ -850,7 +859,7 @@ export function mount(ctx) {
       if (action) void action();
     });
     retry.hidden = !hongguoState.error?.retryable || !hongguoState.retryAction;
-    const back = makeElement("button", "hg-button", "返回");
+    const back = makeElement("button", "hg-button", t("返回", "Back"));
     back.type = "button";
     listen(back, "click", () => {
       hongguoState.view = hongguoState.errorReturnView === "detail" && hongguoState.selectedDrama
@@ -875,12 +884,12 @@ export function mount(ctx) {
     hongguoApp.replaceChildren(view);
     restoreHongguoScroll();
     const playingTitle = hongguoState.view === "playback"
-      ? (hongguoState.playback?.title || hongguoState.selectedDrama?.name || "播放中")
+      ? (hongguoState.playback?.title || hongguoState.selectedDrama?.name || t("播放中", "Playing"))
       : "";
     ctx.setHeader?.(playingTitle
       ? { summary: `▶ ${playingTitle}`, tone: "ok", collapsedOnly: false }
       : hongguoState.listItems.length > 0
-        ? { summary: `${hongguoState.listItems.length} 部片单`, tone: "", collapsedOnly: true }
+        ? { summary: t("{n} 部片单", "{n} saved", { n: hongguoState.listItems.length }), tone: "", collapsedOnly: true }
         : { summary: "", tone: "", collapsedOnly: true });
     // 回到首页时推荐从没加载成功过（在途请求被打开选集、搜索等取消）、也没在加载或等重试：重新加载。
     if (hongguoState.view === "home" && !hongguoState.homeLoaded && !hongguoState.homeLoading && !hongguoState.homeError
@@ -1136,7 +1145,7 @@ export function mount(ctx) {
   const openHongguoById = (id) => {
     const dramaId = String(id ?? "").trim();
     if (!/^[0-9]{1,32}$/.test(dramaId)) {
-      showHongguoError(rpcError("INVALID_DRAMA_ID", "请输入有效的剧集 ID（纯数字）"), "home");
+      showHongguoError(rpcError("INVALID_DRAMA_ID", t("请输入有效的剧集 ID（纯数字）", "Enter a valid drama ID (digits only)")), "home");
       return Promise.resolve();
     }
     return openHongguoDetail({ id: dramaId });
@@ -1195,8 +1204,8 @@ export function mount(ctx) {
       hongguoSearchRequest = null;
       hongguoState.searchLoading = false;
       hongguoState.searchMoreLoading = false;
-      if (append) hongguoState.searchMoreError = toRpcError(errorValue).message || "加载失败";
-      else hongguoState.searchError = toRpcError(errorValue).message || "搜索失败";
+      if (append) hongguoState.searchMoreError = toRpcError(errorValue).message || t("加载失败", "Failed to load");
+      else hongguoState.searchError = toRpcError(errorValue).message || t("搜索失败", "Search failed");
       renderHongguo();
     }
   };
@@ -1211,7 +1220,7 @@ export function mount(ctx) {
     cancelHongguoSearch();
     stopHongguoPlayback(true);
     hongguoState.detailReturnView = originView;
-    hongguoState.loadingLabel = "正在读取选集…";
+    hongguoState.loadingLabel = t("正在读取选集…", "Loading episodes…");
     hongguoState.view = "loading";
     renderHongguo();
     const request = requestRpc("hongguo.detail", { dramaId: item.id }, { timeoutMs: 30_000 });
@@ -1236,11 +1245,11 @@ export function mount(ctx) {
 
   const beginHongguoPlayback = async (drama, episode) => {
     if (!drama?.id) {
-      showHongguoError(rpcError("DRAMA_NOT_SELECTED", "请先选择一部短剧"), "home");
+      showHongguoError(rpcError("DRAMA_NOT_SELECTED", t("请先选择一部短剧", "Select a drama first")), "home");
       return;
     }
     stopHongguoPlayback(true);
-    hongguoState.loadingLabel = `正在准备第 ${episode} 集…`;
+    hongguoState.loadingLabel = t("正在准备第 {n} 集…", "Loading episode {n}…", { n: episode });
     hongguoState.view = "loading";
     renderHongguo();
     const request = requestRpc("hongguo.playback.open", {
@@ -1254,7 +1263,7 @@ export function mount(ctx) {
       hongguoPlaybackRequest = null;
       hongguoState.playback = {
         ...playback,
-        title: `${drama.name} · 第 ${episode} 集`
+        title: t("{name} · 第 {n} 集", "{name} · Ep {n}", { name: drama.name, n: episode })
       };
       hongguoState.error = null;
       hongguoState.view = "playback";
@@ -1269,7 +1278,7 @@ export function mount(ctx) {
   const setVideoSource = (source) => {
     if (typeof source !== "string" || source.length === 0) throw new TypeError("source 必须是非空字符串");
     stopHongguoPlayback(true);
-    hongguoState.playback = { externalSource: source, title: "外部视频" };
+    hongguoState.playback = { externalSource: source, title: t("外部视频", "External video") };
     hongguoState.view = "playback";
     renderHongguo();
   };
@@ -1278,7 +1287,7 @@ export function mount(ctx) {
     if (!(file instanceof Blob)) throw new TypeError("file 必须是 File 或 Blob");
     stopHongguoPlayback(true);
     objectUrl = createObjectURL(file);
-    hongguoState.playback = { externalSource: objectUrl, title: file.name || "本地视频" };
+    hongguoState.playback = { externalSource: objectUrl, title: file.name || t("本地视频", "Local video") };
     hongguoState.view = "playback";
     renderHongguo();
   };

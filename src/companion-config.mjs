@@ -27,6 +27,8 @@ export const DEFAULT_CARD_ORDER = Object.freeze([...CARD_IDS]);
 // inline-in-summary：卡片排在原生 summary 下方，一起滚动与开合。
 export const PLACEMENTS = Object.freeze(["standalone-button", "inline-in-summary"]);
 export const DEFAULT_PLACEMENT = "standalone-button";
+export const LOCALES = Object.freeze(["auto", "zh-CN", "en"]);
+export const DEFAULT_LOCALE = "auto";
 export const DEFAULT_LAUNCH = Object.freeze({ proxy: Object.freeze({ enabled: false, port: 7890 }) });
 export const DEFAULT_AGENT = Object.freeze({ autoRelaunch: true });
 // 自动更新：Homebrew 安装时发现新版本自动安装并重启后台服务；其它安装方式只提醒。
@@ -47,6 +49,10 @@ function normalizeCards(value) {
 
 function normalizePlacement(value) {
   return PLACEMENTS.includes(value) ? value : DEFAULT_PLACEMENT;
+}
+
+function normalizeLocale(value) {
+  return LOCALES.includes(value) ? value : DEFAULT_LOCALE;
 }
 
 // 卡片顺序：白名单过滤 + 去重 + 缺失项补末尾。旧配置没有 cardOrder 字段、
@@ -177,7 +183,9 @@ export function normalizeCompanionConfigV2(value, manifests = CARD_MANIFESTS) {
     version: 2,
     revision: Number.isSafeInteger(input.revision) && input.revision >= 0 ? input.revision : 0,
     enabled: typeof input.enabled === "boolean" ? input.enabled : true,
-    placement: normalizePlacement(input.placement), order, cards,
+    placement: normalizePlacement(input.placement),
+    locale: normalizeLocale(input.locale),
+    order, cards,
     launch: { proxy: {
       enabled: typeof input.launch?.proxy?.enabled === "boolean" ? input.launch.proxy.enabled : DEFAULT_LAUNCH.proxy.enabled,
       port: validPort(input.launch?.proxy?.port) ? input.launch.proxy.port : DEFAULT_LAUNCH.proxy.port
@@ -219,17 +227,18 @@ function validateV2(value) {
       || !isRecord(card) || typeof card.enabled !== "boolean" || !isRecord(card.settings))
     || (Object.hasOwn(value, "launch") && !validLaunch(value.launch))
     || (Object.hasOwn(value, "agent") && !validAgent(value.agent))
-    || (Object.hasOwn(value, "updates") && !validUpdates(value.updates))) {
+    || (Object.hasOwn(value, "updates") && !validUpdates(value.updates))
+    || (Object.hasOwn(value, "locale") && !LOCALES.includes(value.locale))) {
     throw new ConfigError("CONFIG_INVALID", "配置 v2 格式无效；保留文件，请修复后重试。");
   }
 }
 
 function applyPatch(current, patch, manifests) {
-  if (!isRecord(patch) || Object.keys(patch).some(key => !["enabled", "placement", "order", "cards", "launch", "agent", "updates"].includes(key))) {
-    throw new ConfigError("CONFIG_PATCH_INVALID", "补丁只能包含 enabled、placement、order、cards、launch、agent、updates。");
+  if (!isRecord(patch) || Object.keys(patch).some(key => !["enabled", "placement", "locale", "order", "cards", "launch", "agent", "updates"].includes(key))) {
+    throw new ConfigError("CONFIG_PATCH_INVALID", "补丁只能包含 enabled、placement、locale、order、cards、launch、agent、updates。");
   }
   const next = clone(current);
-  for (const key of ["enabled", "placement", "order"]) if (Object.hasOwn(patch, key)) next[key] = patch[key];
+  for (const key of ["enabled", "placement", "locale", "order"]) if (Object.hasOwn(patch, key)) next[key] = patch[key];
   if (Object.hasOwn(patch, "launch")) {
     if (!validLaunch(patch.launch)) throw new ConfigError("CONFIG_PATCH_INVALID", "launch.proxy 只允许布尔 enabled 和 1–65535 的整数 port。");
     next.launch.proxy = { ...next.launch.proxy, ...patch.launch.proxy };

@@ -80,7 +80,17 @@ function bootstrap({ action = "mount", config = {}, host = "codex", artifactHash
   ]) document.getElementById(id)?.remove();
   const renderers = Object.fromEntries([...cards].map(([id, { module }]) => [id, module]));
   const rendererHashes = Object.fromEntries([...cards].map(([id, { hash }]) => [id, hash]));
-  const runtime = createCardRuntime({ manifests, renderers, rendererHashes, config, artifactHash, host, restoreUi });
+  let rebuildingForLocale = false;
+  const runtime = createCardRuntime({
+    manifests, renderers, rendererHashes, config, artifactHash, host, restoreUi,
+    onLocaleChange(nextConfig) {
+      if (rebuildingForLocale || globalThis[BRIDGE_KEY]?.runtime !== runtime) return;
+      rebuildingForLocale = true;
+      // 切换界面语言时就地重建运行时，沿用 restoreUi 保持抽屉和设置页打开状态。
+      bootstrap({ action: "mount", config: nextConfig, host, artifactHash: `${artifactHash}:rebuild:${Date.now()}`, version, manifests });
+      if (globalThis[BRIDGE_KEY]) globalThis[BRIDGE_KEY].artifactHash = artifactHash;
+    }
+  });
   const bridge = {
     version, artifactHash, cardsKey: artifactHash, runtime, host,
     hostId: "agent-companion-root", railId: "agent-companion-rail",

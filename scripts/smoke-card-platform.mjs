@@ -64,6 +64,9 @@ const server = createServer(async (req, res) => {
     } else if (req.url.startsWith("/cards/")) {
       file = resolve(repo, `.${req.url}`);
       if (!file.startsWith(`${repo}${sep}cards${sep}`)) throw Error("invalid card path");
+    } else if (req.url.startsWith("/sdk/")) {
+      file = resolve(repo, `.${req.url}`);
+      if (!file.startsWith(`${repo}${sep}sdk${sep}`)) throw Error("invalid sdk path");
     } else if (req.url.startsWith("/fixture-cards/")) {
       file = resolve(cardsDir, req.url.slice("/fixture-cards/".length));
       if (!file.startsWith(`${cardsDir}${sep}`)) throw Error("invalid fixture path");

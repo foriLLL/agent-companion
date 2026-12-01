@@ -96,6 +96,9 @@ function resourceNameFromUrl(rawUrl) {
 export function createHlsPlayer(scope, ui) {
   const { requestRpc, cancelRpc, listen, unlisten, createObjectURL, revokeObjectURL, isDisposed } = scope;
   const { rpcError, toRpcError, responseBytes } = ui;
+  const fatalMessage = typeof ui.t === "function"
+    ? ui.t("视频流播放失败，请返回后重试", "Video stream failed. Go back and try again.")
+    : "视频流播放失败，请返回后重试";
   let workerFallbackReported = false;
 
   const canCreateBlobWorker = () => {
@@ -280,7 +283,7 @@ export function createHlsPlayer(scope, ui) {
         }
         return {
           code: headerCode || "HLS_FATAL",
-          message: message || "视频流播放失败，请返回后重试",
+          message: message || fatalMessage,
           retryable: rawRetryable === "false" ? false : true
         };
       }
@@ -303,7 +306,7 @@ export function createHlsPlayer(scope, ui) {
         if (normalized?.code || normalized?.message) {
           lastBackendError = {
             code: normalized.code || "HLS_FATAL",
-            message: normalized.message || "视频流播放失败，请返回后重试",
+            message: normalized.message || fatalMessage,
             retryable: normalized.retryable !== false
           };
         }
@@ -484,7 +487,7 @@ export function createHlsPlayer(scope, ui) {
           emitDiagnostics();
           onFailure(rpcError(
             backendError?.code || "HLS_FATAL",
-            backendError?.message || "视频流播放失败，请返回后重试",
+            backendError?.message || fatalMessage,
             true
           ));
         });
