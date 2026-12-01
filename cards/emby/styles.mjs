@@ -148,13 +148,12 @@ export const cardStyles = `
           overflow-y: auto;
           /* 内层滚到底不再链式带动外层 rail */
           overscroll-behavior: contain;
+          scrollbar-width: thin;
+          scrollbar-color: rgba(127,127,127,.38) transparent;
         }
-        @supports not selector(::-webkit-scrollbar) {
-          .emby-scroll {
-            scrollbar-width: thin;
-            scrollbar-color: rgba(127,127,127,.38) transparent;
-          }
-        }
+        /* Windows 的原生滚动条常驻且偏宽，换成下面的 4px 细条；scrollbar-width / -color 不是 auto 时
+           Chromium 不用 ::-webkit-scrollbar，所以只在平台标记为 Windows 时放开。macOS 保持系统悬浮滚动条。 */
+        :host([data-companion-os="windows"]) .emby-scroll { scrollbar-width: auto; scrollbar-color: auto; }
         .emby-scroll::-webkit-scrollbar { width: 4px; }
         .emby-scroll::-webkit-scrollbar-thumb { background: rgba(127,127,127,.38); border-radius: 2px; }
         .emby-scroll::-webkit-scrollbar-track { background: transparent; }

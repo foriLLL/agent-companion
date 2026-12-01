@@ -251,8 +251,9 @@ export const TRACE_STYLE = `
   .tl-name{display:flex;flex-direction:column;min-width:0;padding-top:1px;line-height:1.18}
   .tl-name b{font-size:12px;font-weight:500;white-space:nowrap}
   .tl-name span{font-size:10.5px;color:var(--muted);font-variant-numeric:tabular-nums;white-space:nowrap}
-  .tl-scroll{position:relative;overflow-x:auto;overflow-y:hidden}
-  @supports not selector(::-webkit-scrollbar){.tl-scroll,.plan-list{scrollbar-width:thin}}
+  .tl-scroll{position:relative;overflow-x:auto;overflow-y:hidden;scrollbar-width:thin}
+  /* Windows 上换成下面的 4px 细条（scrollbar-width 不是 auto 时 Chromium 不用 ::-webkit-scrollbar）；macOS 保持系统悬浮滚动条 */
+  :host([data-companion-os=windows]) :is(.tl-scroll,.plan-list){scrollbar-width:auto}
   .tl-scroll::-webkit-scrollbar{height:4px}
   .plan-list::-webkit-scrollbar{width:4px}
   .tl-scroll::-webkit-scrollbar-thumb,.plan-list::-webkit-scrollbar-thumb{background:color-mix(in srgb,currentColor 26%,transparent);border-radius:2px}
@@ -321,7 +322,7 @@ export const TRACE_STYLE = `
   .plan-head b{flex:none;font-size:12px;font-weight:600}
   .plan-head span{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:11.5px;color:var(--muted)}
   .plan-head .plan-elapsed{flex:none;margin-left:auto}
-  .plan-list{list-style:none;margin:0;padding:0;display:grid;max-height:156px;overflow:auto}
+  .plan-list{list-style:none;margin:0;padding:0;display:grid;max-height:156px;overflow:auto;scrollbar-width:thin}
   .plan-step{display:grid;grid-template-columns:16px minmax(0,1fr) auto;column-gap:7px;align-items:center;min-height:22px;font-size:12px}
   .plan-mark{display:grid;place-items:center;color:var(--muted)}
   .plan-step[data-status=completed] .plan-mark{color:var(--ok)}

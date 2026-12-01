@@ -534,8 +534,9 @@ export function createSettingsPanel({ document: doc, call, connection, onClose =
     .cc-clean-details[open] > summary .cc-chev { transform:rotate(90deg); }
     .cc-source-fallback-body { padding:2px 12px 10px;display:grid;gap:6px; }
     .cc-source-fallback-actions { display:flex;justify-content:flex-end; }
-    .cc-update-notes-body { max-height:200px;overflow:auto;padding:2px 12px 11px;display:grid;gap:6px; }
-    @supports not selector(::-webkit-scrollbar) { .cc-update-notes-body { scrollbar-width:thin; } }
+    .cc-update-notes-body { max-height:200px;overflow:auto;scrollbar-width:thin;padding:2px 12px 11px;display:grid;gap:6px; }
+    /* Windows 上换成下面的 4px 细条（scrollbar-width 不是 auto 时 Chromium 不用 ::-webkit-scrollbar）；macOS 保持系统悬浮滚动条 */
+    :host([data-companion-os=windows]) .cc-update-notes-body { scrollbar-width:auto; }
     .cc-update-notes-body::-webkit-scrollbar { width:4px; }
     .cc-update-notes-body::-webkit-scrollbar-thumb { background:color-mix(in srgb,currentColor 26%,transparent);border-radius:2px; }
     .cc-update-notes-body::-webkit-scrollbar-track { background:transparent; }
