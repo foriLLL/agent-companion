@@ -1,0 +1,121 @@
+// 任务视图的纯逻辑：只读 Paseo 的 agent / workspace 快照，不解析任何 rollout 或数据库。
+// 不依赖 React 与 SDK 运行时，可以直接在 Node 里测试。
+
+export type TaskGroupKey = "pending" | "running" | "failed" | "done" | "other";
+export const TASK_GROUP_ORDER: readonly TaskGroupKey[] = ["pending", "running", "failed", "done", "other"];
+
+/** 插件写在 agent metadata 上的键（Paseo 自己不读）。 */
+export const PIN_KEY = "agent-companion.pinnedAt";
+export const HANDLED_KEY = "agent-companion.handledAt";
+
+export interface TaskAgentLike {
+  readonly id: string;
+  readonly status: "initializing" | "idle" | "running" | "error" | "closed";
+  readonly requiresAttention: boolean;
+  readonly attentionReason: "finished" | "error" | "permission" | null;
+  readonly background: boolean;
+  readonly lastActivityAt: string;
+  readonly metadata: Readonly<Record<string, unknown>>;
+}
+
+export interface TaskWorkspaceLike {
+  readonly indicator: "needs_input" | "failed" | "running" | "attention" | "done";
+}
+
+function timeOf(value: unknown): number {
+  if (typeof value !== "string") return Number.NaN;
+  return Date.parse(value);
+}
+
+export function isPinned(agent: Pick<TaskAgentLike, "metadata">): boolean {
+  return typeof agent.metadata[PIN_KEY] === "string";
+}
+
+/** 「标记已处理」之后又有新动静的 agent 重新出现在原分组里。 */
+export function isHandled(agent: Pick<TaskAgentLike, "metadata" | "lastActivityAt">): boolean {
+  const handled = timeOf(agent.metadata[HANDLED_KEY]);
+  if (!Number.isFinite(handled)) return false;
+  const activity = timeOf(agent.lastActivityAt);
+  return !Number.isFinite(activity) || handled >= activity;
+}
+
+/** 后台 helper agent 在 Paseo 里不出现在列表和提醒中，任务视图也不显示。 */
+export function isTaskAgent(agent: Pick<TaskAgentLike, "background">): boolean {
+  return !agent.background;
+}
+
+export function taskGroup(agent: TaskAgentLike): TaskGroupKey {
+  if (agent.requiresAttention && agent.attentionReason === "permission") return "pending";
+  if (agent.status === "running" || agent.status === "initializing") return "running";
+  if (agent.status === "error" || (agent.requiresAttention && agent.attentionReason === "error")) {
+    return isHandled(agent) ? "other" : "failed";
+  }
+  if (agent.status === "closed" || isHandled(agent)) return "other";
+  return "done";
+}
+
+export function groupRank(key: TaskGroupKey): number {
+  return TASK_GROUP_ORDER.indexOf(key);
+}
+
+/** 排序：分组顺序 → 置顶 → 最近活动在前。useAgents 按这个顺序首次出现的分组排列分组。 */
+export function compareTasks(left: TaskAgentLike, right: TaskAgentLike): number {
+  const rank = groupRank(taskGroup(left)) - groupRank(taskGroup(right));
+  if (rank !== 0) return rank;
+  const pinned = Number(isPinned(right)) - Number(isPinned(left));
+  if (pinned !== 0) return pinned;
+  const activity = (timeOf(right.lastActivityAt) || 0) - (timeOf(left.lastActivityAt) || 0);
+  if (activity !== 0) return activity;
+  return left.id < right.id ? -1 : left.id > right.id ? 1 : 0;
+}
+
+/** 轮转：从上次选中的下一个开始；上次的不在列表里时从头开始。 */
+export function nextInRotation<Item extends { readonly id: string }>(items: readonly Item[], lastId: string | null): Item | null {
+  if (items.length === 0) return null;
+  const index = lastId ? items.findIndex((item) => item.id === lastId) : -1;
+  return items[(index + 1) % items.length] ?? items[0];
+}
+
+export function isPendingAgent(agent: TaskAgentLike): boolean {
+  return isTaskAgent(agent) && taskGroup(agent) === "pending";
+}
+
+/** 「跳到下一个待处理」：在待处理的 agent 里按看板顺序从上次跳转的下一个开始轮转。 */
+export function nextPendingAgent<Agent extends TaskAgentLike>(agents: readonly Agent[], lastJumpedId: string | null): Agent | null {
+  return nextInRotation(agents.filter(isPendingAgent).sort(compareTasks), lastJumpedId);
+}
+
+export type BadgeKind = "permission" | "needsInput" | "failed";
+
+export interface BadgeCounts {
+  /** 等你审批 / 回答的 Agent 数。 */
+  readonly permission: number;
+  /** 出错且没有标记已处理的 Agent 数。 */
+  readonly failed: number;
+  readonly indicator: TaskWorkspaceLike["indicator"] | null;
+}
+
+/** 工作区行徽标：只在有值得说的状态时返回；完成 / 空闲不出徽标。 */
+export function badgesFromCounts(counts: BadgeCounts): BadgeKind[] {
+  const badges: BadgeKind[] = [];
+  if (counts.permission > 0) badges.push("permission");
+  else if (counts.indicator === "needs_input") badges.push("needsInput");
+  if (counts.failed > 0 || counts.indicator === "failed") badges.push("failed");
+  return badges;
+}
+
+export function isPermissionAgent(agent: TaskAgentLike): boolean {
+  return isTaskAgent(agent) && agent.requiresAttention && agent.attentionReason === "permission";
+}
+
+export function isFailedAgent(agent: TaskAgentLike): boolean {
+  return isTaskAgent(agent) && taskGroup(agent) === "failed";
+}
+
+export function workspaceBadges(workspace: TaskWorkspaceLike | null, agents: readonly TaskAgentLike[]): BadgeKind[] {
+  return badgesFromCounts({
+    permission: agents.filter(isPermissionAgent).length,
+    failed: agents.filter(isFailedAgent).length,
+    indicator: workspace?.indicator ?? null,
+  });
+}

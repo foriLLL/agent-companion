@@ -1,0 +1,97 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { createTargetId } from "../client/ids.ts";
+import {
+  HANDLED_KEY,
+  PIN_KEY,
+  badgesFromCounts,
+  compareTasks,
+  isHandled,
+  nextInRotation,
+  nextPendingAgent,
+  taskGroup,
+  workspaceBadges,
+} from "../client/tasks-model.ts";
+
+function agent(id, patch = {}) {
+  return {
+    id,
+    status: "idle",
+    requiresAttention: false,
+    attentionReason: null,
+    background: false,
+    lastActivityAt: "2026-12-03T10:00:00.000Z",
+    metadata: {},
+    ...patch,
+  };
+}
+
+test("分组：待处理 → 进行中 → 失败 → 已完成 → 其他", () => {
+  assert.equal(taskGroup(agent("a", { requiresAttention: true, attentionReason: "permission", status: "running" })), "pending");
+  assert.equal(taskGroup(agent("b", { status: "running" })), "running");
+  assert.equal(taskGroup(agent("c", { status: "initializing" })), "running");
+  assert.equal(taskGroup(agent("d", { status: "error" })), "failed");
+  assert.equal(taskGroup(agent("e", { requiresAttention: true, attentionReason: "error" })), "failed");
+  assert.equal(taskGroup(agent("f", { requiresAttention: true, attentionReason: "finished" })), "done");
+  assert.equal(taskGroup(agent("g")), "done");
+  assert.equal(taskGroup(agent("h", { status: "closed" })), "other");
+});
+
+test("标记已处理：之后没有新动静就归到其他，有新动静回到原分组", () => {
+  const handled = agent("a", { status: "error", metadata: { [HANDLED_KEY]: "2026-12-03T11:00:00.000Z" } });
+  assert.equal(isHandled(handled), true);
+  assert.equal(taskGroup(handled), "other");
+  const active = { ...handled, lastActivityAt: "2026-12-03T12:00:00.000Z" };
+  assert.equal(isHandled(active), false);
+  assert.equal(taskGroup(active), "failed");
+  assert.equal(isHandled(agent("b", { metadata: { [HANDLED_KEY]: "not a date" } })), false);
+});
+
+test("排序：分组优先，组内置顶在前，再按最近活动", () => {
+  const list = [
+    agent("old", { lastActivityAt: "2026-12-01T00:00:00.000Z" }),
+    agent("new", { lastActivityAt: "2026-12-03T00:00:00.000Z" }),
+    agent("pinned", { lastActivityAt: "2026-11-01T00:00:00.000Z", metadata: { [PIN_KEY]: "2026-12-01T00:00:00.000Z" } }),
+    agent("running", { status: "running" }),
+    agent("pending", { requiresAttention: true, attentionReason: "permission" }),
+  ];
+  assert.deepEqual(list.sort(compareTasks).map((item) => item.id), ["pending", "running", "pinned", "new", "old"]);
+});
+
+test("跳到下一个待处理：按看板顺序轮转，跳过后台 agent", () => {
+  const pending = (id, at) => agent(id, { requiresAttention: true, attentionReason: "permission", lastActivityAt: at });
+  const list = [
+    pending("a", "2026-12-03T10:00:00.000Z"),
+    pending("b", "2026-12-03T11:00:00.000Z"),
+    agent("bg", { requiresAttention: true, attentionReason: "permission", background: true }),
+    agent("idle"),
+  ];
+  assert.equal(nextPendingAgent(list, null).id, "b");
+  assert.equal(nextPendingAgent(list, "b").id, "a");
+  assert.equal(nextPendingAgent(list, "a").id, "b");
+  assert.equal(nextPendingAgent(list, "gone").id, "b");
+  assert.equal(nextPendingAgent([agent("idle")], null), null);
+  assert.equal(nextInRotation([], "x"), null);
+});
+
+test("工作区徽标：待审批优先于等待输入，出错单独一枚；后台 agent 不算", () => {
+  assert.deepEqual(badgesFromCounts({ permission: 0, failed: 0, indicator: "done" }), []);
+  assert.deepEqual(badgesFromCounts({ permission: 2, failed: 0, indicator: "needs_input" }), ["permission"]);
+  assert.deepEqual(badgesFromCounts({ permission: 0, failed: 0, indicator: "needs_input" }), ["needsInput"]);
+  assert.deepEqual(badgesFromCounts({ permission: 0, failed: 1, indicator: "running" }), ["failed"]);
+  assert.deepEqual(badgesFromCounts({ permission: 0, failed: 0, indicator: "failed" }), ["failed"]);
+  assert.deepEqual(
+    workspaceBadges({ indicator: "attention" }, [
+      agent("bg", { requiresAttention: true, attentionReason: "permission", background: true }),
+      agent("err", { status: "error" }),
+    ]),
+    ["failed"],
+  );
+});
+
+test("targetId：符合后台校验的格式，且彼此不同", () => {
+  const id = createTargetId();
+  assert.match(id, /^[A-Za-z0-9_-]{8,64}$/);
+  assert.notEqual(createTargetId(), id);
+  assert.equal(createTargetId(() => 0, () => 36), "t100000000000000000");
+});
