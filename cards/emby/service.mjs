@@ -25,8 +25,10 @@ export function createService({ embyService, media, logger = console } = {}) {
     aliases: Object.fromEntries(EMBY_OPERATIONS.map(operation => [operation, operation])),
     cleanupMethods: ["playback.stop"],
     async disposeTarget(targetId) {
+      // 在第一次 await 之前记下这一代的播放：清理期间同一 targetId 重建会话并打开的新播放不受影响。
+      const captured = [...owners].filter(([, owner]) => owner === targetId).map(([id]) => id);
       try { await engine.disposeTarget?.(targetId); }
-      finally { for (const [id, owner] of owners) if (owner === targetId) owners.delete(id); }
+      finally { for (const id of captured) if (owners.get(id) === targetId) owners.delete(id); }
     },
     async dispose() { try { await engine.dispose?.(); } finally { owners.clear(); } }
   };

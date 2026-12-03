@@ -1844,33 +1844,61 @@ test("停止转码失败时保留会话，登出会重试后再删除 Token", as
   assert.deepEqual(storage.deletedTokens, [{ serverId: "server", userId: "user" }]);
 });
 
-test("resource.load 只允许图片/HLS，返回 base64 且把 bridge AbortSignal 原样传给 Client", async () => {
-  const config = {
-    baseUrl: "https://emby.example",
-    serverId: "server",
-    userId: "user",
-    username: "alice",
-    deviceId: "device"
-  };
-  const calls = [];
-  const service = new EmbyService({
-    storage: new FakeStorage(config, "token"),
-    clientFactory: (settings) => makeClient(settings, calls)
+const RESOURCE_CONFIG = { baseUrl: "https://emby.example", serverId: "server", userId: "user", username: "alice", deviceId: "device" };
+const ISSUED_IMAGE = "https://emby.example/Items/episode/Images/Primary";
+const MASTER = "https://emby.example/Videos/movie/master.m3u8?MediaSourceId=media-source";
+// 合法清单里的分片可以不在 Videos/ 之下（反向代理、转码目录等）。
+const MASTER_TEXT = [
+  "#EXTM3U",
+  "#EXT-X-MAP:URI=\"https://emby.example/Videos/movie/hls1/main/init.mp4\"",
+  "#EXTINF:6,",
+  "https://emby.example/Videos/movie/hls1/main/0.ts",
+  "#EXTINF:6,",
+  "https://emby.example/transcoding/abc/1.ts"
+].join("\n");
+
+function resourceService(calls, overrides = {}) {
+  return new EmbyService({
+    storage: new FakeStorage(RESOURCE_CONFIG, "token"),
+    randomUUIDImpl: () => "resource-playback",
+    clientFactory: (settings) => {
+      const client = makeClient(settings, calls);
+      return {
+        ...client,
+        async loadResource(url, options) {
+          if (options.responseType === "text" && String(url).includes("master.m3u8")) {
+            calls.push({ method: "resource", url, options });
+            return { text: MASTER_TEXT, contentType: "application/vnd.apple.mpegurl", url };
+          }
+          return client.loadResource(url, options);
+        },
+        ...overrides
+      };
+    }
   });
+}
+
+test("resource.load 只允许图片/HLS，返回 base64 且把 bridge AbortSignal 原样传给 Client", async () => {
+  const calls = [];
+  const service = resourceService(calls);
+  await service.handleRpc("home.get");
   const controller = new AbortController();
   const result = await service.handleRpc("resource.load", {
-    url: "https://emby.example/Items/1/Images/Primary",
+    url: ISSUED_IMAGE,
     resourceType: "image"
   }, { signal: controller.signal, requestId: "resource-1" });
   assert.deepEqual(result, {
     data: "AQID",
     encoding: "base64",
     contentType: "image/jpeg",
-    url: "https://emby.example/Items/1/Images/Primary"
+    url: ISSUED_IMAGE
   });
   assert.equal(calls.find((call) => call.method === "resource").options.signal, controller.signal);
+  const opened = await service.handleRpc("playback.open", { itemId: "movie" });
+  assert.equal(opened.hlsUrl, MASTER);
+  await service.handleRpc("resource.load", { url: MASTER, resourceType: "hls", responseType: "text" });
   const segment = await service.handleRpc("resource.load", {
-    url: "https://emby.example/Videos/1/segment.ts",
+    url: "https://emby.example/Videos/movie/hls1/main/0.ts",
     resourceType: "hls"
   });
   assert.equal(segment.encoding, "base64");
@@ -1885,25 +1913,20 @@ test("resource.load 只允许图片/HLS，返回 base64 且把 bridge AbortSigna
 });
 
 test("resource.load 在 binaryResponse 时直接返回字节，文本清单仍是 utf8", async () => {
-  const config = {
-    baseUrl: "https://emby.example",
-    serverId: "server",
-    userId: "user",
-    username: "alice",
-    deviceId: "device"
-  };
-  const service = new EmbyService({
-    storage: new FakeStorage(config, "token"),
-    clientFactory: (settings) => makeClient(settings, [])
-  });
+  const service = resourceService([]);
+  await service.handleRpc("home.get");
   const image = await service.handleRpc("resource.load", {
-    url: "https://emby.example/Items/1/Images/Primary",
+    url: ISSUED_IMAGE,
     resourceType: "image"
   }, { binaryResponse: true });
   assert.equal(image.encoding, "binary");
   assert.ok(image.data instanceof Uint8Array);
   assert.deepEqual([...image.data], [1, 2, 3]);
   assert.equal(image.contentType, "image/jpeg");
+  await service.handleRpc("playback.open", { itemId: "movie" });
+  const manifest = await service.handleRpc("resource.load", { url: MASTER, resourceType: "hls", responseType: "text" }, { binaryResponse: true });
+  assert.equal(manifest.encoding, "utf8");
+  assert.match(manifest.data, /^#EXTM3U/);
 });
 
 test("401 自动删除 Keychain Token、保留服务器和用户名用于重新登录", async () => {
@@ -2520,38 +2543,139 @@ test("本地媒体代理会话级缓存 302 CDN 重定向，跨源剥离认证�
   }
 });
 
-test("resource.load 拒绝封面 / HLS 之外的同源地址，且不发出请求", async () => {
-  const config = { baseUrl: "https://emby.example", serverId: "server", userId: "user", username: "alice", deviceId: "device" };
+test("R2-P1-01：resource.load 只放行本账号签发的封面与当前播放清单引用的资源，未签发的同源地址不发请求", async () => {
   const calls = [];
-  const service = new EmbyService({ storage: new FakeStorage(config, "token"), clientFactory: (settings) => makeClient(settings, calls) });
+  const service = resourceService(calls);
+  const rejectsUnauthorized = (url, resourceType, context) => assert.rejects(
+    service.handleRpc("resource.load", { url, resourceType }, context),
+    (error) => error.code === "UNSUPPORTED_RESOURCE_URL",
+    `${resourceType} ${url}`
+  );
+  // 还没签发任何东西：哪怕路径长得像封面或 Videos/ 也不放行。
+  await rejectsUnauthorized(ISSUED_IMAGE, "image");
+  await rejectsUnauthorized("https://emby.example/Videos/movie/master.m3u8", "hls");
+  await service.handleRpc("home.get");
+  await service.handleRpc("playback.open", { itemId: "movie" }, { targetId: "renderer-1" });
   for (const [url, resourceType] of [
     ["https://emby.example/Users/user/Items?Recursive=true", "image"],
     ["https://emby.example/System/Info", "hls"],
-    ["https://emby.example/Items/1/PlaybackInfo", "image"]
-  ]) {
-    await assert.rejects(service.handleRpc("resource.load", { url, resourceType }), (error) => error.code === "UNSUPPORTED_RESOURCE_URL");
-  }
-  assert.equal(calls.filter((call) => call.method === "resource").length, 0);
+    ["https://emby.example/Items/1/PlaybackInfo", "image"],
+    // 路径里含 Videos/ 或图片片段但不是签发过的地址
+    ["https://emby.example/Videos/other/stream.ts", "hls"],
+    ["https://emby.example/emby/Users/1/Items/x/Images/Primary/../../../../System/Info", "image"],
+    ["https://emby.example/Items/episode/Images/Primary/..%2f..%2f..%2fSystem%2fInfo", "image"],
+    ["https://emby.example/Items/episode/Images\\Primary", "image"],
+    ["https://emby.example/Videos/movie/hls1//main/0.ts", "hls"],
+    // 清单里的分片要等清单加载过才登记
+    ["https://emby.example/transcoding/abc/1.ts", "hls"]
+  ]) await rejectsUnauthorized(url, resourceType);
+  // 签发给 renderer-1 的播放资源，别的 target 不能用。
+  await rejectsUnauthorized(MASTER, "hls", { targetId: "renderer-2" });
+  assert.equal(calls.filter((call) => call.method === "resource").length, 0, "未授权的地址一律不发请求");
+
+  await service.handleRpc("resource.load", { url: MASTER, resourceType: "hls", responseType: "text" }, { targetId: "renderer-1" });
+  const outside = await service.handleRpc("resource.load", { url: "https://emby.example/transcoding/abc/1.ts", resourceType: "hls" }, { targetId: "renderer-1" });
+  assert.equal(outside.data, "AQID", "清单引用的 Videos/ 之外的同源分片可以播放");
+  const init = await service.handleRpc("resource.load", { url: "https://emby.example/Videos/movie/hls1/main/init.mp4", resourceType: "hls" }, { targetId: "renderer-1" });
+  assert.equal(init.data, "AQID", "EXT-X-MAP 的初始化段也已登记");
+
+  // 播放停止后，它的清单和分片立即失效。
+  await service.handleRpc("playback.stop", { playbackId: "resource-playback" });
+  await rejectsUnauthorized("https://emby.example/transcoding/abc/1.ts", "hls", { targetId: "renderer-1" });
+  await rejectsUnauthorized(MASTER, "hls", { targetId: "renderer-1" });
+});
+
+test("R2-P1-01：重定向与最终地址按同一规则授权，未标类型的字节不当作媒体", async () => {
+  const calls = [];
+  let mode = "redirect";
+  const service = resourceService(calls, {
+    async loadResource(url, options) {
+      calls.push({ method: "resource", url, options });
+      if (options.responseType === "text") return { text: MASTER_TEXT, contentType: "application/vnd.apple.mpegurl", url };
+      if (mode === "redirect") {
+        // 真实 client 每一跳都调 authorize；这里模拟一跳重定向到同源的 JSON 接口。
+        options.authorize("https://emby.example/System/Info");
+        return { bytes: Uint8Array.of(1), contentType: "video/mp2t", contentTypeDeclared: true, url };
+      }
+      if (mode === "final-elsewhere") {
+        return { bytes: Uint8Array.of(1), contentType: "video/mp2t", contentTypeDeclared: true, url: "https://emby.example/Users/user" };
+      }
+      if (mode === "untyped") {
+        return { bytes: new TextEncoder().encode("{\"secret\":1}"), contentType: "application/octet-stream", contentTypeDeclared: false, url };
+      }
+      return { bytes: Uint8Array.of(7), contentType: "video/mp2t", contentTypeDeclared: true, url };
+    }
+  });
+  await service.handleRpc("home.get");
+  await service.handleRpc("playback.open", { itemId: "movie" });
+  await service.handleRpc("resource.load", { url: MASTER, resourceType: "hls", responseType: "text" });
+  const segment = { url: "https://emby.example/Videos/movie/hls1/main/0.ts", resourceType: "hls" };
+  await assert.rejects(service.handleRpc("resource.load", segment), (error) => error.code === "UNSUPPORTED_RESOURCE_URL");
+  mode = "final-elsewhere";
+  await assert.rejects(service.handleRpc("resource.load", segment), (error) => error.code === "UNSUPPORTED_RESOURCE_URL");
+  mode = "untyped";
+  await assert.rejects(service.handleRpc("resource.load", segment), (error) => error.code === "UNEXPECTED_RESOURCE_RESPONSE");
+  await assert.rejects(
+    service.handleRpc("resource.load", { url: ISSUED_IMAGE, resourceType: "image" }),
+    (error) => error.code === "UNEXPECTED_RESOURCE_RESPONSE"
+  );
+  mode = "ok";
+  assert.deepEqual([...(await service.handleRpc("resource.load", segment, { binaryResponse: true })).data], [7]);
+});
+
+test("R2-P1-01：真实 EmbyClient 在每一跳重定向上执行授权，未授权的目标不发出请求", async () => {
+  const requested = [];
+  const client = new EmbyClient({
+    baseUrl: "https://emby.example",
+    deviceId: "device",
+    token: "token",
+    fetchImpl: async (url) => {
+      requested.push(String(url));
+      if (String(url).endsWith("/0.ts")) {
+        return new Response(null, { status: 302, headers: { location: "/System/Info" } });
+      }
+      if (String(url).endsWith("/1.ts")) {
+        return new Response(null, { status: 302, headers: { location: "/Videos/movie\\..\\..\\System/Info" } });
+      }
+      return new Response("{}", { status: 200, headers: { "content-type": "application/json" } });
+    }
+  });
+  const authorize = (url) => {
+    if (!new URL(url).pathname.startsWith("/Videos/movie/")) throw new EmbyError("UNSUPPORTED_RESOURCE_URL", "未授权");
+  };
+  await assert.rejects(
+    client.loadResource("https://emby.example/Videos/movie/0.ts", { resourceType: "hls", authorize }),
+    (error) => error.code === "UNSUPPORTED_RESOURCE_URL"
+  );
+  await assert.rejects(
+    client.loadResource("https://emby.example/Videos/movie/1.ts", { resourceType: "hls", authorize }),
+    (error) => error.code === "UNSAFE_REDIRECT"
+  );
+  assert.deepEqual(requested, ["https://emby.example/Videos/movie/0.ts", "https://emby.example/Videos/movie/1.ts"]);
+  client.close?.();
 });
 
 test("resource.load 遇到同源的 JSON 响应时报错，正文不交给界面", async () => {
-  const config = { baseUrl: "https://emby.example", serverId: "server", userId: "user", username: "alice", deviceId: "device" };
   const secretBody = JSON.stringify({ Name: "私有库", AccessToken: "leak" });
-  const service = new EmbyService({
-    storage: new FakeStorage(config, "token"),
-    clientFactory: (settings) => ({
-      ...makeClient(settings, []),
-      async loadResource(url, options) {
-        return options.responseType === "text"
-          ? { text: secretBody, contentType: "application/json", url }
-          : { bytes: new TextEncoder().encode(secretBody), contentType: "application/json; charset=utf-8", url };
+  let master = true;
+  const service = resourceService([], {
+    async loadResource(url, options) {
+      if (master && options.responseType === "text") {
+        master = false;
+        return { text: MASTER_TEXT, contentType: "application/vnd.apple.mpegurl", url };
       }
-    })
+      return options.responseType === "text"
+        ? { text: secretBody, contentType: "application/json", url }
+        : { bytes: new TextEncoder().encode(secretBody), contentType: "application/json; charset=utf-8", url };
+    }
   });
+  await service.handleRpc("home.get");
+  await service.handleRpc("playback.open", { itemId: "movie" });
+  await service.handleRpc("resource.load", { url: MASTER, resourceType: "hls", responseType: "text" });
   for (const params of [
-    { url: "https://emby.example/Items/1/Images/Primary", resourceType: "image" },
-    { url: "https://emby.example/Videos/1/hls1/main/0.ts", resourceType: "hls" },
-    { url: "https://emby.example/Videos/1/main.m3u8", resourceType: "hls" }
+    { url: ISSUED_IMAGE, resourceType: "image" },
+    { url: "https://emby.example/Videos/movie/hls1/main/0.ts", resourceType: "hls" },
+    { url: MASTER, resourceType: "hls" }
   ]) {
     await assert.rejects(
       service.handleRpc("resource.load", params, { binaryResponse: true }),
@@ -2600,4 +2724,177 @@ test("两个独立 EmbyService 实例共用 emby.json 并发登录不同服务�
   assert.deepEqual(new Set(state.servers.map((entry) => entry.serverId)), new Set(["server-a", "server-b"]));
   const listed = await codexSide.handleRpc("servers.list", {});
   assert.equal(listed.servers.length, 2, "列表以磁盘为准，能看到另一个进程加的服务器");
+});
+
+async function sharedEmbyDirectory(t) {
+  const { mkdtemp, rm } = await import("node:fs/promises");
+  const { tmpdir } = await import("node:os");
+  const { join } = await import("node:path");
+  const { EmbyStorage } = await import("../cards/emby/emby-storage.mjs");
+  const directory = await mkdtemp(join(tmpdir(), "agent-companion-emby-shared-"));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const secrets = new Map();
+  const hooks = { beforeDelete: null };
+  const secretStore = {
+    label: "测试凭证库",
+    read: async (service, account) => secrets.get(`${service}/${account}`) ?? null,
+    write: async (service, account, value) => { secrets.set(`${service}/${account}`, value); },
+    delete: async (service, account) => {
+      await hooks.beforeDelete?.(service, account);
+      return secrets.delete(`${service}/${account}`);
+    }
+  };
+  const storage = () => new EmbyStorage({ configPath: join(directory, "emby.json"), homeCachePath: join(directory, "home.json"), secretStore });
+  const token = () => [...secrets.entries()].find(([key]) => key.endsWith("/server:user"))?.[1] ?? null;
+  return { secrets, hooks, storage, token };
+}
+
+function sameAccountService(shared, { tokens, clientOverrides = {} }) {
+  let issued = 0;
+  return new EmbyService({
+    storage: shared.storage(),
+    loginHostGuard: async () => {},
+    hlsProxyFactory: null,
+    ffmpegAvailable: false,
+    clientFactory: (settings) => ({
+      ...makeClient(settings, []),
+      async authenticate() {
+        return { AccessToken: tokens[issued++], ServerId: "server", User: { Id: "user" } };
+      },
+      close() {},
+      ...clientOverrides
+    })
+  });
+}
+
+const LOGIN = { baseUrl: "https://emby.example", username: "alice", password: "pw" };
+
+test("R2-P1-02：移除服务器与另一进程重新登录同一账号交错时，新凭证与新配置一起保留", async (t) => {
+  const shared = await sharedEmbyDirectory(t);
+  const remover = sameAccountService(shared, { tokens: ["token-old"] });
+  const relogin = sameAccountService(shared, { tokens: ["token-new"] });
+  await remover.handleRpc("auth.login", LOGIN);
+  await relogin.handleRpc("servers.list", {});
+
+  // 移除方删除凭证时停住，期间另一个进程重新登录同一账号。
+  let releaseDelete;
+  const deleteGate = new Promise((resolve) => { releaseDelete = resolve; });
+  let deleteReached;
+  const reached = new Promise((resolve) => { deleteReached = resolve; });
+  shared.hooks.beforeDelete = async () => {
+    shared.hooks.beforeDelete = null;
+    deleteReached();
+    await deleteGate;
+  };
+  const removing = remover.handleRpc("servers.remove", { serverKey: "server:user" });
+  await reached;
+  const loggingIn = relogin.handleRpc("auth.login", LOGIN);
+  // 登录要么已完成（旧实现：锁外删凭证），要么在等锁（同一把锁里删凭证）。
+  await Promise.race([loggingIn, new Promise((resolve) => setTimeout(resolve, 300))]);
+  releaseDelete();
+  await Promise.all([removing, loggingIn]);
+
+  const state = await shared.storage().loadState();
+  assert.deepEqual(state.servers.map((entry) => embyServerKey(entry)), ["server:user"], "重新登录的配置还在");
+  assert.equal(shared.token(), "token-new", "重新登录得到的新凭证没有被移除方删掉");
+  assert.equal((await relogin.handleRpc("connection.status")).connected, true);
+});
+
+test("R2-P1-02：旧会话收到 401 时只删除发起请求所用的那一代凭证", async (t) => {
+  const shared = await sharedEmbyDirectory(t);
+  let rotate = null;
+  const stale = sameAccountService(shared, {
+    tokens: ["token-old"],
+    clientOverrides: {
+      async getViews() {
+        // 请求在路上时，另一个进程为同一账号重新登录，凭证库里已是新一代。
+        await rotate?.();
+        throw new EmbyError("UNAUTHORIZED", "expired", { status: 401 });
+      }
+    }
+  });
+  await stale.handleRpc("auth.login", LOGIN);
+  const fresh = sameAccountService(shared, { tokens: ["token-new"] });
+  rotate = () => fresh.handleRpc("auth.login", LOGIN);
+  await assert.rejects(stale.handleRpc("home.get"), { code: "UNAUTHORIZED" });
+  assert.equal(shared.token(), "token-new", "新一代凭证保留");
+  assert.equal((await stale.handleRpc("connection.status")).connected, false, "旧会话自己断开");
+
+  // 凭证仍是这一代时照常删除。
+  rotate = null;
+  const sameGeneration = sameAccountService(shared, {
+    tokens: ["token-third"],
+    clientOverrides: { async getViews() { throw new EmbyError("UNAUTHORIZED", "expired", { status: 401 }); } }
+  });
+  await sameGeneration.handleRpc("auth.login", LOGIN);
+  await assert.rejects(sameGeneration.handleRpc("home.get"), { code: "UNAUTHORIZED" });
+  assert.equal(shared.token(), null);
+});
+
+test("R2-P1-03：另一个进程添加第一台服务器后，本进程列表显示已连接，切换后可直接使用", async (t) => {
+  const shared = await sharedEmbyDirectory(t);
+  const local = sameAccountService(shared, { tokens: [] });
+  const other = sameAccountService(shared, { tokens: ["token-other"] });
+  // 本进程先读到空配置，另一个进程随后保存第一台有凭证的服务器。
+  assert.deepEqual(await local.handleRpc("servers.list", {}), { servers: [] });
+  await other.handleRpc("auth.login", LOGIN);
+
+  const listed = await local.handleRpc("servers.list", {});
+  assert.equal(listed.servers.length, 1);
+  assert.equal(listed.servers[0].active, true);
+  assert.equal(listed.servers[0].connected, true, "列表里的当前服务器就是本进程实际连着的");
+  const status = await local.handleRpc("servers.switch", { serverKey: "server:user" });
+  assert.equal(status.connected, true);
+  const home = await local.handleRpc("home.get");
+  assert.ok(Array.isArray(home.resume), "切换后能直接用");
+});
+
+test("R2-P1-03：servers.switch 遇到本地还没建立连接的同一 key 时重建连接", async (t) => {
+  const shared = await sharedEmbyDirectory(t);
+  const local = sameAccountService(shared, { tokens: [] });
+  const other = sameAccountService(shared, { tokens: ["token-other"] });
+  await local.handleRpc("connection.status");
+  await other.handleRpc("auth.login", LOGIN);
+  // 不先 list，直接切换到磁盘上已是 active 的这台。
+  const status = await local.handleRpc("servers.switch", { serverKey: "server:user" });
+  assert.equal(status.connected, true);
+  assert.equal(status.serverId, "server");
+});
+
+test("R2-P1-05 回归：旧一代 disposeTarget 的停止上报晚于同一 targetId 新播放打开时，不会删掉新播放的归属", async () => {
+  const { createService } = await import("../cards/emby/service.mjs");
+  const config = { baseUrl: "https://emby.example", serverId: "server", userId: "user", username: "alice", deviceId: "device" };
+  const storage = new FakeStorage(config, "token");
+  let release;
+  const gate = new Promise((resolve) => { release = resolve; });
+  let stopReports = 0;
+  let nextId = 0;
+  const engine = new EmbyService({
+    storage,
+    clientFactory: (settings) => ({
+      ...makeClient(settings, []),
+      // 旧一代的停止上报很慢。
+      async reportPlaybackStopped() {
+        stopReports += 1;
+        if (stopReports === 1) await gate;
+      }
+    }),
+    randomUUIDImpl: () => `playback-${++nextId}`
+  });
+  const card = createService({ embyService: engine, logger: { info() {}, warn() {}, error() {} } });
+  const old = await card.methods["playback.open"]({ itemId: "movie" }, { targetId: "panel-1" });
+  const disposing = card.disposeTarget("panel-1");
+  await new Promise((resolve) => setImmediate(resolve));
+  // 宽限期过后重连：同一 targetId 的新一代会话打开新播放。
+  const fresh = await card.methods["playback.open"]({ itemId: "movie" }, { targetId: "panel-1" });
+  assert.notEqual(fresh.playbackId, old.playbackId);
+  release();
+  await disposing;
+  const progress = await card.methods["playback.progress"]({ playbackId: fresh.playbackId, positionTicks: 500 }, { targetId: "panel-1" });
+  assert.equal(progress.positionTicks, 500, "新播放的归属仍在");
+  await assert.rejects(
+    card.methods["playback.progress"]({ playbackId: old.playbackId, positionTicks: 500 }, { targetId: "panel-1" }),
+    { code: "PLAYBACK_NOT_FOUND" }
+  );
+  await card.dispose();
 });

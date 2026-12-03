@@ -65,11 +65,19 @@ jobs:
         run: npm test
 
   # Paseo 插件有自己的依赖与用例（paseo-plugin/tests/*.spec.mjs），根目录的 npm test 不包含它们。
-  # 单独一个 job，按 paseo-plugin.json 里的托管构建步骤从干净检出构建，再做类型检查和插件用例。
+  # 先装插件的测试依赖，再在 NODE_ENV=production 下按 paseo-plugin.json 的托管构建步骤构建
+  # （验证 --include=dev 能装上 Bun、共享核心实体化进插件包），最后 typecheck 与插件用例。
+  # Windows 一并跑：npm 在 Windows 上把 file: 依赖装成 junction，tests/package.spec.mjs 搬移整个插件目录后从新位置编译两个入口。
   paseo-plugin:
-    name: Paseo plugin
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
+    name: Paseo plugin (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        os:
+          - ubuntu-latest
+          - windows-latest
 
     steps:
       - name: Check out repository
@@ -84,12 +92,14 @@ jobs:
             package-lock.json
             paseo-plugin/package-lock.json
 
-      - name: Install and build (same commands as paseo-plugin.json "build")
+      - name: Install plugin test dependencies
         working-directory: paseo-plugin
-        run: |
-          npm ci --prefix .. --no-audit --no-fund
-          npm ci --no-audit --no-fund
-          npm run build
+        run: npm ci --no-audit --no-fund
+
+      - name: Managed build (paseo-plugin.json "build" steps, production npm env)
+        env:
+          NODE_ENV: production
+        run: node scripts/run-paseo-plugin-build.mjs
 
       - name: Typecheck
         working-directory: paseo-plugin

@@ -74,6 +74,10 @@ function MediaSurface({ cardId, theme, layout, navigation, host }: MediaPanelPro
   const handleRef = useRef(null as MediaCardHandle | null);
   const themeRef = useRef(theme);
   themeRef.current = theme;
+  const localeRef = useRef(locale);
+  localeRef.current = locale;
+  const tRef = useRef(t);
+  tRef.current = t;
 
   const call = useRpc(mediaCallRpc);
   const bytes = useRpc(mediaBytesRpc);
@@ -100,12 +104,12 @@ function MediaSurface({ cardId, theme, layout, navigation, host }: MediaPanelPro
         setConfirm({
           title: request.title ?? "",
           message: request.message ?? "",
-          confirmLabel: request.confirmLabel ?? t("media.confirm"),
+          confirmLabel: request.confirmLabel ?? tRef.current("media.confirm"),
           destructive: request.destructive === true,
           resolve,
         });
       }),
-    [t],
+    [],
   );
 
   // 后台资源归订阅（targetId）所有：只在 targetId 换掉或面板卸载时立即释放；订阅断开后的宽限回收是兜底。
@@ -116,7 +120,10 @@ function MediaSurface({ cardId, theme, layout, navigation, host }: MediaPanelPro
     };
   }, [cardId, targetId]);
 
-  // 卡片界面：session 就绪后挂载；locale 或 session 变化时只重建界面。
+  // 卡片界面：session 就绪后挂载；session 换代（后台已回收旧会话）时重建。
+  // 切换界面语言不重建：卡片卸载时自身的清理请求已经发不出去（卡片的 signal 先中止），重建会丢掉正在进行的播放；
+  // 卡片里的文字在下次挂载时用新语言。只有面板卸载、targetId 换掉（经 media.release）或 session 换代才销毁卡片，
+  // 这几种情况下后台资源都已经或同时被回收。
   useEffect(() => {
     if (session === null) return undefined;
     let handle: MediaCardHandle | null = null;
@@ -124,7 +131,7 @@ function MediaSurface({ cardId, theme, layout, navigation, host }: MediaPanelPro
       handle = mountMediaCard(containerRef.current, {
         cardId,
         theme: themeRef.current.colors,
-        locale,
+        locale: localeRef.current,
         transport: {
           call: (operation, params, requestId) => call({ card: cardId, targetId, operation, params, requestId }),
           bytes: (operation, params, requestId) => bytes({ card: cardId, targetId, operation, params, requestId }),
@@ -143,7 +150,7 @@ function MediaSurface({ cardId, theme, layout, navigation, host }: MediaPanelPro
       handleRef.current = null;
       void handle?.dispose();
     };
-  }, [session, cardId, targetId, locale, call, bytes, cancel, confirmAction]);
+  }, [session, cardId, targetId, call, bytes, cancel, confirmAction]);
 
   useEffect(() => {
     handleRef.current?.setTheme(theme.colors);

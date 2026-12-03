@@ -90,3 +90,26 @@ test("P1-06 回归：卡片 rpc 的 cancel / 超时 / 卸载会中止交给 tran
   assert.deepEqual(await rpc("playback.stop", {}), { stopped: true }, "卸载后清理方法照常发出");
   assert.equal(signals[3][1].aborted, false);
 });
+
+test("R2-P1-04 回归：传输本身失败（断线、宿主超时）时也通知后台取消这个请求", async () => {
+  const cancelled = [];
+  let sent = null;
+  await assert.rejects(
+    requestWithPolling({
+      send: async (requestId) => {
+        sent = requestId;
+        throw Object.assign(new Error("Plugin request timed out"), { code: "TIMEOUT" });
+      },
+      isPending: () => false,
+      cancel: async (requestId) => cancelled.push(requestId),
+    }),
+    (error) => error.code === "TIMEOUT",
+  );
+  assert.deepEqual(cancelled, [sent]);
+});
+
+test("R2-P2-05：插件后台的通道清单与 companion-core 卡片定义一致", async () => {
+  const { CARD_CHANNELS } = await import("../../packages/companion-core/src/card-channels.mjs");
+  const { MEDIA_BINARY_OPERATIONS, MEDIA_CARDS } = await import("../shared/contracts.ts");
+  for (const card of MEDIA_CARDS) assert.deepEqual([...MEDIA_BINARY_OPERATIONS[card]].sort(), [...CARD_CHANNELS[card].binary].sort());
+});

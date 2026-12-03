@@ -9,7 +9,7 @@ import { existsSync } from "node:fs";
 import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { dirname, join, normalize, sep } from "node:path";
 import { brotliDecompressSync } from "node:zlib";
-import { companionDataDir } from "../../../sdk/service.mjs";
+import { companionDataDir, withFileLock } from "../../../sdk/service.mjs";
 
 // 构建脚本把它替换成 JSON 文本：{ version, hash, files: { "<相对路径>": "<base64(brotli)>" } }。
 const PAYLOAD_JSON = "__OPENHONGGUO_RUNTIME_PAYLOAD__";
@@ -46,9 +46,30 @@ function safeRelative(path) {
   return normalized;
 }
 
-async function isComplete(dir, hash) {
+function decodedFiles(value) {
+  return Object.entries(value.files)
+    .sort(([a], [b]) => a.localeCompare(b))
+    .map(([relative, encoded]) => [safeRelative(relative), brotliDecompressSync(Buffer.from(encoded, "base64"))]);
+}
+
+// 与解压时同一种摘要：相对路径 + NUL + 内容，按路径排序。
+function digestOf(entries) {
+  const digest = createHash("sha256");
+  for (const [relative, bytes] of entries) digest.update(relative).update("\0").update(bytes);
+  return digest.digest("hex").slice(0, 16);
+}
+
+// 完整 = 标记与哈希一致，且内嵌清单里的每个文件都在、内容摘要与内嵌哈希一致。
+// 只看标记和 index.js 的话，丢了 wasm / wasm_exec.js 的坏缓存会被永久复用。
+async function isComplete(dir, value) {
   try {
-    return (await readFile(join(dir, COMPLETE_MARKER), "utf8")).trim() === hash && existsSync(join(dir, "index.js"));
+    if ((await readFile(join(dir, COMPLETE_MARKER), "utf8")).trim() !== value.hash) return false;
+    const entries = [];
+    for (const relative of Object.keys(value.files).sort((a, b) => a.localeCompare(b))) {
+      const path = safeRelative(relative);
+      entries.push([path, await readFile(join(dir, path))]);
+    }
+    return digestOf(entries) === value.hash;
   } catch {
     return false;
   }
@@ -56,7 +77,8 @@ async function isComplete(dir, hash) {
 
 /**
  * 把内嵌的运行时解到 <baseDir>/<version>-<hash>/（已存在且完整时直接复用），返回该目录。
- * 先写到临时目录再改名，多个进程同时解压也不会读到写了一半的文件。
+ * 先写到临时目录再改名，多个进程同时解压也不会读到写了一半的文件。缓存损坏需要修复时按哈希加跨进程锁串行：
+ * 不会有两个修复者互相删掉对方刚发布的目录；改名只在「目标已存在」时才进入替换流程，其它错误照常抛出。
  */
 export async function ensureHongguoRuntime({ baseDir = defaultHongguoRuntimeBase() } = {}) {
   const value = payload();
@@ -64,32 +86,35 @@ export async function ensureHongguoRuntime({ baseDir = defaultHongguoRuntimeBase
     throw Object.assign(new Error("这份构建没有内嵌红果运行时（构建时缺少 openhongguo 依赖）"), { code: "SDK_UNAVAILABLE" });
   }
   const dir = join(baseDir, `${value.version}-${value.hash}`);
-  if (await isComplete(dir, value.hash)) return dir;
+  if (await isComplete(dir, value)) return dir;
   await mkdir(baseDir, { recursive: true, mode: 0o700 });
-  const temporary = join(baseDir, `.tmp-${process.pid}-${randomUUID()}`);
-  try {
-    const digest = createHash("sha256");
-    for (const [relative, encoded] of Object.entries(value.files).sort(([a], [b]) => a.localeCompare(b))) {
-      const bytes = brotliDecompressSync(Buffer.from(encoded, "base64"));
-      digest.update(relative).update("\0").update(bytes);
-      const target = join(temporary, safeRelative(relative));
-      await mkdir(dirname(target), { recursive: true });
-      await writeFile(target, bytes, { mode: 0o644 });
-    }
-    const actual = digest.digest("hex").slice(0, 16);
-    if (actual !== value.hash) throw new Error("红果运行时内容校验失败");
-    await writeFile(join(temporary, COMPLETE_MARKER), value.hash);
+  await withFileLock(dir, async () => {
+    // 等锁期间别的进程可能已经修好。
+    if (await isComplete(dir, value)) return;
+    const temporary = join(baseDir, `.tmp-${process.pid}-${randomUUID()}`);
     try {
-      await rename(temporary, dir);
-    } catch (error) {
-      // 另一个进程已经解好：确认完整后用它的。
-      if (!(await isComplete(dir, value.hash))) {
+      const entries = decodedFiles(value);
+      if (digestOf(entries) !== value.hash) throw new Error("红果运行时内容校验失败");
+      for (const [relative, bytes] of entries) {
+        const target = join(temporary, relative);
+        await mkdir(dirname(target), { recursive: true });
+        await writeFile(target, bytes, { mode: 0o644 });
+      }
+      await writeFile(join(temporary, COMPLETE_MARKER), value.hash);
+      try {
+        await rename(temporary, dir);
+      } catch (error) {
+        if (!["EEXIST", "ENOTEMPTY", "EPERM"].includes(error?.code) || !existsSync(dir)) throw error;
+        // 目标是持锁前就存在的坏目录（上面已确认不完整）：换掉它。
         await rm(dir, { recursive: true, force: true });
         await rename(temporary, dir);
       }
+    } finally {
+      await rm(temporary, { recursive: true, force: true }).catch(() => {});
     }
-  } finally {
-    await rm(temporary, { recursive: true, force: true }).catch(() => {});
-  }
+  }, {
+    timeoutMs: 60_000,
+    onTimeout: () => Object.assign(new Error("红果运行时正被其他进程解压，请稍后重试"), { code: "SDK_BUSY", retryable: true })
+  });
   return dir;
 }

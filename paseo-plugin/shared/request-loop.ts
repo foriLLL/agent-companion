@@ -49,7 +49,15 @@ export async function requestWithPolling<Reply>(options: RequestLoopOptions<Repl
   aborted.catch(() => undefined);
   try {
     for (let poll = 0; ; poll += 1) {
-      const reply = await Promise.race([options.send(requestId), aborted]);
+      let reply: Reply;
+      try {
+        reply = await Promise.race([options.send(requestId), aborted]);
+      } catch (error) {
+        // 传输本身失败（断线、宿主超时）：后台的请求可能还在跑或已经完成，尽力让它中止并回收产生的资源。
+        // signal 中止的情况已经在 onAbort 里发过 cancel。
+        if (!signal?.aborted) options.cancel(requestId).catch(() => undefined);
+        throw error;
+      }
       if (!options.isPending(reply)) return reply;
       if (poll + 1 >= maxPolls) {
         options.cancel(requestId).catch(() => undefined);

@@ -11,6 +11,7 @@ import { createStore } from "../../../src/renderer/platform/storage.mjs";
 import { createTranslator } from "../../../src/renderer/platform/i18n.mjs";
 
 import { bareOperation, createCardRpc as createScopedRpc } from "./card-rpc.mjs";
+import { CARD_CHANNELS } from "./card-channels.mjs";
 
 export { bareOperation };
 
@@ -23,8 +24,8 @@ export const CARD_DEFINITIONS = Object.freeze({
       id: "hongguo", title: "红果短剧", titles: { en: "Hongguo" }, version: 1,
       state: { scope: "target", version: 1 }, capabilities: ["rpc", "storage"]
     }),
-    binary: new Set(["image.load", "playback.hls.fetch"]),
-    cleanup: new Set(["playback.stop"])
+    binary: new Set(CARD_CHANNELS.hongguo.binary),
+    cleanup: new Set(CARD_CHANNELS.hongguo.cleanup)
   }),
   emby: Object.freeze({
     mount: mountEmby,
@@ -32,8 +33,8 @@ export const CARD_DEFINITIONS = Object.freeze({
       id: "emby", title: "Emby", titles: { en: "Emby" }, version: 1,
       state: { scope: "target", version: 1 }, capabilities: ["rpc", "storage"]
     }),
-    binary: new Set(["playback.hls.fetch", "resource.load"]),
-    cleanup: new Set(["playback.stop"])
+    binary: new Set(CARD_CHANNELS.emby.binary),
+    cleanup: new Set(CARD_CHANNELS.emby.cleanup)
   })
 });
 

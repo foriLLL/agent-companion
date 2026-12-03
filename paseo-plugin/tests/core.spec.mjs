@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -59,6 +59,45 @@ test("P1-08：解出的运行时被篡改（哈希不符）时重新解压", asy
     rmSync(join(dir, "index.js"));
     const again = await core.ensureHongguoRuntime({ baseDir: root });
     assert.ok(existsSync(join(again, "index.js")));
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("R2-P2-02：缓存里任何一个必需文件缺失或被改动都重新解压，不只看标记和 index.js", async () => {
+  const root = mkdtempSync(join(tmpdir(), "agent-companion-runtime-"));
+  try {
+    const dir = await core.ensureHongguoRuntime({ baseDir: root });
+    const files = core.embeddedHongguoRuntime().files;
+    assert.ok(files.some((file) => file.endsWith(".wasm")), "内嵌清单含 wasm");
+    for (const file of files) {
+      const path = join(dir, file);
+      const original = readFileSync(path);
+      rmSync(path);
+      assert.equal(await core.ensureHongguoRuntime({ baseDir: root }), dir);
+      assert.deepEqual(readFileSync(path), original, `${file} 丢失后被补回`);
+      writeFileSync(path, Buffer.concat([original, Buffer.from("x")]));
+      await core.ensureHongguoRuntime({ baseDir: root });
+      assert.deepEqual(readFileSync(path), original, `${file} 被改动后被修复`);
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("R2-P2-02：多个修复者同时遇到坏缓存时串行修复，最后得到完整目录且没有遗留临时目录", async () => {
+  const root = mkdtempSync(join(tmpdir(), "agent-companion-runtime-"));
+  try {
+    const dir = await core.ensureHongguoRuntime({ baseDir: root });
+    const wasm = core.embeddedHongguoRuntime().files.find((file) => file.endsWith(".wasm"));
+    rmSync(join(dir, wasm));
+    const results = await Promise.all(Array.from({ length: 6 }, () => core.ensureHongguoRuntime({ baseDir: root })));
+    assert.ok(results.every((result) => result === dir));
+    assert.ok(existsSync(join(dir, wasm)));
+    assert.deepEqual(readdirSync(root).filter((name) => name.startsWith(".tmp-") || name.endsWith(".lock")), []);
+    const runtime = await import(pathToFileURL(join(dir, "index.js")).href + "?repair");
+    const client = await runtime.createClient({ profile: runtime.memoryProfileStore(), transport: async () => { throw new Error("测试不联网"); } });
+    assert.ok(client, "修复后的运行时能初始化 WASM");
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

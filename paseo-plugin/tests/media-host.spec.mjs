@@ -47,6 +47,9 @@ function fakeService(log) {
       async "fail"() {
         throw Object.assign(new Error("boom X-Emby-Token=secret123 api_key=abc"), { code: "EMBY_NETWORK", retryable: true });
       },
+      async "fail.bytes"() {
+        throw Object.assign(new Error("boom X-Emby-Token=secret123 api_key=abc"), { code: "EMBY_NETWORK", retryable: true });
+      },
       async "wait"(_params, context) {
         return new Promise((resolve, reject) => {
           context.signal.addEventListener("abort", () => reject(context.signal.reason), { once: true });
@@ -72,6 +75,7 @@ function createHost({ enabled = { hongguo: true, emby: true } } = {}) {
       return fakeService(log);
     },
     isEnabled: (card) => enabled[card],
+    isBinary: (_card, operation) => operation === "playback.hls.fetch" || operation === "fail.bytes",
     graceMs: 1000,
     timers,
   });
@@ -133,7 +137,7 @@ test("错误：保留 code / retryable，消息里的凭证被抹掉", async () 
   assert.equal(json.error.retryable, true);
   assert.doesNotMatch(json.error.message, /secret123|abc/);
 
-  const bytes = await host.callBytes({ card: "emby", targetId: TARGET, operation: "fail", params: {} });
+  const bytes = await host.callBytes({ card: "emby", targetId: TARGET, operation: "fail.bytes", params: {} });
   assert.throws(() => resultFromEnvelope(bytes), (error) => error.code === "EMBY_NETWORK" && !/secret123/.test(error.message));
 
   const redacted = defaultSanitizeError(new Error("Authorization: Bearer abc.def access_token=zzz token=yyy"));
@@ -305,21 +309,24 @@ function slowHost() {
   const timers = fakeTimers();
   const calls = [];
   const pending = [];
+  const segment = (params, context) => {
+    calls.push(params);
+    const job = deferred();
+    context.signal.addEventListener("abort", () => job.reject(Object.assign(new Error("aborted"), { code: "ABORTED" })), { once: true });
+    pending.push({ job, signal: context.signal });
+    return job.promise;
+  };
   const host = new MediaHost({
     createService: () => ({
       methods: {
-        "segment"(params, context) {
-          calls.push(params);
-          const job = deferred();
-          context.signal.addEventListener("abort", () => job.reject(Object.assign(new Error("aborted"), { code: "ABORTED" })), { once: true });
-          pending.push({ job, signal: context.signal });
-          return job.promise;
-        },
+        segment,
+        "segment.bytes": segment,
       },
       disposeTarget() {},
       dispose() {},
     }),
     isEnabled: () => true,
+    isBinary: (_card, operation) => operation === "segment.bytes",
     graceMs: 1000,
     waitMs: 20_000,
     abandonMs: 45_000,
@@ -341,7 +348,7 @@ function fireWait(timers) {
 test("P1-06 回归：慢请求在 daemon 的 30 秒超时前回 pending，同一个 requestId 再取拿到结果，不重复执行", async () => {
   const { host, timers, calls, pending } = slowHost();
   await open(host, "emby", TARGET);
-  const input = { card: "emby", targetId: TARGET, operation: "segment", params: { n: 1 }, requestId: "seg-1" };
+  const input = { card: "emby", targetId: TARGET, operation: "segment.bytes", params: { n: 1 }, requestId: "seg-1" };
   const first = host.callBytes(input);
   await new Promise((resolve) => setImmediate(resolve));
   fireWait(timers);
@@ -390,9 +397,8 @@ test("P1-06：客户端不再来取的 pending 请求过了放弃期被中止；
   fireWait(timers);
   assert.deepEqual(await first, { pending: true });
 
-  const conflict = await host.callBytes(input);
-  const { decodeEnvelope } = await import("../shared/envelope.ts");
-  assert.equal(decodeEnvelope(conflict).header.error.code, "REQUEST_CONFLICT");
+  const conflict = await host.callJson({ ...input, operation: "wait" });
+  assert.equal(conflict.error.code, "REQUEST_CONFLICT", "同一 requestId 换方法");
 
   for (const [id, entry] of [...timers.entries()]) {
     if (entry.ms === 45_000) {
@@ -402,5 +408,150 @@ test("P1-06：客户端不再来取的 pending 请求过了放弃期被中止；
   }
   assert.equal(pending[0].signal.aborted, true, "放弃期到了：中止后台请求");
   assert.equal(host.pendingRequests(TARGET), 0);
+  await host.dispose();
+});
+
+function resourceHost() {
+  const timers = fakeTimers();
+  const opened = [];
+  const stopped = [];
+  const jobs = [];
+  const host = new MediaHost({
+    createService: () => ({
+      methods: {
+        // 慢的 playback.open：不理会 signal（像已经提交到上游的操作），完成后产生一个播放会话。
+        "playback.open"(params, context) {
+          const job = deferred();
+          jobs.push(job);
+          return job.promise.then(() => {
+            const playbackId = `p${opened.length + 1}`;
+            opened.push([playbackId, context.targetId]);
+            return { playbackId };
+          });
+        },
+        async "playback.stop"(params, context) {
+          stopped.push([params.playbackId, context.targetId]);
+          return { stopped: true };
+        },
+        async "items.list"() {
+          return { items: [] };
+        },
+        async "playback.hls.fetch"() {
+          return { data: new Uint8Array([1]), encoding: "binary" };
+        },
+      },
+      disposeTarget() {},
+      dispose() {},
+    }),
+    isEnabled: () => true,
+    graceMs: 1000,
+    waitMs: 20_000,
+    abandonMs: 45_000,
+    timers,
+  });
+  return { host, timers, opened, stopped, jobs };
+}
+
+const settle = () => new Promise((resolve) => setImmediate(resolve));
+
+test("R2-P1-04 回归：playback.open 已完成但结果未被领取时取消，按 playbackId 回收播放会话", async () => {
+  const { host, timers, opened, stopped, jobs } = resourceHost();
+  await open(host, "emby", TARGET);
+  const input = { card: "emby", targetId: TARGET, operation: "playback.open", params: { itemId: "i1" }, requestId: "open-1" };
+  const first = host.callJson(input);
+  await settle();
+  fireWait(timers);
+  assert.deepEqual(await first, { pending: true });
+  jobs[0].resolve();
+  await settle();
+  assert.deepEqual(opened, [["p1", TARGET]], "后台已经打开成功，结果还没交给客户端");
+  assert.equal(host.cancel("emby", TARGET, "open-1"), true);
+  await settle();
+  assert.deepEqual(stopped, [["p1", TARGET]], "取消时回收已经打开的播放");
+  await host.dispose();
+});
+
+test("R2-P1-04 回归：取消后 playback.open 才完成、或客户端放弃不再来取，都回收；已交付的结果不回收", async () => {
+  const { host, timers, stopped, jobs } = resourceHost();
+  await open(host, "emby", TARGET);
+  // 取消时还在跑，之后才完成。
+  const running = host.callJson({ card: "emby", targetId: TARGET, operation: "playback.open", params: {}, requestId: "open-a" });
+  await settle();
+  host.cancel("emby", TARGET, "open-a");
+  assert.equal((await running).error.code, "ABORTED");
+  jobs[0].resolve();
+  await settle();
+  await settle();
+  assert.deepEqual(stopped, [["p1", TARGET]]);
+
+  // 放弃：回了 pending 之后客户端再也没来取。
+  const abandoned = host.callJson({ card: "emby", targetId: TARGET, operation: "playback.open", params: {}, requestId: "open-b" });
+  await settle();
+  fireWait(timers);
+  assert.deepEqual(await abandoned, { pending: true });
+  jobs[1].resolve();
+  await settle();
+  for (const [id, entry] of [...timers.entries()]) {
+    if (entry.ms === 45_000) {
+      timers.clearTimeout(id);
+      entry.callback();
+    }
+  }
+  await settle();
+  assert.deepEqual(stopped, [["p1", TARGET], ["p2", TARGET]]);
+
+  // 正常交付：不回收。
+  const delivered = host.callJson({ card: "emby", targetId: TARGET, operation: "playback.open", params: {}, requestId: "open-c" });
+  await settle();
+  jobs[2].resolve();
+  assert.deepEqual(await delivered, { ok: true, result: { playbackId: "p3" } });
+  assert.equal(host.cancel("emby", TARGET, "open-c"), false, "交付后请求已结束");
+  await settle();
+  assert.equal(stopped.length, 2);
+  await host.dispose();
+});
+
+test("R2-P1-07 回归：同一面板完成 100 次请求后，target signal 上的监听器数量不变", async () => {
+  const { getEventListeners } = await import("node:events");
+  const { host } = resourceHost();
+  await open(host, "emby", TARGET);
+  const signal = host.targetSignal(TARGET);
+  const before = getEventListeners(signal, "abort").length;
+  for (let index = 0; index < 100; index += 1) {
+    const reply = await host.callJson({ card: "emby", targetId: TARGET, operation: "items.list", params: { index }, requestId: `r-${index}` });
+    assert.equal(reply.ok, true);
+  }
+  for (let index = 0; index < 20; index += 1) {
+    const pending = host.callJson({ card: "emby", targetId: TARGET, operation: "playback.open", params: { index }, requestId: `c-${index}` });
+    await settle();
+    host.cancel("emby", TARGET, `c-${index}`);
+    await pending;
+  }
+  assert.equal(host.pendingRequests(TARGET), 0);
+  assert.equal(getEventListeners(signal, "abort").length, before, "完成或取消的请求都解绑了监听");
+  await host.dispose();
+});
+
+test("R2-P2-05 回归：同一 requestId 换参数续取被拒绝；送错通道的方法不执行", async () => {
+  const { host, timers, opened } = resourceHost();
+  await open(host, "emby", TARGET);
+  const first = host.callJson({ card: "emby", targetId: TARGET, operation: "playback.open", params: { itemId: "a", start: 1 }, requestId: "same" });
+  await settle();
+  fireWait(timers);
+  assert.deepEqual(await first, { pending: true });
+  const other = await host.callJson({ card: "emby", targetId: TARGET, operation: "playback.open", params: { itemId: "b", start: 1 }, requestId: "same" });
+  assert.equal(other.error.code, "REQUEST_CONFLICT", "参数不同不会拿到第一次的结果");
+  // 参数键顺序不同但内容相同：视为同一个请求的续取。
+  const again = host.callJson({ card: "emby", targetId: TARGET, operation: "playback.open", params: { start: 1, itemId: "a" }, requestId: "same" });
+  await settle();
+  fireWait(timers);
+  assert.deepEqual(await again, { pending: true });
+
+  const { decodeEnvelope } = await import("../shared/envelope.ts");
+  const wrongBytes = await host.callBytes({ card: "emby", targetId: TARGET, operation: "playback.open", params: {}, requestId: "wrong-1" });
+  assert.equal(decodeEnvelope(wrongBytes).header.error.code, "RPC_CHANNEL_MISMATCH");
+  const wrongJson = await host.callJson({ card: "emby", targetId: TARGET, operation: "playback.hls.fetch", params: {} });
+  assert.equal(wrongJson.error.code, "RPC_CHANNEL_MISMATCH");
+  assert.equal(opened.length, 0, "送错通道的 playback.open 没有执行");
   await host.dispose();
 });

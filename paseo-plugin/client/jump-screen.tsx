@@ -8,11 +8,13 @@ import { compareTasks, decideJump, isPendingAgent } from "./tasks-model.ts";
 export const JUMP_SCREEN_ID = "jump";
 /** 冷启动、重连时 Agent 列表可能晚到：空列表先等这么久再判定「没有待处理」。 */
 export const JUMP_GRACE_MS = 3_000;
+/** 显示「暂无待处理」后，本次命令在这段时间内仍接受晚到的快照并跳转。 */
+export const JUMP_LATE_MS = 30_000;
 
 // 上次跳到的 Agent（ref.key，含 host），用来在多个待处理 Agent 之间轮转。只活在本次客户端会话里。
 let lastJumpedKey: string | null = null;
 
-type ScreenState = "jumping" | "none" | "unsupported" | "disabled";
+type ScreenState = "jumping" | "none" | "unsupported" | "disabled" | "invalid";
 
 /**
  * 「跳到下一个待处理 Agent」。全局命令拿不到导航，只能打开插件页面；
@@ -30,6 +32,7 @@ export function JumpScreen({ theme, layout, navigation, params, host }: PluginSc
   const nonce = params.nonce ?? "";
   if (started.current.nonce !== nonce) started.current = { nonce, at: Date.now() };
   const tasksEnabled = settings.status === "ready" ? settings.values.tasks : settings.status === "error" ? true : null;
+  const settingsInvalid = settings.status === "invalid";
 
   useEffect(() => {
     const decision = decideJump({
@@ -37,18 +40,26 @@ export function JumpScreen({ theme, layout, navigation, params, host }: PluginSc
       handledNonce: handledNonce.current,
       navigationAvailable: Boolean(navigation),
       tasksEnabled,
+      settingsInvalid,
       pending,
       lastKey: lastJumpedKey,
       elapsedMs: Date.now() - started.current.at,
       graceMs: JUMP_GRACE_MS,
+      lateMs: JUMP_LATE_MS,
     });
     if (decision.action === "idle") return undefined;
     if (decision.action === "wait") {
       setState("jumping");
-      // 列表一直不来也要在宽限期后给出结论。
-      const remaining = Math.max(0, JUMP_GRACE_MS - (Date.now() - started.current.at));
-      const timer = setTimeout(() => setTick((value) => value + 1), remaining + 50);
+      // 设置还在读取：等它到达即可，不设定时器。列表一直不来时，宽限期到点再判断一次（只有一个定时器）。
+      if (decision.retryAfterMs === null) return undefined;
+      const timer = setTimeout(() => setTick((value) => value + 1), decision.retryAfterMs + 50);
       return () => clearTimeout(timer);
+    }
+    if (decision.action === "none") {
+      // 暂无待处理：先给出提示；非最终结论时不消费 nonce，本次命令仍响应晚到的快照（pending 变化会重新判断）。
+      setState("none");
+      if (decision.final) handledNonce.current = nonce;
+      return undefined;
     }
     if (decision.action === "jump") {
       try {
@@ -65,10 +76,16 @@ export function JumpScreen({ theme, layout, navigation, params, host }: PluginSc
     handledNonce.current = nonce;
     setState(decision.action);
     return undefined;
-  }, [nonce, navigation, pending, tasksEnabled, tick]);
+  }, [nonce, navigation, pending, tasksEnabled, settingsInvalid, tick]);
 
   const text =
-    state === "jumping" ? t("tasks.jumping") : state === "disabled" ? t("media.disabled") : t("tasks.nonePending");
+    state === "jumping"
+      ? t("tasks.jumping")
+      : state === "disabled"
+        ? t("media.disabled")
+        : state === "invalid"
+          ? t("tasks.settingsInvalid")
+          : t("tasks.nonePending");
   return (
     <View style={{ flex: 1, padding: layout.compact ? 16 : 24, backgroundColor: theme.colors.surface0, justifyContent: "center" }}>
       <Text style={{ color: theme.colors.foregroundMuted, fontSize: 13, textAlign: "center" }}>{text}</Text>

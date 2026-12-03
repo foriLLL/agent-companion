@@ -34,6 +34,19 @@ export const MEDIA_CARDS = ["hongguo", "emby"] as const;
 export const mediaCardSchema = z.enum(MEDIA_CARDS);
 export type MediaCardId = z.infer<typeof mediaCardSchema>;
 
+/**
+ * 走字节通道（media.bytes）的方法；其余走 media.call。与 companion-core 的 card-channels.mjs 一致
+ * （tests/request-loop.spec.mjs 校验）。后台在执行前按它校验通道。
+ */
+export const MEDIA_BINARY_OPERATIONS: Readonly<Record<MediaCardId, readonly string[]>> = {
+  hongguo: ["image.load", "playback.hls.fetch"],
+  emby: ["playback.hls.fetch", "resource.load"],
+};
+
+export function isBinaryOperation(card: MediaCardId, operation: string): boolean {
+  return MEDIA_BINARY_OPERATIONS[card].includes(operation);
+}
+
 const targetIdSchema = z.string().regex(/^[A-Za-z0-9_-]{8,64}$/);
 const operationSchema = z.string().regex(/^[a-z][a-z.]{0,63}$/);
 const requestIdSchema = z.string().regex(/^[A-Za-z0-9_-]{1,64}$/);

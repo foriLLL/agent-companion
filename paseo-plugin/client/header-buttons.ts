@@ -56,6 +56,10 @@ export class HeaderButtonRegistry {
     return this.#buttons.has(workspaceId);
   }
 
+  workspaceIds(): string[] {
+    return [...this.#buttons.keys()];
+  }
+
   setCards(cards: CardFlags): void {
     if (this.#cards.hongguo === cards.hongguo && this.#cards.emby === cards.emby) return;
     this.#cards = { hongguo: cards.hongguo, emby: cards.emby };
@@ -93,13 +97,30 @@ interface WorkspaceEntryLike {
 
 type WorkspaceUpdateLike = { kind: "upsert"; workspace: WorkspaceEntryLike } | { kind: "remove"; id: string } | { kind: string };
 
+interface WorkspacePageLike {
+  readonly entries: readonly WorkspaceEntryLike[];
+  readonly pageInfo?: { readonly nextCursor?: string | null } | null;
+}
+
+interface WorkspaceSnapshotObserverLike {
+  snapshot(snapshot: WorkspacePageLike): void;
+  update(message: unknown): void;
+}
+
+interface WorkspaceListOptionsLike {
+  subscribe?: {};
+  page?: { limit: number; cursor?: string };
+}
+
 /** syncHeaderButtons 用到的那部分客户端（测试里用假的）。 */
 export interface HeaderButtonSyncClient {
   readonly paseo: {
     readonly workspaces: {
-      list(options: { subscribe: {} }): Promise<{
-        entries: readonly WorkspaceEntryLike[];
-        subscription?: { release(): unknown } | null;
+      list(options: WorkspaceListOptionsLike): Promise<WorkspacePageLike & {
+        subscription?: {
+          release(): unknown;
+          subscribe?(observer: WorkspaceSnapshotObserverLike): () => void;
+        } | null;
       }>;
       subscribe(handler: (update: WorkspaceUpdateLike) => void): () => void;
     };
@@ -107,42 +128,85 @@ export interface HeaderButtonSyncClient {
   subscribe: PluginClientContext["subscribe"];
 }
 
+/** Paseo 每页最多 200 个工作区。 */
+export const WORKSPACE_PAGE_SIZE = 200;
+
 function isLive(entry: WorkspaceEntryLike): boolean {
   return !entry.archivedAt;
 }
 
+type IdSet = { add(id: string): unknown; delete(id: string): unknown };
+
+function applyUpdate(live: IdSet, update: WorkspaceUpdateLike): void {
+  if (update.kind === "upsert" && "workspace" in update) {
+    if (isLive(update.workspace)) live.add(update.workspace.id);
+    else live.delete(update.workspace.id);
+  } else if (update.kind === "remove" && "id" in update) {
+    live.delete(update.id);
+  }
+}
+
 /**
- * 让标题栏按钮跟着工作区集合与设置走：先订阅增量（不漏掉 list 期间的变化），再 list 一次补齐现有工作区；
- * 新建的工作区补登记，删除 / 归档的撤掉；设置推送更新红果 / Emby 的可见性。返回清理函数。
+ * 让标题栏按钮跟着工作区集合与设置走：
+ * - 先订阅增量（不漏掉 list 期间的变化），再带订阅 list；
+ * - 订阅的每一份快照（首次，以及断线重连后 SDK 重新下发的）都触发一次全量对账：按 pageInfo.nextCursor
+ *   取完所有分页，得到完整的在用工作区集合，再把对账期间收到的增量叠加上去，最后对登记表做增删；
+ * - 平时的增量直接增删；设置推送更新红果 / Emby 的可见性。返回清理函数。
  */
 export function syncHeaderButtons(client: HeaderButtonSyncClient, registry: HeaderButtonRegistry, onError: (error: unknown) => void = () => {}): () => void {
   let stopped = false;
   let release: { release(): unknown } | null = null;
-  const removed = new Set([] as string[]);
+  let stopSnapshots: (() => void) | null = null;
+  let generation = 0;
+  // 正在对账时记下收到的增量，对账完成后叠加到全量集合上。首份快照之前就开始记。
+  let journal: WorkspaceUpdateLike[] | null = [];
   const stopUpdates = client.paseo.workspaces.subscribe((update) => {
     if (stopped) return;
-    if (update.kind === "upsert" && "workspace" in update) {
-      if (isLive(update.workspace)) {
-        removed.delete(update.workspace.id);
-        registry.ensure(update.workspace.id);
-      } else {
-        registry.remove(update.workspace.id);
-      }
-    } else if (update.kind === "remove" && "id" in update) {
-      removed.add(update.id);
-      registry.remove(update.id);
-    }
+    journal?.push(update);
+    applyUpdate({ add: (id) => registry.ensure(id), delete: (id) => registry.remove(id) }, update);
   });
+
+  const reconcile = async (first: WorkspacePageLike) => {
+    const mine = ++generation;
+    const updates = journal ?? [];
+    journal = updates;
+    const live = new Set([] as string[]);
+    let page = first;
+    for (;;) {
+      for (const entry of page.entries) if (isLive(entry)) live.add(entry.id);
+      const cursor = page.pageInfo?.nextCursor;
+      if (!cursor) break;
+      page = await client.paseo.workspaces.list({ page: { limit: WORKSPACE_PAGE_SIZE, cursor } });
+      if (stopped || mine !== generation) return;
+    }
+    if (stopped || mine !== generation) return;
+    journal = null;
+    for (const update of updates) applyUpdate(live, update);
+    for (const id of registry.workspaceIds()) if (!live.has(id)) registry.remove(id);
+    for (const id of live) registry.ensure(id);
+  };
+  const onSnapshot = (snapshot: WorkspacePageLike) => {
+    if (stopped) return;
+    // 重连后的快照：从这一刻起记增量。
+    if (generation > 0) journal = [];
+    reconcile(snapshot).catch((error: unknown) => {
+      if (!stopped) onError(error);
+    });
+  };
+
   client.paseo.workspaces
-    .list({ subscribe: {} })
+    .list({ subscribe: {}, page: { limit: WORKSPACE_PAGE_SIZE } })
     .then((result) => {
       if (stopped) {
         void result.subscription?.release();
         return;
       }
       release = result.subscription ?? null;
-      for (const entry of result.entries) {
-        if (isLive(entry) && !removed.has(entry.id)) registry.ensure(entry.id);
+      if (typeof result.subscription?.subscribe === "function") {
+        // subscribe 会立即投递当前快照，之后每次重连再投递新的快照。
+        stopSnapshots = result.subscription.subscribe({ snapshot: onSnapshot, update: () => undefined });
+      } else {
+        onSnapshot(result);
       }
     })
     .catch(onError);
@@ -152,6 +216,8 @@ export function syncHeaderButtons(client: HeaderButtonSyncClient, registry: Head
   return () => {
     stopped = true;
     stopUpdates();
+    stopSnapshots?.();
+    stopSnapshots = null;
     void Promise.resolve(release?.release()).catch(() => undefined);
     release = null;
     void settings.release().catch(() => undefined);

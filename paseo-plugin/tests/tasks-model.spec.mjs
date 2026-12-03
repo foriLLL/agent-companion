@@ -104,10 +104,23 @@ test("跳转决策：按 ref.key 轮转（同 id 不同 host 不混淆），空�
   assert.deepEqual(decideJump({ ...base, pending }), { action: "jump", target: pending[0] });
   assert.deepEqual(decideJump({ ...base, pending, lastKey: pending[0].key }), { action: "jump", target: pending[1] });
   assert.deepEqual(decideJump({ ...base, pending, lastKey: ref("h2", "same").key }), { action: "jump", target: pending[0] }, "另一台 host 的同 id 不算上次的位置");
-  assert.deepEqual(decideJump({ ...base, pending: [] }), { action: "wait" });
-  assert.deepEqual(decideJump({ ...base, pending: [], elapsedMs: 3000 }), { action: "none" });
+  assert.deepEqual(decideJump({ ...base, pending: [] }), { action: "wait", retryAfterMs: 3000 });
+  assert.deepEqual(decideJump({ ...base, pending: [], elapsedMs: 3000 }), { action: "none", final: true });
   assert.deepEqual(decideJump({ ...base, pending, tasksEnabled: false }), { action: "disabled" });
-  assert.deepEqual(decideJump({ ...base, pending, tasksEnabled: null }), { action: "wait" });
+  assert.deepEqual(decideJump({ ...base, pending, tasksEnabled: null }), { action: "wait", retryAfterMs: null });
   assert.deepEqual(decideJump({ ...base, pending, navigationAvailable: false }), { action: "unsupported" });
   assert.deepEqual(decideJump({ ...base, pending, handledNonce: "n1" }), { action: "idle" });
+});
+
+test("R2-P2-04：设置无效时单独给出结论、不进入等待；显示「暂无」后晚到窗口内的快照仍会跳转", () => {
+  const ref = (hostId, id) => ({ id, hostId, key: JSON.stringify([hostId, id]) });
+  const base = { nonce: "n1", handledNonce: null, navigationAvailable: true, tasksEnabled: null, lastKey: null, elapsedMs: 10_000, graceMs: 3000, lateMs: 30_000 };
+  assert.deepEqual(decideJump({ ...base, settingsInvalid: true, pending: [] }), { action: "invalid" }, "invalid 不再被当成「还在读取」");
+  const ready = { ...base, tasksEnabled: true };
+  assert.deepEqual(decideJump({ ...ready, pending: [], elapsedMs: 1000 }), { action: "wait", retryAfterMs: 2000 });
+  assert.deepEqual(decideJump({ ...ready, pending: [], elapsedMs: 4000 }), { action: "none", final: false }, "宽限期后先显示暂无，但不消费命令");
+  const late = [ref("h1", "late")];
+  assert.deepEqual(decideJump({ ...ready, pending: late, elapsedMs: 4000 }), { action: "jump", target: late[0] }, "第 4 秒晚到的待处理 Agent 仍会跳转");
+  assert.deepEqual(decideJump({ ...ready, pending: [], elapsedMs: 30_000 }), { action: "none", final: true });
+  assert.deepEqual(decideJump({ ...ready, pending: late, elapsedMs: 31_000 }), { action: "none", final: true }, "超过晚到窗口不再自动跳");
 });

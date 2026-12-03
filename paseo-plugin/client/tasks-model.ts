@@ -87,33 +87,46 @@ export interface JumpInput<Ref extends { readonly id: string; readonly key: stri
   readonly navigationAvailable: boolean;
   /** 设置还在读取时为 null。 */
   readonly tasksEnabled: boolean | null;
+  /** 设置文件内容无效（SDK 的 invalid 状态）：单独提示，不当作「还在读取」一直等。 */
+  readonly settingsInvalid?: boolean;
   readonly pending: readonly Ref[];
   readonly lastKey: string | null;
   /** 从收到这个 nonce 起过了多久；列表在冷启动、重连时可能晚到。 */
   readonly elapsedMs: number;
   readonly graceMs: number;
+  /**
+   * 宽限期后先显示「暂无待处理」，但在这个时长内本次命令仍未结束：慢连接下晚到的快照里有待处理 Agent 时照样跳转。
+   * 缺省等于 graceMs（不额外等待）。
+   */
+  readonly lateMs?: number;
 }
 
 export type JumpDecision<Ref> =
   | { readonly action: "idle" }
-  | { readonly action: "wait" }
+  /** retryAfterMs：多久后需要再判断一次（宽限期到点）；null 表示等数据到达即可，不需要定时器。 */
+  | { readonly action: "wait"; readonly retryAfterMs: number | null }
   | { readonly action: "unsupported" }
   | { readonly action: "disabled" }
-  | { readonly action: "none" }
+  | { readonly action: "invalid" }
+  /** final=false：先显示「暂无待处理」，本次命令仍可被晚到的快照触发跳转。 */
+  | { readonly action: "none"; readonly final: boolean }
   | { readonly action: "jump"; readonly target: Ref };
 
 /**
- * 「跳到下一个待处理」这一次该做什么。只有 jump（导航成功）、none（宽限期过了仍没有目标）、
- * disabled、unsupported 才算处理完这个 nonce；wait 时等列表或设置到达再判断。
+ * 「跳到下一个待处理」这一次该做什么。只有 jump（导航成功）、final 的 none、disabled、invalid、unsupported
+ * 才算处理完这个 nonce；wait 时等列表或设置到达再判断。
  */
 export function decideJump<Ref extends { readonly id: string; readonly key: string }>(input: JumpInput<Ref>): JumpDecision<Ref> {
   if (input.handledNonce === input.nonce) return { action: "idle" };
   if (!input.navigationAvailable) return { action: "unsupported" };
-  if (input.tasksEnabled === null) return { action: "wait" };
+  if (input.settingsInvalid) return { action: "invalid" };
+  if (input.tasksEnabled === null) return { action: "wait", retryAfterMs: null };
   if (!input.tasksEnabled) return { action: "disabled" };
+  const lateMs = Math.max(input.graceMs, input.lateMs ?? input.graceMs);
   const target = nextInRotation(input.pending, input.lastKey, (ref) => ref.key);
-  if (target) return { action: "jump", target };
-  return input.elapsedMs < input.graceMs ? { action: "wait" } : { action: "none" };
+  if (target) return input.elapsedMs < lateMs ? { action: "jump", target } : { action: "none", final: true };
+  if (input.elapsedMs < input.graceMs) return { action: "wait", retryAfterMs: input.graceMs - input.elapsedMs };
+  return { action: "none", final: input.elapsedMs >= lateMs };
 }
 
 export function isPendingAgent(agent: TaskAgentLike): boolean {

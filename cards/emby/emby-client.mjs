@@ -111,6 +111,21 @@ export function validateSameOriginResource(baseUrl, input) {
   return resource;
 }
 
+// 资源授权用的规范形式：同源、不带凭证或令牌，路径里没有反斜杠、编码的分隔符 / 点 / NUL、空路径段，去掉片段。
+// 授权表与每一跳重定向都按这个形式比较，上游路由不会把同一个地址解释成别的路径。
+const ENCODED_PATH_SEPARATOR = /%(?:2f|5c|2e|00)/i;
+
+export function canonicalResourceUrl(baseUrl, input) {
+  const raw = input instanceof URL ? input.href : String(input ?? "");
+  if (raw.includes("\\")) throw new EmbyError("UNSAFE_RESOURCE_URL", "媒体资源地址不能包含反斜杠");
+  const url = validateSameOriginResource(baseUrl, raw);
+  if (ENCODED_PATH_SEPARATOR.test(url.pathname) || url.pathname.includes("//")) {
+    throw new EmbyError("UNSAFE_RESOURCE_URL", "媒体资源地址包含编码的路径分隔符或空路径段");
+  }
+  url.hash = "";
+  return url;
+}
+
 function stripSecretQuery(url) {
   for (const key of [...url.searchParams.keys()]) {
     if (SECRET_QUERY_KEYS.has(key.toLowerCase())) url.searchParams.delete(key);
@@ -712,7 +727,8 @@ export class EmbyClient {
     signal,
     token = this.token,
     responseType = "json",
-    maxBytes = DEFAULT_JSON_LIMIT
+    maxBytes = DEFAULT_JSON_LIMIT,
+    authorize = null
   } = {}) {
     const url = path instanceof URL ? path : endpointUrl(this.baseUrl, path, query);
     validateSameOriginResource(this.baseUrl, url);
@@ -740,10 +756,12 @@ export class EmbyClient {
         if (![301, 302, 303, 307, 308].includes(response.status)) break;
         const location = response.headers.get("location");
         await response.body?.cancel();
-        if (!location || redirectCount === 3) {
+        if (!location || redirectCount === 3 || location.includes("\\")) {
           throw new EmbyError("UNSAFE_REDIRECT", "Emby 返回了无效或过多的重定向");
         }
         requestUrl = validateSameOriginResource(this.baseUrl, new URL(location, requestUrl));
+        // 调用方给了授权规则（resource.load）时，每一跳都按同一规则重新授权，不只校验同源。
+        authorize?.(requestUrl);
         if (response.status === 303 || ((response.status === 301 || response.status === 302) && requestMethod === "POST")) {
           requestMethod = "GET";
           requestBody = undefined;
@@ -767,7 +785,17 @@ export class EmbyClient {
       throw new EmbyError(code, message, { retryable: code === "NETWORK_ERROR", cause });
     }
 
-    if (response.url) validateSameOriginResource(this.baseUrl, response.url);
+    if (response.url) {
+      const finalUrl = validateSameOriginResource(this.baseUrl, response.url);
+      if (authorize) {
+        try {
+          authorize(finalUrl);
+        } catch (error) {
+          await response.body?.cancel();
+          throw error;
+        }
+      }
+    }
     if (!response.ok) {
       await response.body?.cancel();
       throw httpError(response.status);
@@ -788,7 +816,14 @@ export class EmbyClient {
       throw new EmbyError("NETWORK_ERROR", "读取 Emby 响应失败", { retryable: true, cause });
     }
     if (responseType === "bytes") {
-      return { bytes, contentType: response.headers.get("content-type") ?? "application/octet-stream", url: response.url || requestUrl.href };
+      const declaredType = response.headers.get("content-type");
+      // contentTypeDeclared：服务器是否真的标了类型。缺省值只是为了下游好处理，不能当作「已确认是媒体」。
+      return {
+        bytes,
+        contentType: declaredType ?? "application/octet-stream",
+        contentTypeDeclared: Boolean(declaredType),
+        url: response.url || requestUrl.href
+      };
     }
     const text = new TextDecoder().decode(bytes);
     if (responseType === "text") {
@@ -955,8 +990,9 @@ export class EmbyClient {
     });
   }
 
-  async loadResource(input, { signal, responseType = "bytes", maxBytes = this.resourceLimit, resourceType } = {}) {
+  async loadResource(input, { signal, responseType = "bytes", maxBytes = this.resourceLimit, resourceType, authorize } = {}) {
     const url = validateSameOriginResource(this.baseUrl, input);
+    authorize?.(url);
     try {
       const semaphore = resourceType === "subtitle"
         ? this.subtitleSemaphore
@@ -964,7 +1000,7 @@ export class EmbyClient {
           ? this.hlsSemaphore
           : this.resourceSemaphore;
       return await semaphore.use(signal, async () => {
-        const result = await this.request(url, { responseType, maxBytes, signal });
+        const result = await this.request(url, { responseType, maxBytes, signal, authorize });
         if (responseType === "text" && (/mpegurl/i.test(result.contentType) || /\.m3u8(?:$|\?)/i.test(result.url))) {
           result.text = sanitizeHlsManifest(result.text, result.url, this.baseUrl);
         }

@@ -20,6 +20,7 @@ import {
   EmbyClient,
   EmbyError,
   assertLoginHostAllowed,
+  canonicalResourceUrl,
   createStreamIdleGuard,
   embyAuthorizationHeader,
   normalizeServerUrl,
@@ -456,29 +457,74 @@ export function toRpcError(error, secrets = []) {
   };
 }
 
-// resource.load 只给界面读封面和 HLS 媒体：请求前按资源类别限定 Emby 路径（图片在 Items/<id>/Images，
-// HLS 在 Videos/ 下），返回后再按类别核对内容类型。同源的其它接口（用户、库、系统信息等 JSON）
-// 即使带着登录凭证也读不到，响应正文不会经二进制通道交给界面。
-const IMAGE_RESOURCE_PATH = /\/items\/[^/]+\/images\//i;
-const HLS_RESOURCE_PATH = /\/videos\//i;
+// resource.load 只给界面读本账号签发过的封面和当前播放会话的 HLS 资源（按签发授权，不按路径片段猜）：
+// - 封面：首页、库、搜索、选集等结果里交给界面的 imageUrl / backdropUrl 按账号登记（有上限）；
+// - HLS：每个远端 HLS 播放会话登记主清单，加载清单时再把它引用的子清单、分片、初始化段、密钥登记到同一会话，
+//   会话停止即失效。
+// 请求前、每一跳重定向和最终地址都先规范化（canonicalResourceUrl）再授权；重定向目标除了已登记的地址，
+// 只允许留在原授权的范围里（同一封面条目的图片路由 / 同一视频的媒体目录）。返回后再按类别核对内容类型，
+// 没标类型的字节不当作媒体。同源的其它接口（用户、库、系统信息等 JSON）即使带着登录凭证也读不到。
+// 独立的 playback.subtitle.load 不走这里，保留自己的字幕格式处理。
+const IMAGE_ROUTE = /^\/items\/([^/]+)\/images\/[^/]+(?:\/\d+)?$/i;
 const HLS_BINARY_CONTENT = /^(?:video\/|audio\/|application\/(?:octet-stream|mp4|x-mpegurl|vnd\.apple\.mpegurl)\b|binary\/octet-stream\b)/i;
+const MAX_IMAGE_GRANTS = 8192;
+const MAX_HLS_GRANTS_PER_PLAYBACK = 20_000;
 
-function resourcePathname(url) {
-  try { return new URL(url, "http://emby.invalid/").pathname; } catch { return ""; }
+function unauthorizedResource() {
+  return new EmbyError("UNSUPPORTED_RESOURCE_URL", "RPC 资源通道只允许加载本账号签发的封面或当前播放的 HLS 资源");
 }
 
-export function assertResourcePath(url, resourceType) {
-  const pathname = resourcePathname(url);
-  const allowed = resourceType === "image" ? IMAGE_RESOURCE_PATH.test(pathname) : HLS_RESOURCE_PATH.test(pathname);
-  if (!allowed) throw new EmbyError("UNSUPPORTED_RESOURCE_URL", "RPC 资源通道只允许加载 Emby 的封面图片或 HLS 媒体地址");
+function canonicalOrNull(baseUrl, input) {
+  try { return canonicalResourceUrl(baseUrl, input); } catch { return null; }
+}
+
+/** 地址在服务器根路径（baseUrl 可能带 /emby 之类的子路径）之下的部分；不在其下返回 null。 */
+function pathUnderBase(baseUrl, url) {
+  const basePath = new URL(baseUrl).pathname.replace(/\/+$/, "");
+  if (!basePath) return url.pathname;
+  if (!url.pathname.toLowerCase().startsWith(`${basePath.toLowerCase()}/`)) return null;
+  return url.pathname.slice(basePath.length);
+}
+
+export function imageRouteItem(baseUrl, url) {
+  const path = pathUnderBase(baseUrl, url);
+  const match = path === null ? null : IMAGE_ROUTE.exec(path);
+  return match ? match[1].toLowerCase() : null;
+}
+
+/** HLS 清单（已经过 sanitizeHlsManifest，都是绝对地址）引用的全部资源地址。 */
+export function hlsManifestUris(text) {
+  const uris = [];
+  for (const line of String(text ?? "").split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    if (!trimmed.startsWith("#")) {
+      uris.push(trimmed);
+      continue;
+    }
+    for (const match of trimmed.matchAll(/URI="([^"]+)"/g)) uris.push(match[1]);
+  }
+  return uris;
+}
+
+function collectIssuedImages(value, out, depth = 0) {
+  if (!value || typeof value !== "object" || depth > 6) return;
+  if (Array.isArray(value)) {
+    for (const entry of value) collectIssuedImages(entry, out, depth + 1);
+    return;
+  }
+  for (const [key, entry] of Object.entries(value)) {
+    if ((key === "imageUrl" || key === "backdropUrl") && typeof entry === "string") out.push(entry);
+    else if (entry && typeof entry === "object") collectIssuedImages(entry, out, depth + 1);
+  }
 }
 
 export function assertResourceResponse(result, resourceType, wantsText) {
   const contentType = String(result?.contentType ?? "").split(";")[0].trim();
   let ok;
-  if (resourceType === "image") ok = /^image\//i.test(contentType);
+  if (resourceType === "image") ok = result?.contentTypeDeclared !== false && /^image\//i.test(contentType);
   else if (wantsText) ok = /^#EXTM3U/.test(String(result?.text ?? "").replace(/^\uFEFF/, "").trimStart());
-  else ok = contentType === "" || HLS_BINARY_CONTENT.test(contentType);
+  else ok = result?.contentTypeDeclared !== false && HLS_BINARY_CONTENT.test(contentType);
   if (!ok) throw new EmbyError("UNEXPECTED_RESOURCE_RESPONSE", "Emby 返回的内容不是预期的图片或 HLS 媒体");
 }
 
@@ -551,15 +597,23 @@ export class EmbyService {
     this.now = now;
     this.homeCache = null;
     this.homeCacheKey = null;
+    // 本账号签发给界面的封面地址（规范形式 → true，按插入顺序淘汰）。账号一变整体作废。
+    this.imageGrants = { account: null, urls: new Map() };
   }
 
   async handleRpc(method, params = {}, context = {}) {
+    const result = await this.#dispatchRpc(method, params, context);
+    this.#recordIssuedResources(method, result);
+    return result;
+  }
+
+  async #dispatchRpc(method, params, context) {
     const signal = context.signal;
     switch (method) {
       case "connection.status": return this.connectionStatus();
       case "auth.login": return this.login(params, { signal });
       case "auth.logout": return this.logout({ signal });
-      case "servers.list": return this.listServers();
+      case "servers.list": return this.listServers({ signal });
       case "servers.switch": return this.switchServer(params, { signal });
       case "servers.remove": return this.removeServer(params, { signal });
       case "home.get": return this.home({ signal, refresh: params?.refresh === true });
@@ -573,7 +627,7 @@ export class EmbyService {
       case "playback.fallback": return this.fallbackToLocalHls(params, { signal });
       case "playback.subtitle.load": return this.loadSubtitle(params, { signal });
       case "playback.subtitle.select": return this.selectSubtitle(params, { signal });
-      case "resource.load": return this.loadResource(params, { signal, binary: context.binaryResponse === true });
+      case "resource.load": return this.loadResource(params, { signal, binary: context.binaryResponse === true, targetId: context.targetId });
       default: throw new EmbyError("METHOD_NOT_FOUND", `不支持的 Emby RPC 方法：${method}`);
     }
   }
@@ -612,21 +666,24 @@ export class EmbyService {
     if (this.serverState?.activeServerKey && this.serverState.activeServerKey !== key) {
       await this.#stopAllBestEffort({ signal });
     }
-    const previousToken = await this.storage.readToken(serverId, userId);
-    await this.storage.saveToken(serverId, userId, accessToken);
-    try {
-      this.serverState = await this.#updateServerState((current) => {
+    // 凭证写入、配置提交与失败回滚在同一把跨进程锁里：另一个进程对同一账号的登录 / 移除 / 401 清理
+    // 不会插在中间，回滚也只会恢复到锁内读到的那一代。
+    this.serverState = await this.#withStorageLock(async (transaction) => {
+      const previousToken = await this.storage.readToken(serverId, userId);
+      await this.storage.saveToken(serverId, userId, accessToken);
+      try {
+        const current = await transaction.loadState();
         const servers = [...(current?.servers ?? [])];
         const existingIndex = servers.findIndex((entry) => embyServerKey(entry) === key);
         if (existingIndex >= 0) servers[existingIndex] = config;
         else servers.push(config);
-        return { activeServerKey: key, servers };
-      });
-    } catch (error) {
-      if (previousToken) await this.storage.saveToken(serverId, userId, previousToken).catch(() => {});
-      else await this.storage.deleteToken(serverId, userId).catch(() => {});
-      throw error;
-    }
+        return await transaction.saveState({ activeServerKey: key, servers });
+      } catch (error) {
+        if (previousToken) await this.storage.saveToken(serverId, userId, previousToken).catch(() => {});
+        else await this.storage.deleteToken(serverId, userId).catch(() => {});
+        throw error;
+      }
+    });
     this.config = config;
     this.token = accessToken;
     this.client?.close?.();
@@ -644,7 +701,8 @@ export class EmbyService {
     await this.#stopAllBestEffort({ signal });
     const config = this.config;
     if (config) {
-      await this.storage.deleteToken(config.serverId, config.userId);
+      // 只删本进程在用的这一代凭证：另一个进程刚为同一账号重新登录得到的新凭证不受影响。
+      await this.#deleteTokenGeneration(config, this.token);
       // 内存态与磁盘缓存都清空：登出后不应在盘上残留私有库标题/缩略图。
       await this.storage.clearHomeCache?.(config.serverId, config.userId).catch(() => {});
     }
@@ -657,16 +715,17 @@ export class EmbyService {
     return this.#statusDto();
   }
 
-  async listServers() {
+  async listServers({ signal } = {}) {
     await this.#loadStoredSession();
-    // 服务器列表可能被另一个进程改过（共用 emby.json）：列表以磁盘为准，当前会话不变。
+    // 服务器列表可能被另一个进程改过（共用 emby.json）：列表以磁盘为准；「当前服务器」以本进程实际加载的连接为准。
     if (typeof this.storage.loadState === "function") {
       const latest = await this.storage.loadState().catch(() => null);
-      if (latest) this.serverState = { ...latest, activeServerKey: this.serverState?.activeServerKey ?? latest.activeServerKey };
+      if (latest) await this.#reconcileLocalServer(latest, { signal });
     }
+    const localKey = this.config ? embyServerKey(this.config) : null;
     const servers = await Promise.all((this.serverState?.servers ?? []).map(async (config) => {
       const key = embyServerKey(config);
-      const hasToken = key === this.serverState?.activeServerKey
+      const hasToken = key === localKey
         ? Boolean(this.token)
         : Boolean(await this.storage.readToken(config.serverId, config.userId));
       return {
@@ -675,7 +734,7 @@ export class EmbyService {
         username: config.username,
         serverId: config.serverId,
         userId: config.userId,
-        active: key === this.serverState?.activeServerKey,
+        active: key === localKey,
         connected: hasToken
       };
     }));
@@ -685,25 +744,55 @@ export class EmbyService {
   async switchServer(params, { signal } = {}) {
     const key = requiredString(params, "serverKey", "缺少要切换的 Emby 服务器");
     await this.#loadStoredSession();
+    if (typeof this.storage.loadState === "function") {
+      const latest = await this.storage.loadState().catch(() => null);
+      if (latest) this.serverState = { ...latest, activeServerKey: this.serverState?.activeServerKey ?? latest.activeServerKey };
+    }
     const config = this.serverState?.servers?.find((entry) => embyServerKey(entry) === key);
     if (!config) throw new EmbyError("SERVER_NOT_FOUND", "保存的 Emby 服务器不存在");
-    if (key !== this.serverState.activeServerKey) {
-      await this.#stopAllBestEffort({ signal });
+    // 只有本进程确实已经连着这台（同一份配置、有 client）才跳过；本地连接缺失或配置变了都重建。
+    const alreadyConnected = this.config && this.client && this.token
+      && embyServerKey(this.config) === key
+      && this.config.baseUrl === config.baseUrl
+      && this.config.deviceId === config.deviceId;
+    if (!alreadyConnected) {
+      if (this.config && embyServerKey(this.config) !== key) await this.#stopAllBestEffort({ signal });
       this.serverState = await this.#updateServerState((current) => {
         if (!current?.servers?.some((entry) => embyServerKey(entry) === key)) {
           throw new EmbyError("SERVER_NOT_FOUND", "保存的 Emby 服务器不存在");
         }
         return { ...current, activeServerKey: key };
       });
-      this.config = config;
-      this.token = await this.storage.readToken(config.serverId, config.userId);
-      this.client?.close?.();
-      this.client = this.token
-        ? this.clientFactory({ baseUrl: config.baseUrl, deviceId: config.deviceId, token: this.token })
-        : null;
-      this.itemPositions.clear();
+      await this.#connectLocal(this.serverState.servers.find((entry) => embyServerKey(entry) === key) ?? config);
     }
     return this.#statusDto();
+  }
+
+  // 用磁盘上的最新列表校正本进程的连接：本地没有连接时采用磁盘上的活动服务器（与启动时一致）；
+  // 本地连着的服务器已被别的进程移除或改了地址时，停掉它的播放并按磁盘重建。
+  async #reconcileLocalServer(latest, { signal } = {}) {
+    const localKey = this.config ? embyServerKey(this.config) : null;
+    const onDisk = localKey ? latest.servers.find((entry) => embyServerKey(entry) === localKey) : null;
+    if (this.config && onDisk && onDisk.baseUrl === this.config.baseUrl && onDisk.deviceId === this.config.deviceId) {
+      this.serverState = { ...latest, activeServerKey: localKey };
+      return;
+    }
+    if (this.config && this.playbacks.size > 0) await this.#stopAllBestEffort({ signal });
+    const adopt = onDisk
+      ?? latest.servers.find((entry) => embyServerKey(entry) === latest.activeServerKey)
+      ?? null;
+    this.serverState = { ...latest, activeServerKey: adopt ? embyServerKey(adopt) : null };
+    await this.#connectLocal(adopt);
+  }
+
+  async #connectLocal(config) {
+    this.config = config ?? null;
+    this.token = config ? await this.storage.readToken(config.serverId, config.userId) : null;
+    this.client?.close?.();
+    this.client = config && this.token
+      ? this.clientFactory({ baseUrl: config.baseUrl, deviceId: config.deviceId, token: this.token })
+      : null;
+    this.itemPositions.clear();
   }
 
   async removeServer(params, { signal } = {}) {
@@ -713,12 +802,17 @@ export class EmbyService {
     if (!removed) throw new EmbyError("SERVER_NOT_FOUND", "保存的 Emby 服务器不存在");
     if (key === this.serverState.activeServerKey) await this.#stopAllBestEffort({ signal });
     const previousActive = this.serverState.activeServerKey;
-    const written = await this.#updateServerState((current) => {
+    // 移除配置与删除凭证在同一把锁里：释放锁之前别的进程不能为同一账号重新登录，
+    // 之后的重新登录写入的新凭证也不会再被这里删掉。
+    const written = await this.#withStorageLock(async (transaction) => {
+      const current = await transaction.loadState();
       const servers = (current?.servers ?? []).filter((entry) => embyServerKey(entry) !== key);
       const activeServerKey = key === current?.activeServerKey || !servers.some((entry) => embyServerKey(entry) === current?.activeServerKey)
         ? (servers[0] ? embyServerKey(servers[0]) : null)
         : current.activeServerKey;
-      return { activeServerKey, servers };
+      const saved = await transaction.saveState({ activeServerKey, servers });
+      await this.storage.deleteToken(removed.serverId, removed.userId);
+      return saved;
     });
     // 本进程正在用的服务器没被移除时保持不变（磁盘上的活动服务器可能已被另一个进程切走）。
     const servers = written.servers;
@@ -735,7 +829,6 @@ export class EmbyService {
       ? this.clientFactory({ baseUrl: this.config.baseUrl, deviceId: this.config.deviceId, token: this.token })
       : null;
     this.itemPositions.clear();
-    await this.storage.deleteToken(removed.serverId, removed.userId);
     // 与 logout 一致：被移除服务器的首页缓存（内存与磁盘）一并清掉，不在盘上残留私有库标题/缩略图。
     // 磁盘缓存同一时刻只存一个服务器的数据，按 serverId/userId 判断是不是被移除的这台。
     const removedCacheKey = `${removed.serverId}:${removed.userId}`;
@@ -1411,7 +1504,7 @@ export class EmbyService {
     return { playbackId, stopped: true };
   }
 
-  async loadResource(params, { signal, binary = false } = {}) {
+  async loadResource(params, { signal, binary = false, targetId } = {}) {
     const url = requiredString(params, "url", "缺少资源地址");
     const resourceType = params?.resourceType;
     if (resourceType !== "image" && resourceType !== "hls") {
@@ -1419,15 +1512,22 @@ export class EmbyService {
     }
     const wantsText = resourceType === "hls"
       && (params?.responseType === "text" || /\.m3u8(?:$|\?)/i.test(url));
-    assertResourcePath(url, resourceType);
-    return this.#withSession(async (client) => {
-      const result = await client.loadResource(url, {
+    return this.#withSession(async (client, config) => {
+      const grant = this.#authorizeResource(client, config, url, resourceType, targetId);
+      const result = await client.loadResource(grant.url.href, {
         signal,
         responseType: wantsText ? "text" : "bytes",
         resourceType,
+        authorize: grant.authorize,
         maxBytes: Math.min(DEFAULT_RESOURCE_LIMIT, Math.max(1, Number(params?.maxBytes) || DEFAULT_RESOURCE_LIMIT))
       });
+      // 底层 client 不一定支持 authorize（测试替身、旧实现）：最终地址在这里再授权一次。
+      if (result?.url) grant.authorize(result.url);
       assertResourceResponse(result, resourceType, wantsText);
+      if (wantsText && grant.session) {
+        // 清单引用的子清单、分片、初始化段、密钥登记到同一播放会话，哪怕不在 Videos/ 之下。
+        for (const uri of hlsManifestUris(result.text)) this.#grantHls(client.baseUrl, grant.session, uri);
+      }
       if (wantsText) return { data: result.text, encoding: "utf8", contentType: result.contentType, url: result.url };
       return binary
         ? { data: toUint8Array(result.bytes), encoding: "binary", contentType: result.contentType, url: result.url }
@@ -1436,9 +1536,10 @@ export class EmbyService {
   }
 
   async disposeTarget(targetId) {
+    // 先同步记下这一代的播放，再等会话加载：等待期间同一 targetId 新打开的播放不在本次清理范围内。
+    const sessions = [...this.playbacks.values()].filter((session) => session.targetId === targetId);
     await this.#loadStoredSession();
     if (!this.client) return;
-    const sessions = [...this.playbacks.values()].filter((session) => session.targetId === targetId);
     const results = await Promise.allSettled(
       sessions.map((session) => this.#stopOneWithRetry(this.client, session))
     );
@@ -1545,6 +1646,90 @@ export class EmbyService {
     };
   }
 
+  #accountKey(config) {
+    return config ? `${config.baseUrl}\n${config.serverId}\n${config.userId}` : null;
+  }
+
+  #imageGrantsFor(config) {
+    const account = this.#accountKey(config);
+    if (this.imageGrants.account !== account) this.imageGrants = { account, urls: new Map() };
+    return this.imageGrants.urls;
+  }
+
+  // 结果里交给界面的封面按账号登记；远端 HLS 播放的主清单登记到对应播放会话。
+  #recordIssuedResources(method, result) {
+    if (!result || typeof result !== "object" || method === "resource.load") return;
+    const config = this.config;
+    const baseUrl = config?.baseUrl;
+    if (!baseUrl) return;
+    const images = [];
+    collectIssuedImages(result, images);
+    if (images.length > 0) {
+      const grants = this.#imageGrantsFor(config);
+      for (const image of images) {
+        const url = canonicalOrNull(baseUrl, image);
+        if (!url || !imageRouteItem(baseUrl, url)) continue;
+        grants.delete(url.href);
+        grants.set(url.href, true);
+      }
+      while (grants.size > MAX_IMAGE_GRANTS) grants.delete(grants.keys().next().value);
+    }
+    if (typeof result.playbackId === "string" && typeof result.hlsUrl === "string") {
+      const session = this.playbacks.get(result.playbackId);
+      if (session?.streamMode === "hls") this.#grantHls(baseUrl, session, result.hlsUrl);
+    }
+  }
+
+  #grantHls(baseUrl, session, input) {
+    const url = canonicalOrNull(baseUrl, input);
+    if (!url) return;
+    session.resourceGrants ??= new Set();
+    session.resourceGrants.delete(url.href);
+    session.resourceGrants.add(url.href);
+    while (session.resourceGrants.size > MAX_HLS_GRANTS_PER_PLAYBACK) {
+      session.resourceGrants.delete(session.resourceGrants.values().next().value);
+    }
+  }
+
+  // 返回 { url, session?, authorize }：url 是规范地址；authorize 用于每一跳重定向与最终地址。
+  #authorizeResource(client, config, input, resourceType, targetId) {
+    const baseUrl = client.baseUrl;
+    let url;
+    try {
+      url = canonicalResourceUrl(baseUrl, input);
+    } catch {
+      throw unauthorizedResource();
+    }
+    if (resourceType === "image") {
+      const grants = this.#imageGrantsFor(config);
+      const itemId = imageRouteItem(baseUrl, url);
+      if (!itemId || !grants.has(url.href)) throw unauthorizedResource();
+      return {
+        url,
+        authorize: (hop) => {
+          const next = canonicalOrNull(baseUrl, hop);
+          if (!next || !(grants.has(next.href) || imageRouteItem(baseUrl, next) === itemId)) throw unauthorizedResource();
+        }
+      };
+    }
+    const session = [...this.playbacks.values()].find((candidate) => candidate.streamMode === "hls"
+      && candidate.resourceGrants?.has(url.href)
+      && (!targetId || !candidate.targetId || candidate.targetId === targetId));
+    if (!session) throw unauthorizedResource();
+    const basePath = new URL(baseUrl).pathname.replace(/\/+$/, "");
+    const mediaPrefix = `${basePath}/videos/${encodeURIComponent(session.itemId)}/`.toLowerCase();
+    return {
+      url,
+      session,
+      authorize: (hop) => {
+        const next = canonicalOrNull(baseUrl, hop);
+        const allowed = next && this.playbacks.get(session.playbackId) === session
+          && (session.resourceGrants?.has(next.href) || next.pathname.toLowerCase().startsWith(mediaPrefix));
+        if (!allowed) throw unauthorizedResource();
+      }
+    };
+  }
+
   async #withSession(operation) {
     await this.#loadStoredSession();
     if (!this.config || !this.client || !this.token) {
@@ -1555,18 +1740,43 @@ export class EmbyService {
     // 新服务器的 token 或置空新 client（否则有效登录被误清、新服务器显示未连接）。
     const client = this.client;
     const config = this.config;
+    const token = this.token;
     try {
       return await operation(client, config);
     } catch (error) {
       if (error?.code === "UNAUTHORIZED" && this.client === client) {
-        await this.storage.deleteToken(config.serverId, config.userId).catch(() => {});
-        this.token = null;
-        client.close?.();
-        this.client = null;
-        this.itemPositions.clear();
+        // 只删发起这次请求所用的那一代凭证：另一个进程可能已为同一账号重新登录。
+        await this.#deleteTokenGeneration(config, token).catch(() => {});
+        if (this.client === client) {
+          this.token = null;
+          client.close?.();
+          this.client = null;
+          this.itemPositions.clear();
+        }
       }
       throw error;
     }
+  }
+
+  // 锁内重读凭证，与 token 相同才删除（没有凭证或已被换成新一代时保持不动）。
+  async #deleteTokenGeneration(config, token) {
+    if (!token) return false;
+    return this.#withStorageLock(async () => {
+      const stored = await this.storage.readToken(config.serverId, config.userId);
+      if (stored !== token) return false;
+      await this.storage.deleteToken(config.serverId, config.userId);
+      return true;
+    });
+  }
+
+  // 存储支持跨进程锁（EmbyStorage.withLock）时在锁内执行；测试替身等简单存储退回内存状态。
+  async #withStorageLock(operation) {
+    if (typeof this.storage.withLock === "function") return this.storage.withLock(operation);
+    return operation({
+      loadState: async () => (typeof this.storage.loadState === "function" ? await this.storage.loadState() : null)
+        ?? this.serverState ?? { version: 2, activeServerKey: null, servers: [] },
+      saveState: (state) => this.#saveServerState(state)
+    });
   }
 
   async #metadataRequest(label, operation, { signal } = {}) {

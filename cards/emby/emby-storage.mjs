@@ -166,11 +166,19 @@ export class EmbyStorage {
    * 不会用旧快照覆盖对方刚加的服务器。返回写入后的状态。
    */
   async updateState(mutator) {
-    return withFileLock(this.configPath, async () => {
-      const current = await this.loadState() ?? { version: 2, activeServerKey: null, servers: [] };
-      const next = await mutator(current);
-      return this.saveState(next);
-    }, {
+    return this.withLock(async (transaction) => transaction.saveState(await mutator(await transaction.loadState())));
+  }
+
+  /**
+   * 持有 emby.json 的跨进程锁执行 operation(transaction)。同一账号的凭证写入 / 删除与配置提交、失败回滚都放在
+   * 这一把锁里：另一个进程的登录、移除、401 清理不会插进「改配置」与「改凭证」之间。
+   * transaction 的 loadState / saveState 不再加锁（已经持有）；凭证仍用 readToken / saveToken / deleteToken。
+   */
+  async withLock(operation) {
+    return withFileLock(this.configPath, () => operation({
+      loadState: async () => await this.loadState() ?? { version: 2, activeServerKey: null, servers: [] },
+      saveState: (state) => this.saveState(state)
+    }), {
       timeoutMs: 5000,
       randomUUIDImpl: this.randomUUIDImpl,
       onTimeout: () => new EmbyError("CONFIG_LOCKED", "Emby 配置正被其他进程写入，请稍后重试", { retryable: true })

@@ -145,14 +145,20 @@ Codex 每次升级都可能改掉类名、data 属性、DOM 层级和打包方�
 - `paseo-plugin/` 是 Paseo 插件 `agent-companion`（Paseo >= 0.18.2）：根目录只放 `index.client.tsx` / `index.server.ts`，
   其余在 `client/`、`server/`、`shared/`；任务视图、徽标、提醒用 Paseo 原生状态（`useAgents` 等）与 hooks，
   不读 rollout / 数据库；「长任务先列计划」走 `agent.open.before` 的 `appendSystemPrompt`，不改 `~/.codex` 下任何文件。
-- Paseo 编译器不允许相对路径跨出插件目录，共享代码经 `packages/companion-core`（`file:` 依赖）交给插件：
+- Paseo 编译器不允许相对路径跨出插件目录，共享代码由 `packages/companion-core` 的源码构建后**实体化**进插件：
   `scripts/build-paseo-core.mjs`（`npm run build` in `paseo-plugin/`）用 Bun 把 `src/server.mjs` / `src/web.mjs`
-  连同仓库里的卡片代码打成 `dist/`。Paseo 以 eval 执行后台（没有 `import.meta.url`、拿不到插件目录），而且托管安装
-  是在临时目录构建后整体改名搬走，所以产物里**不能有任何构建机绝对路径**（构建脚本会检查）：openhongguo 运行时
-  brotli 压缩后内嵌进 `server.mjs`，后台启动时 `ensureHongguoRuntime()` 按内容哈希解到数据目录 `paseo/openhongguo/`。
+  连同仓库里的卡片代码打包，先写到同级临时目录、处理完再整体改名为 `paseo-plugin/node_modules/@agent-companion/companion-core`
+  （真实目录，不是 symlink / junction）。插件 `package.json` 不能有 `file:` / `link:` 依赖：Windows 上 npm 用指向绝对路径的
+  junction 实现它们，Paseo 托管安装在临时目录 build 后整体 `rename` 搬走，junction 就悬空了（`tests/package.spec.mjs` 模拟搬移检查）。
+  插件里的 `npm ci` 会清空 `node_modules`，所以要先 `npm ci` 再 `npm run build`。
+  Paseo 以 eval 执行后台（没有 `import.meta.url`、拿不到插件目录），所以产物里**不能有任何构建机绝对路径**（构建脚本会检查）：
+  openhongguo 运行时 brotli 压缩后内嵌进 `server.mjs`，后台启动时 `ensureHongguoRuntime()` 按内容哈希解到数据目录
+  `paseo/openhongguo/`（复用前校验全部文件的摘要，损坏时按哈希加锁串行修复）。
   改了卡片后台或界面要重新构建再 `paseo plugin reload agent-companion`。
-- `paseo-plugin.json` 的 `build` 是托管安装（Git / npm / registry）时的构建步骤（根目录 `npm ci`、插件 `npm ci`、
-  `npm run build`）；目录安装不跑它，需要先手动构建。CI 的 `paseo-plugin` job 跑同样的步骤再 typecheck 与插件用例。
+- `paseo-plugin.json` 的 `build` 是托管安装（Git / npm / registry）时的构建步骤：根目录 `npm ci --include=dev`（Bun 是根目录的
+  开发依赖，daemon 环境里 `NODE_ENV=production` / `omit=dev` 时不加这个就装不上）、`npm run build`；目录安装不跑它，需要先手动构建。
+  `scripts/run-paseo-plugin-build.mjs` 按 manifest 原样执行这些步骤；CI 的 `paseo-plugin` job（Ubuntu + Windows）在
+  `NODE_ENV=production` 下跑它，再 typecheck 与插件用例。
 - `client/` 里只有 `client/web.ts` 能碰 DOM（懒加载 `companion-core/web`，只在 `Platform.OS === "web"` 时 require）；
   其它文件不出现 DOM 全局、HTML 标签、`className=`、`onClick=`，tsconfig 不加 DOM lib。
   自定义侧栏视图（`addSidebarView`）里不能用宿主的 `SidebarRow`（它要求侧栏条目上下文，否则抛错），用 RN 原生组件；
@@ -163,7 +169,15 @@ Codex 每次升级都可能改掉类名、data 属性、DOM 层级和打包方�
   会话被回收后重建换新值，客户端据此重挂卡片），断开后宽限回收，关闭卡片或插件停止时全部回收；
   面板的渲染 effect 只管 DOM，只有 targetId 换掉或面板卸载才 `media.release`。
 - Paseo 插件 RPC 在 daemon 侧 30 秒超时：客户端每个媒体请求带 `requestId`，后台最多等 `MEDIA_WAIT_MS`（20 秒）就回 pending，
-  客户端带同一个 requestId 续取（`shared/request-loop.ts`）；卡片取消 / 超时 / 卸载时经 `media.cancel` 中止后台的这一个请求。
+  客户端带同一个 requestId 续取（`shared/request-loop.ts`）；卡片取消 / 超时 / 卸载、传输本身失败时经 `media.cancel` 中止后台的这一个请求。
+  续取时参数摘要必须一致（否则 `REQUEST_CONFLICT`），方法必须走对通道（`MEDIA_BINARY_OPERATIONS` 与
+  `companion-core/src/card-channels.mjs` 一致，错了在执行前就回 `RPC_CHANNEL_MISMATCH`）。会产生资源的请求（`playback.open`）
+  在结果交给客户端之前被取消或放弃时，后台按结果里的 `playbackId` 调 `playback.stop` 回收；每个请求结束都解绑面板 signal 上的监听。
+- 切换界面语言不重挂卡片：卡片与播放器保留（被销毁的卡片发不出 `playback.stop`），卡片里的文案在下次挂载时换成新语言。
+- Emby `resource.load` 按签发授权：封面按账号登记（结果里交给界面的 `imageUrl` / `backdropUrl`），HLS 按播放会话登记主清单
+  及其引用的子资源，停止即失效；请求前、每一跳重定向和最终地址都经 `canonicalResourceUrl` 规范化后授权，没标类型的字节不当作媒体。
+  同一账号的凭证写入 / 删除与配置提交、失败回滚共用 `EmbyStorage.withLock`；401 与登出只删发起请求所用的那一代凭证；
+  「当前服务器」以本进程实际加载的连接为准，本地连接缺失或配置变化时重建。
 - Emby 在插件里用 `new EmbyStorage({ strictSecrets: true })`：AccessToken 只进系统凭证库，Linux 没有 Secret Service 时登录报
   `CREDENTIAL_STORE_UNAVAILABLE`，不退回明文文件。插件设置里不存任何凭证。与注入版共用 `emby.json` 和红果片单，
   写入走跨进程文件锁（`src/platform/file-lock.mjs`，经 `sdk/service.mjs` 导出给卡片）+ 重读合并。
