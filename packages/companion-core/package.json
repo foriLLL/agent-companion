@@ -1,0 +1,26 @@
+{
+  "name": "@agent-companion/companion-core",
+  "version": "0.6.0",
+  "private": true,
+  "type": "module",
+  "description": "Agent Companion 的共享核心：把仓库里的红果 / Emby 后台服务与卡片界面打成自包含产物，供 Paseo 插件以依赖包形式引用",
+  "license": "MIT",
+  "exports": {
+    "./server": {
+      "types": "./types/server.d.ts",
+      "default": "./dist/server.mjs"
+    },
+    "./web": {
+      "types": "./types/web.d.ts",
+      "default": "./dist/web.mjs"
+    },
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "dist/",
+    "types/"
+  ],
+  "scripts": {
+    "build": "node ../../scripts/build-paseo-core.mjs"
+  }
+}
