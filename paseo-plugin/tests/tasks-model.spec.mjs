@@ -7,6 +7,7 @@ import {
   badgesFromCounts,
   compareTasks,
   isHandled,
+  decideJump,
   nextInRotation,
   nextPendingAgent,
   taskGroup,
@@ -94,4 +95,19 @@ test("targetId：符合后台校验的格式，且彼此不同", () => {
   assert.match(id, /^[A-Za-z0-9_-]{8,64}$/);
   assert.notEqual(createTargetId(), id);
   assert.equal(createTargetId(() => 0, () => 36), "t100000000000000000");
+});
+
+test("跳转决策：按 ref.key 轮转（同 id 不同 host 不混淆），空列表在宽限期内等待，只有结论才消费 nonce", () => {
+  const ref = (hostId, id) => ({ id, hostId, key: JSON.stringify([hostId, id]) });
+  const base = { nonce: "n1", handledNonce: null, navigationAvailable: true, tasksEnabled: true, lastKey: null, elapsedMs: 0, graceMs: 3000 };
+  const pending = [ref("h1", "same"), ref("h1", "b")];
+  assert.deepEqual(decideJump({ ...base, pending }), { action: "jump", target: pending[0] });
+  assert.deepEqual(decideJump({ ...base, pending, lastKey: pending[0].key }), { action: "jump", target: pending[1] });
+  assert.deepEqual(decideJump({ ...base, pending, lastKey: ref("h2", "same").key }), { action: "jump", target: pending[0] }, "另一台 host 的同 id 不算上次的位置");
+  assert.deepEqual(decideJump({ ...base, pending: [] }), { action: "wait" });
+  assert.deepEqual(decideJump({ ...base, pending: [], elapsedMs: 3000 }), { action: "none" });
+  assert.deepEqual(decideJump({ ...base, pending, tasksEnabled: false }), { action: "disabled" });
+  assert.deepEqual(decideJump({ ...base, pending, tasksEnabled: null }), { action: "wait" });
+  assert.deepEqual(decideJump({ ...base, pending, navigationAvailable: false }), { action: "unsupported" });
+  assert.deepEqual(decideJump({ ...base, pending, handledNonce: "n1" }), { action: "idle" });
 });

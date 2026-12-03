@@ -10,7 +10,9 @@ import { createEffects } from "../../../src/renderer/platform/effects.mjs";
 import { createStore } from "../../../src/renderer/platform/storage.mjs";
 import { createTranslator } from "../../../src/renderer/platform/i18n.mjs";
 
-const DEFAULT_TIMEOUT_MS = 70_000;
+import { bareOperation, createCardRpc as createScopedRpc } from "./card-rpc.mjs";
+
+export { bareOperation };
 
 // 卡片描述与原 manifest 一致；只有这两张卡片有界面在 Paseo 里复用。
 // binary：返回字节的方法，走插件的二进制 RPC（顶层 Uint8Array），不再 base64。
@@ -21,7 +23,8 @@ export const CARD_DEFINITIONS = Object.freeze({
       id: "hongguo", title: "红果短剧", titles: { en: "Hongguo" }, version: 1,
       state: { scope: "target", version: 1 }, capabilities: ["rpc", "storage"]
     }),
-    binary: new Set(["image.load", "playback.hls.fetch"])
+    binary: new Set(["image.load", "playback.hls.fetch"]),
+    cleanup: new Set(["playback.stop"])
   }),
   emby: Object.freeze({
     mount: mountEmby,
@@ -29,15 +32,10 @@ export const CARD_DEFINITIONS = Object.freeze({
       id: "emby", title: "Emby", titles: { en: "Emby" }, version: 1,
       state: { scope: "target", version: 1 }, capabilities: ["rpc", "storage"]
     }),
-    binary: new Set(["playback.hls.fetch", "resource.load"])
+    binary: new Set(["playback.hls.fetch", "resource.load"]),
+    cleanup: new Set(["playback.stop"])
   })
 });
-
-/** 渲染层的方法名：红果写成 hongguo.home，Emby 写成 home.get；统一去掉卡片前缀。 */
-export function bareOperation(cardId, method) {
-  const name = String(method ?? "");
-  return name.startsWith(`${cardId}.`) ? name.slice(cardId.length + 1) : name;
-}
 
 export function isBinaryOperation(cardId, method) {
   return CARD_DEFINITIONS[cardId]?.binary.has(bareOperation(cardId, method)) === true;
@@ -47,51 +45,10 @@ function rpcError(code, message, retryable = false) {
   return Object.assign(new Error(message), { code, retryable });
 }
 
-/**
- * 与 src/renderer/platform/rpc-client.mjs 的 scoped() 同形：call(method, params) 返回 Promise，
- * call.request 返回 { id, promise, cancel }，call.cancel(id) 取消。Paseo 的插件 RPC 不能中途撤销，
- * 取消只让本地 Promise 以 ABORTED 结束，后台随会话结束（disposeTarget）回收资源。
- */
-export function createCardRpc({ cardId, transport, signal, timeoutMs = DEFAULT_TIMEOUT_MS }) {
-  const pending = new Map();
-  let sequence = 0;
-  function request(method, params = {}, options = {}) {
-    const id = `${cardId}-${++sequence}`;
-    let abortRequest = () => {};
-    const promise = new Promise((resolve, reject) => {
-      let settled = false;
-      let timer = null;
-      const signals = [...new Set([signal, options.signal].filter(Boolean))];
-      const finish = (error, value) => {
-        if (settled) return;
-        settled = true;
-        pending.delete(id);
-        if (timer) clearTimeout(timer);
-        for (const item of signals) item.removeEventListener("abort", abort);
-        if (error) reject(error); else resolve(value);
-      };
-      const abort = () => finish(rpcError("ABORTED", "请求已取消"));
-      abortRequest = abort;
-      if (signals.some((item) => item.aborted)) { finish(rpcError("ABORTED", "卡片已卸载")); return; }
-      pending.set(id, abort);
-      for (const item of signals) item.addEventListener("abort", abort, { once: true });
-      timer = setTimeout(() => finish(rpcError("RPC_TIMEOUT", `${method} 请求超时`, true)), options.timeoutMs ?? timeoutMs);
-      const operation = bareOperation(cardId, method);
-      let sent;
-      try {
-        sent = transport({ operation, params: params ?? {}, binary: isBinaryOperation(cardId, operation) });
-      } catch (error) {
-        finish(error);
-        return;
-      }
-      Promise.resolve(sent).then((value) => finish(null, value), (error) => finish(error));
-    });
-    return { id, promise, cancel: () => abortRequest() };
-  }
-  const call = (method, params, options) => request(method, params, options).promise;
-  call.request = request;
-  call.cancel = (id) => pending.get(id)?.();
-  return call;
+/** 按卡片定义建 rpc：二进制方法与清理方法来自 CARD_DEFINITIONS。 */
+export function createCardRpc({ cardId, transport, signal, timeoutMs }) {
+  const definition = CARD_DEFINITIONS[cardId];
+  return createScopedRpc({ cardId, transport, signal, timeoutMs, binary: definition?.binary, cleanup: definition?.cleanup });
 }
 
 /** 本地存档：与原平台同一个 createStore，落在 localStorage（设备本地，用于倍速之类的偏好）。 */
@@ -213,7 +170,8 @@ const ROOT_STYLE = ":host{display:block;height:100%;background:var(--cc-card-bg)
  * 卡片画在自建子节点的 ShadowRoot 里，不改 View 自己的 style / class；卸载时整个子节点移除。
  * options:
  *   cardId: "hongguo" | "emby"
- *   transport({ operation, params, binary }) → Promise<result>   插件 RPC（二进制方法已在调用方解开信封）
+ *   transport({ operation, params, binary, signal }) → Promise<result>   插件 RPC（二进制方法已在调用方解开信封；
+ *     signal 在请求被取消 / 超时 / 卡片卸载时中止，transport 据此让后台中止这一个请求）
  *   theme: Paseo theme.colors；locale: "zh-CN" | "en"
  *   onHeader(header)、confirmAction({ title, message, confirmLabel, destructive }) → Promise<boolean>
  *   onError(error)

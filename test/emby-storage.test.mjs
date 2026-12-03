@@ -207,3 +207,32 @@ test("Linux 没有密钥环时 Token 存入配置目录下 0600 的凭证文件"
   assert.equal(await storage.deleteToken("server", "user"), true);
   assert.equal(await storage.readToken("server", "user"), null);
 });
+
+test("strictSecrets：Linux 没有密钥环时登录凭证写入报 CREDENTIAL_STORE_UNAVAILABLE，不落明文", async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), "agent-companion-emby-strict-"));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const storage = new EmbyStorage({
+    configPath: join(directory, "emby.json"),
+    platform: "linux",
+    strictSecrets: true,
+    secretRunImpl: async () => { throw Object.assign(new Error("Cannot autolaunch D-Bus without X11 $DISPLAY"), { stderr: "Cannot autolaunch D-Bus" }); }
+  });
+  await assert.rejects(storage.saveToken("server", "user", "tok_PLAINTEXT"), (error) => error.code === "CREDENTIAL_STORE_UNAVAILABLE");
+  await assert.rejects(stat(join(directory, "credentials.json")), (error) => error.code === "ENOENT");
+});
+
+test("updateState：两个独立实例并发改 emby.json，各自新增的服务器都保留", async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), "agent-companion-emby-merge-"));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const configPath = join(directory, "emby.json");
+  const server = (id) => ({ baseUrl: `https://${id}.example`, serverId: id, userId: "user", username: "alice", deviceId: "device" });
+  const first = new EmbyStorage({ configPath, execFileImpl: async () => ({ stdout: "" }) });
+  const second = new EmbyStorage({ configPath, execFileImpl: async () => ({ stdout: "" }) });
+  const add = (storage, id) => storage.updateState(async (current) => {
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    return { activeServerKey: embyServerKey(server(id)), servers: [...current.servers, server(id)] };
+  });
+  await Promise.all([add(first, "a"), add(second, "b"), add(first, "c"), add(second, "d")]);
+  const state = await first.loadState();
+  assert.deepEqual(new Set(state.servers.map((entry) => entry.serverId)), new Set(["a", "b", "c", "d"]));
+});

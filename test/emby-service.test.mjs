@@ -139,7 +139,7 @@ Dialogue: 0,0:00:00.00,0:00:01.00,Default,,0,0,0,,ASS 字幕`;
             contentType: "application/vnd.apple.mpegurl",
             url
           }
-        : { bytes: Uint8Array.of(1, 2, 3), contentType: "image/jpeg", url };
+        : { bytes: Uint8Array.of(1, 2, 3), contentType: /\/Images\//i.test(String(url)) ? "image/jpeg" : "video/mp2t", url };
     }
   };
 }
@@ -2518,4 +2518,86 @@ test("本地媒体代理会话级缓存 302 CDN 重定向，跨源剥离认证�
   } finally {
     await service.dispose();
   }
+});
+
+test("resource.load 拒绝封面 / HLS 之外的同源地址，且不发出请求", async () => {
+  const config = { baseUrl: "https://emby.example", serverId: "server", userId: "user", username: "alice", deviceId: "device" };
+  const calls = [];
+  const service = new EmbyService({ storage: new FakeStorage(config, "token"), clientFactory: (settings) => makeClient(settings, calls) });
+  for (const [url, resourceType] of [
+    ["https://emby.example/Users/user/Items?Recursive=true", "image"],
+    ["https://emby.example/System/Info", "hls"],
+    ["https://emby.example/Items/1/PlaybackInfo", "image"]
+  ]) {
+    await assert.rejects(service.handleRpc("resource.load", { url, resourceType }), (error) => error.code === "UNSUPPORTED_RESOURCE_URL");
+  }
+  assert.equal(calls.filter((call) => call.method === "resource").length, 0);
+});
+
+test("resource.load 遇到同源的 JSON 响应时报错，正文不交给界面", async () => {
+  const config = { baseUrl: "https://emby.example", serverId: "server", userId: "user", username: "alice", deviceId: "device" };
+  const secretBody = JSON.stringify({ Name: "私有库", AccessToken: "leak" });
+  const service = new EmbyService({
+    storage: new FakeStorage(config, "token"),
+    clientFactory: (settings) => ({
+      ...makeClient(settings, []),
+      async loadResource(url, options) {
+        return options.responseType === "text"
+          ? { text: secretBody, contentType: "application/json", url }
+          : { bytes: new TextEncoder().encode(secretBody), contentType: "application/json; charset=utf-8", url };
+      }
+    })
+  });
+  for (const params of [
+    { url: "https://emby.example/Items/1/Images/Primary", resourceType: "image" },
+    { url: "https://emby.example/Videos/1/hls1/main/0.ts", resourceType: "hls" },
+    { url: "https://emby.example/Videos/1/main.m3u8", resourceType: "hls" }
+  ]) {
+    await assert.rejects(
+      service.handleRpc("resource.load", params, { binaryResponse: true }),
+      (error) => error.code === "UNEXPECTED_RESOURCE_RESPONSE" && !String(error.message).includes("leak")
+    );
+  }
+});
+
+test("两个独立 EmbyService 实例共用 emby.json 并发登录不同服务器，两台都保留", async (t) => {
+  const { mkdtemp, rm } = await import("node:fs/promises");
+  const { tmpdir } = await import("node:os");
+  const { join } = await import("node:path");
+  const { EmbyStorage } = await import("../cards/emby/emby-storage.mjs");
+  const directory = await mkdtemp(join(tmpdir(), "agent-companion-emby-two-"));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const secrets = new Map();
+  const secretStore = {
+    label: "测试凭证库",
+    read: async (service, account) => secrets.get(`${service}/${account}`) ?? null,
+    write: async (service, account, value) => { secrets.set(`${service}/${account}`, value); },
+    delete: async (service, account) => secrets.delete(`${service}/${account}`)
+  };
+  const create = (serverId) => new EmbyService({
+    storage: new EmbyStorage({ configPath: join(directory, "emby.json"), homeCachePath: join(directory, "home.json"), secretStore }),
+    loginHostGuard: async () => {},
+    hlsProxyFactory: null,
+    ffmpegAvailable: false,
+    clientFactory: () => ({
+      async authenticate() {
+        await new Promise((resolve) => setTimeout(resolve, 5));
+        return { AccessToken: `token-${serverId}`, ServerId: serverId, User: { Id: "user" } };
+      },
+      close() {}
+    })
+  });
+  const codexSide = create("server-a");
+  const paseoSide = create("server-b");
+  // 两边都先读到空列表，再同时登录。
+  await Promise.all([codexSide.handleRpc("servers.list", {}), paseoSide.handleRpc("servers.list", {})]);
+  await Promise.all([
+    codexSide.handleRpc("auth.login", { baseUrl: "https://a.example", username: "alice", password: "pw" }),
+    paseoSide.handleRpc("auth.login", { baseUrl: "https://b.example", username: "alice", password: "pw" })
+  ]);
+  const reader = new EmbyStorage({ configPath: join(directory, "emby.json"), secretStore });
+  const state = await reader.loadState();
+  assert.deepEqual(new Set(state.servers.map((entry) => entry.serverId)), new Set(["server-a", "server-b"]));
+  const listed = await codexSide.handleRpc("servers.list", {});
+  assert.equal(listed.servers.length, 2, "列表以磁盘为准，能看到另一个进程加的服务器");
 });

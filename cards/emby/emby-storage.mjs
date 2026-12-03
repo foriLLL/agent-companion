@@ -5,7 +5,7 @@ import { dirname, join } from "node:path";
 import { randomUUID } from "node:crypto";
 import { promisify } from "node:util";
 import { EmbyError } from "./emby-client.mjs";
-import { companionDataDir, createSecretStore, legacyCompanionDataDir, replaceFile } from "../../sdk/service.mjs";
+import { companionDataDir, createSecretStore, legacyCompanionDataDir, replaceFile, withFileLock } from "../../sdk/service.mjs";
 
 const execFileAsync = promisify(execFile);
 export const KEYCHAIN_SERVICE = "agent-companion.emby";
@@ -90,6 +90,8 @@ export class EmbyStorage {
     this.platform = options.platform ?? process.platform;
     this.secretRunImpl = options.secretRunImpl ?? null;
     this.secretStore = options.secretStore ?? null;
+    // strictSecrets：AccessToken 只进系统凭证库，Linux 没有密钥环时登录报错而不是明文落盘（Paseo 插件）。
+    this.strictSecrets = options.strictSecrets === true;
     this.randomUUIDImpl = options.randomUUIDImpl ?? randomUUID;
   }
 
@@ -156,6 +158,23 @@ export class EmbyStorage {
     else servers.push(safe);
     await this.saveState({ activeServerKey: key, servers });
     return safe;
+  }
+
+  /**
+   * 跨进程「加锁、重读、合并、写回」：mutator 拿到磁盘上的最新状态，返回要写入的新状态。
+   * Codex 注入版与 Paseo 插件共用 emby.json，各自只改动自己这次操作涉及的服务器，
+   * 不会用旧快照覆盖对方刚加的服务器。返回写入后的状态。
+   */
+  async updateState(mutator) {
+    return withFileLock(this.configPath, async () => {
+      const current = await this.loadState() ?? { version: 2, activeServerKey: null, servers: [] };
+      const next = await mutator(current);
+      return this.saveState(next);
+    }, {
+      timeoutMs: 5000,
+      randomUUIDImpl: this.randomUUIDImpl,
+      onTimeout: () => new EmbyError("CONFIG_LOCKED", "Emby 配置正被其他进程写入，请稍后重试", { retryable: true })
+    });
   }
 
   async saveState(state) {
@@ -264,6 +283,7 @@ export class EmbyStorage {
       platform: this.platform,
       dataDir: dirname(this.configPath),
       execFileImpl: this.execFileImpl,
+      strict: this.strictSecrets,
       ...(this.secretRunImpl ? { runImpl: this.secretRunImpl } : {})
     });
     return this.secretStore;
@@ -291,6 +311,9 @@ export class EmbyStorage {
     try {
       await this.secrets.write(KEYCHAIN_SERVICE, account, token);
     } catch (cause) {
+      if (cause?.code === "SECRET_STORE_UNAVAILABLE") {
+        throw new EmbyError("CREDENTIAL_STORE_UNAVAILABLE", cause.message, { cause });
+      }
       throw new EmbyError("CREDENTIAL_WRITE_FAILED", `无法写入${this.secrets.label}`, { cause });
     }
   }

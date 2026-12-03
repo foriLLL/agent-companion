@@ -12,7 +12,9 @@ export interface SettingsSource {
 
 export class SettingsCache {
   #values: CompanionSettings = DEFAULT_SETTINGS;
-  #loaded: Promise<CompanionSettings> | null = null;
+  #loaded: Promise<void> | null = null;
+  /** 订阅已经推来过值：之后才完成的首次读取是旧数据，不能覆盖它。 */
+  #pushed = false;
   #listeners = new Set<(next: CompanionSettings, previous: CompanionSettings) => void>();
   readonly #source: SettingsSource;
   #unsubscribe: (() => void | Promise<void>) | null = null;
@@ -22,19 +24,26 @@ export class SettingsCache {
   }
 
   start(): void {
-    this.#unsubscribe = this.#source.subscribe((state) => this.#apply(state));
+    this.#unsubscribe = this.#source.subscribe((state) => {
+      if (state.status === "ready") this.#pushed = true;
+      this.#apply(state);
+    });
     void this.load();
   }
 
-  load(): Promise<CompanionSettings> {
+  /**
+   * 等首次读取完成后返回「当前」设置。只缓存首次读取这件事，不缓存读到的值：
+   * 之后订阅推来的修改（如关掉提醒）在下一次 load() 立即生效。
+   */
+  async load(): Promise<CompanionSettings> {
     this.#loaded ??= this.#source.read().then(
       (state) => {
-        this.#apply(state);
-        return this.#values;
+        if (!this.#pushed) this.#apply(state);
       },
-      () => this.#values,
+      () => undefined,
     );
-    return this.#loaded;
+    await this.#loaded;
+    return this.#values;
   }
 
   get current(): CompanionSettings {

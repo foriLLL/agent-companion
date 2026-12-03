@@ -3,5 +3,10 @@
   "name": "Agent Companion",
   "requirements": {
     "paseo": ">=0.18.2"
-  }
+  },
+  "build": [
+    ["npm", "ci", "--prefix", "..", "--no-audit", "--no-fund"],
+    ["npm", "ci", "--no-audit", "--no-fund"],
+    ["npm", "run", "build"]
+  ]
 }

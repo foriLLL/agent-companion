@@ -4,5 +4,6 @@
 // 由 createService(api) 的 api 参数注入，见 cards/README.md。
 export { rpcError } from "../src/platform/services/errors.mjs";
 export { replaceFile } from "../src/platform/replace-file.mjs";
+export { withFileLock } from "../src/platform/file-lock.mjs";
 export { searchPathCandidates, isPathInside, companionDataDir, legacyCompanionDataDir } from "../src/platform/paths.mjs";
 export { createSecretStore, SecretStoreError } from "../src/platform/secret-store.mjs";

@@ -154,12 +154,14 @@ export class AttentionHub {
     const delivered = this.#options.broadcast(pushed);
     let notification: DeliveryResult["notification"] = "failed";
     try {
+      // 没有对应 Agent 的提醒（测试提醒）不带跳转目标，点开通知不会去一个不存在的会话。
+      const agentId = event.agentId;
       const result = await this.#options.notify({
         title: event.title,
         body: event.body,
         key: event.id.slice(0, 128),
-        open: { type: "agent", agentId: event.agentId },
-        data: { agentId: event.agentId, kind: event.kind },
+        ...(agentId ? { open: { type: "agent" as const, agentId } } : {}),
+        data: agentId ? { agentId, kind: event.kind } : { kind: event.kind },
       });
       notification = result.status;
     } catch (error) {

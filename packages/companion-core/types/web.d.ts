@@ -7,6 +7,8 @@ export interface CompanionCardTransportRequest {
   readonly params: unknown;
   /** 该方法返回字节，调用方应走二进制 RPC。 */
   readonly binary: boolean;
+  /** 请求被取消、超时或卡片卸载时中止；transport 据此让后台中止这一个请求。 */
+  readonly signal: AbortSignal;
 }
 
 export interface CompanionCardHeader {

@@ -12,7 +12,8 @@ const execFileAsync = promisify(execFile);
 // - macOS：钥匙串（/usr/bin/security）
 // - Windows：DPAPI（当前用户范围）加密后写入数据目录，密钥由系统托管
 // - Linux：libsecret（secret-tool）；没有可用密钥环（无 D-Bus 会话、未安装）时
-//   回退到数据目录下权限 0600 的本机文件，与 gh/docker 等 CLI 的做法一致
+//   回退到数据目录下权限 0600 的本机文件，与 gh/docker 等 CLI 的做法一致。
+//   strict: true（Paseo 插件）时不回退：写入直接以 SECRET_STORE_UNAVAILABLE 失败，绝不明文落盘
 export class SecretStoreError extends Error {
   constructor(code, message, { cause } = {}) {
     super(message, cause ? { cause } : undefined);
@@ -177,7 +178,7 @@ function plaintextFile({ dataDir }) {
 
 // secret-tool 不可用（未安装 / 没有 Secret Service）时回退文件，并记住回退结果，
 // 避免每次读写都等一次 D-Bus 超时。读取时两处都查，兼容密钥环后来才可用的情况。
-function linuxSecretService({ dataDir, runImpl }) {
+function linuxSecretService({ dataDir, runImpl, strict = false }) {
   const fallback = plaintextFile({ dataDir });
   let available = null;
   const attributes = (service, account) => ["service", service, "account", account];
@@ -210,11 +211,15 @@ function linuxSecretService({ dataDir, runImpl }) {
         }
       });
       if (result.ok && result.value) return result.value;
-      return fallback.read(service, account);
+      // strict 只认密钥环：明文文件里的旧凭证不读（删除时仍会清掉它）。
+      return strict ? null : fallback.read(service, account);
     },
     async write(service, account, secret) {
       const result = await attempt(() => runImpl("secret-tool", ["store", "--label", `Agent Companion (${service})`, ...attributes(service, account)], secret));
       if (!result.ok) {
+        if (strict) {
+          throw new SecretStoreError("SECRET_STORE_UNAVAILABLE", "系统密钥环（Secret Service）不可用：请安装 secret-tool 并在有 D-Bus 会话的环境里运行");
+        }
         store.kind = fallback.kind;
         store.label = fallback.label;
         await fallback.write(service, account, secret);
@@ -240,10 +245,12 @@ export function createSecretStore({
   dataDir,
   execFileImpl = execFileAsync,
   runImpl = (command, args, input) => runWithInput(command, args, input),
-  environment = process.env
+  environment = process.env,
+  // strict：只用系统凭证库，不允许任何明文回退（Linux 没有密钥环时写入报错）。
+  strict = false
 } = {}) {
   if (platform === "darwin") return macosKeychain({ execFileImpl });
   if (!dataDir) throw new TypeError("非 macOS 平台的凭证存储需要 dataDir");
   if (platform === "win32") return windowsDpapi({ dataDir, runImpl, environment });
-  return linuxSecretService({ dataDir, runImpl });
+  return linuxSecretService({ dataDir, runImpl, strict });
 }

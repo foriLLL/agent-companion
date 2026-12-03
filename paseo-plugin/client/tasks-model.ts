@@ -69,11 +69,51 @@ export function compareTasks(left: TaskAgentLike, right: TaskAgentLike): number 
   return left.id < right.id ? -1 : left.id > right.id ? 1 : 0;
 }
 
-/** 轮转：从上次选中的下一个开始；上次的不在列表里时从头开始。 */
-export function nextInRotation<Item extends { readonly id: string }>(items: readonly Item[], lastId: string | null): Item | null {
+/** 轮转：从上次选中的下一个开始；上次的不在列表里时从头开始。keyOf 默认用 id（跨 host 时传 ref.key）。 */
+export function nextInRotation<Item extends { readonly id: string }>(
+  items: readonly Item[],
+  lastKey: string | null,
+  keyOf: (item: Item) => string = (item) => item.id,
+): Item | null {
   if (items.length === 0) return null;
-  const index = lastId ? items.findIndex((item) => item.id === lastId) : -1;
+  const index = lastKey ? items.findIndex((item) => keyOf(item) === lastKey) : -1;
   return items[(index + 1) % items.length] ?? items[0];
+}
+
+export interface JumpInput<Ref extends { readonly id: string; readonly key: string }> {
+  /** 本次命令的 nonce；与 handledNonce 相同说明已经处理过。 */
+  readonly nonce: string;
+  readonly handledNonce: string | null;
+  readonly navigationAvailable: boolean;
+  /** 设置还在读取时为 null。 */
+  readonly tasksEnabled: boolean | null;
+  readonly pending: readonly Ref[];
+  readonly lastKey: string | null;
+  /** 从收到这个 nonce 起过了多久；列表在冷启动、重连时可能晚到。 */
+  readonly elapsedMs: number;
+  readonly graceMs: number;
+}
+
+export type JumpDecision<Ref> =
+  | { readonly action: "idle" }
+  | { readonly action: "wait" }
+  | { readonly action: "unsupported" }
+  | { readonly action: "disabled" }
+  | { readonly action: "none" }
+  | { readonly action: "jump"; readonly target: Ref };
+
+/**
+ * 「跳到下一个待处理」这一次该做什么。只有 jump（导航成功）、none（宽限期过了仍没有目标）、
+ * disabled、unsupported 才算处理完这个 nonce；wait 时等列表或设置到达再判断。
+ */
+export function decideJump<Ref extends { readonly id: string; readonly key: string }>(input: JumpInput<Ref>): JumpDecision<Ref> {
+  if (input.handledNonce === input.nonce) return { action: "idle" };
+  if (!input.navigationAvailable) return { action: "unsupported" };
+  if (input.tasksEnabled === null) return { action: "wait" };
+  if (!input.tasksEnabled) return { action: "disabled" };
+  const target = nextInRotation(input.pending, input.lastKey, (ref) => ref.key);
+  if (target) return { action: "jump", target };
+  return input.elapsedMs < input.graceMs ? { action: "wait" } : { action: "none" };
 }
 
 export function isPendingAgent(agent: TaskAgentLike): boolean {

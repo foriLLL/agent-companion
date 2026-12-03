@@ -456,6 +456,32 @@ export function toRpcError(error, secrets = []) {
   };
 }
 
+// resource.load 只给界面读封面和 HLS 媒体：请求前按资源类别限定 Emby 路径（图片在 Items/<id>/Images，
+// HLS 在 Videos/ 下），返回后再按类别核对内容类型。同源的其它接口（用户、库、系统信息等 JSON）
+// 即使带着登录凭证也读不到，响应正文不会经二进制通道交给界面。
+const IMAGE_RESOURCE_PATH = /\/items\/[^/]+\/images\//i;
+const HLS_RESOURCE_PATH = /\/videos\//i;
+const HLS_BINARY_CONTENT = /^(?:video\/|audio\/|application\/(?:octet-stream|mp4|x-mpegurl|vnd\.apple\.mpegurl)\b|binary\/octet-stream\b)/i;
+
+function resourcePathname(url) {
+  try { return new URL(url, "http://emby.invalid/").pathname; } catch { return ""; }
+}
+
+export function assertResourcePath(url, resourceType) {
+  const pathname = resourcePathname(url);
+  const allowed = resourceType === "image" ? IMAGE_RESOURCE_PATH.test(pathname) : HLS_RESOURCE_PATH.test(pathname);
+  if (!allowed) throw new EmbyError("UNSUPPORTED_RESOURCE_URL", "RPC 资源通道只允许加载 Emby 的封面图片或 HLS 媒体地址");
+}
+
+export function assertResourceResponse(result, resourceType, wantsText) {
+  const contentType = String(result?.contentType ?? "").split(";")[0].trim();
+  let ok;
+  if (resourceType === "image") ok = /^image\//i.test(contentType);
+  else if (wantsText) ok = /^#EXTM3U/.test(String(result?.text ?? "").replace(/^\uFEFF/, "").trimStart());
+  else ok = contentType === "" || HLS_BINARY_CONTENT.test(contentType);
+  if (!ok) throw new EmbyError("UNEXPECTED_RESOURCE_RESPONSE", "Emby 返回的内容不是预期的图片或 HLS 媒体");
+}
+
 export class EmbyService {
   constructor({
     storage = new EmbyStorage(),
@@ -589,11 +615,13 @@ export class EmbyService {
     const previousToken = await this.storage.readToken(serverId, userId);
     await this.storage.saveToken(serverId, userId, accessToken);
     try {
-      const servers = [...(this.serverState?.servers ?? [])];
-      const existingIndex = servers.findIndex((entry) => embyServerKey(entry) === key);
-      if (existingIndex >= 0) servers[existingIndex] = config;
-      else servers.push(config);
-      this.serverState = await this.#saveServerState({ activeServerKey: key, servers });
+      this.serverState = await this.#updateServerState((current) => {
+        const servers = [...(current?.servers ?? [])];
+        const existingIndex = servers.findIndex((entry) => embyServerKey(entry) === key);
+        if (existingIndex >= 0) servers[existingIndex] = config;
+        else servers.push(config);
+        return { activeServerKey: key, servers };
+      });
     } catch (error) {
       if (previousToken) await this.storage.saveToken(serverId, userId, previousToken).catch(() => {});
       else await this.storage.deleteToken(serverId, userId).catch(() => {});
@@ -631,6 +659,11 @@ export class EmbyService {
 
   async listServers() {
     await this.#loadStoredSession();
+    // 服务器列表可能被另一个进程改过（共用 emby.json）：列表以磁盘为准，当前会话不变。
+    if (typeof this.storage.loadState === "function") {
+      const latest = await this.storage.loadState().catch(() => null);
+      if (latest) this.serverState = { ...latest, activeServerKey: this.serverState?.activeServerKey ?? latest.activeServerKey };
+    }
     const servers = await Promise.all((this.serverState?.servers ?? []).map(async (config) => {
       const key = embyServerKey(config);
       const hasToken = key === this.serverState?.activeServerKey
@@ -656,7 +689,12 @@ export class EmbyService {
     if (!config) throw new EmbyError("SERVER_NOT_FOUND", "保存的 Emby 服务器不存在");
     if (key !== this.serverState.activeServerKey) {
       await this.#stopAllBestEffort({ signal });
-      this.serverState = await this.#saveServerState({ ...this.serverState, activeServerKey: key });
+      this.serverState = await this.#updateServerState((current) => {
+        if (!current?.servers?.some((entry) => embyServerKey(entry) === key)) {
+          throw new EmbyError("SERVER_NOT_FOUND", "保存的 Emby 服务器不存在");
+        }
+        return { ...current, activeServerKey: key };
+      });
       this.config = config;
       this.token = await this.storage.readToken(config.serverId, config.userId);
       this.client?.close?.();
@@ -674,11 +712,20 @@ export class EmbyService {
     const removed = this.serverState?.servers?.find((entry) => embyServerKey(entry) === key);
     if (!removed) throw new EmbyError("SERVER_NOT_FOUND", "保存的 Emby 服务器不存在");
     if (key === this.serverState.activeServerKey) await this.#stopAllBestEffort({ signal });
-    const servers = this.serverState.servers.filter((entry) => embyServerKey(entry) !== key);
-    const activeServerKey = key === this.serverState.activeServerKey
-      ? (servers[0] ? embyServerKey(servers[0]) : null)
-      : this.serverState.activeServerKey;
-    this.serverState = await this.#saveServerState({ activeServerKey, servers });
+    const previousActive = this.serverState.activeServerKey;
+    const written = await this.#updateServerState((current) => {
+      const servers = (current?.servers ?? []).filter((entry) => embyServerKey(entry) !== key);
+      const activeServerKey = key === current?.activeServerKey || !servers.some((entry) => embyServerKey(entry) === current?.activeServerKey)
+        ? (servers[0] ? embyServerKey(servers[0]) : null)
+        : current.activeServerKey;
+      return { activeServerKey, servers };
+    });
+    // 本进程正在用的服务器没被移除时保持不变（磁盘上的活动服务器可能已被另一个进程切走）。
+    const servers = written.servers;
+    const activeServerKey = previousActive !== key && servers.some((entry) => embyServerKey(entry) === previousActive)
+      ? previousActive
+      : written.activeServerKey;
+    this.serverState = { ...written, activeServerKey };
     this.config = activeServerKey
       ? servers.find((entry) => embyServerKey(entry) === activeServerKey) ?? null
       : null;
@@ -1372,6 +1419,7 @@ export class EmbyService {
     }
     const wantsText = resourceType === "hls"
       && (params?.responseType === "text" || /\.m3u8(?:$|\?)/i.test(url));
+    assertResourcePath(url, resourceType);
     return this.#withSession(async (client) => {
       const result = await client.loadResource(url, {
         signal,
@@ -1379,6 +1427,7 @@ export class EmbyService {
         resourceType,
         maxBytes: Math.min(DEFAULT_RESOURCE_LIMIT, Math.max(1, Number(params?.maxBytes) || DEFAULT_RESOURCE_LIMIT))
       });
+      assertResourceResponse(result, resourceType, wantsText);
       if (wantsText) return { data: result.text, encoding: "utf8", contentType: result.contentType, url: result.url };
       return binary
         ? { data: toUint8Array(result.bytes), encoding: "binary", contentType: result.contentType, url: result.url }
@@ -1476,6 +1525,13 @@ export class EmbyService {
     return config
       ? { version: 2, activeServerKey: embyServerKey(config), servers: [config] }
       : { version: 2, activeServerKey: null, servers: [] };
+  }
+
+  // 改动服务器列表：存储支持 updateState 时在跨进程锁内基于磁盘上的最新状态修改，
+  // 避免与另一个进程（Codex 注入版 / Paseo 插件）互相覆盖。
+  async #updateServerState(mutator) {
+    if (typeof this.storage.updateState === "function") return this.storage.updateState(mutator);
+    return this.#saveServerState(await mutator(this.serverState));
   }
 
   async #saveServerState(state) {

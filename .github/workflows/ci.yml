@@ -64,6 +64,41 @@ jobs:
       - name: Run tests
         run: npm test
 
+  # Paseo 插件有自己的依赖与用例（paseo-plugin/tests/*.spec.mjs），根目录的 npm test 不包含它们。
+  # 单独一个 job，按 paseo-plugin.json 里的托管构建步骤从干净检出构建，再做类型检查和插件用例。
+  paseo-plugin:
+    name: Paseo plugin
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up Node.js
+        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: |
+            package-lock.json
+            paseo-plugin/package-lock.json
+
+      - name: Install and build (same commands as paseo-plugin.json "build")
+        working-directory: paseo-plugin
+        run: |
+          npm ci --prefix .. --no-audit --no-fund
+          npm ci --no-audit --no-fund
+          npm run build
+
+      - name: Typecheck
+        working-directory: paseo-plugin
+        run: npm run typecheck
+
+      - name: Run plugin tests
+        working-directory: paseo-plugin
+        run: npm test
+
   macos-app:
     name: Build app ${{ matrix.target }}
     runs-on: ${{ matrix.runner }}

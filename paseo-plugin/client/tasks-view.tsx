@@ -8,7 +8,7 @@ import {
   useTranslation,
   useWorkspace,
 } from "@getpaseo/plugin/client";
-import { Icon, ScrollView, SidebarRow, useToast } from "@getpaseo/plugin/client/ui";
+import { Icon, ScrollView, useToast } from "@getpaseo/plugin/client/ui";
 import { useCallback, useMemo } from "react";
 import { Pressable, Text, View } from "react-native";
 import { companionSettings } from "../shared/contracts.ts";
@@ -92,6 +92,10 @@ interface TaskRowProps extends PluginSidebarViewProps {
   group: TaskGroupKey;
 }
 
+/**
+ * 一行任务。不用宿主的 SidebarRow：它要求渲染在侧栏条目的上下文里（useSidebarItemFrame），
+ * 自定义侧栏视图里没有这个上下文，会直接抛错。行本身与置顶 / 已处理按钮是相互独立的点击区域。
+ */
 function TaskRow({ agentRef, group, theme, active, navigation }: TaskRowProps) {
   const { t } = useTranslation(messages);
   const paseo = usePaseo();
@@ -112,39 +116,59 @@ function TaskRow({ agentRef, group, theme, active, navigation }: TaskRowProps) {
   if (!agent) return null;
   const pinned = isPinned(agent);
   const title = agent.title?.trim() || t("tasks.untitled");
-  const label = workspaceName ? `${title} · ${workspaceName}` : title;
+  const isActive = active.agent?.key === agentRef.key;
   const canMarkHandled = group === "failed" || group === "done";
-  const buttonStyle = { paddingHorizontal: 4, paddingVertical: 2 };
+  const muted = theme.colors.foregroundMuted;
 
   return (
-    <SidebarRow
-      id={agent.id}
-      icon={pinned ? "Pin" : GROUP_ICONS[group]}
-      label={label}
-      active={active.agent?.key === agentRef.key}
-      onPress={() => navigation.openAgent(agentRef)}
-      trailing={
-        <View style={{ flexDirection: "row", alignItems: "center", gap: 2 }}>
-          {canMarkHandled ? (
-            <Pressable
-              accessibilityRole="button"
-              accessibilityLabel={t("tasks.handled")}
-              style={buttonStyle}
-              onPress={() => setMetadata({ [HANDLED_KEY]: new Date().toISOString() })}
-            >
-              <Icon name="Check" size={14} color={theme.colors.foregroundMuted} />
-            </Pressable>
+    <View
+      style={{
+        flexDirection: "row",
+        alignItems: "center",
+        marginHorizontal: 6,
+        borderRadius: 6,
+        backgroundColor: isActive ? theme.colors.surface2 : "transparent",
+      }}
+    >
+      <Pressable
+        accessibilityRole="button"
+        accessibilityLabel={workspaceName ? `${title} · ${workspaceName}` : title}
+        accessibilityState={{ selected: isActive }}
+        style={{ flex: 1, minWidth: 0, flexDirection: "row", alignItems: "center", gap: 8, paddingHorizontal: 8, paddingVertical: 6 }}
+        onPress={() => navigation.openAgent(agentRef)}
+      >
+        <Icon name={pinned ? "Pin" : GROUP_ICONS[group]} size={14} color={pinned ? theme.colors.accent : groupColor(theme, group)} />
+        <View style={{ flex: 1, minWidth: 0 }}>
+          <Text numberOfLines={1} style={{ color: theme.colors.foreground, fontSize: 13, fontWeight: isActive ? "600" : "400" }}>
+            {title}
+          </Text>
+          {workspaceName ? (
+            <Text numberOfLines={1} style={{ color: muted, fontSize: 11 }}>
+              {workspaceName}
+            </Text>
           ) : null}
-          <Pressable
-            accessibilityRole="button"
-            accessibilityLabel={pinned ? t("tasks.unpin") : t("tasks.pin")}
-            style={buttonStyle}
-            onPress={() => setMetadata({ [PIN_KEY]: pinned ? null : new Date().toISOString() })}
-          >
-            <Icon name={pinned ? "PinOff" : "Pin"} size={14} color={theme.colors.foregroundMuted} />
-          </Pressable>
         </View>
-      }
-    />
+      </Pressable>
+      {canMarkHandled ? (
+        <Pressable
+          accessibilityRole="button"
+          accessibilityLabel={t("tasks.handled")}
+          hitSlop={4}
+          style={{ paddingHorizontal: 6, paddingVertical: 6 }}
+          onPress={() => setMetadata({ [HANDLED_KEY]: new Date().toISOString() })}
+        >
+          <Icon name="Check" size={14} color={muted} />
+        </Pressable>
+      ) : null}
+      <Pressable
+        accessibilityRole="button"
+        accessibilityLabel={pinned ? t("tasks.unpin") : t("tasks.pin")}
+        hitSlop={4}
+        style={{ paddingHorizontal: 6, paddingVertical: 6 }}
+        onPress={() => setMetadata({ [PIN_KEY]: pinned ? null : new Date().toISOString() })}
+      >
+        <Icon name={pinned ? "PinOff" : "Pin"} size={14} color={muted} />
+      </Pressable>
+    </View>
   );
 }

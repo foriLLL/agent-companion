@@ -8,6 +8,7 @@ import {
   type MediaCardId,
   mediaBytesRpc,
   mediaCallRpc,
+  mediaCancelRpc,
   mediaReleaseRpc,
   mediaSessionSubscription,
 } from "../shared/contracts.ts";
@@ -59,10 +60,12 @@ function fallbackStyles(theme: PluginHostProps["theme"], compact: boolean) {
   };
 }
 
-function MediaSurface({ cardId, theme, layout, navigation }: MediaPanelProps) {
+function MediaSurface({ cardId, theme, layout, navigation, host }: MediaPanelProps) {
   const { t, locale } = useTranslation(messages);
   const [targetId, setTargetId] = useState(createTargetId);
-  const [ready, setReady] = useState(false);
+  // 后台播放会话的标识（ready 事件带来）：宽限期内重连仍是同一个值，卡片继续播放；
+  // 会话被回收后重建会换新值，卡片据此重新挂载，不再拿旧的 playbackId 请求。
+  const [session, setSession] = useState(null as string | null);
   const [mountError, setMountError] = useState("");
   const [alert, setAlert] = useState(null as AttentionEvent | null);
   const [summary, setSummary] = useState("");
@@ -74,11 +77,14 @@ function MediaSurface({ cardId, theme, layout, navigation }: MediaPanelProps) {
 
   const call = useRpc(mediaCallRpc);
   const bytes = useRpc(mediaBytesRpc);
+  const cancel = useRpc(mediaCancelRpc);
   const release = useRpc(mediaReleaseRpc);
+  const releaseRef = useRef(release);
+  releaseRef.current = release;
 
-  const session = useSubscription(mediaSessionSubscription, { card: cardId, targetId }, (event) => {
+  const subscription = useSubscription(mediaSessionSubscription, { card: cardId, targetId }, (event) => {
     if (event.type === "ready") {
-      setReady(true);
+      setSession((current) => (current === event.session ? current : event.session));
       return;
     }
     // 提醒只在有媒体播放时打断；pause 级别先暂停再显示「去处理」。
@@ -102,8 +108,17 @@ function MediaSurface({ cardId, theme, layout, navigation }: MediaPanelProps) {
     [t],
   );
 
+  // 后台资源归订阅（targetId）所有：只在 targetId 换掉或面板卸载时立即释放；订阅断开后的宽限回收是兜底。
+  // 切换语言、主题或重新挂载卡片都不释放，避免新卡片的请求落到已回收的会话上。
   useEffect(() => {
-    if (!ready) return undefined;
+    return () => {
+      releaseRef.current({ card: cardId, targetId }).catch(() => undefined);
+    };
+  }, [cardId, targetId]);
+
+  // 卡片界面：session 就绪后挂载；locale 或 session 变化时只重建界面。
+  useEffect(() => {
+    if (session === null) return undefined;
     let handle: MediaCardHandle | null = null;
     try {
       handle = mountMediaCard(containerRef.current, {
@@ -111,8 +126,9 @@ function MediaSurface({ cardId, theme, layout, navigation }: MediaPanelProps) {
         theme: themeRef.current.colors,
         locale,
         transport: {
-          call: (operation, params) => call({ card: cardId, targetId, operation, params }),
-          bytes: (operation, params) => bytes({ card: cardId, targetId, operation, params }),
+          call: (operation, params, requestId) => call({ card: cardId, targetId, operation, params, requestId }),
+          bytes: (operation, params, requestId) => bytes({ card: cardId, targetId, operation, params, requestId }),
+          cancel: (requestId) => cancel({ card: cardId, targetId, requestId }),
         },
         onHeader: (header) => setSummary(typeof header.summary === "string" ? header.summary : ""),
         confirmAction,
@@ -126,18 +142,15 @@ function MediaSurface({ cardId, theme, layout, navigation }: MediaPanelProps) {
     return () => {
       handleRef.current = null;
       void handle?.dispose();
-      // 立即回收后台的播放会话、FFmpeg 进程与临时目录；订阅断开后的宽限回收是兜底。
-      release({ card: cardId, targetId }).catch(() => undefined);
     };
-    // locale 变化时重新挂载，卡片文案跟着切换。
-  }, [ready, cardId, targetId, locale, call, bytes, release, confirmAction]);
+  }, [session, cardId, targetId, locale, call, bytes, cancel, confirmAction]);
 
   useEffect(() => {
     handleRef.current?.setTheme(theme.colors);
   }, [theme]);
 
   const retry = useCallback(() => {
-    setReady(false);
+    setSession(null);
     setMountError("");
     setTargetId(createTargetId());
   }, []);
@@ -181,7 +194,7 @@ function MediaSurface({ cardId, theme, layout, navigation }: MediaPanelProps) {
     [theme, layout.compact],
   );
 
-  const failure = session.status === "error" ? session.error.message : mountError;
+  const failure = subscription.status === "error" ? subscription.error.message : mountError;
   const closeConfirm = (value: boolean) => {
     confirm?.resolve(value);
     setConfirm(null);
@@ -196,7 +209,7 @@ function MediaSurface({ cardId, theme, layout, navigation }: MediaPanelProps) {
             <Text style={styles.ghostText}>{t("media.retry")}</Text>
           </Pressable>
         </View>
-      ) : !ready ? (
+      ) : session === null ? (
         <View style={styles.bar}>
           <Text style={styles.barMuted}>{t("media.connecting")}</Text>
         </View>
@@ -217,7 +230,7 @@ function MediaSurface({ cardId, theme, layout, navigation }: MediaPanelProps) {
               {alert.body}
             </Text>
           </View>
-          {navigation ? (
+          {navigation && alert.agentId ? (
             <Pressable
               accessibilityRole="button"
               accessibilityLabel={t("media.goHandle")}
@@ -225,7 +238,7 @@ function MediaSurface({ cardId, theme, layout, navigation }: MediaPanelProps) {
               onPress={() => {
                 const agentId = alert.agentId;
                 setAlert(null);
-                navigation.openAgent({ agentId, focusHost: true });
+                if (agentId) navigation.openAgent({ agentId, serverId: host.id, focusHost: true });
               }}
             >
               <Text style={styles.buttonText}>{t("media.goHandle")}</Text>

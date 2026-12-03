@@ -2,8 +2,8 @@ import type { PluginCleanup } from "@getpaseo/plugin";
 import type { PluginClientContext, PluginScreenProps, PluginWorkspacePanelProps } from "@getpaseo/plugin/client";
 import { Platform } from "react-native";
 import type { MediaCardId } from "./shared/contracts.ts";
-import { createWorkspaceBadge } from "./client/badges.tsx";
-import { HeaderButtonRegistry, MEDIA_PANEL_IDS, MEDIA_SCREEN_IDS, openMediaPanel } from "./client/header-buttons.ts";
+import { WorkspaceBadge } from "./client/badges.tsx";
+import { HeaderButtonRegistry, MEDIA_PANEL_IDS, MEDIA_SCREEN_IDS, openMediaPanel, syncHeaderButtons } from "./client/header-buttons.ts";
 import { messages } from "./client/i18n.ts";
 import { JUMP_SCREEN_ID, JumpScreen } from "./client/jump-screen.tsx";
 import { MediaSidebarItem } from "./client/media-entry.tsx";
@@ -34,7 +34,7 @@ export default function contribute(client: PluginClientContext): PluginCleanup {
       id: "status",
       title: messages.message("badge.title"),
       icon: "BellRing",
-      Component: createWorkspaceBadge(headerButtons),
+      Component: WorkspaceBadge,
     }),
     client.addScreen({ id: JUMP_SCREEN_ID, title: messages.message("tasks.nextPending"), Component: JumpScreen }),
     client.addCommandCenterItem({
@@ -83,14 +83,14 @@ export default function contribute(client: PluginClientContext): PluginCleanup {
     cleanups.push(
       client.addSidebarFooterItem({ id: "media", title: messages.message("media.header"), Component: MediaSidebarItem }),
     );
-    // 标题栏按钮按工作区登记：工作区行徽标渲染时补登记，这里先为已有工作区登记一遍。
-    client.paseo.workspaces
-      .list()
-      .then((result) => {
-        for (const entry of result.entries) headerButtons.ensure(entry.id);
-      })
-      .catch(() => undefined);
-    cleanups.push(() => headerButtons.dispose());
+    // 标题栏按钮跟着工作区集合（新建补登记、删除 / 归档撤掉）与设置推送走，不依赖徽标是否显示。
+    const stopSync = syncHeaderButtons(client, headerButtons, (error) =>
+      console.warn("[agent-companion] 工作区列表读取失败：", error instanceof Error ? error.message : error),
+    );
+    cleanups.push(() => {
+      stopSync();
+      headerButtons.dispose();
+    });
   }
 
   return async () => {

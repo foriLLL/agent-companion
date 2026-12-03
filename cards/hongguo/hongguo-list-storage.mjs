@@ -2,16 +2,18 @@ import { chmod, mkdir, readFile, unlink, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { randomUUID } from "node:crypto";
-import { companionDataDir, replaceFile } from "../../sdk/service.mjs";
+import { companionDataDir, replaceFile, withFileLock } from "../../sdk/service.mjs";
 
 const LIST_FILE_LIMIT = 1 * 1024 * 1024;
 const MAX_ENTRIES = 200;
 const ID_PATTERN = /^[0-9]{1,32}$/;
 const writes = new Map();
 
+// 同一进程内先排队，再拿跨进程文件锁：Codex 注入版的后台服务与 Paseo 插件可能同时改片单，
+// 锁内重新读取文件后再改写，两边的增删都不会被对方的旧快照覆盖。
 function withListLock(path, operation) {
   const key = resolve(path);
-  const pending = (writes.get(key) ?? Promise.resolve()).catch(() => {}).then(operation);
+  const pending = (writes.get(key) ?? Promise.resolve()).catch(() => {}).then(() => withFileLock(key, operation, { timeoutMs: 5000 }));
   writes.set(key, pending);
   return pending.finally(() => {
     if (writes.get(key) === pending) writes.delete(key);

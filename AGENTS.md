@@ -147,15 +147,30 @@ Codex 每次升级都可能改掉类名、data 属性、DOM 层级和打包方�
   不读 rollout / 数据库；「长任务先列计划」走 `agent.open.before` 的 `appendSystemPrompt`，不改 `~/.codex` 下任何文件。
 - Paseo 编译器不允许相对路径跨出插件目录，共享代码经 `packages/companion-core`（`file:` 依赖）交给插件：
   `scripts/build-paseo-core.mjs`（`npm run build` in `paseo-plugin/`）用 Bun 把 `src/server.mjs` / `src/web.mjs`
-  连同仓库里的卡片代码打成 `dist/`，并拷贝 openhongguo 运行时、把绝对路径写进 `BUILD_INFO`（Paseo 以 eval 执行后台，
-  没有 `import.meta.url`）。改了卡片后台或界面要重新构建再 `paseo plugin reload agent-companion`。
+  连同仓库里的卡片代码打成 `dist/`。Paseo 以 eval 执行后台（没有 `import.meta.url`、拿不到插件目录），而且托管安装
+  是在临时目录构建后整体改名搬走，所以产物里**不能有任何构建机绝对路径**（构建脚本会检查）：openhongguo 运行时
+  brotli 压缩后内嵌进 `server.mjs`，后台启动时 `ensureHongguoRuntime()` 按内容哈希解到数据目录 `paseo/openhongguo/`。
+  改了卡片后台或界面要重新构建再 `paseo plugin reload agent-companion`。
+- `paseo-plugin.json` 的 `build` 是托管安装（Git / npm / registry）时的构建步骤（根目录 `npm ci`、插件 `npm ci`、
+  `npm run build`）；目录安装不跑它，需要先手动构建。CI 的 `paseo-plugin` job 跑同样的步骤再 typecheck 与插件用例。
 - `client/` 里只有 `client/web.ts` 能碰 DOM（懒加载 `companion-core/web`，只在 `Platform.OS === "web"` 时 require）；
   其它文件不出现 DOM 全局、HTML 标签、`className=`、`onClick=`，tsconfig 不加 DOM lib。
+  自定义侧栏视图（`addSidebarView`）里不能用宿主的 `SidebarRow`（它要求侧栏条目上下文，否则抛错），用 RN 原生组件；
+  `addSidebarItem` / `addSidebarFooterItem` 里可以用。
+- `useAgents` 默认汇集所有已连接 host：徽标、跳转按 `host.id` 限定（`hosts: [host.id]`），导航带 `serverId`。
 - 媒体字节（HLS 清单、分片、封面）走 `media.bytes`：输出是顶层 `Uint8Array`，元数据装在 `shared/envelope.ts` 的信封头里；
-  卡片服务据 `context.binaryResponse` 直接返回字节。每个面板一个 targetId + `media.session` 订阅，断开后宽限回收，
-  关闭卡片或插件停止时全部回收。Emby 凭证仍只进系统凭证库，插件设置里不存任何凭证。
+  卡片服务据 `context.binaryResponse` 直接返回字节。每个面板一个 targetId + `media.session` 订阅（`ready` 带 session 代次，
+  会话被回收后重建换新值，客户端据此重挂卡片），断开后宽限回收，关闭卡片或插件停止时全部回收；
+  面板的渲染 effect 只管 DOM，只有 targetId 换掉或面板卸载才 `media.release`。
+- Paseo 插件 RPC 在 daemon 侧 30 秒超时：客户端每个媒体请求带 `requestId`，后台最多等 `MEDIA_WAIT_MS`（20 秒）就回 pending，
+  客户端带同一个 requestId 续取（`shared/request-loop.ts`）；卡片取消 / 超时 / 卸载时经 `media.cancel` 中止后台的这一个请求。
+- Emby 在插件里用 `new EmbyStorage({ strictSecrets: true })`：AccessToken 只进系统凭证库，Linux 没有 Secret Service 时登录报
+  `CREDENTIAL_STORE_UNAVAILABLE`，不退回明文文件。插件设置里不存任何凭证。与注入版共用 `emby.json` 和红果片单，
+  写入走跨进程文件锁（`src/platform/file-lock.mjs`，经 `sdk/service.mjs` 导出给卡片）+ 重读合并。
 - 测试：`paseo-plugin/` 里 `npm test`（`node --test tests/*.spec.mjs`，Node 22 直接剥离 `.ts` 类型，import 带 `.ts` 后缀，
   不用参数属性、enum 等需要转译的语法）与 `npm run typecheck`；根目录的 `npm test` 不包含这些用例。
+  组件渲染用例在 `tests/render.spec.mjs`：`tests/helpers/tsx-hooks.mjs` 用 TypeScript 转 `.tsx`，宿主模块换成
+  `tests/helpers/mocks/`（其中 `SidebarRow` 与宿主一样在侧栏条目之外抛错）。
 
 ## 代码约定
 - 无 lint/format 配置。风格：2 空格缩进、双引号、分号、ESM

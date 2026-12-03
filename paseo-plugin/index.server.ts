@@ -1,14 +1,15 @@
 import type { PluginServerContext } from "@getpaseo/plugin/server";
-import { existsSync } from "node:fs";
-import { join } from "node:path";
 import {
   attentionTestRpc,
+  type CompanionSettings,
   companionSettings,
   type MediaCardId,
   mediaBytesRpc,
   mediaCallRpc,
+  mediaCancelRpc,
   mediaReleaseRpc,
   mediaSessionSubscription,
+  settingsSubscription,
   statusRpc,
 } from "./shared/contracts.ts";
 import { AttentionHub } from "./server/attention.ts";
@@ -22,20 +23,27 @@ const log = (message: string) => console.log(message);
 
 export default function contribute(server: PluginServerContext) {
   const settings = new SettingsCache(server.registerSettings(companionSettings));
+  let stopped = false;
 
   // 共享核心（红果 / Emby 后台、undici、媒体管线）按需加载：加载失败只影响媒体卡片，
   // 任务提醒、徽标与设置照常工作，错误在设置页的诊断里显示。
   let core: Core | null = null;
   let coreError: string | null = null;
   let corePromise: Promise<Core> | null = null;
+  let hongguoRuntimeError: string | null = null;
   const loadCore = (): Promise<Core> => {
     corePromise ??= import("@agent-companion/companion-core/server").then(
-      (loaded) => {
-        // Paseo 以 eval 执行插件后台，红果 SDK 找不到自己的包目录；指向构建时拷贝的运行时。
-        // 用户用 AGENT_COMPANION_HONGGUO_RUNTIME 指定的目录优先。
-        const runtime = loaded.BUILD_INFO.openhongguoDir;
-        if (!process.env.AGENT_COMPANION_HONGGUO_RUNTIME && runtime && existsSync(join(runtime, "index.js"))) {
-          loaded.setHongguoRuntimeDir(runtime);
+      async (loaded) => {
+        // 红果运行时内嵌在共享核心里，按内容哈希解到数据目录后从那里加载（与插件目录在哪无关）。
+        // 用户用 AGENT_COMPANION_HONGGUO_RUNTIME 指定的目录优先。解压失败只影响红果。
+        if (!process.env.AGENT_COMPANION_HONGGUO_RUNTIME) {
+          try {
+            loaded.setHongguoRuntimeDir(await loaded.ensureHongguoRuntime());
+            hongguoRuntimeError = null;
+          } catch (error) {
+            hongguoRuntimeError = error instanceof Error ? error.message : String(error);
+            log(`[agent-companion] 红果运行时不可用：${hongguoRuntimeError}`);
+          }
         }
         core = loaded;
         coreError = null;
@@ -57,8 +65,15 @@ export default function contribute(server: PluginServerContext) {
     if (card === "hongguo") {
       return core.createHongguoCardService({ hongguoService: new core.HongguoService({ hlsProxyFactory: null }) }) as CardService;
     }
-    const logger = { warn: (message: unknown) => log(`[agent-companion] emby: ${String(message)}`), info: () => {}, error: (message: unknown) => log(`[agent-companion] emby: ${String(message)}`) };
-    return core.createEmbyCardService({ embyService: new core.EmbyService({ hlsProxyFactory: null, logger }), logger }) as CardService;
+    // 只记消息文本，不记附带对象（可能含服务器地址、用户名）。
+    const logger = {
+      warn: (message: unknown) => log(`[agent-companion] emby: ${String(message)}`),
+      info: () => {},
+      error: (message: unknown) => log(`[agent-companion] emby: ${String(message)}`),
+    };
+    // strictSecrets：AccessToken 只进系统凭证库；Linux 没有密钥环时登录直接报错，绝不明文落盘。
+    const storage = new core.EmbyStorage({ strictSecrets: true });
+    return core.createEmbyCardService({ embyService: new core.EmbyService({ hlsProxyFactory: null, logger, storage }), logger }) as CardService;
   };
 
   const media = new MediaHost({
@@ -77,6 +92,7 @@ export default function contribute(server: PluginServerContext) {
 
   server.handle(mediaCallRpc, (input) => media.callJson(input));
   server.handle(mediaBytesRpc, (input) => media.callBytes(input));
+  server.handle(mediaCancelRpc, ({ card, targetId, requestId }) => ({ cancelled: media.cancel(card, targetId, requestId) }));
   server.handle(mediaReleaseRpc, async ({ card, targetId }) => ({ released: await media.release(card, targetId) }));
 
   server.handle(mediaSessionSubscription, ({ card, targetId }, { push, signal }) => {
@@ -87,6 +103,27 @@ export default function contribute(server: PluginServerContext) {
       loadCore()
         .then(() => media.openSession(card, targetId, signal, push))
         .catch(reject);
+    });
+  });
+
+  // 设置推送：客户端在 React 之外（标题栏按钮）按开关显示媒体入口。
+  const settingsWatchers = new Set<(values: CompanionSettings) => void>();
+  server.handle(settingsSubscription, (_input, { push, signal }) => {
+    return new Promise<void>((resolve) => {
+      let last: CompanionSettings | null = null;
+      const watcher = (values: CompanionSettings) => {
+        if (values === last) return;
+        last = values;
+        void Promise.resolve(push(values)).catch(() => {});
+      };
+      settingsWatchers.add(watcher);
+      signal.addEventListener("abort", () => {
+        settingsWatchers.delete(watcher);
+        resolve();
+      }, { once: true });
+      void settings.load().then((values) => {
+        if (!signal.aborted) watcher(values);
+      });
     });
   });
 
@@ -103,7 +140,7 @@ export default function contribute(server: PluginServerContext) {
     }
     return {
       coreVersion: loaded?.BUILD_INFO.version ?? null,
-      coreError,
+      coreError: coreError ?? hongguoRuntimeError,
       ffmpegPath,
       hongguoRuntime,
       activeSessions: media.activeSessions,
@@ -111,12 +148,12 @@ export default function contribute(server: PluginServerContext) {
   });
 
   server.handle(attentionTestRpc, async ({ agentId }) => {
-    const id = agentId ?? "agent-companion-test";
+    // 测试提醒默认不指向任何 Agent：通知与播放面板都不提供「去处理」，只有传入真实 Agent 时才可跳转。
     const result = await attention.deliver(
       {
         id: `test:${Date.now()}`,
         kind: "permission",
-        agentId: id,
+        agentId: agentId ?? null,
         workspaceId: null,
         title: "Agent Companion",
         body: "这是一条测试提醒：如果正在播放视频，pause 级别会先暂停它",
@@ -138,9 +175,10 @@ export default function contribute(server: PluginServerContext) {
   ];
 
   // agent.open.before 只在「长任务先列计划」开启时注册：注册或移除这个 hook 会让打开中的 agent
-  // 在下一次发送前重开一次，关闭时就不打扰。
+  // 在下一次发送前重开一次，关闭时就不打扰。插件停止后迟到的回调一律不再注册。
   let removePlanHook: (() => void) | null = null;
   const syncPlanHook = (enabled: boolean) => {
+    if (stopped) return;
     if (enabled && !removePlanHook) {
       removePlanHook = server.addHook("agent.open.before", async ({ request }) => withPlanHint(request, settings.current.planHint));
     } else if (!enabled && removePlanHook) {
@@ -151,6 +189,7 @@ export default function contribute(server: PluginServerContext) {
 
   const stopWatchingSettings = settings.onChange((next, previous) => {
     syncPlanHook(next.planHint);
+    for (const watcher of [...settingsWatchers]) watcher(next);
     for (const card of ["hongguo", "emby"] as const) {
       if (previous[card] && !next[card]) void media.disableCard(card);
     }
@@ -159,8 +198,11 @@ export default function contribute(server: PluginServerContext) {
   void settings.load().then((values) => syncPlanHook(values.planHint));
 
   return async () => {
+    stopped = true;
     stopWatchingSettings();
+    settingsWatchers.clear();
     removePlanHook?.();
+    removePlanHook = null;
     for (const remove of removeHooks) remove();
     await media.dispose();
     await settings.dispose();

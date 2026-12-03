@@ -21,6 +21,8 @@ export interface EnvelopeHeader {
   contentType?: string;
   url?: string;
   error?: EnvelopeError;
+  /** 带 requestId 的请求还没完成：客户端带同一个 requestId 再取一次。 */
+  pending?: boolean;
 }
 
 export interface DecodedEnvelope {
@@ -83,6 +85,15 @@ export function envelopeFromResult(result: unknown): Uint8Array {
     return encodeEnvelope(header, new Uint8Array(value.data));
   }
   throw new TypeError("卡片服务没有返回可传输的字节");
+}
+
+/** 带 requestId 的请求还没完成时，后台回一个只有 { pending: true } 头的信封。 */
+export function isPendingEnvelope(bytes: Uint8Array): boolean {
+  try {
+    return decodeEnvelope(bytes).header.pending === true;
+  } catch {
+    return false;
+  }
 }
 
 /**

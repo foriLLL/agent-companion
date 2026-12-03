@@ -36,12 +36,21 @@ export type MediaCardId = z.infer<typeof mediaCardSchema>;
 
 const targetIdSchema = z.string().regex(/^[A-Za-z0-9_-]{8,64}$/);
 const operationSchema = z.string().regex(/^[a-z][a-z.]{0,63}$/);
+const requestIdSchema = z.string().regex(/^[A-Za-z0-9_-]{1,64}$/);
+
+/**
+ * requestId：可取消、可能很慢的请求（慢首片、seek 后的分片、playback.open）。Paseo 的插件 RPC
+ * 在 daemon 侧 30 秒超时，所以后台每次最多等 MEDIA_WAIT_MS，还没完成就回「pending」，
+ * 客户端带同一个 requestId 再问；取消时调 media.cancel 中止后台的这一个请求。
+ */
+export const MEDIA_WAIT_MS = 20_000;
 
 export const mediaCallInput = z.object({
   card: mediaCardSchema,
   targetId: targetIdSchema,
   operation: operationSchema,
   params: z.record(z.string(), z.unknown()).default({}),
+  requestId: requestIdSchema.optional(),
 });
 export type MediaCallInput = z.output<typeof mediaCallInput>;
 
@@ -59,6 +68,8 @@ export const mediaCallRpc = defineRpc({
   output: z.union([
     z.object({ ok: z.literal(true), result: z.unknown() }),
     z.object({ ok: z.literal(false), error: rpcErrorSchema }),
+    // 带 requestId 的请求在等待窗口内没完成：客户端带同一个 requestId 再调一次。
+    z.object({ pending: z.literal(true) }),
   ]),
 });
 
@@ -72,6 +83,13 @@ export const mediaBytesRpc = defineRpc({
   output: z.instanceof(Uint8Array),
 });
 
+/** 取消一个带 requestId 的请求：后台中止它的 signal（停止等分片、断开上游请求）。 */
+export const mediaCancelRpc = defineRpc({
+  name: "media.cancel",
+  input: z.object({ card: mediaCardSchema, targetId: targetIdSchema, requestId: requestIdSchema }),
+  output: z.object({ cancelled: z.boolean() }),
+});
+
 /** 面板卸载时立即释放该 targetId 的资源（订阅断开后的宽限回收是兜底）。 */
 export const mediaReleaseRpc = defineRpc({
   name: "media.release",
@@ -82,7 +100,8 @@ export const mediaReleaseRpc = defineRpc({
 export const attentionEventSchema = z.object({
   id: z.string(),
   kind: z.enum(["permission", "question", "done", "failed"]),
-  agentId: z.string(),
+  /** null：测试提醒等没有对应 Agent 的提醒，不提供「去处理」。 */
+  agentId: z.string().nullable(),
   workspaceId: z.string().nullable(),
   title: z.string(),
   body: z.string(),
@@ -100,7 +119,9 @@ export const mediaSessionSubscription = defineSubscription({
   name: "media.session",
   input: z.object({ card: mediaCardSchema, targetId: targetIdSchema }),
   event: z.discriminatedUnion("type", [
-    z.object({ type: z.literal("ready") }),
+    // session：后台播放会话的标识。宽限期内重连是同一个值（播放器继续用）；会话被回收后重建会换新值，
+    // 客户端据此重新挂载卡片，不再拿旧的 playbackId 请求。
+    z.object({ type: z.literal("ready"), session: z.string() }),
     z.object({ type: z.literal("attention"), event: attentionEventSchema }),
   ]),
 });
@@ -116,6 +137,13 @@ export const statusRpc = defineRpc({
     hongguoRuntime: z.string().nullable(),
     activeSessions: z.number(),
   }),
+});
+
+/** 当前设置，变化时推送：客户端在 React 之外（标题栏按钮）据此显示或隐藏媒体入口。 */
+export const settingsSubscription = defineSubscription({
+  name: "companion.settings",
+  input: z.object({}),
+  event: companionSettings.schema,
 });
 
 /** 设置页的「发一条测试提醒」：走与真实提醒相同的通知与暂停链路。 */

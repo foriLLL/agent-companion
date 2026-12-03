@@ -26,7 +26,14 @@ export interface EmbyServiceOptions {
 }
 
 export class EmbyStorage {
-  constructor(options?: { configPath?: string; homeCachePath?: string; secretStore?: unknown; platform?: string });
+  constructor(options?: {
+    configPath?: string;
+    homeCachePath?: string;
+    secretStore?: unknown;
+    platform?: string;
+    /** true：AccessToken 只进系统凭证库，没有可用密钥环时写入报 CREDENTIAL_STORE_UNAVAILABLE，绝不明文落盘。 */
+    strictSecrets?: boolean;
+  });
 }
 
 export class HongguoService implements CompanionCardEngine {
@@ -65,7 +72,12 @@ export const PLAN_HINT_BODY: string;
 export interface CompanionCoreBuildInfo {
   readonly version: string;
   readonly builtAt: string;
-  /** 构建时拷贝的 openhongguo 运行时目录（绝对路径），没有时为 null。 */
-  readonly openhongguoDir: string | null;
+  /** 内嵌的 openhongguo 运行时；构建时没有该依赖则为 null。产物不含任何构建机路径。 */
+  readonly openhongguo: { readonly version: string; readonly hash: string } | null;
 }
 export const BUILD_INFO: CompanionCoreBuildInfo;
+
+/** 把内嵌的 openhongguo 运行时解到 <baseDir>/<version>-<hash>/（已完整存在时复用），返回该目录。 */
+export function ensureHongguoRuntime(options?: { baseDir?: string }): Promise<string>;
+export function embeddedHongguoRuntime(): { version: string; hash: string; files: string[] } | null;
+export function defaultHongguoRuntimeBase(): string;

@@ -26,6 +26,9 @@ function fakeTimers() {
     get size() {
       return pending.size;
     },
+    entries() {
+      return pending.entries();
+    },
   };
 }
 
@@ -90,7 +93,9 @@ test("会话：订阅后推送 ready，RPC 只认已登记的 targetId 与卡片
   assert.equal(missing.error.retryable, true);
 
   const { events } = await open(host, "emby", TARGET);
-  assert.deepEqual(events, [{ type: "ready" }]);
+  assert.equal(events.length, 1);
+  assert.equal(events[0].type, "ready");
+  assert.equal(typeof events[0].session, "string");
   assert.equal(host.activeSessions, 1);
 
   const ok = await host.callJson({ card: "emby", targetId: TARGET, operation: "catalog.list", params: { page: 1 } });
@@ -215,5 +220,187 @@ test("插件停止：回收全部会话与服务，之后拒绝新会话", async
   assert.equal(log.filter(([name]) => name === "disposeTarget").length, 2);
   assert.equal(log.filter(([name]) => name === "dispose").length, 2);
   await assert.rejects(open(host, "emby", TARGET), (error) => error.code === "RPC_UNAVAILABLE");
+  await host.dispose();
+});
+
+function deferred() {
+  let resolve;
+  let reject;
+  const promise = new Promise((ok, fail) => {
+    resolve = ok;
+    reject = fail;
+  });
+  return { promise, resolve, reject };
+}
+
+test("P1-02：宽限期内重连沿用同一个 session，会话被回收后重建换新 session", async () => {
+  const { host, timers } = createHost();
+  const first = await open(host, "emby", TARGET);
+  first.controller.abort();
+  const again = await open(host, "emby", TARGET);
+  assert.equal(again.events[0].session, first.events[0].session, "宽限期内重连：同一个后台会话");
+  again.controller.abort();
+  timers.runAll();
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(host.hasTarget(TARGET), false);
+  const fresh = await open(host, "emby", TARGET);
+  assert.notEqual(fresh.events[0].session, first.events[0].session, "回收后重建：新的 session，客户端据此重挂卡片");
+});
+
+test("P1-03 回归：关闭后立刻重新启用，旧服务的迟到清理不会销毁新面板的服务", async () => {
+  const log = [];
+  const services = [];
+  const gate = deferred();
+  const enabled = { hongguo: true, emby: true };
+  const host = new MediaHost({
+    createService: () => {
+      const index = services.length;
+      const service = {
+        methods: {
+          async "catalog.list"() {
+            if (service.disposed) throw Object.assign(new Error("服务已销毁"), { code: "DISPOSED" });
+            return { service: index };
+          },
+        },
+        disposed: false,
+        // 第一个服务停止上报很慢（等 gate）。
+        disposeTarget: async (targetId) => {
+          log.push(["disposeTarget", index, targetId]);
+          if (index === 0) await gate.promise;
+        },
+        dispose: () => {
+          service.disposed = true;
+          log.push(["dispose", index]);
+        },
+      };
+      services.push(service);
+      return service;
+    },
+    isEnabled: (card) => enabled[card],
+    graceMs: 1000,
+    timers: fakeTimers(),
+  });
+  await open(host, "emby", TARGET);
+  assert.deepEqual(await host.callJson({ card: "emby", targetId: TARGET, operation: "catalog.list", params: {} }), { ok: true, result: { service: 0 } });
+
+  enabled.emby = false;
+  const disabling = host.disableCard("emby");
+  // 旧清理还卡在 disposeTarget 里：重新启用并打开新面板。
+  enabled.emby = true;
+  await open(host, "emby", OTHER);
+  const during = await host.callJson({ card: "emby", targetId: OTHER, operation: "catalog.list", params: {} });
+  assert.deepEqual(during, { ok: true, result: { service: 1 } }, "新面板用的是新建的服务");
+
+  gate.resolve();
+  await disabling;
+  assert.deepEqual(log, [["disposeTarget", 0, TARGET], ["dispose", 0]], "只清理关闭前的旧服务");
+  assert.equal(services[1].disposed, false);
+  assert.equal(host.hasTarget(OTHER), true);
+  const after = await host.callJson({ card: "emby", targetId: OTHER, operation: "catalog.list", params: {} });
+  assert.deepEqual(after, { ok: true, result: { service: 1 } });
+  await host.dispose();
+});
+
+function slowHost() {
+  const timers = fakeTimers();
+  const calls = [];
+  const pending = [];
+  const host = new MediaHost({
+    createService: () => ({
+      methods: {
+        "segment"(params, context) {
+          calls.push(params);
+          const job = deferred();
+          context.signal.addEventListener("abort", () => job.reject(Object.assign(new Error("aborted"), { code: "ABORTED" })), { once: true });
+          pending.push({ job, signal: context.signal });
+          return job.promise;
+        },
+      },
+      disposeTarget() {},
+      dispose() {},
+    }),
+    isEnabled: () => true,
+    graceMs: 1000,
+    waitMs: 20_000,
+    abandonMs: 45_000,
+    timers,
+  });
+  return { host, timers, calls, pending };
+}
+
+function fireWait(timers) {
+  // 只触发等待计时（waitMs），留下其它计时。
+  for (const [id, entry] of [...timers.entries()]) {
+    if (entry.ms === 20_000) {
+      timers.clearTimeout(id);
+      entry.callback();
+    }
+  }
+}
+
+test("P1-06 回归：慢请求在 daemon 的 30 秒超时前回 pending，同一个 requestId 再取拿到结果，不重复执行", async () => {
+  const { host, timers, calls, pending } = slowHost();
+  await open(host, "emby", TARGET);
+  const input = { card: "emby", targetId: TARGET, operation: "segment", params: { n: 1 }, requestId: "seg-1" };
+  const first = host.callBytes(input);
+  await new Promise((resolve) => setImmediate(resolve));
+  fireWait(timers);
+  const firstReply = await first;
+  const { isPendingEnvelope } = await import("../shared/envelope.ts");
+  assert.equal(isPendingEnvelope(firstReply), true, "20 秒还没完成：回 pending，而不是让宿主 30 秒超时");
+  assert.equal(host.pendingRequests(TARGET), 1);
+
+  const second = host.callBytes(input);
+  await new Promise((resolve) => setImmediate(resolve));
+  pending[0].job.resolve({ data: new Uint8Array([9]), encoding: "binary", contentType: "video/mp2t" });
+  const result = resultFromEnvelope(await second);
+  assert.deepEqual([...result.data], [9]);
+  assert.equal(calls.length, 1, "轮询不会重复执行请求");
+  assert.equal(host.pendingRequests(TARGET), 0);
+  await host.dispose();
+});
+
+test("P1-06 回归：media.cancel 只中止这一个请求的 signal，其它请求与面板不受影响", async () => {
+  const { host, timers, pending } = slowHost();
+  await open(host, "emby", TARGET);
+  const a = host.callJson({ card: "emby", targetId: TARGET, operation: "segment", params: { n: 1 }, requestId: "req-a" });
+  const b = host.callJson({ card: "emby", targetId: TARGET, operation: "segment", params: { n: 2 }, requestId: "req-b" });
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(host.cancel("emby", TARGET, "req-a"), true);
+  assert.equal(pending[0].signal.aborted, true, "被取消的请求在后台被中止");
+  assert.equal(pending[1].signal.aborted, false, "别的请求继续");
+  const cancelled = await a;
+  assert.equal(cancelled.ok, false);
+  assert.equal(cancelled.error.code, "ABORTED");
+  assert.equal(host.cancel("emby", TARGET, "req-a"), false, "重复取消没有效果");
+  assert.equal(host.cancel("hongguo", TARGET, "req-b"), false, "卡片不匹配不能取消");
+  pending[1].job.resolve({ ok: 2 });
+  assert.deepEqual(await b, { ok: true, result: { ok: 2 } });
+  assert.equal(host.hasTarget(TARGET), true);
+  fireWait(timers);
+  await host.dispose();
+});
+
+test("P1-06：客户端不再来取的 pending 请求过了放弃期被中止；requestId 被另一个操作复用时拒绝", async () => {
+  const { host, timers, pending } = slowHost();
+  await open(host, "emby", TARGET);
+  const input = { card: "emby", targetId: TARGET, operation: "segment", params: {}, requestId: "req-x" };
+  const first = host.callJson(input);
+  await new Promise((resolve) => setImmediate(resolve));
+  fireWait(timers);
+  assert.deepEqual(await first, { pending: true });
+
+  const conflict = await host.callBytes(input);
+  const { decodeEnvelope } = await import("../shared/envelope.ts");
+  assert.equal(decodeEnvelope(conflict).header.error.code, "REQUEST_CONFLICT");
+
+  for (const [id, entry] of [...timers.entries()]) {
+    if (entry.ms === 45_000) {
+      timers.clearTimeout(id);
+      entry.callback();
+    }
+  }
+  assert.equal(pending[0].signal.aborted, true, "放弃期到了：中止后台请求");
+  assert.equal(host.pendingRequests(TARGET), 0);
   await host.dispose();
 });

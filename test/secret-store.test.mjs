@@ -112,3 +112,19 @@ test("macOS 继续使用钥匙串，不需要数据目录", async () => {
   assert.equal(await store.read("svc", "acc"), "token");
   assert.throws(() => createSecretStore({ platform: "linux" }), TypeError);
 });
+
+test("strict：Linux 没有密钥环时写入直接报错，不回退明文文件，也不读旧明文", async (t) => {
+  const dataDir = await tempDir(t);
+  const unavailable = async () => { throw Object.assign(new Error("spawn secret-tool ENOENT"), { code: "ENOENT" }); };
+  const loose = createSecretStore({ platform: "linux", dataDir, runImpl: unavailable });
+  await loose.write("svc", "acc", "legacy-plaintext");
+  assert.equal(await loose.read("svc", "acc"), "legacy-plaintext", "非 strict 模式保留原有的明文回退");
+
+  const strict = createSecretStore({ platform: "linux", dataDir, runImpl: unavailable, strict: true });
+  await assert.rejects(strict.write("svc", "acc2", "s3cret"), (error) => error.code === "SECRET_STORE_UNAVAILABLE");
+  const stored = await readFile(join(dataDir, "credentials.json"), "utf8");
+  assert.equal(stored.includes("s3cret"), false, "strict 写入失败时不得把凭证写进明文文件");
+  assert.equal(await strict.read("svc", "acc"), null, "strict 不读取明文文件里的旧凭证");
+  assert.equal(await strict.delete("svc", "acc"), true, "strict 删除时仍清掉旧的明文凭证");
+  assert.equal(await loose.read("svc", "acc"), null);
+});
