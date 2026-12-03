@@ -467,8 +467,19 @@ try {
     document.body.append(dialog);
   })()`);
   await waitFor(`${drawerHit}?.id === 'aria-modal'`, "只有 ARIA 语义的模态弹窗也必须盖过抽屉");
+  assert.equal(await evaluate(`host.dataset.modalYielded`), "true", "ARIA 弹窗期间标记 modalYielded");
   await evaluate(`document.getElementById('aria-modal').remove()`);
-  await waitFor(`${drawerHit}?.id === 'agent-companion-root-shell'`, "ARIA 弹窗关闭后抽屉恢复置顶");
+  await waitFor(`${drawerHit}?.id === 'agent-companion-root-shell' && !host.dataset.modalYielded`, "ARIA 弹窗关闭后抽屉恢复置顶并撤掉 modalYielded");
+  // role="alertdialog" 同样标记 modalYielded，供左侧圆点条同步隐藏。
+  await evaluate(`(() => {
+    const alertDialog=document.createElement('div');
+    alertDialog.id='alert-modal';alertDialog.setAttribute('role','alertdialog');
+    alertDialog.style.cssText='position:fixed;inset:0;z-index:50;pointer-events:auto';
+    document.body.append(alertDialog);
+  })()`);
+  await waitFor(`${drawerHit}?.id === 'alert-modal' && host.dataset.modalYielded === 'true'`, "alertdialog 弹窗必须盖过抽屉并标记 modalYielded");
+  await evaluate(`document.getElementById('alert-modal').remove()`);
+  await waitFor(`${drawerHit}?.id === 'agent-companion-root-shell' && !host.dataset.modalYielded`, "alertdialog 关闭后恢复置顶并撤掉 modalYielded");
   await evaluate(`modalAdapter.dispose()`);
   assert.deepEqual(await evaluate(`errors`), []);
 

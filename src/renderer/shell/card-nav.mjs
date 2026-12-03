@@ -13,7 +13,7 @@ const MIN_LEFT_GUTTER_PX = 24;
 const READING_LINE_OFFSET_PX = 48;
 const PIN_SETTLE_IDLE_MS = 160;
 const PIN_SETTLE_MAX_MS = 1200;
-const MODAL_SELECTOR = '.codex-dialog-overlay, [aria-modal="true"], dialog[open]';
+const MODAL_SELECTOR = '.codex-dialog-overlay, [aria-modal="true"], [role="alertdialog"], dialog[open], [data-radix-dialog-overlay], [data-base-ui-backdrop]';
 
 const STYLE = `
   :host {
@@ -250,6 +250,7 @@ export function createCardNav({
     railEl = doc.createElement("nav");
     railEl.className = "rail";
     railEl.dataset.hidden = "true";
+    railEl.inert = true;
     railEl.setAttribute("aria-label", t("卡片快速定位", "Quick jump to cards"));
     railEl.addEventListener("wheel", (event) => {
       clearPin();
@@ -334,14 +335,44 @@ export function createCardNav({
     applyActive(next?.id ?? null);
   };
 
+  const isModalVisible = (el) => {
+    if (!el || el === host || el === navHost || host?.contains?.(el) || navHost?.contains?.(el)) return false;
+    if (el.hidden || el.getAttribute?.("aria-hidden") === "true" || el.getAttribute?.("data-state") === "closed") return false;
+    const style = win?.getComputedStyle?.(el);
+    if (style) {
+      if (style.display === "none" || style.visibility === "hidden" || style.visibility === "collapse") return false;
+      if (Number.parseFloat(style.opacity) <= 0 && style.pointerEvents === "none") return false;
+    }
+    if (typeof el.getBoundingClientRect === "function") {
+      const rect = el.getBoundingClientRect();
+      if (rect.width <= 0 || rect.height <= 0) return false;
+    }
+    return true;
+  };
+
+  const hasHostModal = () => {
+    if (host?.dataset?.modalYielded === "true" || host?.dataset?.modalScrim === "true") return true;
+    const candidates = doc.querySelectorAll?.(MODAL_SELECTOR);
+    if (candidates) {
+      for (const el of candidates) {
+        if (isModalVisible(el)) return true;
+      }
+      return false;
+    }
+    return Boolean(doc.querySelector?.(MODAL_SELECTOR));
+  };
+
   const hide = () => {
     visible = false;
-    if (railEl) railEl.dataset.hidden = "true";
+    if (railEl) {
+      railEl.dataset.hidden = "true";
+      railEl.inert = true;
+    }
   };
 
   const sync = () => {
     if (!supported || disposed) return;
-    if (!host?.isConnected || isSuppressed() || doc.fullscreenElement || doc.querySelector?.(MODAL_SELECTOR)) {
+    if (!host?.isConnected || isSuppressed() || doc.fullscreenElement || hasHostModal()) {
       attachOuter(null);
       hide();
       return;
@@ -371,6 +402,7 @@ export function createCardNav({
     if (railEl.style.top !== topPx) railEl.style.top = topPx;
     visible = true;
     railEl.dataset.hidden = "false";
+    railEl.inert = false;
     updateSpy();
   };
 

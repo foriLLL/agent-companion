@@ -496,8 +496,12 @@ export function createCodexAdapter({ host, placement = "standalone-button", onVi
   const SHELL_TOP_LAYER = "2147483646";
   const syncShellLayer = () => {
     // 类名之外再认 ARIA 语义，遮罩改名后模态弹窗仍能盖过抽屉。
-    const layer = document.querySelector('.codex-dialog-overlay, [aria-modal="true"], [role="alertdialog"], dialog[open]') ? "auto" : SHELL_TOP_LAYER;
-    if (shell.style.getPropertyValue("z-index") !== layer) {
+    const hasModal = Boolean(document.querySelector('.codex-dialog-overlay, [aria-modal="true"], [role="alertdialog"], dialog[open]'));
+    const layer = hasModal ? "auto" : SHELL_TOP_LAYER;
+    const prevYielded = host.dataset.modalYielded === "true";
+    if (hasModal) host.dataset.modalYielded = "true";
+    else delete host.dataset.modalYielded;
+    if (shell.style.getPropertyValue("z-index") !== layer || prevYielded !== hasModal) {
       shell.style.setProperty("z-index", layer, "important");
       notifyHostLayout();
     }
@@ -1474,7 +1478,7 @@ export function createCodexAdapter({ host, placement = "standalone-button", onVi
         observer.takeRecords();
         observer.observe(document.documentElement, {
           childList: true, subtree: true, attributes: true,
-          attributeFilter: ["style", "class", "data-theme", "aria-pressed", "aria-expanded", "aria-controls", "data-state"]
+          attributeFilter: ["style", "class", "data-theme", "aria-pressed", "aria-expanded", "aria-controls", "data-state", "aria-modal", "open", "role"]
         });
       }
     }
@@ -1559,6 +1563,7 @@ export function createCodexAdapter({ host, placement = "standalone-button", onVi
         else host.style.removeProperty(property);
       }
       delete host.dataset.surface;
+      delete host.dataset.modalYielded;
       hostStyles.clear();
       notifyVisibility(false, "disposed");
     }

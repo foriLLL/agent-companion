@@ -42,7 +42,7 @@ export function createAntigravityAdapter({ host, placement = "standalone-button"
       "class", "style", "hidden", "inert",
       "data-state", "data-open", "data-closed", "data-collapsed",
       "data-panel-size", "data-panel-group-direction", "data-orientation", "data-side",
-      "data-ending-style", "aria-hidden", "aria-expanded", "aria-pressed", "aria-modal", "open"
+      "data-ending-style", "aria-hidden", "aria-expanded", "aria-pressed", "aria-modal", "open", "role"
     ]
   };
   // 弹层关闭时无需监听全页属性变化，避免流式输出期间频繁触发重检。
@@ -299,17 +299,23 @@ export function createAntigravityAdapter({ host, placement = "standalone-button"
     if (style.position !== "fixed" && !(style.position === "absolute" && style.zIndex !== "auto")) return false;
     const rect = el.getBoundingClientRect();
     if (rect.width < window.innerWidth * 0.85 || rect.height < window.innerHeight * 0.85) return false;
-    const alpha = colorAlpha(style.backgroundColor);
+    const opacity = Number.parseFloat(style.opacity);
+    const alpha = colorAlpha(style.backgroundColor) * (Number.isFinite(opacity) ? opacity : 1);
     return (alpha >= 0.04 && alpha < 0.92)
       || Boolean(style.backdropFilter && style.backdropFilter !== "none")
       || Boolean(style.webkitBackdropFilter && style.webkitBackdropFilter !== "none")
-      || Boolean(el.querySelector?.('[role="dialog"], [role="alertdialog"]'));
+      || Boolean(el.matches?.('[role="dialog"], [role="alertdialog"]') || el.querySelector?.('[role="dialog"], [role="alertdialog"]'));
   };
   const readScrimColor = (el) => {
     if (!el) return "rgba(0, 0, 0, 0.22)";
-    const bg = window.getComputedStyle(el).backgroundColor;
-    const alpha = colorAlpha(bg);
-    return alpha >= 0.04 && alpha < 0.92 ? bg : "rgba(0, 0, 0, 0.22)";
+    const style = window.getComputedStyle(el);
+    const bg = style.backgroundColor;
+    const rawAlpha = colorAlpha(bg);
+    const opacity = Number.parseFloat(style.opacity);
+    const effective = rawAlpha * (Number.isFinite(opacity) ? opacity : 1);
+    if (rawAlpha >= 0.04 && rawAlpha < 0.92) return bg;
+    if (effective >= 0.04 && effective < 0.92) return `color-mix(in srgb, ${bg} ${Math.round(effective * 100)}%, transparent)`;
+    return "rgba(0, 0, 0, 0.22)";
   };
   const detectHostModal = () => {
     let found = false;
@@ -378,13 +384,17 @@ export function createAntigravityAdapter({ host, placement = "standalone-button"
     host.style.removeProperty("--cc-modal-scrim");
   };
   const syncRailLayer = () => {
+    const prevYielded = modalYielded;
     const modal = detectHostModal();
     modalYielded = Boolean(modal);
+    if (modalYielded) host.dataset.modalYielded = "true";
+    else delete host.dataset.modalYielded;
     if (!modal) {
       setStyle(backdrop, "zIndex", BACKDROP_TOP_LAYER);
       setStyle(floating, "zIndex", FLOATING_TOP_LAYER);
       setStyle(rail, "zIndex", RAIL_TOP_LAYER);
       clearModalScrim();
+      if (prevYielded !== modalYielded) notifyHostLayout();
       return;
     }
     const { modalZ, scrimEl, scrimBg } = modal;
@@ -414,6 +424,7 @@ export function createAntigravityAdapter({ host, placement = "standalone-button"
     } else {
       clearModalScrim();
     }
+    if (prevYielded !== modalYielded) notifyHostLayout();
   };
   const isOpaqueCover = (el) => {
     const style = window.getComputedStyle(el);
@@ -885,7 +896,7 @@ export function createAntigravityAdapter({ host, placement = "standalone-button"
 
   let lastLayoutKey = "";
   const notifyHostLayout = () => {
-    const key = `${rail.hidden ? 1 : 0}|${rail.style.left}|${rail.style.right}|${rail.style.top}|${rail.style.maxHeight}|${dockKind || ""}`;
+    const key = `${rail.hidden ? 1 : 0}|${rail.style.left}|${rail.style.right}|${rail.style.top}|${rail.style.maxHeight}|${dockKind || ""}|${modalYielded ? 1 : 0}`;
     if (key === lastLayoutKey) return;
     lastLayoutKey = key;
     if (typeof window.CustomEvent === "function") {
@@ -1378,6 +1389,7 @@ export function createAntigravityAdapter({ host, placement = "standalone-button"
         else host.style.removeProperty(property);
       }
       delete host.dataset.surface;
+      delete host.dataset.modalYielded;
       delete host.dataset.modalScrim;
       host.style.removeProperty("--cc-modal-scrim");
       hostStyles.clear();

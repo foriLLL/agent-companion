@@ -685,8 +685,8 @@ try {
       document.body.append(overlay);
     })()`);
     await evaluate("new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)))");
-    assert.deepEqual(await evaluate("({ yielded: adapter.getDiagnostics().modalYielded, fallback: adapter.getDiagnostics().modalScrimFallback })"),
-      { yielded: true, fallback: false }, "普通 z-50 弹窗应直接由原生遮罩覆盖");
+    assert.deepEqual(await evaluate("({ yielded: adapter.getDiagnostics().modalYielded, fallback: adapter.getDiagnostics().modalScrimFallback, attr: host.dataset.modalYielded })"),
+      { yielded: true, fallback: false, attr: "true" }, "普通 z-50 弹窗应直接由原生遮罩覆盖并标出 modalYielded");
     const modalLayerState = await evaluate(`(() => {
       const rail = document.getElementById('agent-companion-rail');
       const backdrop = document.getElementById('agent-companion-rail-backdrop');
@@ -700,6 +700,7 @@ try {
     await evaluate("document.getElementById('mock-host-modal')?.remove()");
     await evaluate("new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)))");
     assert.equal(await evaluate("adapter.getDiagnostics().modalYielded"), false, "模态弹窗关闭后应恢复层级");
+    assert.equal(await evaluate("host.dataset.modalYielded ?? null"), null, "模态弹窗关闭后应撤掉 modalYielded 标记");
     assert.equal(await evaluate("getComputedStyle(document.getElementById('agent-companion-rail')).zIndex"), "2147483646", "恢复到顶层 z-index");
 
     // 2) 被 isolation:isolate 根容器隔离的模态遮罩：实测原生遮罩盖不到 rail 时自动启用圆角兜底蒙层并透传点击，连跑多帧不闪烁
@@ -745,6 +746,83 @@ try {
       railPointer: "",
       railZ: "2147483646"
     }, "隔离弹窗关闭后应干净撤掉兜底蒙层并恢复交互与顶层层级");
+
+    // 3) 宿主模态弹窗（含 z-50 遮罩与全屏 role="dialog"）打开时，左侧卡片定位圆点条必须同步隐藏，关闭后自动恢复
+    const navModalCheck = await evaluate(`(async () => {
+      adapter.setOpen(false);
+      const { createCardShell } = await import('/src/renderer/shell/card-shell.mjs');
+      const shell = createCardShell({ document, hostId: 'nav-modal-probe' });
+      const m = (id) => ({ id, title: id, layout: { height: 'content', minHeight: 420, scroll: 'outer', collapsible: true } });
+      for (const id of ['a', 'b', 'c']) {
+        const slot = shell.add(m(id), () => {});
+        const box = document.createElement('div');
+        box.style.height = '420px';
+        slot.root.append(box);
+      }
+      const navAdapter = createAntigravityAdapter({
+        host: shell.host,
+        hasCards: true,
+        onVisibilityChange: ({ visible }) => shell.setVisible(visible),
+        onError: (error) => errors.push(error.message)
+      });
+      const waitFrames = () => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+      const navHidden = () => {
+        const rail = document.getElementById('agent-companion-nav')?.shadowRoot?.querySelector('.rail');
+        return rail ? rail.dataset.hidden : null;
+      };
+      try {
+        navAdapter.setOpen(true);
+        await waitFrames();
+        const before = { visible: shell.diagnostics().nav.visible, hidden: navHidden() };
+
+        const overlay = document.createElement('div');
+        overlay.id = 'mock-nav-modal';
+        overlay.style.cssText = 'position:fixed;inset:0;z-index:50;background:rgba(0,0,0,.4);display:grid;place-items:center';
+        overlay.innerHTML = '<div role="dialog" style="width:520px;height:360px;background:#fff;border-radius:16px">Settings</div>';
+        document.body.append(overlay);
+        await waitFrames();
+        const duringOverlay = { visible: shell.diagnostics().nav.visible, hidden: navHidden(), yielded: shell.host.dataset.modalYielded ?? null };
+        overlay.remove();
+        await waitFrames();
+        const afterOverlay = { visible: shell.diagnostics().nav.visible, hidden: navHidden(), yielded: shell.host.dataset.modalYielded ?? null };
+
+        const fullDialog = document.createElement('div');
+        fullDialog.id = 'mock-full-dialog';
+        fullDialog.setAttribute('role', 'dialog');
+        fullDialog.style.cssText = 'position:fixed;inset:0;z-index:50;background:#fff';
+        fullDialog.textContent = 'Full Settings';
+        document.body.append(fullDialog);
+        await waitFrames();
+        const duringFull = { visible: shell.diagnostics().nav.visible, hidden: navHidden(), yielded: shell.host.dataset.modalYielded ?? null };
+        fullDialog.remove();
+        await waitFrames();
+        const afterFull = { visible: shell.diagnostics().nav.visible, hidden: navHidden(), yielded: shell.host.dataset.modalYielded ?? null };
+
+        const opacityScrim = document.createElement('div');
+        opacityScrim.id = 'mock-opacity-scrim';
+        opacityScrim.style.cssText = 'position:fixed;inset:0;z-index:50;background:#000;opacity:0.4';
+        document.body.append(opacityScrim);
+        await waitFrames();
+        const duringOpacity = { visible: shell.diagnostics().nav.visible, hidden: navHidden(), yielded: shell.host.dataset.modalYielded ?? null };
+        opacityScrim.remove();
+        await waitFrames();
+        const afterOpacity = { visible: shell.diagnostics().nav.visible, hidden: navHidden(), yielded: shell.host.dataset.modalYielded ?? null };
+
+        return { before, duringOverlay, afterOverlay, duringFull, afterFull, duringOpacity, afterOpacity };
+      } finally {
+        navAdapter.dispose();
+        shell.dispose();
+      }
+    })()`);
+    assert.deepEqual(navModalCheck, {
+      before: { visible: true, hidden: "false" },
+      duringOverlay: { visible: false, hidden: "true", yielded: "true" },
+      afterOverlay: { visible: true, hidden: "false", yielded: null },
+      duringFull: { visible: false, hidden: "true", yielded: "true" },
+      afterFull: { visible: true, hidden: "false", yielded: null },
+      duringOpacity: { visible: false, hidden: "true", yielded: "true" },
+      afterOpacity: { visible: true, hidden: "false", yielded: null }
+    }, "Antigravity 打开宿主弹窗/全屏设置 dialog/opacity 遮罩时圆点定位条必须隐藏，关闭后自动恢复");
 
     // dispose 清理干净
     await evaluate("adapter.dispose(); threads.dispose(); unsubscribe()");

@@ -1,5 +1,6 @@
 import { createCardRuntime } from "/src/renderer/runtime/card-runtime.mjs";
 import { createCardShell } from "/src/renderer/shell/card-shell.mjs";
+import { createCodexAdapter } from "/src/renderer/adapters/codex.mjs";
 import { createSettingsPanel } from "/src/renderer/shell/settings-panel.mjs";
 import { createRpcClient } from "/src/renderer/platform/rpc-client.mjs";
 import { CARD_MANIFESTS } from "/src/card-registry.mjs";
@@ -879,12 +880,107 @@ export async function scrollCollapseAndNav() {
     shell.syncNav();
     equal(shell.diagnostics().nav.visible, true, "恢复平台外层标记后重新显示圆点条");
 
+    // 打开 Companion 自身设置页时隐藏圆点条，关闭后恢复。
+    shell.openSettings();
+    await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+    equal(shell.diagnostics().nav.visible, false, "打开 Companion 设置页时应隐藏左侧圆点条");
+    equal(navHost.shadowRoot.querySelector(".rail").dataset.hidden, "true", "设置页打开时圆点条 data-hidden 为 true");
+    equal(navHost.shadowRoot.querySelector(".rail").inert, true, "隐藏时圆点条设为 inert 避开键盘聚焦");
+    shell.root.querySelector(".cc-settings header button").click();
+    await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+    equal(shell.diagnostics().nav.visible, true, "关闭 Companion 设置页后应恢复左侧圆点条");
+
+    // 宿主弹窗退让（modalYielded / alertdialog / 可见 backdrop）期间隐藏圆点条；已关闭的 backdrop 不误隐藏。
+    shell.host.dataset.modalYielded = "true";
+    shell.host.dispatchEvent(new CustomEvent("agent-companion:layout"));
+    await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+    equal(shell.diagnostics().nav.visible, false, "宿主标记 modalYielded 时应隐藏左侧圆点条");
+    delete shell.host.dataset.modalYielded;
+    shell.host.dispatchEvent(new CustomEvent("agent-companion:layout"));
+    await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+    equal(shell.diagnostics().nav.visible, true, "宿主撤掉 modalYielded 后应恢复左侧圆点条");
+
+    const closedBackdrop = document.createElement("div");
+    closedBackdrop.setAttribute("data-base-ui-backdrop", "");
+    closedBackdrop.setAttribute("data-state", "closed");
+    closedBackdrop.style.cssText = "position:fixed;inset:0";
+    document.body.append(closedBackdrop);
+    shell.syncNav();
+    equal(shell.diagnostics().nav.visible, true, "已关闭的 backdrop 不应误隐藏左侧圆点条");
+    closedBackdrop.setAttribute("data-state", "open");
+    shell.syncNav();
+    equal(shell.diagnostics().nav.visible, false, "打开态的 backdrop 应隐藏左侧圆点条");
+    closedBackdrop.remove();
+    shell.syncNav();
+    equal(shell.diagnostics().nav.visible, true, "移除 backdrop 后应恢复左侧圆点条");
+
     // 折叠全部可折叠卡，总高度小于外层一屏 → 圆点条自动隐藏。
     for (const slot of [boardSlot, mediaASlot, mediaBSlot]) slot.querySelector(".slot-bar").click();
     await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
     shell.syncNav();
     assert(outer.scrollHeight <= outer.clientHeight + 24, "全部折叠后应落入一屏内");
     equal(shell.diagnostics().nav.visible, false, "总高度未超一屏时自动隐藏左侧圆点条");
+
+    // 真实 Codex 适配器联动：切到 Codex 原生设置页、打开 Companion 设置页或 Codex 弹窗（含 alertdialog）均隐藏圆点条。
+    await runtime.dispose();
+    outer.remove();
+    const codexWrap = document.createElement("div");
+    codexWrap.setAttribute("data-app-shell-frame", "true");
+    codexWrap.style.cssText = "position:fixed;inset:0";
+    const threadMarkup = '<header style="display:flex;justify-content:flex-end;height:40px"><div><button aria-label="Share">S</button></div></header>'
+      + '<div class="thread-scroll-container" style="position:absolute;inset:48px 0 0"><div data-thread-user-message-navigation-content>Conversation</div></div>';
+    const settingsMarkup = '<nav style="position:absolute;left:0;top:0;bottom:0;width:260px"><div data-settings-nav-scroll-container="true"><button data-settings-panel-slug="general">常规</button></div></nav>'
+      + '<main style="position:absolute;left:260px;right:0;top:0;bottom:0"><textarea>设置项</textarea></main>';
+    codexWrap.innerHTML = threadMarkup;
+    document.body.append(codexWrap);
+    let codexShell;
+    const codexRuntime = createCardRuntime({
+      manifests,
+      renderers,
+      config: { enabled: true, placement: "standalone-button", order: manifests.map((m) => m.id), cards: cardConfig(manifests.map((m) => m.id)) },
+      shellFactory: () => { codexShell = createCardShell(); return codexShell; },
+      adapterFactory: createCodexAdapter,
+      rpcClient: createRpcClient({ binding: () => () => undefined }),
+      localStorage: memory(),
+      sessionStorage: memory()
+    });
+    const waitFrames = () => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+    try {
+      codexRuntime.setOpen(true);
+      await until(() => manifests.every((m) => codexRuntime.getDiagnostics().cards[m.id]?.state === "active"), "codex nav active");
+      await waitFrames();
+      await until(() => codexShell.diagnostics().nav.visible === true, "Codex 会话页超一屏应显示圆点条");
+      const codexNavRail = () => document.getElementById("agent-companion-nav")?.shadowRoot?.querySelector(".rail");
+      equal(codexNavRail()?.dataset.hidden, "false", "Codex 会话页圆点条可见");
+
+      // 1) Codex 原生设置页
+      codexWrap.innerHTML = settingsMarkup;
+      await until(() => codexRuntime.getDiagnostics().adapter.page === "settings" && codexShell.diagnostics().nav.visible === false, "Codex 设置页应隐藏圆点条");
+      equal(codexNavRail()?.dataset.hidden, "true", "Codex 设置页圆点条 data-hidden 为 true");
+      codexWrap.innerHTML = threadMarkup;
+      await until(() => codexRuntime.getDiagnostics().adapter.page === "conversation" && codexShell.diagnostics().nav.visible === true, "回到 Codex 会话页恢复圆点条");
+
+      // 2) Companion 自身设置页（经齿轮按钮打开/关闭）
+      codexShell.root.querySelector(".settings-entry").click();
+      await waitFrames();
+      equal(codexShell.diagnostics().nav.visible, false, "Codex 下打开 Companion 设置页隐藏圆点条");
+      codexShell.root.querySelector(".cc-settings header button").click();
+      await waitFrames();
+      equal(codexShell.diagnostics().nav.visible, true, "Codex 下关闭 Companion 设置页恢复圆点条");
+
+      // 3) Codex alertdialog 模态弹窗
+      const alertModal = document.createElement("div");
+      alertModal.setAttribute("role", "alertdialog");
+      alertModal.style.cssText = "position:fixed;inset:0;z-index:50;pointer-events:auto";
+      document.body.append(alertModal);
+      await until(() => codexShell.diagnostics().nav.visible === false, "Codex alertdialog 弹窗应隐藏圆点条");
+      alertModal.remove();
+      await until(() => codexShell.diagnostics().nav.visible === true, "Codex alertdialog 关闭后恢复圆点条");
+    } finally {
+      await codexRuntime.dispose();
+      codexWrap.remove();
+    }
+
     return { handoff: true, collapsePreservedScroll: true, navAutoHide: true };
   } finally {
     await runtime.dispose();
