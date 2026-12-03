@@ -228,6 +228,23 @@ test("playback.open 选最高码率流并下传解密密钥", async () => {
   assert.deepEqual([...Buffer.from(segment.data, "base64")], [1, 2, 3]);
 });
 
+test("binaryResponse 时分片与封面直接返回字节，不做 base64", async () => {
+  const { service } = createService();
+  const playback = await service.handleRpc("hongguo.playback.open", { dramaId: "100", episode: 1 }, { targetId: "t1" });
+  const playlist = await service.handleRpc("hongguo.playback.hls.fetch",
+    { playbackId: playback.playbackId, resource: "index.m3u8" }, { targetId: "t1", binaryResponse: true });
+  assert.equal(playlist.encoding, "utf8");
+  const segment = await service.handleRpc("hongguo.playback.hls.fetch",
+    { playbackId: playback.playbackId, resource: "seg_0.m4s" }, { targetId: "t1", binaryResponse: true });
+  assert.equal(segment.encoding, "binary");
+  assert.ok(segment.data instanceof Uint8Array);
+  assert.deepEqual([...segment.data], [1, 2, 3]);
+  const home = await service.handleRpc("hongguo.home", {}, { targetId: "t1" });
+  const image = await service.handleRpc("hongguo.image.load", { url: home.items[0].posterUrl }, { targetId: "t1", binaryResponse: true });
+  assert.equal(image.encoding, "binary");
+  assert.deepEqual([...image.data], [1, 2, 3]);
+});
+
 test("加密内容缺密钥时报错而不是静默播空", async () => {
   const sdk = fakeSdk({
     resolvePlayback: async () => ({ playback: { protected: true, streams: [{ url: "https://cdn/a.mp4", bitrate: 1 }] } })

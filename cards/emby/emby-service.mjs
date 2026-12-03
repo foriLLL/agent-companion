@@ -424,6 +424,10 @@ export function pickMediaSource(mediaSources, {
 }
 
 
+function toUint8Array(bytes) {
+  return bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+}
+
 function requiredString(params, key, message) {
   const value = params?.[key];
   if (typeof value !== "string" || value.trim() === "") {
@@ -539,11 +543,11 @@ export class EmbyService {
       case "playback.open": return this.openPlayback(params, { signal, targetId: context.targetId, mediaTransport: context.mediaTransport });
       case "playback.progress": return this.progressPlayback(params, { signal });
       case "playback.stop": return this.stopPlayback(params, { signal });
-      case "playback.hls.fetch": return this.fetchLocalHls(params, { signal });
+      case "playback.hls.fetch": return this.fetchLocalHls(params, { signal, binary: context.binaryResponse === true });
       case "playback.fallback": return this.fallbackToLocalHls(params, { signal });
       case "playback.subtitle.load": return this.loadSubtitle(params, { signal });
       case "playback.subtitle.select": return this.selectSubtitle(params, { signal });
-      case "resource.load": return this.loadResource(params, { signal });
+      case "resource.load": return this.loadResource(params, { signal, binary: context.binaryResponse === true });
       default: throw new EmbyError("METHOD_NOT_FOUND", `不支持的 Emby RPC 方法：${method}`);
     }
   }
@@ -1254,7 +1258,8 @@ export class EmbyService {
     });
   }
 
-  async fetchLocalHls(params, { signal } = {}) {
+  // binary：宿主能直接传二进制（Paseo 插件的顶层 Uint8Array RPC）时原样交出字节，不做 base64。
+  async fetchLocalHls(params, { signal, binary = false } = {}) {
     const session = this.#playback(params);
     if (session.streamMode !== "local-hls" || !session.localHlsSession) {
       throw new EmbyError("PLAYBACK_MODE_MISMATCH", "当前播放会话不是本地 HLS 模式");
@@ -1264,6 +1269,7 @@ export class EmbyService {
     if (loaded.encoding === "utf8") {
       return { data: loaded.text, encoding: "utf8", contentType: loaded.contentType };
     }
+    if (binary) return { data: toUint8Array(loaded.bytes), encoding: "binary", contentType: loaded.contentType };
     return {
       data: Buffer.from(loaded.bytes).toString("base64"),
       encoding: "base64",
@@ -1358,7 +1364,7 @@ export class EmbyService {
     return { playbackId, stopped: true };
   }
 
-  async loadResource(params, { signal } = {}) {
+  async loadResource(params, { signal, binary = false } = {}) {
     const url = requiredString(params, "url", "缺少资源地址");
     const resourceType = params?.resourceType;
     if (resourceType !== "image" && resourceType !== "hls") {
@@ -1373,8 +1379,9 @@ export class EmbyService {
         resourceType,
         maxBytes: Math.min(DEFAULT_RESOURCE_LIMIT, Math.max(1, Number(params?.maxBytes) || DEFAULT_RESOURCE_LIMIT))
       });
-      return wantsText
-        ? { data: result.text, encoding: "utf8", contentType: result.contentType, url: result.url }
+      if (wantsText) return { data: result.text, encoding: "utf8", contentType: result.contentType, url: result.url };
+      return binary
+        ? { data: toUint8Array(result.bytes), encoding: "binary", contentType: result.contentType, url: result.url }
         : { data: Buffer.from(result.bytes).toString("base64"), encoding: "base64", contentType: result.contentType, url: result.url };
     });
   }

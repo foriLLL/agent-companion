@@ -1884,6 +1884,28 @@ test("resource.load 只允许图片/HLS，返回 base64 且把 bridge AbortSigna
   );
 });
 
+test("resource.load 在 binaryResponse 时直接返回字节，文本清单仍是 utf8", async () => {
+  const config = {
+    baseUrl: "https://emby.example",
+    serverId: "server",
+    userId: "user",
+    username: "alice",
+    deviceId: "device"
+  };
+  const service = new EmbyService({
+    storage: new FakeStorage(config, "token"),
+    clientFactory: (settings) => makeClient(settings, [])
+  });
+  const image = await service.handleRpc("resource.load", {
+    url: "https://emby.example/Items/1/Images/Primary",
+    resourceType: "image"
+  }, { binaryResponse: true });
+  assert.equal(image.encoding, "binary");
+  assert.ok(image.data instanceof Uint8Array);
+  assert.deepEqual([...image.data], [1, 2, 3]);
+  assert.equal(image.contentType, "image/jpeg");
+});
+
 test("401 自动删除 Keychain Token、保留服务器和用户名用于重新登录", async () => {
   const config = {
     baseUrl: "https://emby.example",

@@ -78,7 +78,10 @@ function seriesDetail(series, episodes) {
   };
 }
 
-function encodeBytes(bytes, contentType) {
+// 宿主能直接传二进制时（context.binaryResponse，如 Paseo 插件的顶层 Uint8Array RPC）原样交出字节，
+// 省掉 base64 的编码开销；否则沿用 CDP RPC 桥需要的 base64。
+function encodeBytes(bytes, contentType, binary = false) {
+  if (binary) return { contentType, encoding: "binary", data: bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes) };
   return { contentType, encoding: "base64", data: Buffer.from(bytes).toString("base64") };
 }
 
@@ -396,7 +399,7 @@ export class HongguoService {
         throw new HongguoError("UNSAFE_IMAGE_URL", "拒绝加载未知的短剧封面地址");
       }
       const image = await this.#imageLoader.load(url, { signal: context.signal });
-      return encodeBytes(image.bytes, image.contentType);
+      return encodeBytes(image.bytes, image.contentType, context.binaryResponse === true);
     }
     if (method === "hongguo.playback.open") {
       const seriesId = stringParam(params.dramaId, "短剧 ID");
@@ -455,7 +458,7 @@ export class HongguoService {
       const loaded = await this.#session(playbackId, context).localHlsSession.readResource(resource, { signal: context.signal });
       return loaded.encoding === "utf8"
         ? { data: loaded.text, encoding: "utf8", contentType: loaded.contentType }
-        : encodeBytes(loaded.bytes, loaded.contentType);
+        : encodeBytes(loaded.bytes, loaded.contentType, context.binaryResponse === true);
     }
     if (method === "hongguo.playback.stop") {
       const playbackId = stringParam(params.playbackId, "播放会话");
