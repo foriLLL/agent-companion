@@ -4,6 +4,9 @@
 
 ## Unreleased
 
+- Paseo 插件（预览，`paseo-plugin/`）：在 Paseo 里提供按待处理 / 进行中 / 失败 / 已完成分组的任务侧栏视图、工作区徽标、「跳到下一个待处理」命令，审批与回合结束提醒（可暂停正在播放的媒体并「去处理」），以及「长任务先列计划」开关；桌面端与网页端复用红果、Emby 卡片界面，媒体字节经插件二进制 RPC 传输。
+- 红果 / Emby 后台服务支持 `binaryResponse`：HLS 分片、封面与资源可直接返回字节，不再 base64。
+
 ## 0.6.0 - 2026-12-01
 
 - Windows 支持（ChatGPT / Codex 正式，Antigravity 预览）：`npm start` 用系统自带 `.NET Framework` `csc.exe` 编译原生助手 `companion-native.exe` 与无窗口 `agent-runner.exe`，注册最小权限的登录计划任务；刚启动（30 秒内）、单实例、未带调试端口的 Store / 桌面版实例经 `WM_CLOSE` 正常退出后以 loopback 随机端口重开并注入（不强杀）；Emby 凭据用 DPAPI 保护，提醒走 WinRT Toast，Antigravity 弹层快捷键为 `Ctrl+Alt+J`。

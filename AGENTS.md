@@ -141,6 +141,22 @@ Codex 每次升级都可能改掉类名、data 属性、DOM 层级和打包方�
   systemd 单元登记的程序判断 Homebrew 还是源码；源码仓库不在 main 或有改动（`*.generated.mjs` 除外）时拒绝。
   测试 `test/upgrade-script.test.mjs` 把 brew / npm 换成桩，**不要让它真的执行 `npm start` 或 `agent install`**。
 
+## Paseo 插件（`paseo-plugin/`、`packages/companion-core/`）
+- `paseo-plugin/` 是 Paseo 插件 `agent-companion`（Paseo >= 0.18.2）：根目录只放 `index.client.tsx` / `index.server.ts`，
+  其余在 `client/`、`server/`、`shared/`；任务视图、徽标、提醒用 Paseo 原生状态（`useAgents` 等）与 hooks，
+  不读 rollout / 数据库；「长任务先列计划」走 `agent.open.before` 的 `appendSystemPrompt`，不改 `~/.codex` 下任何文件。
+- Paseo 编译器不允许相对路径跨出插件目录，共享代码经 `packages/companion-core`（`file:` 依赖）交给插件：
+  `scripts/build-paseo-core.mjs`（`npm run build` in `paseo-plugin/`）用 Bun 把 `src/server.mjs` / `src/web.mjs`
+  连同仓库里的卡片代码打成 `dist/`，并拷贝 openhongguo 运行时、把绝对路径写进 `BUILD_INFO`（Paseo 以 eval 执行后台，
+  没有 `import.meta.url`）。改了卡片后台或界面要重新构建再 `paseo plugin reload agent-companion`。
+- `client/` 里只有 `client/web.ts` 能碰 DOM（懒加载 `companion-core/web`，只在 `Platform.OS === "web"` 时 require）；
+  其它文件不出现 DOM 全局、HTML 标签、`className=`、`onClick=`，tsconfig 不加 DOM lib。
+- 媒体字节（HLS 清单、分片、封面）走 `media.bytes`：输出是顶层 `Uint8Array`，元数据装在 `shared/envelope.ts` 的信封头里；
+  卡片服务据 `context.binaryResponse` 直接返回字节。每个面板一个 targetId + `media.session` 订阅，断开后宽限回收，
+  关闭卡片或插件停止时全部回收。Emby 凭证仍只进系统凭证库，插件设置里不存任何凭证。
+- 测试：`paseo-plugin/` 里 `npm test`（`node --test tests/*.spec.mjs`，Node 22 直接剥离 `.ts` 类型，import 带 `.ts` 后缀，
+  不用参数属性、enum 等需要转译的语法）与 `npm run typecheck`；根目录的 `npm test` 不包含这些用例。
+
 ## 代码约定
 - 无 lint/format 配置。风格：2 空格缩进、双引号、分号、ESM
 - 注释与文档用中文，代码标识符用英文
