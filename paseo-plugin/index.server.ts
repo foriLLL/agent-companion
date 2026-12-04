@@ -11,11 +11,13 @@ import {
   mediaSessionSubscription,
   settingsSubscription,
   statusRpc,
+  usageRpc,
 } from "./shared/contracts.ts";
 import { AttentionHub } from "./server/attention.ts";
 import { type CardService, MediaHost, MediaHostError } from "./server/media-host.ts";
 import { withPlanHint } from "./server/plan-hint.ts";
 import { SettingsCache } from "./server/settings-cache.ts";
+import { type CodexUsageServiceLike, UsageHub } from "./server/usage.ts";
 
 type Core = typeof import("@agent-companion/companion-core/server");
 
@@ -88,6 +90,23 @@ export default function contribute(server: PluginServerContext) {
     notify: (input) => server.notifications.send(input),
     broadcast: (event) => media.broadcast(event),
     log,
+  });
+
+  // 额度：Paseo 自己的额度为主，本机 Codex（共享核心里的 cards/usage）兜底。服务只建一个，5 分钟缓存跨请求共享。
+  let codexUsage: CodexUsageServiceLike | null = null;
+  const usage = new UsageHub({
+    loadCodex: async () => {
+      const loaded = await loadCore();
+      const service = codexUsage ?? loaded.createCodexUsageService();
+      codexUsage = service;
+      return service;
+    },
+    log,
+  });
+  server.handle(usageRpc, async ({ force }, { paseo }) => {
+    if (!(await settings.load()).usage) throw new MediaHostError("CARD_DISABLED", "额度卡片已在 Agent Companion 设置里关闭");
+    const providers = paseo?.providers;
+    return usage.read({ force }, typeof providers?.listUsage === "function" ? () => providers.listUsage() : null);
   });
 
   server.handle(mediaCallRpc, (input) => media.callJson(input));

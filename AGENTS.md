@@ -159,6 +159,12 @@ Codex 每次升级都可能改掉类名、data 属性、DOM 层级和打包方�
   开发依赖，daemon 环境里 `NODE_ENV=production` / `omit=dev` 时不加这个就装不上）、`npm run build`；目录安装不跑它，需要先手动构建。
   `scripts/run-paseo-plugin-build.mjs` 按 manifest 原样执行这些步骤；CI 的 `paseo-plugin` job（Ubuntu + Windows）在
   `NODE_ENV=production` 下跑它，再 typecheck 与插件用例。
+- 主入口是「伴侣」面板（`client/companion-panel.tsx`，`locations: ["explorer", "workspace"]`）：标题栏按钮（全端，一键）与命令面板都用
+  `openPanel("companion", { location: "explorer" })` 放进对话流右侧的 Explorer 栏（宿主 `showExplorerSidebar`，宽布局下自动展开）。
+  卡片在 ScrollView 里上下堆叠，展开状态与媒体高度经 `useTabState` 存在面板 tab state；媒体卡片容器必须是明确像素高度
+  （ScrollView 里 `flex: 1` 会塌成 0），收起即卸载 `MediaPanel`（触发 `media.release`）。原生端只渲染额度与任务。
+  `companion.usage` 在后台合并 handler 上下文里的 `paseo.providers.listUsage()` 与共享核心导出的 `createCodexUsageService`
+  （`cards/usage/service.mjs`），Paseo 已有 Codex 额度时不启动 `codex app-server`；交给客户端的说明只用固定文案或脱敏短文本。
 - `client/` 里只有 `client/web.ts` 能碰 DOM（懒加载 `companion-core/web`，只在 `Platform.OS === "web"` 时 require）；
   其它文件不出现 DOM 全局、HTML 标签、`className=`、`onClick=`，tsconfig 不加 DOM lib。
   自定义侧栏视图（`addSidebarView`）里不能用宿主的 `SidebarRow`（它要求侧栏条目上下文，否则抛错），用 RN 原生组件；

@@ -15,7 +15,7 @@ import { companionSettings } from "../shared/contracts.ts";
 import { messages } from "./i18n.ts";
 import { compareTasks, HANDLED_KEY, isPinned, isTaskAgent, PIN_KEY, type TaskGroupKey, taskGroup } from "./tasks-model.ts";
 
-const GROUP_ICONS: Record<TaskGroupKey, string> = {
+export const GROUP_ICONS: Record<TaskGroupKey, string> = {
   pending: "BellRing",
   running: "LoaderCircle",
   failed: "CircleX",
@@ -25,7 +25,7 @@ const GROUP_ICONS: Record<TaskGroupKey, string> = {
 
 type Theme = PluginSidebarViewProps["theme"];
 
-function groupColor(theme: Theme, key: TaskGroupKey): string {
+export function groupColor(theme: Theme, key: TaskGroupKey): string {
   if (key === "pending") return theme.colors.statusWarning;
   if (key === "failed") return theme.colors.statusDanger;
   if (key === "done") return theme.colors.statusSuccess;
@@ -78,7 +78,14 @@ export function TasksView(props: PluginSidebarViewProps) {
               <Text style={styles.count}>{group.items.length}</Text>
             </View>
             {group.items.map((ref) => (
-              <TaskRow key={ref.key} agentRef={ref} group={key} {...props} />
+              <TaskRowView
+                key={ref.key}
+                agentRef={ref}
+                group={key}
+                theme={theme}
+                selected={props.active.agent?.key === ref.key}
+                onOpen={() => props.navigation.openAgent(ref)}
+              />
             ))}
           </View>
         );
@@ -87,16 +94,22 @@ export function TasksView(props: PluginSidebarViewProps) {
   );
 }
 
-interface TaskRowProps extends PluginSidebarViewProps {
+export interface TaskRowViewProps {
   agentRef: AgentRef;
   group: TaskGroupKey;
+  theme: Theme;
+  /** 当前打开的就是这个 Agent。 */
+  selected: boolean;
+  /** 整行点击；没有导航能力时为 undefined，行只显示不可点。 */
+  onOpen?: () => void;
 }
 
 /**
- * 一行任务。不用宿主的 SidebarRow：它要求渲染在侧栏条目的上下文里（useSidebarItemFrame），
- * 自定义侧栏视图里没有这个上下文，会直接抛错。行本身与置顶 / 已处理按钮是相互独立的点击区域。
+ * 一行任务（侧栏「任务」视图与伴侣侧栏的任务卡片共用）。不用宿主的 SidebarRow：它要求渲染在侧栏条目的上下文里
+ * （useSidebarItemFrame），自定义侧栏视图和工作区面板里没有这个上下文，会直接抛错。
+ * 行本身与置顶 / 已处理按钮是相互独立的点击区域。
  */
-function TaskRow({ agentRef, group, theme, active, navigation }: TaskRowProps) {
+export function TaskRowView({ agentRef, group, theme, selected, onOpen }: TaskRowViewProps) {
   const { t } = useTranslation(messages);
   const paseo = usePaseo();
   const toast = useToast();
@@ -116,7 +129,6 @@ function TaskRow({ agentRef, group, theme, active, navigation }: TaskRowProps) {
   if (!agent) return null;
   const pinned = isPinned(agent);
   const title = agent.title?.trim() || t("tasks.untitled");
-  const isActive = active.agent?.key === agentRef.key;
   const canMarkHandled = group === "failed" || group === "done";
   const muted = theme.colors.foregroundMuted;
 
@@ -127,19 +139,20 @@ function TaskRow({ agentRef, group, theme, active, navigation }: TaskRowProps) {
         alignItems: "center",
         marginHorizontal: 6,
         borderRadius: 6,
-        backgroundColor: isActive ? theme.colors.surface2 : "transparent",
+        backgroundColor: selected ? theme.colors.surface2 : "transparent",
       }}
     >
       <Pressable
         accessibilityRole="button"
         accessibilityLabel={workspaceName ? `${title} · ${workspaceName}` : title}
-        accessibilityState={{ selected: isActive }}
+        accessibilityState={{ selected, disabled: !onOpen }}
+        disabled={!onOpen}
         style={{ flex: 1, minWidth: 0, flexDirection: "row", alignItems: "center", gap: 8, paddingHorizontal: 8, paddingVertical: 6 }}
-        onPress={() => navigation.openAgent(agentRef)}
+        onPress={onOpen}
       >
         <Icon name={pinned ? "Pin" : GROUP_ICONS[group]} size={14} color={pinned ? theme.colors.accent : groupColor(theme, group)} />
         <View style={{ flex: 1, minWidth: 0 }}>
-          <Text numberOfLines={1} style={{ color: theme.colors.foreground, fontSize: 13, fontWeight: isActive ? "600" : "400" }}>
+          <Text numberOfLines={1} style={{ color: theme.colors.foreground, fontSize: 13, fontWeight: selected ? "600" : "400" }}>
             {title}
           </Text>
           {workspaceName ? (

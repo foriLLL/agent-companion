@@ -70,6 +70,7 @@ export function SettingsScreen({ theme, layout }: PluginSurfaceProps) {
     <ScrollView style={{ flex: 1 }} contentContainerStyle={{ padding: layout.compact ? 12 : 24, gap: layout.compact ? 16 : 24 }}>
       <SettingsSection title={t("settings.cards")}>
         <SettingsCard>
+          <SettingsSwitch label={t("settings.usage")} value={values.usage} disabled={disabled} onValueChange={(usage) => save({ usage })} />
           <SettingsSwitch label={t("settings.tasks")} value={values.tasks} disabled={disabled} onValueChange={(tasks) => save({ tasks })} />
           {/* 红果 / Emby 只在桌面端和网页端可用；手机上不显示，也不能改所有客户端共用的媒体开关。 */}
           {isWeb ? (

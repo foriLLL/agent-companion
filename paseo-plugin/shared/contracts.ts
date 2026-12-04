@@ -12,6 +12,8 @@ export const companionSettings = defineSettings({
   scope: "host",
   version: 1,
   schema: z.object({
+    /** 伴侣侧栏里的「额度」卡片（所有平台）。 */
+    usage: z.boolean().default(true),
     /** 任务视图、工作区徽标、「跳到下一个待处理」与提醒。 */
     tasks: z.boolean().default(true),
     /** 红果短剧（只在桌面 / 网页端出现）。 */
@@ -164,4 +166,53 @@ export const attentionTestRpc = defineRpc({
   name: "attention.test",
   input: z.object({ agentId: z.string().optional() }),
   output: z.object({ delivered: z.number(), notification: z.string() }),
+});
+
+// 额度：Paseo 自己的额度（providers.listUsage）与本机 Codex 额度（codex app-server，兜底）合并后交给伴侣侧栏。
+export const USAGE_TONES = ["default", "ok", "warning", "danger"] as const;
+const usageToneSchema = z.enum(USAGE_TONES).nullable();
+
+export const usageWindowSchema = z.object({
+  id: z.string(),
+  label: z.string(),
+  /** 已用百分比 0–100；不知道时为 null。 */
+  usedPct: z.number().nullable(),
+  /** ISO 时间；没有重置时间时为 null。 */
+  resetsAt: z.string().nullable(),
+  tone: usageToneSchema,
+});
+export type UsageWindow = z.infer<typeof usageWindowSchema>;
+
+export const usageProviderSchema = z.object({
+  id: z.string(),
+  name: z.string(),
+  plan: z.string().nullable(),
+  /** paseo：Paseo daemon 的额度；codex：本机 codex app-server 兜底。 */
+  source: z.enum(["paseo", "codex"]),
+  status: z.enum(["available", "error"]),
+  /** 给用户看的简短说明（已脱敏，不含路径与原始错误）。 */
+  error: z.string().nullable(),
+  /** true：这次读取失败，显示的是上一次成功的数据。 */
+  stale: z.boolean(),
+  fetchedAt: z.string().nullable(),
+  windows: z.array(usageWindowSchema),
+  balances: z.array(z.object({ id: z.string(), label: z.string(), text: z.string(), tone: usageToneSchema })),
+});
+export type UsageProvider = z.infer<typeof usageProviderSchema>;
+
+export const usageResultSchema = z.object({
+  fetchedAt: z.string(),
+  providers: z.array(usageProviderSchema),
+  /** ok：Paseo 返回了数据；empty：开着但没有可显示的额度；unavailable：Paseo 的额度没开或读取失败。 */
+  paseo: z.enum(["ok", "empty", "unavailable"]),
+  /** skipped：Paseo 已有 Codex 额度；pending：本机读取还没完成，稍后再取；unavailable：本机没有 Codex。 */
+  codex: z.enum(["skipped", "ok", "pending", "error", "unavailable"]),
+});
+export type UsageResult = z.infer<typeof usageResultSchema>;
+
+/** 伴侣侧栏的额度卡片。force：手动刷新（本机 Codex 至少间隔 1 分钟才真正重读）。 */
+export const usageRpc = defineRpc({
+  name: "companion.usage",
+  input: z.object({ force: z.boolean().optional() }),
+  output: usageResultSchema,
 });

@@ -59,3 +59,9 @@ export function useRpc(contract) {
 export function useSubscription(contract, input, onEvent) {
   return state().subscribe(contract.name, input, onEvent);
 }
+
+/** 与宿主一致（@getpaseo/plugin/client 的 useTabState）：按 schema 校验 tab.state，无效时用默认值；写入交给 tab.setState。 */
+export function useTabState(tab, schema, defaultState) {
+  const parsed = schema.safeParse(tab.state);
+  return [parsed.success ? parsed.data : defaultState, (next) => tab.setState(next)];
+}

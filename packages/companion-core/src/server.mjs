@@ -10,6 +10,8 @@ export { EmbyService } from "../../../cards/emby/emby-service.mjs";
 // 插件用 new EmbyStorage({ strictSecrets: true })：AccessToken 只进系统凭证库，没有密钥环时登录报错。
 export { EmbyStorage } from "../../../cards/emby/emby-storage.mjs";
 export { EMBY_OPERATIONS, createService as createEmbyCardService } from "../../../cards/emby/service.mjs";
+// 伴侣侧栏「额度」的本机 Codex 兜底：与 Codex 注入版的额度卡片同一份读取（codex app-server）与 5 分钟缓存。
+export { createService as createCodexUsageService } from "../../../cards/usage/service.mjs";
 export { resolveFfmpegPath } from "../../../sdk/media.mjs";
 export { sanitizeRpcError } from "../../../src/rpc-bridge.mjs";
 export { PLAN_HINT_BODY } from "../../../src/codex-plan-hint-text.mjs";

@@ -5,7 +5,9 @@ import { PLAN_HINT_MARKER, PLAN_HINT_PROMPT, withPlanHint } from "../server/plan
 import { SettingsCache } from "../server/settings-cache.ts";
 
 test("设置：默认值与 schema 一致，未知字段（如凭证）不会进设置文档", () => {
-  assert.deepEqual(DEFAULT_SETTINGS, { tasks: true, hongguo: true, emby: true, alertAttention: "pause", alertDone: "notify", planHint: false });
+  assert.deepEqual(DEFAULT_SETTINGS, { usage: true, tasks: true, hongguo: true, emby: true, alertAttention: "pause", alertDone: "notify", planHint: false });
+  // 旧版本存下的设置文档没有 usage：读出来默认开启。
+  assert.equal(companionSettings.schema.parse({ tasks: true }).usage, true);
   assert.equal(companionSettings.scope, "host");
   const parsed = companionSettings.schema.parse({ accessToken: "secret", embyToken: "secret", tasks: false });
   assert.equal(parsed.tasks, false);

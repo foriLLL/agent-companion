@@ -1,33 +1,53 @@
-import type { PluginButtonMenuEntry, PluginButtonRegistration, PluginClientContext, PluginText } from "@getpaseo/plugin/client";
-import { DEFAULT_SETTINGS, type MediaCardId, settingsSubscription } from "../shared/contracts.ts";
+import type { PluginButtonRegistration, PluginClientContext, PluginText } from "@getpaseo/plugin/client";
+import { type CompanionSettings, DEFAULT_SETTINGS, type MediaCardId, settingsSubscription } from "../shared/contracts.ts";
 import { messages } from "./i18n.ts";
 
 export const MEDIA_PANEL_IDS: Readonly<Record<MediaCardId, string>> = { hongguo: "hongguo", emby: "emby" };
 export const MEDIA_SCREEN_IDS: Readonly<Record<MediaCardId, string>> = { hongguo: "hongguo-screen", emby: "emby-screen" };
+/** 伴侣侧栏：额度、任务、红果、Emby 上下堆叠，默认放在对话流右侧的 Explorer 栏。 */
+export const COMPANION_PANEL_ID = "companion";
 
-type CardFlags = Record<MediaCardId, boolean>;
+type PanelLocation = "workspace" | "explorer";
+type OpenPanelClient = Pick<PluginClientContext, "openPanel">;
 
-/**
- * 在工作区面板里打开红果 / Emby。
- * Paseo 0.18.2 给插件的只有 openPanel(id, { workspaceId, location })，没有「聊天旁分屏」的放置参数；
- * 面板作为工作区标签页打开，用户可以拖到旁边分屏。
- */
-export function openMediaPanel(client: Pick<PluginClientContext, "openPanel">, workspaceId: string, card: MediaCardId): void {
-  client.openPanel(MEDIA_PANEL_IDS[card], { workspaceId, location: "workspace" });
+/** 决定标题栏按钮是否显示的设置项。 */
+export type CompanionFlags = Pick<CompanionSettings, "usage" | "tasks" | "hongguo" | "emby">;
+
+/** 手机上只有额度与任务；桌面 / 网页端再加红果、Emby。任何一张可见就显示伴侣入口。 */
+export function companionVisible(flags: CompanionFlags, web: boolean): boolean {
+  return flags.usage || flags.tasks || (web && (flags.hongguo || flags.emby));
 }
 
 /**
- * 标题栏按钮按工作区注册（addHeaderButton 需要 workspaceId）。
+ * 打开伴侣侧栏。location: "explorer" 时 Paseo（0.18.2 起）把面板放进工作区右侧的 Explorer 栏：
+ * 栏收起时先展开（宽布局），已经打开时只切到这个面板，不另开标签页，也不盖住对话流。
+ */
+export function openCompanionPanel(client: OpenPanelClient, workspaceId: string): void {
+  client.openPanel(COMPANION_PANEL_ID, { workspaceId, location: "explorer" });
+}
+
+/**
+ * 单独打开红果 / Emby。默认放在对话旁的 Explorer 栏；「放大看」时传 "workspace"，作为工作区标签页打开
+ * （之后也可以拖到别的分屏）。
+ */
+export function openMediaPanel(client: OpenPanelClient, workspaceId: string, card: MediaCardId, location: PanelLocation = "explorer"): void {
+  client.openPanel(MEDIA_PANEL_IDS[card], { workspaceId, location });
+}
+
+/**
+ * 标题栏按钮按工作区注册（addHeaderButton 需要 workspaceId），点一下就在对话流右边打开伴侣侧栏。
  * 由 syncHeaderButtons 按工作区集合增删登记、按设置推送更新可见性；不依赖任何界面组件恰好被渲染。
  */
 export class HeaderButtonRegistry {
   readonly #client: PluginClientContext;
+  readonly #web: boolean;
   readonly #buttons = new Map<string, PluginButtonRegistration<PluginText>>();
-  #cards: CardFlags = { hongguo: DEFAULT_SETTINGS.hongguo, emby: DEFAULT_SETTINGS.emby };
+  #flags: CompanionFlags = pickFlags(DEFAULT_SETTINGS);
   #disposed = false;
 
-  constructor(client: PluginClientContext) {
+  constructor(client: PluginClientContext, options: { web?: boolean } = {}) {
     this.#client = client;
+    this.#web = options.web ?? true;
   }
 
   get size(): number {
@@ -37,7 +57,7 @@ export class HeaderButtonRegistry {
   ensure(workspaceId: string): void {
     if (this.#disposed || !workspaceId || this.#buttons.has(workspaceId)) return;
     const registration = this.#client.addHeaderButton({
-      id: "media",
+      id: "companion",
       workspaceId,
       button: this.#button(workspaceId),
     });
@@ -60,9 +80,11 @@ export class HeaderButtonRegistry {
     return [...this.#buttons.keys()];
   }
 
-  setCards(cards: CardFlags): void {
-    if (this.#cards.hongguo === cards.hongguo && this.#cards.emby === cards.emby) return;
-    this.#cards = { hongguo: cards.hongguo, emby: cards.emby };
+  setFlags(values: CompanionFlags): void {
+    const next = pickFlags(values);
+    const changed = companionVisible(next, this.#web) !== companionVisible(this.#flags, this.#web);
+    this.#flags = next;
+    if (!changed) return;
     for (const [workspaceId, registration] of this.#buttons) registration.update(this.#button(workspaceId));
   }
 
@@ -73,21 +95,17 @@ export class HeaderButtonRegistry {
   }
 
   #button(workspaceId: string) {
-    const item = (card: MediaCardId, icon: string): PluginButtonMenuEntry<PluginText> => ({
-      kind: "item",
-      id: card,
-      title: messages.message(card === "hongguo" ? "media.openHongguo" : "media.openEmby"),
-      icon,
-      visible: this.#cards[card],
-      behavior: { kind: "action", onPress: () => openMediaPanel(this.#client, workspaceId, card) },
-    });
     return {
-      title: messages.message("media.header"),
-      icon: "Clapperboard",
-      visible: this.#cards.hongguo || this.#cards.emby,
-      behavior: { kind: "menu" as const, items: [item("hongguo", "Popcorn"), item("emby", "Tv")] },
+      title: messages.message("companion.open"),
+      icon: "PanelRight",
+      visible: companionVisible(this.#flags, this.#web),
+      behavior: { kind: "action" as const, onPress: () => openCompanionPanel(this.#client, workspaceId) },
     };
   }
+}
+
+function pickFlags(values: CompanionFlags): CompanionFlags {
+  return { usage: values.usage, tasks: values.tasks, hongguo: values.hongguo, emby: values.emby };
 }
 
 interface WorkspaceEntryLike {
@@ -151,7 +169,7 @@ function applyUpdate(live: IdSet, update: WorkspaceUpdateLike): void {
  * - 先订阅增量（不漏掉 list 期间的变化），再带订阅 list；
  * - 订阅的每一份快照（首次，以及断线重连后 SDK 重新下发的）都触发一次全量对账：按 pageInfo.nextCursor
  *   取完所有分页，得到完整的在用工作区集合，再把对账期间收到的增量叠加上去，最后对登记表做增删；
- * - 平时的增量直接增删；设置推送更新红果 / Emby 的可见性。返回清理函数。
+ * - 平时的增量直接增删；设置推送更新伴侣入口的可见性。返回清理函数。
  */
 export function syncHeaderButtons(client: HeaderButtonSyncClient, registry: HeaderButtonRegistry, onError: (error: unknown) => void = () => {}): () => void {
   let stopped = false;
@@ -211,7 +229,7 @@ export function syncHeaderButtons(client: HeaderButtonSyncClient, registry: Head
     })
     .catch(onError);
   const settings = client.subscribe(settingsSubscription, {}, (values) => {
-    if (!stopped) registry.setCards({ hongguo: values.hongguo, emby: values.emby });
+    if (!stopped) registry.setFlags(values);
   });
   return () => {
     stopped = true;
