@@ -1,11 +1,10 @@
 import { type AgentRef, type PluginHostNavigationActions, useAgents, useTranslation } from "@getpaseo/plugin/client";
-import { Icon } from "@getpaseo/plugin/client/ui";
 import { useMemo, useState } from "react";
 import { Pressable, Text, View } from "react-native";
 import { CompanionSection, CountBadge, SectionIconButton, type Theme } from "./companion-section.tsx";
 import { messages } from "./i18n.ts";
 import { compareTasks, isPendingAgent, isTaskAgent, nextInRotation, type TaskGroupKey, taskGroup } from "./tasks-model.ts";
-import { GROUP_ICONS, groupColor, TaskRowView } from "./tasks-view.tsx";
+import { GroupHeader, TaskRowView } from "./tasks-view.tsx";
 
 /** 已完成 / 其他分组默认只显示这么多行，避免把下面的红果、Emby 挤到很远。 */
 export const TASKS_COLLAPSED_LIMIT = 3;
@@ -76,7 +75,7 @@ function TaskGroups({ theme, hosts, navigation }: { theme: Theme; hosts: readonl
     return <Text style={{ color: muted, fontSize: 12, padding: 12, textAlign: "center" }}>{t("tasks.empty")}</Text>;
   }
   return (
-    <View style={{ paddingVertical: 4, gap: 6 }}>
+    <View style={{ paddingTop: 2, paddingBottom: 8, gap: 10 }}>
       {groups.map((group) => {
         const key = group.key as TaskGroupKey;
         const collapsible = COLLAPSIBLE.has(key) && group.items.length > TASKS_COLLAPSED_LIMIT;
@@ -91,11 +90,7 @@ function TaskGroups({ theme, hosts, navigation }: { theme: Theme; hosts: readonl
           });
         return (
           <View key={group.key} testID={`tasks-group-${key}`}>
-            <View style={{ flexDirection: "row", alignItems: "center", gap: 6, paddingHorizontal: 12, paddingTop: 2 }}>
-              <Icon name={GROUP_ICONS[key] ?? "Ellipsis"} size={12} color={groupColor(theme, key)} />
-              <Text style={{ flex: 1, color: muted, fontSize: 11, fontWeight: "600" }}>{t(`tasks.${key}`)}</Text>
-              <Text style={{ color: muted, fontSize: 11 }}>{group.items.length}</Text>
-            </View>
+            <GroupHeader theme={theme} title={t(`tasks.${key}`)} count={group.items.length} />
             {items.map((ref) => (
               <TaskRowView
                 key={ref.key}
@@ -110,10 +105,10 @@ function TaskGroups({ theme, hosts, navigation }: { theme: Theme; hosts: readonl
               <Pressable
                 accessibilityRole="button"
                 accessibilityLabel={showAll ? t("tasks.less") : t("tasks.more", { count: group.items.length - TASKS_COLLAPSED_LIMIT })}
-                style={{ paddingHorizontal: 14, paddingVertical: 4 }}
+                style={{ paddingHorizontal: 21, paddingTop: 3, paddingBottom: 1 }}
                 onPress={toggle}
               >
-                <Text style={{ color: theme.colors.accent, fontSize: 11 }}>
+                <Text style={{ color: muted, fontSize: 10.5, fontWeight: "500" }}>
                   {showAll ? t("tasks.less") : t("tasks.more", { count: group.items.length - TASKS_COLLAPSED_LIMIT })}
                 </Text>
               </Pressable>

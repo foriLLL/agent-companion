@@ -12,16 +12,9 @@ import { Icon, ScrollView, useToast } from "@getpaseo/plugin/client/ui";
 import { useCallback, useMemo } from "react";
 import { Pressable, Text, View } from "react-native";
 import { companionSettings } from "../shared/contracts.ts";
+import { CountBadge } from "./companion-section.tsx";
 import { messages } from "./i18n.ts";
 import { compareTasks, HANDLED_KEY, isPinned, isTaskAgent, PIN_KEY, type TaskGroupKey, taskGroup } from "./tasks-model.ts";
-
-export const GROUP_ICONS: Record<TaskGroupKey, string> = {
-  pending: "BellRing",
-  running: "LoaderCircle",
-  failed: "CircleX",
-  done: "CircleCheck",
-  other: "Ellipsis",
-};
 
 type Theme = PluginSidebarViewProps["theme"];
 
@@ -31,6 +24,31 @@ export function groupColor(theme: Theme, key: TaskGroupKey): string {
   if (key === "done") return theme.colors.statusSuccess;
   if (key === "running") return theme.colors.accent;
   return theme.colors.foregroundMuted;
+}
+
+/** 状态点的透明度：已完成、其他用柔和的淡色，不和待处理 / 失败抢注意力。 */
+const DOT_OPACITY: Record<TaskGroupKey, number> = { pending: 1, running: 1, failed: 1, done: 0.55, other: 0.45 };
+
+/** 7px 状态色点（替代整列的线框圆圈图标）。 */
+export function StatusDot({ theme, group }: { theme: Theme; group: TaskGroupKey }) {
+  return (
+    <View
+      testID={`task-dot-${group}`}
+      style={{ width: 7, height: 7, borderRadius: 4, flexShrink: 0, backgroundColor: groupColor(theme, group), opacity: DOT_OPACITY[group] }}
+    />
+  );
+}
+
+/** 分组标题：轻量文字 + 右侧柔和计数，不带图标。 */
+export function GroupHeader({ theme, title, count }: { theme: Theme; title: string; count: number }) {
+  return (
+    <View style={{ flexDirection: "row", alignItems: "center", gap: 6, paddingHorizontal: 12, paddingBottom: 3 }}>
+      <Text numberOfLines={1} style={{ flex: 1, color: theme.colors.foregroundMuted, fontSize: 11, fontWeight: "600" }}>
+        {title}
+      </Text>
+      <CountBadge count={count} theme={theme} tone="muted" />
+    </View>
+  );
 }
 
 /** 侧栏「任务」视图：按待处理 / 进行中 / 失败 / 已完成 / 其他分组列出所有 Agent。 */
@@ -44,9 +62,6 @@ export function TasksView(props: PluginSidebarViewProps) {
     () => ({
       root: { flex: 1, backgroundColor: theme.colors.surface0 },
       content: { paddingVertical: layout.compact ? 4 : 8, gap: layout.compact ? 8 : 12 },
-      header: { flexDirection: "row" as const, alignItems: "center" as const, gap: 6, paddingHorizontal: 12, paddingTop: 4 },
-      headerText: { flex: 1, color: theme.colors.foregroundMuted, fontSize: 11, fontWeight: "600" as const },
-      count: { color: theme.colors.foregroundMuted, fontSize: 11 },
       empty: { color: theme.colors.foregroundMuted, fontSize: 13, padding: 16, textAlign: "center" as const },
     }),
     [theme, layout.compact],
@@ -72,11 +87,7 @@ export function TasksView(props: PluginSidebarViewProps) {
         const key = group.key as TaskGroupKey;
         return (
           <View key={group.key}>
-            <View style={styles.header}>
-              <Icon name={GROUP_ICONS[key] ?? "Ellipsis"} size={12} color={groupColor(theme, key)} />
-              <Text style={styles.headerText}>{t(`tasks.${key}`)}</Text>
-              <Text style={styles.count}>{group.items.length}</Text>
-            </View>
+            <GroupHeader theme={theme} title={t(`tasks.${key}`)} count={group.items.length} />
             {group.items.map((ref) => (
               <TaskRowView
                 key={ref.key}
@@ -130,33 +141,42 @@ export function TaskRowView({ agentRef, group, theme, selected, onOpen }: TaskRo
   const pinned = isPinned(agent);
   const title = agent.title?.trim() || t("tasks.untitled");
   const canMarkHandled = group === "failed" || group === "done";
-  const muted = theme.colors.foregroundMuted;
+  const pending = group === "pending";
+  const colors = theme.colors;
+  const muted = colors.foregroundMuted;
 
   return (
-    <View
-      style={{
-        flexDirection: "row",
-        alignItems: "center",
-        marginHorizontal: 6,
-        borderRadius: 6,
-        backgroundColor: selected ? theme.colors.surface2 : "transparent",
-      }}
-    >
+    <View style={{ flexDirection: "row", alignItems: "center", marginHorizontal: 6, borderRadius: 7, overflow: "hidden" }}>
+      {/* 底色层：选中用 surface2；待处理叠一层很淡的暖色。用透明度叠色，不依赖主题颜色的具体写法。 */}
+      {selected ? <View style={{ position: "absolute", top: 0, right: 0, bottom: 0, left: 0, backgroundColor: colors.surface2 }} /> : null}
+      {pending ? (
+        <View
+          testID="task-pending-tint"
+          style={{ position: "absolute", top: 0, right: 0, bottom: 0, left: 0, backgroundColor: colors.statusWarning, opacity: 0.1 }}
+        />
+      ) : null}
       <Pressable
         accessibilityRole="button"
         accessibilityLabel={workspaceName ? `${title} · ${workspaceName}` : title}
         accessibilityState={{ selected, disabled: !onOpen }}
         disabled={!onOpen}
-        style={{ flex: 1, minWidth: 0, flexDirection: "row", alignItems: "center", gap: 8, paddingHorizontal: 8, paddingVertical: 6 }}
+        style={{ flex: 1, minWidth: 0, flexDirection: "row", alignItems: "center", gap: 8, paddingLeft: 8, paddingRight: 4, paddingVertical: 5 }}
         onPress={onOpen}
       >
-        <Icon name={pinned ? "Pin" : GROUP_ICONS[group]} size={14} color={pinned ? theme.colors.accent : groupColor(theme, group)} />
+        <StatusDot theme={theme} group={group} />
         <View style={{ flex: 1, minWidth: 0 }}>
-          <Text numberOfLines={1} style={{ color: theme.colors.foreground, fontSize: 13, fontWeight: selected ? "600" : "400" }}>
-            {title}
-          </Text>
+          <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+            <Text numberOfLines={1} style={{ flexShrink: 1, color: colors.foreground, fontSize: 12.5, fontWeight: selected ? "600" : "500" }}>
+              {title}
+            </Text>
+            {pending ? (
+              <Text numberOfLines={1} style={{ flexShrink: 0, color: colors.statusWarning, fontSize: 10, fontWeight: "600" }}>
+                {t("badge.permission")}
+              </Text>
+            ) : null}
+          </View>
           {workspaceName ? (
-            <Text numberOfLines={1} style={{ color: muted, fontSize: 11 }}>
+            <Text numberOfLines={1} style={{ color: muted, fontSize: 10.5, opacity: 0.8 }}>
               {workspaceName}
             </Text>
           ) : null}
@@ -166,21 +186,22 @@ export function TaskRowView({ agentRef, group, theme, selected, onOpen }: TaskRo
         <Pressable
           accessibilityRole="button"
           accessibilityLabel={t("tasks.handled")}
-          hitSlop={4}
-          style={{ paddingHorizontal: 6, paddingVertical: 6 }}
+          hitSlop={6}
+          style={{ paddingHorizontal: 4, paddingVertical: 6, opacity: 0.5 }}
           onPress={() => setMetadata({ [HANDLED_KEY]: new Date().toISOString() })}
         >
-          <Icon name="Check" size={14} color={muted} />
+          <Icon name="Check" size={12} color={muted} />
         </Pressable>
       ) : null}
       <Pressable
         accessibilityRole="button"
         accessibilityLabel={pinned ? t("tasks.unpin") : t("tasks.pin")}
-        hitSlop={4}
-        style={{ paddingHorizontal: 6, paddingVertical: 6 }}
+        accessibilityState={{ selected: pinned }}
+        hitSlop={6}
+        style={{ paddingLeft: 4, paddingRight: 8, paddingVertical: 6, opacity: pinned ? 1 : 0.35 }}
         onPress={() => setMetadata({ [PIN_KEY]: pinned ? null : new Date().toISOString() })}
       >
-        <Icon name={pinned ? "PinOff" : "Pin"} size={14} color={muted} />
+        <Icon name="Pin" size={12} color={pinned ? colors.accent : muted} />
       </Pressable>
     </View>
   );

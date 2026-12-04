@@ -95,7 +95,7 @@ export function CompanionPanel(props: CompanionPanelProps) {
           paddingVertical: 6,
           borderBottomWidth: 1,
           borderBottomColor: colors.border,
-          backgroundColor: colors.surface1,
+          backgroundColor: colors.surface0,
         }}
       >
         <View style={{ flex: 1, minWidth: 0, flexDirection: "row", flexWrap: "wrap", gap: 4 }}>
@@ -133,23 +133,19 @@ export function CompanionPanel(props: CompanionPanelProps) {
   );
 }
 
+/** 顶部胶囊：开着的卡片用柔和底色 + 正文色，关着的只留浅色文字，不再描边。 */
 function TogglePill({ label, a11y, open, theme, onPress }: { label: string; a11y: string; open: boolean; theme: Theme; onPress(): void }) {
   return (
     <Pressable
       accessibilityRole="button"
       accessibilityLabel={a11y}
       accessibilityState={{ selected: open }}
-      style={{
-        paddingHorizontal: 8,
-        paddingVertical: 3,
-        borderRadius: 999,
-        borderWidth: 1,
-        borderColor: open ? theme.colors.accent : theme.colors.border,
-        backgroundColor: open ? theme.colors.surface2 : "transparent",
-      }}
+      style={{ paddingHorizontal: 8, paddingVertical: 3, borderRadius: 999, backgroundColor: open ? theme.colors.surface2 : "transparent" }}
       onPress={onPress}
     >
-      <Text style={{ color: open ? theme.colors.foreground : theme.colors.foregroundMuted, fontSize: 11 }}>{label}</Text>
+      <Text style={{ color: open ? theme.colors.foreground : theme.colors.foregroundMuted, fontSize: 11, fontWeight: open ? "600" : "400", opacity: open ? 1 : 0.8 }}>
+        {label}
+      </Text>
     </Pressable>
   );
 }

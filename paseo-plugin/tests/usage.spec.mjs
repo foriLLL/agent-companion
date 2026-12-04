@@ -7,7 +7,19 @@ import contribute from "../index.server.ts";
 import { createCoreLoader } from "../server/core-loader.ts";
 import { fromCodexSnapshot, fromPaseoProvider, fromPaseoProviders, LOCAL_CODEX_KEY, mergeUsage, UsageHub, windowLabel } from "../server/usage.ts";
 import { DEFAULT_SETTINGS, usageRpc } from "../shared/contracts.ts";
-import { formatDuration, remainingPct, resetInMs, usageLevel } from "../client/usage-format.ts";
+import {
+  compactWindowLabel,
+  duplicateNames,
+  formatBalanceText,
+  formatDuration,
+  formatShortDuration,
+  isDisplayableProvider,
+  remainingPct,
+  resetInMs,
+  shortenAccount,
+  splitAccountName,
+  usageLevel,
+} from "../client/usage-format.ts";
 
 const NOW = Date.parse("2026-12-04T08:00:00.000Z");
 const SECRET = "Authorization: Bearer SYNTHETIC_TEST_VALUE";
@@ -468,4 +480,46 @@ test("额度显示：剩余百分比、颜色档位、倒计时文案", () => {
   assert.equal(resetInMs({ resetsAt: new Date(NOW + 1000).toISOString() }, NOW), 1000);
   assert.equal(resetInMs({ resetsAt: new Date(NOW - 1000).toISOString() }, NOW), null);
   assert.equal(resetInMs({ resetsAt: null }, NOW), null);
+});
+
+test("额度显示：紧凑倒计时、窗口名精简", () => {
+  assert.equal(formatShortDuration(3 * 86400_000 + 20 * 3600_000, "zh-CN"), "3天20h");
+  assert.equal(formatShortDuration(4 * 3600_000 + 12 * 60_000, "zh-CN"), "4h12m");
+  assert.equal(formatShortDuration(20_000, "zh-CN"), "1m");
+  assert.equal(formatShortDuration(3 * 86400_000 + 20 * 3600_000, "en"), "3d 20h");
+  assert.equal(compactWindowLabel("Gemini · Weekly", "zh-CN"), "Gemini · 周");
+  assert.equal(compactWindowLabel("Gemini 5-hour", "zh-CN"), "Gemini 5h");
+  assert.equal(compactWindowLabel("7d", "zh-CN"), "周");
+  assert.equal(compactWindowLabel("Gemini · Weekly", "en"), "Gemini · Weekly", "英文界面原样");
+});
+
+test("额度显示：只有名字、没有任何数据的 provider 不占行", () => {
+  const empty = { windows: [], balances: [], error: null, limitReached: false };
+  assert.equal(isDisplayableProvider(empty), false, "空的 Kimi 不显示");
+  assert.equal(isDisplayableProvider({ ...empty, windows: [{ id: "5h", label: "5h", usedPct: null, resetsAt: null, tone: null }] }), false, "只有窗口名称也不算");
+  assert.equal(isDisplayableProvider({ ...empty, windows: [{ id: "5h", label: "5h", usedPct: 0, resetsAt: null, tone: null }] }), true, "0% 是有效值");
+  assert.equal(isDisplayableProvider({ ...empty, balances: [{ id: "c", label: "Credits", text: "0", tone: null }] }), true);
+  assert.equal(isDisplayableProvider({ ...empty, error: "账号未登录或授权已过期" }), true, "错误要让用户看到");
+  assert.equal(isDisplayableProvider({ ...empty, limitReached: true }), true);
+});
+
+test("额度显示：账号名拆成主名称与邮箱，同名多账号才需要副标题", () => {
+  assert.deepEqual(splitAccountName("Codex (b2c7y7wsys@privaterelay.appleid.com)"), { name: "Codex", account: "b2c7y7wsys@privaterelay.appleid.com" });
+  assert.deepEqual(splitAccountName("Claude（me@example.com）"), { name: "Claude", account: "me@example.com" });
+  assert.deepEqual(splitAccountName("Claude - me@example.com"), { name: "Claude", account: "me@example.com" });
+  assert.deepEqual(splitAccountName("Claude (Max)"), { name: "Claude (Max)", account: null }, "括号里不是账号时原样保留");
+  assert.deepEqual(splitAccountName("Kimi"), { name: "Kimi", account: null });
+  assert.equal(shortenAccount("b2c7y7wsys@privaterelay.appleid.com"), "b2c7y7w…@privaterelay…");
+  assert.equal(shortenAccount("me@example.com"), "me@example.com");
+  assert.equal(shortenAccount("x".repeat(30)), `${"x".repeat(23)}…`);
+  assert.deepEqual([...duplicateNames([{ name: "Codex (a@x.com)" }, { name: "codex (b@x.com)" }, { name: "Claude" }])], ["codex"]);
+});
+
+test("额度显示：余额数字加千分位、去掉无意义的长小数", () => {
+  assert.equal(formatBalanceText("57004.36 credits"), "57,004 credits");
+  assert.equal(formatBalanceText("57004.36"), "57,004");
+  assert.equal(formatBalanceText("12.5 credits"), "12.5 credits", "小数字原样");
+  assert.equal(formatBalanceText("$12.50 / $50.00"), "$12.50 / $50.00");
+  assert.equal(formatBalanceText("$1234.5 / $5000"), "$1,234.50 / $5,000.00");
+  assert.equal(formatBalanceText("1200 / 5000 credits"), "1,200 / 5,000 credits");
 });

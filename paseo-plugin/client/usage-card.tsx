@@ -4,7 +4,20 @@ import { Text, View } from "react-native";
 import { type UsageProvider, type UsageResult, type UsageWindow, usageRpc } from "../shared/contracts.ts";
 import { CompanionSection, SectionIconButton, type Theme } from "./companion-section.tsx";
 import { messages } from "./i18n.ts";
-import { formatDuration, minutesSince, remainingPct, resetInMs, type UsageLevel, usageLevel } from "./usage-format.ts";
+import {
+  compactWindowLabel,
+  duplicateNames,
+  formatBalanceText,
+  formatShortDuration,
+  isDisplayableProvider,
+  minutesSince,
+  remainingPct,
+  resetInMs,
+  shortenAccount,
+  splitAccountName,
+  type UsageLevel,
+  usageLevel,
+} from "./usage-format.ts";
 
 /** 展开时每 5 分钟自动刷新一次（后台本机 Codex 也是 5 分钟缓存）。 */
 export const USAGE_REFRESH_MS = 5 * 60_000;
@@ -95,6 +108,9 @@ export function UsageSection({ theme, open, onToggle }: UsageSectionProps) {
   const updated = minutes === null ? null : minutes === 0 ? t("usage.justNow") : t("usage.minutesAgo", { count: minutes });
   const title = t("plugin.usage");
   const muted = theme.colors.foregroundMuted;
+  // 什么都没有的 provider（只有名字）不占行；同名多账号时才显示账号副标题。
+  const providers = result ? result.providers.filter(isDisplayableProvider) : [];
+  const duplicates = duplicateNames(providers);
 
   return (
     <CompanionSection
@@ -105,66 +121,107 @@ export function UsageSection({ theme, open, onToggle }: UsageSectionProps) {
       open={open}
       toggleLabel={t(open ? "companion.collapse" : "companion.expand", { card: title })}
       onToggle={onToggle}
-      badge={open && updated ? <Text style={{ color: muted, fontSize: 11 }}>{t("usage.updated", { time: updated })}</Text> : null}
+      badge={open && updated ? <Text numberOfLines={1} style={{ flexShrink: 1, color: muted, fontSize: 10.5 }}>{t("usage.updated", { time: updated })}</Text> : null}
       accessory={open ? <SectionIconButton icon="RefreshCw" label={t("usage.refresh")} theme={theme} disabled={loading} onPress={() => load(true)} /> : null}
     >
-      <View style={{ paddingHorizontal: 10, paddingVertical: 8, gap: 10 }}>
-        {result && result.providers.length > 0 ? (
-          result.providers.map((provider) => <ProviderBlock key={provider.key} provider={provider} theme={theme} now={now} locale={locale} />)
+      <View style={{ paddingHorizontal: 8, paddingBottom: 8, gap: 8 }}>
+        {providers.length > 0 ? (
+          providers.map((provider) => (
+            <ProviderBlock
+              key={provider.key}
+              provider={provider}
+              showAccount={duplicates.has(splitAccountName(provider.name).name.toLowerCase())}
+              theme={theme}
+              now={now}
+              locale={locale}
+            />
+          ))
         ) : (
-          <Text style={{ color: muted, fontSize: 12 }}>
+          <Text style={{ color: muted, fontSize: 12, paddingHorizontal: 4, paddingVertical: 6 }}>
             {failed ? t("usage.failed") : !result ? t("usage.loading") : result.codex === "pending" ? t("usage.codexPending") : t("usage.empty")}
           </Text>
         )}
-        {result && result.providers.length > 0 && result.codex === "pending" ? (
-          <Text style={{ color: muted, fontSize: 11 }}>{t("usage.codexPending")}</Text>
-        ) : null}
-        {result && result.providers.length > 0 && failed ? <Text style={{ color: muted, fontSize: 11 }}>{t("usage.failed")}</Text> : null}
+        {providers.length > 0 && result?.codex === "pending" ? <Note text={t("usage.codexPending")} theme={theme} /> : null}
+        {providers.length > 0 && failed ? <Note text={t("usage.failed")} theme={theme} /> : null}
       </View>
     </CompanionSection>
   );
 }
 
-function ProviderBlock({ provider, theme, now, locale }: { provider: UsageProvider; theme: Theme; now: number; locale: string }) {
-  const { t } = useTranslation(messages);
-  const muted = theme.colors.foregroundMuted;
+function Note({ text, theme }: { text: string; theme: Theme }) {
+  return <Text style={{ color: theme.colors.foregroundMuted, fontSize: 10.5, paddingHorizontal: 4 }}>{text}</Text>;
+}
+
+/** 小胶囊：套餐（free / pro / plus）与「已达限额」。 */
+function Chip({ text, theme, danger }: { text: string; theme: Theme; danger?: boolean }) {
+  const colors = theme.colors;
   return (
-    <View testID={`usage-provider-${provider.key}`} style={{ gap: 6 }}>
-      <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
-        <Text numberOfLines={1} style={{ flexShrink: 1, color: theme.colors.foreground, fontSize: 12, fontWeight: "600" }}>
-          {provider.name}
+    <View style={{ flexShrink: 0, borderRadius: 4, paddingHorizontal: 5, paddingVertical: 1, backgroundColor: colors.surface2 }}>
+      <Text numberOfLines={1} style={{ color: danger ? colors.statusDanger : colors.foregroundMuted, fontSize: 10, fontWeight: danger ? "700" : "500" }}>
+        {text}
+      </Text>
+    </View>
+  );
+}
+
+function ProviderBlock({ provider, showAccount, theme, now, locale }: { provider: UsageProvider; showAccount: boolean; theme: Theme; now: number; locale: string }) {
+  const { t } = useTranslation(messages);
+  const colors = theme.colors;
+  const muted = colors.foregroundMuted;
+  const { name, account } = splitAccountName(provider.name);
+  const windows = provider.windows;
+  const grid = windows.length >= 2;
+  return (
+    <View testID={`usage-provider-${provider.key}`} style={{ borderRadius: 10, padding: 10, gap: 8, backgroundColor: colors.surface0 }}>
+      <View style={{ flexDirection: "row", alignItems: "center", gap: 5 }}>
+        <Text numberOfLines={1} style={{ flexShrink: 1, color: colors.foreground, fontSize: 12.5, fontWeight: "600" }}>
+          {name}
         </Text>
-        {provider.plan ? <Text style={{ color: muted, fontSize: 11 }}>{provider.plan}</Text> : null}
-        {provider.limitReached ? (
-          <Text style={{ color: theme.colors.statusDanger, fontSize: 11, fontWeight: "700" }}>{t("usage.limitReached")}</Text>
-        ) : null}
-        {provider.source === "codex" ? (
-          <Text numberOfLines={1} style={{ flexShrink: 1, color: muted, fontSize: 10 }}>
-            {t("usage.fallback")}
+        {provider.plan ? <Chip text={provider.plan} theme={theme} /> : null}
+        {showAccount && account ? (
+          <Text numberOfLines={1} style={{ flexShrink: 1, minWidth: 0, color: muted, fontSize: 10, opacity: 0.8 }}>
+            {shortenAccount(account)}
           </Text>
         ) : null}
+        <View style={{ flex: 1 }} />
+        {provider.limitReached ? <Chip text={t("usage.limitReached")} theme={theme} danger /> : null}
       </View>
+      {provider.source === "codex" ? (
+        <Text numberOfLines={1} style={{ marginTop: -4, color: muted, fontSize: 10, opacity: 0.8 }}>
+          {t("usage.fallback")}
+        </Text>
+      ) : null}
       {provider.error ? (
-        <Text style={{ color: provider.status === "error" ? theme.colors.statusDanger : muted, fontSize: 11 }}>
+        <Text style={{ color: provider.status === "error" ? colors.statusDanger : muted, fontSize: 11 }}>
           {provider.stale ? t("usage.stale", { message: provider.error }) : provider.error}
         </Text>
       ) : null}
-      {provider.windows.map((quota) => (
-        <WindowRow key={quota.id} quota={quota} theme={theme} now={now} locale={locale} />
-      ))}
+      {windows.length > 0 ? (
+        <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
+          {windows.map((quota) => (
+            <WindowCell key={quota.id} quota={quota} grid={grid} theme={theme} now={now} locale={locale} />
+          ))}
+        </View>
+      ) : null}
       {provider.balances.map((balance) => (
-        <View key={balance.id} style={{ flexDirection: "row", justifyContent: "space-between", gap: 8 }}>
+        <View key={balance.id} style={{ flexDirection: "row", alignItems: "baseline", justifyContent: "space-between", gap: 8 }}>
           <Text numberOfLines={1} style={{ flexShrink: 1, color: muted, fontSize: 11 }}>
             {balance.label}
           </Text>
-          <Text style={{ color: theme.colors.foreground, fontSize: 11 }}>{balance.text}</Text>
+          <Text numberOfLines={1} style={{ color: colors.foreground, fontSize: 11.5, fontWeight: "600", fontVariant: ["tabular-nums"] }}>
+            {formatBalanceText(balance.text)}
+          </Text>
         </View>
       ))}
     </View>
   );
 }
 
-function WindowRow({ quota, theme, now, locale }: { quota: UsageWindow; theme: Theme; now: number; locale: string }) {
+/**
+ * 一个额度窗口：名称 + 剩余百分比 / 3px 细进度条 / 重置倒计时。
+ * 两个以上窗口时按两列排（每格 48%，最窄 112px，窄栏里自动退成一列）；只有一个时占满整行。
+ */
+function WindowCell({ quota, grid, theme, now, locale }: { quota: UsageWindow; grid: boolean; theme: Theme; now: number; locale: string }) {
   const { t } = useTranslation(messages);
   const remaining = remainingPct(quota);
   const level = usageLevel(quota);
@@ -172,21 +229,33 @@ function WindowRow({ quota, theme, now, locale }: { quota: UsageWindow; theme: T
   const resetIn = resetInMs(quota, now);
   const muted = theme.colors.foregroundMuted;
   return (
-    <View style={{ gap: 3 }}>
-      <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
-        <Text numberOfLines={1} style={{ flex: 1, minWidth: 0, color: theme.colors.foreground, fontSize: 11 }}>
-          {quota.label}
+    <View style={{ flexBasis: grid ? "48%" : "100%", flexGrow: 1, minWidth: grid ? 112 : 0, gap: 4 }}>
+      <View style={{ flexDirection: "row", alignItems: "baseline", gap: 6 }}>
+        <Text numberOfLines={1} style={{ flex: 1, minWidth: 0, color: muted, fontSize: 11 }}>
+          {compactWindowLabel(quota.label, locale)}
         </Text>
-        <Text style={{ color, fontSize: 11, fontWeight: "600" }}>{remaining === null ? t("usage.unknown") : t("usage.remaining", { pct: remaining })}</Text>
+        <Text
+          accessibilityLabel={remaining === null ? t("usage.unknown") : t("usage.remaining", { pct: remaining })}
+          style={{ color: level === "ok" ? theme.colors.foreground : color, fontSize: 12, fontWeight: "600", fontVariant: ["tabular-nums"] }}
+        >
+          {remaining === null ? "—" : `${remaining}%`}
+        </Text>
       </View>
       <View
         accessibilityRole="progressbar"
         accessibilityValue={remaining === null ? undefined : { min: 0, max: 100, now: remaining }}
-        style={{ height: 5, borderRadius: 3, backgroundColor: theme.colors.surface2, overflow: "hidden" }}
+        style={{ height: 3, borderRadius: 999, backgroundColor: theme.colors.surface2, overflow: "hidden" }}
       >
-        <View testID="usage-bar-fill" style={{ height: 5, width: `${remaining ?? 0}%`, borderRadius: 3, backgroundColor: color }} />
+        <View
+          testID="usage-bar-fill"
+          style={{ height: 3, width: `${remaining ?? 0}%`, borderRadius: 999, backgroundColor: color, opacity: level === "ok" ? 0.7 : 1 }}
+        />
       </View>
-      {resetIn !== null ? <Text style={{ color: muted, fontSize: 10 }}>{t("usage.resetsIn", { time: formatDuration(resetIn, locale) })}</Text> : null}
+      {resetIn !== null ? (
+        <Text numberOfLines={1} style={{ color: muted, fontSize: 10.5, opacity: 0.75 }}>
+          {t("usage.resetsIn", { time: formatShortDuration(resetIn, locale) })}
+        </Text>
+      ) : null}
     </View>
   );
 }

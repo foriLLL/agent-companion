@@ -1,4 +1,5 @@
 import type { PluginButtonRegistration, PluginClientContext, PluginText } from "@getpaseo/plugin/client";
+import { COMPANION_ICON } from "../shared/brand-icon.ts";
 import { type CompanionSettings, DEFAULT_SETTINGS, type MediaCardId, settingsSubscription } from "../shared/contracts.ts";
 import { messages } from "./i18n.ts";
 
@@ -97,7 +98,7 @@ export class HeaderButtonRegistry {
   #button(workspaceId: string) {
     return {
       title: messages.message("companion.open"),
-      icon: "PanelRight",
+      icon: COMPANION_ICON,
       visible: companionVisible(this.#flags, this.#web),
       behavior: { kind: "action" as const, onPress: () => openCompanionPanel(this.#client, workspaceId) },
     };

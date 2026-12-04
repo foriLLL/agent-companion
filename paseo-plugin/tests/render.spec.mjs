@@ -20,6 +20,8 @@ const { DEFAULT_SETTINGS } = await import("../shared/contracts.ts");
 const { CompanionPanel, MEDIA_HEIGHTS, DEFAULT_TAB_STATE } = await import("../client/companion-panel.tsx");
 const { COMPANION_PANEL_ID } = await import("../client/header-buttons.ts");
 const { default: contributeClient } = await import("../index.client.tsx");
+const { COMPANION_ICON } = await import("../shared/brand-icon.ts");
+const { findSvgIconProblem } = await import("@getpaseo/plugin");
 const MediaPanelComponent = MediaPanel;
 
 const theme = { colors: new Proxy({}, { get: (_target, key) => `#${String(key)}` }) };
@@ -116,6 +118,11 @@ function pressByLabel(renderer, label) {
 
 function texts(renderer) {
   return renderer.root.findAll((node) => node.type === "Text").map((node) => [].concat(node.props.children).join(""));
+}
+
+/** 额度窗口的剩余百分比：格子里显示「25%」，完整说法「剩余 25%」放在无障碍标签上。 */
+function a11yLabels(renderer) {
+  return renderer.root.findAll((node) => node.type === "Text" && typeof node.props.accessibilityLabel === "string").map((node) => node.props.accessibilityLabel);
 }
 
 test("P0-01 回归：任务视图有 Agent 时正常渲染（不使用要求侧栏条目上下文的 SidebarRow）", () => {
@@ -595,7 +602,8 @@ test("伴侣侧栏（网页端）：额度 → 任务 → 红果 → Emby 上下
   assert.deepEqual(rpcCalls.filter(([name]) => name === "companion.usage"), [["companion.usage", {}]]);
   const shown = texts(renderer);
   assert.ok(shown.includes("Codex"));
-  assert.ok(shown.includes(`usage.remaining ${JSON.stringify({ pct: 25 })}`));
+  assert.ok(shown.includes("25%"), "窗口格子显示剩余百分比");
+  assert.ok(a11yLabels(renderer).includes(`usage.remaining ${JSON.stringify({ pct: 25 })}`));
   assert.ok(shown.some((text) => text.startsWith("usage.resetsIn")));
   const fill = renderer.root.find((node) => node.type === "View" && node.props.testID === "usage-bar-fill");
   assert.equal(fill.props.style.width, "25%");
@@ -791,6 +799,10 @@ test("入口路由：伴侣面板注册在 Explorer 栏；标题栏按钮、命�
     await new Promise((resolve) => setImmediate(resolve));
     const companion = panels.find((item) => item.id === COMPANION_PANEL_ID);
     assert.ok(companion, `${os}：伴侣面板全端注册`);
+    // 品牌图标：面板、标题栏按钮、命令面板都用原版 Agent Companion 图标（不再是撞脸 Explorer 的 PanelRight）。
+    assert.equal(companion.icon, COMPANION_ICON);
+    assert.equal(buttons.get("w1").icon, COMPANION_ICON);
+    assert.equal(commands.find((item) => item.id === "open-companion").icon, COMPANION_ICON);
     assert.deepEqual([...companion.locations], ["explorer", "workspace"]);
 
     // 标题栏按钮（全端）：一键打开伴侣侧栏，不走菜单。
@@ -899,7 +911,8 @@ test("P1-07 回归：limitReached 时卡片显示「已达限额」，窗口百�
   await act(async () => {});
   const shown = texts(renderer);
   assert.ok(shown.includes("usage.limitReached"));
-  assert.ok(shown.includes(`usage.remaining ${JSON.stringify({ pct: 25 })}`));
+  assert.ok(shown.includes("25%"));
+  assert.ok(a11yLabels(renderer).includes(`usage.remaining ${JSON.stringify({ pct: 25 })}`));
   act(() => renderer.unmount());
 });
 
@@ -938,5 +951,89 @@ test("P2-02 回归：pending 续查次数按每一轮刷新计算；收起后不
   const before = usageCalls();
   await tick(10 * 60_000);
   assert.equal(usageCalls(), before);
+  act(() => renderer.unmount());
+});
+
+test("品牌图标：原版三张卡片 + 四角星，通过 Paseo 的内联 SVG 校验并跟随宿主颜色", () => {
+  assert.equal(findSvgIconProblem(COMPANION_ICON.svg), null);
+  assert.match(COMPANION_ICON.svg, /stroke="currentColor"/);
+  assert.equal((COMPANION_ICON.svg.match(/<rect /g) ?? []).length, 3);
+});
+
+test("额度卡片：空 provider 不渲染；单账号隐藏邮箱、同名多账号显示截短的邮箱；余额千分位；多窗口两列", async () => {
+  const { state } = setup();
+  const resetsAt = new Date(Date.now() + 2 * 3600_000).toISOString();
+  const window = (id, usedPct) => ({ id, label: id, usedPct, resetsAt, tone: null });
+  state.usage = {
+    ...SAMPLE_USAGE,
+    providers: [
+      usageProvider({ key: "paseo:codex:0", name: "Codex (b2c7y7wsys@privaterelay.appleid.com)", plan: "plus", balances: [{ id: "credits", label: "Credits", text: "57004.36 credits", tone: null }] }),
+      usageProvider({ key: "paseo:gemini:0", id: "gemini", name: "Antigravity (me@example.com)", plan: null, windows: [window("Gemini · Weekly", 67), window("Gemini 5-hour", 0), window("Claude/GPT · Weekly", 50), window("Claude/GPT 5-hour", 95)] }),
+      usageProvider({ key: "paseo:kimi:0", id: "kimi", name: "Kimi", plan: null, windows: [], balances: [] }),
+    ],
+  };
+  const renderer = render(companionPanel({ tab: usageOnly() }).element());
+  await act(async () => {});
+  const blocks = () => renderer.root.findAll((node) => node.type === "View" && typeof node.props.testID === "string" && node.props.testID.startsWith("usage-provider-")).map((node) => node.props.testID);
+  assert.deepEqual(blocks(), ["usage-provider-paseo:codex:0", "usage-provider-paseo:gemini:0"], "空的 Kimi 不渲染");
+  let shown = texts(renderer);
+  assert.ok(shown.includes("Codex") && shown.includes("Antigravity"), "主名称不带邮箱");
+  assert.equal(shown.some((text) => text.includes("@")), false, "单账号不显示邮箱");
+  assert.ok(shown.includes("plus"), "套餐胶囊");
+  assert.ok(shown.includes("57,004 credits"), shown.join(" | "));
+  // 两列：4 个窗口各占 48%；单窗口的 Codex 占满整行。
+  const cells = renderer.root.findAll((node) => node.type === "View" && node.props.style?.flexBasis !== undefined).map((node) => node.props.style.flexBasis);
+  assert.deepEqual(cells, ["100%", "48%", "48%", "48%", "48%"]);
+  const fills = renderer.root.findAll((node) => node.type === "View" && node.props.testID === "usage-bar-fill");
+  assert.ok(fills.every((node) => node.props.style.height === 3), "3px 细进度条");
+  assert.equal(fills.at(-1).props.style.backgroundColor, "#statusDanger", "剩余 5% 用危险色");
+  act(() => renderer.unmount());
+
+  // 同名两个账号：各自显示截短的邮箱副标题。
+  state.usage = {
+    ...SAMPLE_USAGE,
+    providers: [
+      usageProvider({ key: "paseo:codex:0", name: "Codex (b2c7y7wsys@privaterelay.appleid.com)" }),
+      usageProvider({ key: "paseo:codex:1", name: "Codex (work@example.com)" }),
+    ],
+  };
+  const twin = render(companionPanel({ tab: usageOnly() }).element());
+  await act(async () => {});
+  shown = texts(twin);
+  assert.ok(shown.includes("b2c7y7w…@privaterelay…"), shown.join(" | "));
+  assert.ok(shown.includes("work@example.com"));
+  act(() => twin.unmount());
+
+  // 全是空的：给出空状态提示，不留孤零零的标题。
+  state.usage = { ...SAMPLE_USAGE, providers: [usageProvider({ key: "paseo:kimi:0", name: "Kimi", windows: [], balances: [] })] };
+  const empty = render(companionPanel({ tab: usageOnly() }).element());
+  await act(async () => {});
+  assert.ok(texts(empty).includes("usage.empty"));
+  assert.equal(texts(empty).includes("Kimi"), false);
+  act(() => empty.unmount());
+});
+
+test("任务卡片：7px 状态色点替代线框图标；待处理行有暖色底与「待审批」标签；未置顶的图钉弱化", async () => {
+  const { state } = setup();
+  state.agents = [
+    agent("h1", "p1", { requiresAttention: true, attentionReason: "permission", title: "Approve deploy" }),
+    agent("h1", "r1", { status: "running", title: "Build" }),
+    agent("h1", "d1", { title: "Shipped", metadata: { [PIN_KEY]: "2026-12-01T00:00:00.000Z" } }),
+  ];
+  const renderer = render(companionPanel({ tab: fakeTab({ open: { usage: false, tasks: true, hongguo: false, emby: false } }) }).element());
+  await act(async () => {});
+  const dots = renderer.root.findAll((node) => node.type === "View" && typeof node.props.testID === "string" && node.props.testID.startsWith("task-dot-"));
+  assert.deepEqual(dots.map((node) => node.props.testID), ["task-dot-pending", "task-dot-running", "task-dot-done"]);
+  assert.ok(dots.every((node) => node.props.style.width === 7 && node.props.style.height === 7));
+  assert.equal(renderer.root.findAll((node) => node.props.testID === "task-pending-tint" && node.type === "View").length, 1, "只有待处理行有暖色底");
+  assert.ok(texts(renderer).includes("badge.permission"));
+  const pins = renderer.root.findAll((node) => node.type === "Pressable" && (node.props.accessibilityLabel === "tasks.pin" || node.props.accessibilityLabel === "tasks.unpin"));
+  assert.deepEqual(pins.map((node) => [node.props.accessibilityLabel, node.props.style.opacity]), [["tasks.pin", 0.35], ["tasks.pin", 0.35], ["tasks.unpin", 1]]);
+  const pinIcons = pins.map((node) => node.findByType("Icon").props);
+  assert.equal(pinIcons[2].color, "#accent", "只有已置顶的图钉用强调色");
+  assert.ok(pinIcons.every((icon) => icon.size <= 13));
+  // 分组标题不再带图标。
+  const header = renderer.root.findAll((node) => node.type === "View" && node.props.testID === "tasks-group-pending")[0];
+  assert.equal(header.children[0].findAllByType("Icon").length, 0);
   act(() => renderer.unmount());
 });

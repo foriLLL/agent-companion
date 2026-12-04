@@ -1,6 +1,7 @@
 import type { PluginCleanup } from "@getpaseo/plugin";
 import type { PluginClientContext, PluginScreenProps, PluginWorkspacePanelProps } from "@getpaseo/plugin/client";
 import { Platform } from "react-native";
+import { COMPANION_ICON } from "./shared/brand-icon.ts";
 import type { MediaCardId } from "./shared/contracts.ts";
 import { WorkspaceBadge } from "./client/badges.tsx";
 import { CompanionPanel } from "./client/companion-panel.tsx";
@@ -47,7 +48,7 @@ export default function contribute(client: PluginClientContext): PluginCleanup {
     client.addWorkspacePanel({
       id: COMPANION_PANEL_ID,
       title: messages.message("plugin.companion"),
-      icon: "PanelRight",
+      icon: COMPANION_ICON,
       locations: SIDE_LOCATIONS,
       Component: CompanionComponent,
     }),
@@ -55,7 +56,7 @@ export default function contribute(client: PluginClientContext): PluginCleanup {
       id: "open-companion",
       context: "workspace",
       title: messages.message("companion.open"),
-      icon: "PanelRight",
+      icon: COMPANION_ICON,
       keywords: ["companion", "伴侣", "usage", "额度", "tasks", "任务", "sidebar", "侧栏"],
       onSelect: ({ openPanel }) => openPanel(COMPANION_PANEL_ID, { location: "explorer" }),
     }),

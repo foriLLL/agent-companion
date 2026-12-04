@@ -28,29 +28,33 @@ export interface CompanionSectionProps {
  */
 export function CompanionSection({ id, title, icon, theme, open, toggleLabel, onToggle, badge, accessory, children }: CompanionSectionProps) {
   const colors = theme.colors;
+  // 一层卡片表面（surface1 + 发丝边框）放在 surface0 的面板上；标题栏与内容之间不再加分隔线，避免双重灰框。
   return (
     <View
       testID={`companion-section-${id}`}
-      style={{ borderWidth: 1, borderColor: colors.border, borderRadius: 8, backgroundColor: colors.surface1, overflow: "hidden" }}
+      style={{ borderWidth: 1, borderColor: colors.border, borderRadius: 10, backgroundColor: colors.surface1, overflow: "hidden" }}
     >
       <View style={{ flexDirection: "row", alignItems: "center", minHeight: 34, paddingRight: 4 }}>
         <Pressable
           accessibilityRole="button"
           accessibilityLabel={toggleLabel}
           accessibilityState={{ expanded: open }}
-          style={{ flex: 1, minWidth: 0, flexDirection: "row", alignItems: "center", gap: 6, paddingHorizontal: 8, paddingVertical: 7 }}
+          style={{ flex: 1, minWidth: 0, flexDirection: "row", alignItems: "center", gap: 6, paddingLeft: 10, paddingRight: 6, paddingVertical: 8 }}
           onPress={onToggle}
         >
-          <Icon name={open ? "ChevronDown" : "ChevronRight"} size={14} color={colors.foregroundMuted} />
-          <Icon name={icon} size={14} color={colors.foreground} />
-          <Text numberOfLines={1} style={{ flexShrink: 1, color: colors.foreground, fontSize: 13, fontWeight: "600" }}>
+          <Icon name={icon} size={13} color={colors.foregroundMuted} />
+          <Text numberOfLines={1} style={{ flexShrink: 1, color: colors.foreground, fontSize: 12.5, fontWeight: "600" }}>
             {title}
           </Text>
           {badge ?? null}
+          <View style={{ flex: 1 }} />
+          <View style={{ opacity: 0.6 }}>
+            <Icon name={open ? "ChevronDown" : "ChevronRight"} size={12} color={colors.foregroundMuted} />
+          </View>
         </Pressable>
         {accessory ?? null}
       </View>
-      {open ? <View style={{ borderTopWidth: 1, borderTopColor: colors.border }}>{children}</View> : null}
+      {open ? <View>{children}</View> : null}
     </View>
   );
 }
@@ -64,21 +68,33 @@ export function SectionIconButton({ icon, label, theme, onPress, disabled }: { i
       accessibilityState={{ disabled: disabled === true }}
       disabled={disabled}
       hitSlop={4}
-      style={{ paddingHorizontal: 6, paddingVertical: 6, opacity: disabled ? 0.4 : 1 }}
+      style={{ paddingHorizontal: 5, paddingVertical: 5, borderRadius: 6, opacity: disabled ? 0.35 : 0.85 }}
       onPress={onPress}
     >
-      <Icon name={icon} size={14} color={theme.colors.foregroundMuted} />
+      <Icon name={icon} size={13} color={theme.colors.foregroundMuted} />
     </Pressable>
   );
 }
 
-/** 小圆角计数角标（待处理数）。 */
+/** 小圆角计数角标：warning 是待处理数（实心暖色），muted 是分组计数（柔和底色）。 */
 export function CountBadge({ count, theme, tone = "warning" }: { count: number; theme: Theme; tone?: "warning" | "muted" }) {
   if (count <= 0) return null;
-  const background = tone === "warning" ? theme.colors.statusWarning : theme.colors.surface2;
+  const warning = tone === "warning";
   return (
-    <View style={{ minWidth: 16, height: 16, paddingHorizontal: 4, borderRadius: 8, alignItems: "center", justifyContent: "center", backgroundColor: background }}>
-      <Text style={{ color: tone === "warning" ? theme.colors.surface0 : theme.colors.foreground, fontSize: 10, fontWeight: "700" }}>{count > 99 ? "99+" : String(count)}</Text>
+    <View
+      style={{
+        minWidth: 16,
+        height: 16,
+        paddingHorizontal: 5,
+        borderRadius: 8,
+        alignItems: "center",
+        justifyContent: "center",
+        backgroundColor: warning ? theme.colors.statusWarning : theme.colors.surface2,
+      }}
+    >
+      <Text style={{ color: warning ? theme.colors.surface0 : theme.colors.foregroundMuted, fontSize: 10, fontWeight: warning ? "700" : "600", fontVariant: ["tabular-nums"] }}>
+        {count > 99 ? "99+" : String(count)}
+      </Text>
     </View>
   );
 }
