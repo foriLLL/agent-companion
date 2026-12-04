@@ -22,9 +22,12 @@ export interface TasksSectionProps {
   onToggle(): void;
 }
 
-function openAgent(navigation: PluginHostNavigationActions, ref: AgentRef): void {
-  // focusHost：只切左边的对话，伴侣侧栏留在 Explorer 栏里不动。
-  navigation.openAgent({ agentId: ref.id, serverId: ref.hostId, focusHost: true });
+/**
+ * 点任务行：只切左边的对话，不带 focusHost——它会清掉用户在侧栏里设的项目 / 标签筛选。
+ * 「下一个待处理」是命令式跳转，与「跳到下一个待处理」命令一致带 focusHost，确保目标在侧栏里可见。
+ */
+function openAgent(navigation: PluginHostNavigationActions, ref: AgentRef, focusHost = false): void {
+  navigation.openAgent(focusHost ? { agentId: ref.id, serverId: ref.hostId, focusHost: true } : { agentId: ref.id, serverId: ref.hostId });
 }
 
 /** 伴侣侧栏的「任务」卡片：本 host 的 Agent 按待处理 → 进行中 → 失败 → 已完成 → 其他分组，紧凑排列。 */
@@ -39,7 +42,7 @@ export function TasksSection({ theme, hostId, navigation, open, onToggle }: Task
     const target = nextInRotation(pending, lastJumpedKey, (ref) => ref.key);
     if (!target) return;
     lastJumpedKey = target.key;
-    openAgent(navigation, target);
+    openAgent(navigation, target, true);
   };
 
   return (

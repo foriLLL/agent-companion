@@ -66,8 +66,10 @@ export function resolveCodexCli({ env = process.env, platform = process.platform
 }
 
 // 启动一次 app-server：initialize → account/rateLimits/read，拿到结果即结束子进程。
-export function readCodexRateLimits({ codexBin, env = process.env, timeoutMs = DEFAULT_TIMEOUT_MS, spawnImpl = spawn } = {}) {
+// signal 中止（后台服务停止）时立即结束子进程；已经中止时不再启动。
+export function readCodexRateLimits({ codexBin, env = process.env, timeoutMs = DEFAULT_TIMEOUT_MS, spawnImpl = spawn, signal } = {}) {
   if (!codexBin) return Promise.reject(Object.assign(new Error("没有找到 Codex 命令行"), { code: "CODEX_CLI_NOT_FOUND" }));
+  if (signal?.aborted) return Promise.reject(abortedError());
   const child = spawnImpl(codexBin, ["app-server"], { stdio: ["pipe", "pipe", "pipe"], env, windowsHide: true });
 
   return new Promise((resolve, reject) => {
@@ -78,6 +80,7 @@ export function readCodexRateLimits({ codexBin, env = process.env, timeoutMs = D
       if (settled) return;
       settled = true;
       clearTimeout(timer);
+      signal?.removeEventListener("abort", onAbort);
       try { child.stdin.end(); } catch {}
       child.kill("SIGTERM");
       if (error) reject(error);
@@ -85,6 +88,8 @@ export function readCodexRateLimits({ codexBin, env = process.env, timeoutMs = D
     };
     const send = (message) => child.stdin.write(`${JSON.stringify(message)}\n`);
     const timer = setTimeout(() => finish(new Error(`codex app-server 超时${stderrHint(stderrTail)}`)), timeoutMs);
+    const onAbort = () => finish(abortedError());
+    signal?.addEventListener("abort", onAbort, { once: true });
 
     child.on("error", (error) => finish(new Error(`无法启动 codex：${error.message}`)));
     child.on("exit", (code) => finish(new Error(`codex app-server 提前退出（code ${code}）${stderrHint(stderrTail)}`)));
@@ -118,6 +123,10 @@ export function readCodexRateLimits({ codexBin, env = process.env, timeoutMs = D
 
     send({ id: 1, method: "initialize", params: { clientInfo: { name: "agent-companion", title: "Agent Companion", version: "1" } } });
   });
+}
+
+function abortedError() {
+  return Object.assign(new Error("读取已取消"), { code: "CODEX_USAGE_ABORTED" });
 }
 
 function stderrHint(stderr) {

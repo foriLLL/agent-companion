@@ -67,6 +67,38 @@ test("app-server 报错、提前退出或找不到命令行时给出可读的错
   await assert.rejects(readCodexRateLimits({ codexBin: null }), { code: "CODEX_CLI_NOT_FOUND" });
 });
 
+test("中止信号：读取中中止立即结束子进程；已中止时不启动；服务 dispose 后不再读取", async () => {
+  // 只回 initialize、不回 rateLimits 的 app-server：读取一直挂着，直到被中止。
+  const hang = fakeAppServer({ result: SAMPLE });
+  const spawnImpl = (bin, args, options) => {
+    const child = hang.spawnImpl(bin, args, options);
+    child.stdin.removeAllListeners("data");
+    return child;
+  };
+  const controller = new AbortController();
+  const reading = readCodexRateLimits({ codexBin: "/x/codex", spawnImpl, signal: controller.signal });
+  controller.abort();
+  await assert.rejects(reading, { code: "CODEX_USAGE_ABORTED" });
+  assert.equal(hang.calls.child.killed, true, "子进程被结束");
+
+  let spawned = 0;
+  await assert.rejects(readCodexRateLimits({ codexBin: "/x/codex", spawnImpl: () => { spawned += 1; }, signal: AbortSignal.abort() }), { code: "CODEX_USAGE_ABORTED" });
+  assert.equal(spawned, 0, "已中止时不启动");
+
+  const signals = [];
+  const service = createService({
+    resolveCliImpl: () => "/x/codex",
+    readImpl: ({ signal }) => { signals.push(signal); return new Promise((_resolve, reject) => signal.addEventListener("abort", () => reject(new Error("aborted")), { once: true })); }
+  });
+  const pending = service.methods.status({}, {});
+  await new Promise((resolve) => setImmediate(resolve));
+  service.dispose();
+  assert.equal(signals[0].aborted, true, "dispose 结束正在运行的读取");
+  assert.equal((await pending).ok, false);
+  await service.methods.status({ force: true }, {});
+  assert.equal(signals.length, 1, "dispose 后不再启动读取");
+});
+
 test("命令行按环境变量、桌面端自带、PATH、Homebrew 的顺序查找", () => {
   const candidates = codexCliCandidates({ env: { AGENT_COMPANION_CODEX_CLI: "/custom/codex", PATH: "/a:/b" }, platform: "darwin" });
   assert.equal(candidates[0], "/custom/codex");

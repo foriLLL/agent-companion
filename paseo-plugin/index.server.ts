@@ -16,6 +16,7 @@ import {
 import { AttentionHub } from "./server/attention.ts";
 import { type CardService, MediaHost, MediaHostError } from "./server/media-host.ts";
 import { withPlanHint } from "./server/plan-hint.ts";
+import { createCoreLoader } from "./server/core-loader.ts";
 import { SettingsCache } from "./server/settings-cache.ts";
 import { type CodexUsageServiceLike, UsageHub } from "./server/usage.ts";
 
@@ -27,40 +28,17 @@ export default function contribute(server: PluginServerContext) {
   const settings = new SettingsCache(server.registerSettings(companionSettings));
   let stopped = false;
 
-  // 共享核心（红果 / Emby 后台、undici、媒体管线）按需加载：加载失败只影响媒体卡片，
-  // 任务提醒、徽标与设置照常工作，错误在设置页的诊断里显示。
-  let core: Core | null = null;
-  let coreError: string | null = null;
-  let corePromise: Promise<Core> | null = null;
-  let hongguoRuntimeError: string | null = null;
-  const loadCore = (): Promise<Core> => {
-    corePromise ??= import("@agent-companion/companion-core/server").then(
-      async (loaded) => {
-        // 红果运行时内嵌在共享核心里，按内容哈希解到数据目录后从那里加载（与插件目录在哪无关）。
-        // 用户用 AGENT_COMPANION_HONGGUO_RUNTIME 指定的目录优先。解压失败只影响红果。
-        if (!process.env.AGENT_COMPANION_HONGGUO_RUNTIME) {
-          try {
-            loaded.setHongguoRuntimeDir(await loaded.ensureHongguoRuntime());
-            hongguoRuntimeError = null;
-          } catch (error) {
-            hongguoRuntimeError = error instanceof Error ? error.message : String(error);
-            log(`[agent-companion] 红果运行时不可用：${hongguoRuntimeError}`);
-          }
-        }
-        core = loaded;
-        coreError = null;
-        return loaded;
-      },
-      (error: unknown) => {
-        coreError = error instanceof Error ? error.message : String(error);
-        corePromise = null;
-        throw error;
-      },
-    );
-    return corePromise;
-  };
+  // 共享核心（红果 / Emby 后台、undici、媒体管线、额度）按需加载：加载失败只影响用到它的卡片，
+  // 任务提醒、徽标与设置照常工作，错误在设置页的诊断里显示。红果运行时只在红果路径上准备。
+  const coreLoader = createCoreLoader<Core>({
+    importCore: () => import("@agent-companion/companion-core/server"),
+    externalHongguoRuntime: Boolean(process.env.AGENT_COMPANION_HONGGUO_RUNTIME),
+    log,
+  });
+  const { loadCore, prepareHongguo } = coreLoader;
 
   const createService = (card: MediaCardId): CardService => {
+    const core = coreLoader.core;
     if (!core) throw new MediaHostError("CORE_UNAVAILABLE", "媒体核心尚未加载", true);
     // hlsProxyFactory: null —— 不开 127.0.0.1 代理：Paseo 客户端可能在另一台机器或手机上，
     // 分片与封面一律走插件的二进制 RPC。
@@ -81,7 +59,7 @@ export default function contribute(server: PluginServerContext) {
   const media = new MediaHost({
     createService,
     isEnabled: (card) => settings.current[card],
-    sanitizeError: (error) => (core ? core.sanitizeRpcError(error) : undefined) ?? { code: "RPC_ERROR", message: "请求失败", retryable: false },
+    sanitizeError: (error) => (coreLoader.core ? coreLoader.core.sanitizeRpcError(error) : undefined) ?? { code: "RPC_ERROR", message: "请求失败", retryable: false },
     log,
   });
 
@@ -93,14 +71,9 @@ export default function contribute(server: PluginServerContext) {
   });
 
   // 额度：Paseo 自己的额度为主，本机 Codex（共享核心里的 cards/usage）兜底。服务只建一个，5 分钟缓存跨请求共享。
-  let codexUsage: CodexUsageServiceLike | null = null;
+  // 服务的生命周期归 UsageHub：插件停止时 dispose 结束正在运行的 codex app-server。
   const usage = new UsageHub({
-    loadCodex: async () => {
-      const loaded = await loadCore();
-      const service = codexUsage ?? loaded.createCodexUsageService();
-      codexUsage = service;
-      return service;
-    },
+    loadCodex: async () => (await loadCore()).createCodexUsageService() as CodexUsageServiceLike,
     log,
   });
   server.handle(usageRpc, async ({ force }, { paseo }) => {
@@ -120,6 +93,7 @@ export default function contribute(server: PluginServerContext) {
     return new Promise<void>((resolve, reject) => {
       signal.addEventListener("abort", () => resolve(), { once: true });
       loadCore()
+        .then(() => (card === "hongguo" ? prepareHongguo() : undefined))
         .then(() => media.openSession(card, targetId, signal, push))
         .catch(reject);
     });
@@ -147,8 +121,8 @@ export default function contribute(server: PluginServerContext) {
   });
 
   server.handle(statusRpc, async () => {
-    await loadCore().catch(() => null);
-    const loaded = core as Core | null;
+    if (await loadCore().then(() => true, () => false)) await prepareHongguo();
+    const loaded = coreLoader.core;
     let ffmpegPath: string | null = null;
     let hongguoRuntime: string | null = null;
     try {
@@ -159,7 +133,7 @@ export default function contribute(server: PluginServerContext) {
     }
     return {
       coreVersion: loaded?.BUILD_INFO.version ?? null,
-      coreError: coreError ?? hongguoRuntimeError,
+      coreError: coreLoader.coreError ?? coreLoader.hongguoRuntimeError,
       ffmpegPath,
       hongguoRuntime,
       activeSessions: media.activeSessions,
@@ -223,6 +197,7 @@ export default function contribute(server: PluginServerContext) {
     removePlanHook?.();
     removePlanHook = null;
     for (const remove of removeHooks) remove();
+    usage.dispose();
     await media.dispose();
     await settings.dispose();
   };

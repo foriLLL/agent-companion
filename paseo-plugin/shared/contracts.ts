@@ -184,6 +184,8 @@ export const usageWindowSchema = z.object({
 export type UsageWindow = z.infer<typeof usageWindowSchema>;
 
 export const usageProviderSchema = z.object({
+  /** 行的唯一标识：同一个 provider 下的多个账号各自一行（paseo:<providerId>:<序号>），本机 Codex 是 codex:local。 */
+  key: z.string(),
   id: z.string(),
   name: z.string(),
   plan: z.string().nullable(),
@@ -194,6 +196,8 @@ export const usageProviderSchema = z.object({
   error: z.string().nullable(),
   /** true：这次读取失败，显示的是上一次成功的数据。 */
   stale: z.boolean(),
+  /** true：额度已用完 / 已被禁止继续使用（以此为准，不看窗口百分比）。 */
+  limitReached: z.boolean(),
   fetchedAt: z.string().nullable(),
   windows: z.array(usageWindowSchema),
   balances: z.array(z.object({ id: z.string(), label: z.string(), text: z.string(), tone: usageToneSchema })),
@@ -201,7 +205,10 @@ export const usageProviderSchema = z.object({
 export type UsageProvider = z.infer<typeof usageProviderSchema>;
 
 export const usageResultSchema = z.object({
+  /** 这次 RPC 完成的时间。 */
   fetchedAt: z.string(),
+  /** 所显示数据里最旧的采样时间；卡片「x 分钟前更新」按它算，旧缓存不会显示成「刚刚」。 */
+  dataAt: z.string().nullable(),
   providers: z.array(usageProviderSchema),
   /** ok：Paseo 返回了数据；empty：开着但没有可显示的额度；unavailable：Paseo 的额度没开或读取失败。 */
   paseo: z.enum(["ok", "empty", "unavailable"]),

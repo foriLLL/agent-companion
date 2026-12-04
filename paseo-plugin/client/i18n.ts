@@ -33,6 +33,7 @@ export const messages = defineTranslations({
         resetsAt: "Resets {{time}}",
         stale: "Showing earlier data: {{message}}",
         fallback: "From Codex on this machine",
+        limitReached: "Limit reached",
       },
       tasks: {
         description: "Agents grouped by what needs you: pending, running, failed, done",
@@ -129,6 +130,7 @@ export const messages = defineTranslations({
         resetsAt: "{{time}} 重置",
         stale: "显示的是上次的数据：{{message}}",
         fallback: "来自本机 Codex",
+        limitReached: "已达限额",
       },
       tasks: {
         description: "按「待处理 / 进行中 / 失败 / 已完成」分组的 Agent",

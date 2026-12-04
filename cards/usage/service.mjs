@@ -34,15 +34,19 @@ export function createService({
 } = {}) {
   let snapshot = null; // { ok, fetchedAt, ... }
   let inflight = null;
+  // 服务的生命周期：dispose() 后不再启动 app-server，正在运行的立即结束。
+  const lifecycle = new AbortController();
 
   async function fetchSnapshot() {
     const startedAt = now();
     try {
+      if (lifecycle.signal.aborted) return { ok: false, fetchedAt: startedAt, code: "CODEX_USAGE_ABORTED", error: "读取已取消" };
       const codexBin = resolveCliImpl({ env });
       if (!codexBin) return { ok: false, fetchedAt: startedAt, code: "CODEX_CLI_NOT_FOUND", error: "没有找到 Codex 命令行，请先安装 Codex 桌面端" };
       const proxyPort = await resolveProxyPort({ inspectCodexProxy, loadConfig });
       const childEnv = proxyPort ? launchEnvironment(proxyPort, env) : { ...env };
-      const result = await readImpl({ codexBin, env: childEnv });
+      if (lifecycle.signal.aborted) return { ok: false, fetchedAt: now(), code: "CODEX_USAGE_ABORTED", error: "读取已取消" };
+      const result = await readImpl({ codexBin, env: childEnv, signal: lifecycle.signal });
       return { ok: true, fetchedAt: now(), proxyPort, ...normalizeCodexRateLimits(result) };
     } catch (error) {
       return { ok: false, fetchedAt: now(), code: error?.code ?? "CODEX_USAGE_FAILED", error: error?.message ?? String(error) };
@@ -72,6 +76,9 @@ export function createService({
         if (context.signal?.aborted) throw context.signal.reason;
         return { ...result, nextRefreshAt: (result.failedAt ?? result.fetchedAt) + minRefreshMs };
       }
+    },
+    dispose() {
+      lifecycle.abort();
     }
   };
 }

@@ -35,11 +35,15 @@ export function UsageSection({ theme, open, onToggle }: UsageSectionProps) {
   const [failed, setFailed] = useState(false);
   const [loading, setLoading] = useState(false);
   const [now, setNow] = useState(Date.now);
+  // 每完成一次读取加一：续查按「这次读取的结果」安排，不依赖结果对象是否换了引用。
+  const [completed, setCompleted] = useState(0);
   const generation = useRef(0);
   const pendingTries = useRef(0);
 
+  // retry：pending 后的续查，沿用本轮的计数；其余（展开、自动刷新、手动刷新）都开始新的一轮，计数清零。
   const load = useCallback(
-    (force: boolean) => {
+    (force: boolean, retry = false) => {
+      if (!retry) pendingTries.current = 0;
       const mine = ++generation.current;
       setLoading(true);
       fetchUsage(force ? { force: true } : {})
@@ -47,6 +51,7 @@ export function UsageSection({ theme, open, onToggle }: UsageSectionProps) {
           if (mine !== generation.current) return;
           setResult(next);
           setFailed(false);
+          setCompleted((count) => count + 1);
         })
         .catch(() => {
           // 不把原始错误摆到卡片上：只给一句友好的提示，保留上一次的数据。
@@ -65,7 +70,6 @@ export function UsageSection({ theme, open, onToggle }: UsageSectionProps) {
   // 展开时读取，并每 5 分钟刷新；收起后不再请求。
   useEffect(() => {
     if (!open) return undefined;
-    pendingTries.current = 0;
     load(false);
     const refresh = setInterval(() => load(false), USAGE_REFRESH_MS);
     const tick = setInterval(() => setNow(Date.now()), TICK_MS);
@@ -81,12 +85,13 @@ export function UsageSection({ theme, open, onToggle }: UsageSectionProps) {
     if (!open || result?.codex !== "pending" || pendingTries.current >= USAGE_PENDING_TRIES) return undefined;
     const timer = setTimeout(() => {
       pendingTries.current += 1;
-      load(false);
+      load(false, true);
     }, USAGE_PENDING_RETRY_MS);
     return () => clearTimeout(timer);
-  }, [open, result, load]);
+  }, [open, result, completed, load]);
 
-  const minutes = minutesSince(result?.fetchedAt ?? null, now);
+  // 按数据的实际采样时间算：刷新失败、沿用旧缓存时不会显示成「刚刚」。
+  const minutes = minutesSince(result ? (result.dataAt ?? result.fetchedAt) : null, now);
   const updated = minutes === null ? null : minutes === 0 ? t("usage.justNow") : t("usage.minutesAgo", { count: minutes });
   const title = t("plugin.usage");
   const muted = theme.colors.foregroundMuted;
@@ -105,7 +110,7 @@ export function UsageSection({ theme, open, onToggle }: UsageSectionProps) {
     >
       <View style={{ paddingHorizontal: 10, paddingVertical: 8, gap: 10 }}>
         {result && result.providers.length > 0 ? (
-          result.providers.map((provider) => <ProviderBlock key={`${provider.source}:${provider.id}`} provider={provider} theme={theme} now={now} locale={locale} />)
+          result.providers.map((provider) => <ProviderBlock key={provider.key} provider={provider} theme={theme} now={now} locale={locale} />)
         ) : (
           <Text style={{ color: muted, fontSize: 12 }}>
             {failed ? t("usage.failed") : !result ? t("usage.loading") : result.codex === "pending" ? t("usage.codexPending") : t("usage.empty")}
@@ -124,12 +129,15 @@ function ProviderBlock({ provider, theme, now, locale }: { provider: UsageProvid
   const { t } = useTranslation(messages);
   const muted = theme.colors.foregroundMuted;
   return (
-    <View testID={`usage-provider-${provider.id}`} style={{ gap: 6 }}>
+    <View testID={`usage-provider-${provider.key}`} style={{ gap: 6 }}>
       <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
         <Text numberOfLines={1} style={{ flexShrink: 1, color: theme.colors.foreground, fontSize: 12, fontWeight: "600" }}>
           {provider.name}
         </Text>
         {provider.plan ? <Text style={{ color: muted, fontSize: 11 }}>{provider.plan}</Text> : null}
+        {provider.limitReached ? (
+          <Text style={{ color: theme.colors.statusDanger, fontSize: 11, fontWeight: "700" }}>{t("usage.limitReached")}</Text>
+        ) : null}
         {provider.source === "codex" ? (
           <Text numberOfLines={1} style={{ flexShrink: 1, color: muted, fontSize: 10 }}>
             {t("usage.fallback")}

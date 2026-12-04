@@ -1,13 +1,16 @@
-// 伴侣侧栏「额度」：Paseo 额度（providers.listUsage）与本机 Codex（cards/usage，经共享核心）合并、兜底、强制刷新与脱敏。
+// 伴侣侧栏「额度」：Paseo 额度（providers.listUsage）与本机 Codex（cards/usage，经共享核心）合并、兜底、
+// 单飞读取、生命周期与脱敏。每条 CR 回归都能在修复前复现原问题。
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { createCodexUsageService } from "@agent-companion/companion-core/server";
 import contribute from "../index.server.ts";
-import { fromCodexSnapshot, fromPaseoProvider, mergeUsage, sanitizeText, UsageHub, windowLabel } from "../server/usage.ts";
+import { createCoreLoader } from "../server/core-loader.ts";
+import { fromCodexSnapshot, fromPaseoProvider, fromPaseoProviders, LOCAL_CODEX_KEY, mergeUsage, UsageHub, windowLabel } from "../server/usage.ts";
 import { DEFAULT_SETTINGS, usageRpc } from "../shared/contracts.ts";
 import { formatDuration, remainingPct, resetInMs, usageLevel } from "../client/usage-format.ts";
 
 const NOW = Date.parse("2026-12-04T08:00:00.000Z");
+const SECRET = "Authorization: Bearer SYNTHETIC_TEST_VALUE";
 
 const paseoCodex = {
   providerId: "codex",
@@ -35,20 +38,69 @@ const codexSnapshot = {
   credits: null,
 };
 
+function deferred() {
+  let resolve;
+  let reject;
+  const promise = new Promise((ok, fail) => {
+    resolve = ok;
+    reject = fail;
+  });
+  return { promise, resolve, reject };
+}
+
+const settle = () => new Promise((resolve) => setImmediate(resolve));
+
 function fakeCodexService(impl) {
   const calls = [];
-  return {
-    calls,
-    service: {
-      methods: {
-        status: async (params, context) => {
-          calls.push(params);
-          return impl(params, context);
-        },
+  const service = {
+    disposed: 0,
+    methods: {
+      status: async (params, context) => {
+        calls.push({ params, signal: context.signal });
+        return impl(params, context);
       },
     },
+    dispose() {
+      service.disposed += 1;
+    },
   };
+  return { calls, service };
 }
+
+/** 真实的 cards/usage 服务（经共享核心），readImpl 换成脚本：不会启动真的 codex。 */
+function realService({ read, now }) {
+  const reads = [];
+  const service = createCodexUsageService({
+    resolveCliImpl: () => "/fake/codex",
+    readImpl: (options) => {
+      reads.push(options);
+      return read(reads.length, options);
+    },
+    now,
+  });
+  return { service, reads };
+}
+
+const rateLimits = (usedPercent, extra = {}) => ({
+  rateLimits: { limitId: "codex", primary: { usedPercent, windowDurationMins: 300, resetsAt: NOW / 1000 + 600 }, planType: "pro" },
+  ...extra,
+});
+
+function fakeServer(values = { ...DEFAULT_SETTINGS }) {
+  const handlers = new Map();
+  const context = {
+    registerSettings: () => ({
+      read: async () => ({ status: "ready", revision: "1", values }),
+      subscribe: () => () => {},
+    }),
+    addHook: () => () => {},
+    handle: (contract, handler) => handlers.set(contract.name, handler),
+    notifications: { send: async () => ({ status: "sent" }) },
+  };
+  return { handlers, context };
+}
+
+// ── 基本合并 ────────────────────────────────────────────────────────────────
 
 test("额度合并：Paseo 已有 Codex 额度时不启动本机读取，按 Paseo 顺序显示", async () => {
   let loaded = 0;
@@ -57,170 +109,349 @@ test("额度合并：Paseo 已有 Codex 额度时不启动本机读取，按 Pas
   assert.equal(loaded, 0, "不加载共享核心，不启动 codex app-server");
   assert.equal(result.paseo, "ok");
   assert.equal(result.codex, "skipped");
-  assert.deepEqual(result.providers.map((provider) => [provider.id, provider.source]), [["claude", "paseo"], ["codex", "paseo"]]);
+  assert.deepEqual(result.providers.map((provider) => [provider.key, provider.source]), [["paseo:claude:0", "paseo"], ["paseo:codex:0", "paseo"]]);
   const claude = result.providers[0];
   assert.deepEqual(claude.windows[0], { id: "week", label: "Weekly", usedPct: 30, resetsAt: null, tone: "ok" }, "只有 remainingPct 时换算出已用");
   assert.deepEqual(claude.balances, [{ id: "extra", label: "Extra usage", text: "$12.50 / $50.00", tone: null }]);
+  assert.doesNotThrow(() => usageRpc.output.parse(result));
 });
 
-test("额度兜底：Paseo 没开额度（抛错）或没有 Codex 时用本机 Codex；替换 Paseo 里没数据的 Codex 行，不重复", async () => {
-  const logs = [];
+test("额度兜底：Paseo 没开额度（抛错）、旧宿主没有 listUsage 时用本机 Codex", async () => {
   const codex = fakeCodexService(() => codexSnapshot);
-  const hub = new UsageHub({ loadCodex: async () => codex.service, now: () => NOW, log: (line) => logs.push(line) });
-
+  const hub = new UsageHub({ loadCodex: async () => codex.service, now: () => NOW });
   const disabled = await hub.read({}, async () => {
-    throw new Error("usage is disabled in /Users/someone/.paseo/config.json");
+    throw new Error("usage is disabled");
   });
   assert.equal(disabled.paseo, "unavailable");
   assert.equal(disabled.codex, "ok");
-  assert.deepEqual(disabled.providers.map((provider) => [provider.id, provider.source, provider.plan]), [["codex", "codex", "Plus"]]);
+  assert.deepEqual(disabled.providers.map((provider) => [provider.key, provider.plan]), [[LOCAL_CODEX_KEY, "Plus"]]);
   assert.deepEqual(disabled.providers[0].windows.map((item) => [item.label, item.usedPct, item.resetsAt]), [
     ["5h", 20, new Date(NOW + 3600_000).toISOString()],
     ["7d", 55, new Date(NOW + 86400_000).toISOString()],
   ]);
-  assert.equal(logs.some((line) => line.includes("/Users/someone")), false, "日志里不带本机路径");
-
-  // Paseo 的 Codex 行是 unavailable 且没数据（被过滤）、Claude 正常：本机 Codex 追加在最后。
-  const noCodex = await hub.read({}, async () => ({ providers: [paseoClaude, { ...paseoCodex, status: "unavailable", windows: [] }] }));
-  assert.deepEqual(noCodex.providers.map((provider) => [provider.id, provider.source]), [["claude", "paseo"], ["codex", "codex"]]);
-
-  // Paseo 的 Codex 行出错（没数据）：本机成功时原位替换，不会出现两行 Codex。
-  const failed = await hub.read({}, async () => ({ providers: [{ ...paseoCodex, status: "error", windows: [], error: "401" }, paseoClaude] }));
-  assert.deepEqual(failed.providers.map((provider) => [provider.id, provider.source]), [["codex", "codex"], ["claude", "paseo"]]);
-
-  // Paseo 没有 listUsage（旧宿主）：直接用本机。
   const legacy = await hub.read({}, null);
   assert.equal(legacy.paseo, "unavailable");
   assert.equal(legacy.providers.length, 1);
 });
 
-test("额度兜底：force 透传给本机服务；读取超过等待时间回 pending，读取在后台继续并进缓存", async () => {
-  let release;
-  const slow = new Promise((resolve) => {
-    release = resolve;
+// ── P1-01 凭证与上游原文 ────────────────────────────────────────────────────
+
+test("P1-01 回归：上游错误里的凭证不进 RPC 输出，也不进插件日志", async () => {
+  const logs = [];
+  const log = (line) => logs.push(line);
+  const clean = (value) => {
+    const text = JSON.stringify(value);
+    assert.equal(text.includes("SYNTHETIC_TEST_VALUE"), false, text);
+    assert.equal(text.includes("Bearer"), false, text);
+  };
+
+  // Paseo 某个账号报错，error 里带着 Authorization 头。
+  const fromPaseo = await new UsageHub({ loadCodex: async () => fakeCodexService(() => codexSnapshot).service, log }).read({}, async () => ({
+    providers: [{ providerId: "grok", displayName: "Grok", status: "error", planLabel: null, windows: [], error: `401 ${SECRET}` }],
+  }));
+  clean(fromPaseo);
+  assert.equal(fromPaseo.providers[0].error, "账号未登录或授权已过期", "只给固定文案的错误类别");
+
+  // listUsage 直接抛出带凭证的错误。
+  await new UsageHub({ loadCodex: async () => fakeCodexService(() => codexSnapshot).service, log }).read({}, async () => {
+    throw new Error(`request failed: ${SECRET}`);
   });
-  const codex = fakeCodexService(() => slow);
-  const hub = new UsageHub({ loadCodex: async () => codex.service, codexWaitMs: 20, now: () => NOW });
-  const pending = await hub.read({ force: true }, async () => ({ providers: [] }));
-  assert.equal(pending.codex, "pending");
-  assert.equal(pending.paseo, "empty");
-  assert.deepEqual(pending.providers, []);
-  assert.deepEqual(codex.calls, [{ force: true }]);
-  release(codexSnapshot);
-  const done = await hub.read({}, async () => ({ providers: [] }));
-  assert.equal(done.codex, "ok");
-  assert.deepEqual(codex.calls, [{ force: true }, { force: false }]);
-});
 
-test("额度脱敏：本机读取失败只给固定文案；没有 Codex 命令行时不显示 Codex 行；共享核心加载失败给友好说明", async () => {
-  const hub = (impl) => new UsageHub({ loadCodex: async () => fakeCodexService(impl).service, now: () => NOW });
-  const failure = await hub(() => ({ ok: false, fetchedAt: NOW, code: "CODEX_USAGE_FAILED", error: "codex app-server 提前退出（code 1）：stderr /Users/x/.codex/auth.json token=abc" })).read({}, null);
-  assert.equal(failure.codex, "error");
-  assert.equal(failure.providers[0].error, "读取本机 Codex 额度失败");
-  assert.equal(JSON.stringify(failure).includes("auth.json"), false);
-  assert.equal(JSON.stringify(failure).includes("token"), false);
-
-  const stale = await hub(() => ({ ...codexSnapshot, ok: false, stale: true, code: "X", error: "codex app-server 超时：…" })).read({}, null);
-  assert.equal(stale.providers[0].status, "available");
-  assert.equal(stale.providers[0].stale, true, "保留上一次的数据并标明");
-  assert.equal(stale.providers[0].error, "读取本机 Codex 额度超时");
-
-  const missing = await hub(() => ({ ok: false, fetchedAt: NOW, code: "CODEX_CLI_NOT_FOUND", error: "没有找到 Codex 命令行" })).read({}, null);
-  assert.equal(missing.codex, "unavailable");
-  assert.deepEqual(missing.providers, []);
-
-  const thrown = await hub(() => {
-    throw new Error("spawn /opt/secret/codex ENOENT");
+  // 本机读取抛出带凭证的错误、或快照里带着它。
+  const thrown = await new UsageHub({
+    loadCodex: async () =>
+      fakeCodexService(() => {
+        throw new Error(`codex app-server 提前退出：${SECRET}`);
+      }).service,
+    log,
   }).read({}, null);
-  assert.equal(thrown.providers[0].error, "读取本机 Codex 额度失败");
+  clean(thrown);
+  const snapshot = await new UsageHub({
+    loadCodex: async () => fakeCodexService(() => ({ ok: false, fetchedAt: NOW, code: "X", error: `stderr ${SECRET} /Users/me/.codex/auth.json` })).service,
+    log,
+  }).read({}, null);
+  clean(snapshot);
+  assert.equal(JSON.stringify(snapshot).includes("auth.json"), false);
+  assert.equal(snapshot.providers[0].error, "读取本机 Codex 额度失败");
 
-  const coreBroken = await new UsageHub({ loadCodex: async () => { throw new Error("Cannot find module /tmp/x"); } }).read({}, null);
-  assert.equal(coreBroken.codex, "error");
-  assert.equal(coreBroken.providers[0].error, "共享核心加载失败，无法读取本机 Codex 额度");
-
-  // Paseo provider 自己的错误：去掉换行与路径并截断。
-  const paseoError = fromPaseoProvider({ providerId: "grok", displayName: "Grok", status: "error", planLabel: null, windows: [], error: `401\n at /Users/me/.paseo/plugins/x.js ${"x".repeat(400)}` });
-  assert.equal(paseoError.status, "error");
-  assert.equal(paseoError.error.includes("/Users/me"), false);
-  assert.ok(paseoError.error.length <= 160);
-  assert.equal(fromPaseoProvider({ providerId: "kimi", displayName: "Kimi", status: "unavailable", planLabel: null, windows: [] }), null, "没开启也没数据的 provider 不显示");
-  assert.equal(sanitizeText("  \n "), null);
+  assert.ok(logs.length >= 2, "确实写了日志");
+  for (const line of logs) {
+    assert.equal(line.includes("SYNTHETIC_TEST_VALUE"), false, line);
+    assert.equal(line.includes("Bearer"), false, line);
+  }
 });
 
-test("额度结果符合 companion.usage 的输出契约", () => {
-  const result = mergeUsage({ status: "ok", providers: [paseoClaude] }, { status: "ok", snapshot: codexSnapshot }, () => NOW);
-  assert.doesNotThrow(() => usageRpc.output.parse(result));
-  assert.equal(windowLabel(300), "5h");
-  assert.equal(windowLabel(10080), "7d");
-  assert.equal(windowLabel(90), "90m");
-  assert.equal(fromCodexSnapshot({ ok: true, fetchedAt: NOW, limits: [], credits: 7 }).balances[0].text, "7");
-});
+// ── P1-02 刷新失败仍显示「刚刚更新」 ────────────────────────────────────────
 
-test("额度兜底复用 cards/usage 的真实服务（经共享核心）：5 分钟缓存、force 至少间隔 1 分钟才重读", async () => {
+test("P1-02 回归：真实服务先成功、再刷新失败时，标明过期、给出原因，dataAt 仍是上次成功的时间", async () => {
   let now = NOW;
-  let reads = 0;
-  const service = createCodexUsageService({
-    resolveCliImpl: () => "/fake/codex",
-    readImpl: async () => {
-      reads += 1;
-      return { rateLimits: { limitId: "codex", primary: { usedPercent: 10 * reads, windowDurationMins: 300, resetsAt: NOW / 1000 + 600 }, planType: "pro" } };
-    },
+  const { service } = realService({
     now: () => now,
+    read: (count) => (count === 1 ? Promise.resolve(rateLimits(10)) : Promise.reject(Object.assign(new Error(`boom ${SECRET}`), { code: "X" }))),
   });
+  const hub = new UsageHub({ loadCodex: async () => service, now: () => now });
+  const first = await hub.read({}, null);
+  assert.equal(first.providers[0].stale, false);
+  assert.equal(first.dataAt, new Date(NOW).toISOString());
+
+  now += 6 * 60_000; // 过了 5 分钟缓存，下一次真正去读，这次失败。
+  const failed = await hub.read({}, null);
+  const codex = failed.providers[0];
+  assert.equal(codex.status, "available", "保留上次的数据");
+  assert.equal(codex.windows[0].usedPct, 10);
+  assert.equal(codex.stale, true, "标明是旧数据");
+  assert.equal(codex.error, "读取本机 Codex 额度失败");
+  assert.equal(codex.fetchedAt, new Date(NOW).toISOString(), "采样时间是上次成功的时间");
+  assert.equal(failed.dataAt, new Date(NOW).toISOString(), "卡片标题按 dataAt 显示 6 分钟前，而不是「刚刚」");
+  assert.equal(failed.fetchedAt, new Date(now).toISOString());
+  assert.equal(JSON.stringify(failed).includes("SYNTHETIC_TEST_VALUE"), false);
+});
+
+// ── P1-03 慢速手动刷新被普通续查提前「完成」 ────────────────────────────────
+
+test("P1-03 回归：手动刷新超过等待时间回 pending 后，普通续查与并发刷新都等同一次读取，不拿旧缓存冒充结果", async () => {
+  let now = NOW;
+  const slow = deferred();
+  const { service, reads } = realService({ now: () => now, read: (count) => (count === 1 ? Promise.resolve(rateLimits(10)) : slow.promise) });
+  const hub = new UsageHub({ loadCodex: async () => service, codexWaitMs: 20, now: () => now });
+  assert.equal((await hub.read({}, null)).providers[0].windows[0].usedPct, 10);
+
+  now += 70_000; // 缓存 70 秒：手动刷新可以重读，普通读取仍在 5 分钟有效期内。
+  const forced = await hub.read({ force: true }, null);
+  assert.equal(forced.codex, "pending");
+  assert.equal(reads.length, 2, "手动刷新启动了新的读取");
+
+  // 客户端 4 秒后以 force: false 续查：修复前直接返回 70 秒前的旧缓存（codex: "ok"、10%）。
+  now += 4_000;
+  const poll = await hub.read({}, null);
+  assert.equal(poll.codex, "pending", "仍在等同一次刷新");
+  const concurrent = await hub.read({ force: true }, null);
+  assert.equal(concurrent.codex, "pending");
+  assert.equal(reads.length, 2, "并发的手动刷新没有再启动一次 app-server");
+
+  slow.resolve(rateLimits(80));
+  await settle();
+  const done = await hub.read({}, null);
+  assert.equal(done.codex, "ok");
+  assert.equal(done.providers[0].windows[0].usedPct, 80, "拿到的是这次刷新的结果");
+});
+
+// ── P1-04 红果运行时拖住额度 RPC ────────────────────────────────────────────
+
+test("P1-04 回归：加载共享核心不等红果运行时；红果运行时只在红果路径上准备", async () => {
+  let ensureCalls = 0;
+  const never = new Promise(() => {});
+  const fakeCore = {
+    ensureHongguoRuntime: () => (ensureCalls++, never),
+    setHongguoRuntimeDir() {},
+    createCodexUsageService: () => fakeCodexService(() => codexSnapshot).service,
+  };
+  const loader = createCoreLoader({ importCore: async () => fakeCore });
+  const loaded = await loader.loadCore();
+  assert.equal(loaded, fakeCore);
+  assert.equal(ensureCalls, 0, "修复前 loadCore 会先等运行时（跨进程锁最长 60 秒）");
+
+  // 额度兜底用 loadCore：立即拿到结果。
+  const hub = new UsageHub({ loadCodex: async () => (await loader.loadCore()).createCodexUsageService(), now: () => NOW });
+  const result = await hub.read({}, null);
+  assert.equal(result.codex, "ok");
+
+  // 红果路径才准备运行时（这里永远不完成）。
+  void loader.prepareHongguo();
+  await settle();
+  assert.equal(ensureCalls, 1);
+});
+
+test("P1-04 回归：额度的等待预算覆盖共享核心加载，慢加载也在预算内回 pending", async () => {
+  const hub = new UsageHub({ loadCodex: () => new Promise(() => {}), codexWaitMs: 30, now: () => NOW });
+  const started = Date.now();
+  const result = await hub.read({}, null);
+  assert.equal(result.codex, "pending");
+  assert.ok(Date.now() - started < 1_000, "没有等加载完成");
+});
+
+// ── P1-05 插件停止后仍启动 app-server ───────────────────────────────────────
+
+test("P1-05 回归：插件停止后，已受理请求不再启动本机读取；之后的请求直接拒绝", async () => {
+  const list = deferred();
+  const codex = fakeCodexService(() => codexSnapshot);
+  let loads = 0;
+  const hub = new UsageHub({ loadCodex: async () => (loads++, codex.service), now: () => NOW });
+  const reading = hub.read({}, () => list.promise);
+  await settle();
+  hub.dispose();
+  list.resolve({ providers: [] });
+  await assert.rejects(reading, { code: "RPC_UNAVAILABLE" });
+  assert.equal(loads, 0, "停止后不再加载服务");
+  assert.equal(codex.calls.length, 0, "不会启动 codex app-server");
+  await assert.rejects(hub.read({}, null), { code: "RPC_UNAVAILABLE" });
+});
+
+test("P1-05 回归：停止时正在运行的读取收到生命周期信号，真实服务结束子进程且不再启动新的", async () => {
+  const signals = [];
+  const { service } = realService({
+    now: () => NOW,
+    read: (_count, options) => {
+      signals.push(options.signal);
+      return new Promise((_resolve, reject) => options.signal.addEventListener("abort", () => reject(new Error("aborted")), { once: true }));
+    },
+  });
+  const hub = new UsageHub({ loadCodex: async () => service, codexWaitMs: 20, now: () => NOW });
+  assert.equal((await hub.read({}, null)).codex, "pending");
+  assert.equal(signals.length, 1);
+  assert.equal(signals[0].aborted, false);
+  hub.dispose();
+  assert.equal(signals[0].aborted, true, "生命周期信号传到了实际的读取（子进程）");
+  // 服务本身也已结束：直接调它不会再启动读取。
+  await service.methods.status({ force: true }, {});
+  assert.equal(signals.length, 1);
+});
+
+test("P1-05 回归：插件入口停止后 companion.usage 拒绝请求", async () => {
+  const { handlers, context } = fakeServer();
+  const stop = contribute(context);
+  await stop();
+  await assert.rejects(handlers.get("companion.usage")({}, { paseo: { providers: { listUsage: async () => ({ providers: [paseoCodex] }) } } }), { code: "RPC_UNAVAILABLE" });
+});
+
+// ── P1-06 多账号 ────────────────────────────────────────────────────────────
+
+test("P1-06 回归：同一 provider 的多个账号各有独立 key；本机兜底单列，从不删掉 Paseo 的账号行", async () => {
+  const twoOk = await new UsageHub({ loadCodex: async () => fakeCodexService(() => codexSnapshot).service }).read({}, async () => ({
+    providers: [paseoCodex, { ...paseoCodex, planLabel: "Plus" }],
+  }));
+  const keys = twoOk.providers.map((provider) => provider.key);
+  assert.deepEqual(keys, ["paseo:codex:0", "paseo:codex:1"]);
+  assert.equal(new Set(keys).size, keys.length);
+
+  const twoFailed = await new UsageHub({ loadCodex: async () => fakeCodexService(() => codexSnapshot).service }).read({}, async () => ({
+    providers: [
+      { ...paseoCodex, status: "error", windows: [], error: "401" },
+      { ...paseoCodex, status: "error", windows: [], error: "timeout" },
+    ],
+  }));
+  assert.deepEqual(
+    twoFailed.providers.map((provider) => [provider.key, provider.status, provider.error]),
+    [
+      ["paseo:codex:0", "error", "账号未登录或授权已过期"],
+      ["paseo:codex:1", "error", "读取超时"],
+      [LOCAL_CODEX_KEY, "available", null],
+    ],
+    "修复前两行 Paseo 账号被本机结果替换成一行",
+  );
+});
+
+// ── P1-07 已达限额 ──────────────────────────────────────────────────────────
+
+test("P1-07 回归：Codex 已禁止继续使用时 limitReached 带进 RPC，窗口百分比保留", async () => {
+  const { service } = realService({ now: () => NOW, read: () => Promise.resolve(rateLimits(5, { ordinaryUsageAllowed: false })) });
+  const result = await new UsageHub({ loadCodex: async () => service, now: () => NOW }).read({}, null);
+  assert.equal(result.providers[0].limitReached, true);
+  assert.equal(result.providers[0].windows[0].usedPct, 5);
+  assert.doesNotThrow(() => usageRpc.output.parse(result));
+  assert.equal(fromCodexSnapshot(codexSnapshot).limitReached, false);
+});
+
+// ── P2 ─────────────────────────────────────────────────────────────────────
+
+test("P2-01 回归：Paseo 读取慢时多个面板共用一次请求；超时后迟到的成功结果供下一次使用", async () => {
+  const first = deferred();
+  const second = deferred();
+  const calls = [];
+  const list = () => {
+    calls.push(1);
+    return calls.length === 1 ? first.promise : second.promise;
+  };
+  const hub = new UsageHub({ loadCodex: async () => fakeCodexService(() => ({ ok: false, code: "CODEX_CLI_NOT_FOUND" })).service, paseoTimeoutMs: 20, now: () => NOW });
+  const [a, b] = await Promise.all([hub.read({}, list), hub.read({}, list)]);
+  assert.equal(calls.length, 1, "两个面板只请求一次");
+  assert.equal(a.paseo, "unavailable");
+  assert.equal(b.paseo, "unavailable");
+
+  first.resolve({ providers: [paseoClaude] }); // 超时之后才到。
+  await settle();
+  const next = await hub.read({}, list); // 新的请求又超时了：用刚才迟到的结果。
+  assert.equal(calls.length, 2);
+  assert.equal(next.paseo, "ok");
+  assert.deepEqual(next.providers.map((provider) => provider.id), ["claude"]);
+  second.resolve({ providers: [] });
+});
+
+test("P2-03 回归：Paseo 的 Codex 只有窗口名称、没有百分比时仍用本机兜底；0% 与零余额算有效值", async () => {
+  const run = async (provider) => {
+    const codex = fakeCodexService(() => codexSnapshot);
+    const result = await new UsageHub({ loadCodex: async () => codex.service, now: () => NOW }).read({}, async () => ({ providers: [provider] }));
+    return { result, localReads: codex.calls.length };
+  };
+  const namesOnly = await run({ ...paseoCodex, windows: [{ id: "5h", label: "5h" }] });
+  assert.equal(namesOnly.localReads, 1, "修复前只有名称也会挡住兜底");
+  assert.ok(namesOnly.result.providers.some((provider) => provider.key === LOCAL_CODEX_KEY));
+  assert.equal((await run({ ...paseoCodex, windows: [{ id: "5h", label: "5h", usedPct: 0 }] })).localReads, 0, "0% 是有效值");
+  assert.equal((await run({ ...paseoCodex, windows: [], balances: [{ id: "c", label: "Credits", remaining: 0, unit: "credits" }] })).localReads, 0, "零余额是有效值");
+});
+
+test("P2-04 回归：越界的重置 / 采样时间只置空该字段，不让整张卡读取失败", () => {
+  const provider = fromCodexSnapshot({ ...codexSnapshot, fetchedAt: 1e20, limits: [{ id: "x", scope: null, windowMinutes: 300, usedPercent: 10, resetsAt: 1e15 }] });
+  assert.equal(provider.windows[0].resetsAt, null);
+  assert.equal(provider.windows[0].usedPct, 10);
+  assert.equal(provider.fetchedAt, null);
+  const merged = mergeUsage({ status: "unavailable" }, { status: "ok", snapshot: { ...codexSnapshot, limits: [{ id: "x", scope: null, windowMinutes: 300, usedPercent: 10, resetsAt: 1e15 }] } }, () => NOW);
+  assert.doesNotThrow(() => usageRpc.output.parse(merged));
+});
+
+// ── 其它 ───────────────────────────────────────────────────────────────────
+
+test("额度兜底复用 cards/usage 的真实服务：5 分钟缓存、force 至少间隔 1 分钟才重读", async () => {
+  let now = NOW;
+  const { service, reads } = realService({ now: () => now, read: (count) => Promise.resolve(rateLimits(10 * count)) });
   const hub = new UsageHub({ loadCodex: async () => service, now: () => now });
   const first = await hub.read({}, null);
   assert.equal(first.providers[0].windows[0].usedPct, 10);
   assert.equal(first.providers[0].plan, "Pro");
   now += 30_000;
   await hub.read({ force: true }, null);
-  assert.equal(reads, 1, "1 分钟内的手动刷新用缓存");
+  assert.equal(reads.length, 1, "1 分钟内的手动刷新用缓存");
   now += 40_000;
-  const forced = await hub.read({ force: true }, null);
-  assert.equal(reads, 2);
-  assert.equal(forced.providers[0].windows[0].usedPct, 20);
+  assert.equal((await hub.read({ force: true }, null)).providers[0].windows[0].usedPct, 20);
   now += 4 * 60_000;
   await hub.read({}, null);
-  assert.equal(reads, 2, "5 分钟内不重读");
+  assert.equal(reads.length, 2, "5 分钟内不重读");
   now += 2 * 60_000;
   await hub.read({}, null);
-  assert.equal(reads, 3);
+  assert.equal(reads.length, 3);
+});
+
+test("额度脱敏：没有 Codex 命令行时不显示 Codex 行；共享核心加载失败给友好说明；没开启也没数据的 provider 不显示", async () => {
+  const missing = await new UsageHub({ loadCodex: async () => fakeCodexService(() => ({ ok: false, fetchedAt: NOW, code: "CODEX_CLI_NOT_FOUND" })).service }).read({}, null);
+  assert.equal(missing.codex, "unavailable");
+  assert.deepEqual(missing.providers, []);
+  const coreBroken = await new UsageHub({
+    loadCodex: async () => {
+      throw new Error("Cannot find module /tmp/x");
+    },
+  }).read({}, null);
+  assert.equal(coreBroken.codex, "error");
+  assert.equal(coreBroken.providers[0].error, "共享核心加载失败，无法读取本机 Codex 额度");
+  assert.equal(fromPaseoProvider({ providerId: "kimi", displayName: "Kimi", status: "unavailable", planLabel: null, windows: [] }), null);
+  assert.equal(fromPaseoProviders([{ providerId: "kimi", displayName: "Kimi", status: "unavailable", planLabel: null, windows: [] }]).length, 0);
+  assert.equal(windowLabel(300), "5h");
+  assert.equal(windowLabel(10080), "7d");
+  assert.equal(windowLabel(90), "90m");
 });
 
 test("companion.usage 后台入口：用 handler 上下文里的 paseo.providers.listUsage；额度关闭时拒绝", async () => {
-  const handlers = new Map();
-  let values = { ...DEFAULT_SETTINGS };
-  const stop = contribute({
-    registerSettings: () => ({
-      read: async () => ({ status: "ready", revision: "1", values }),
-      subscribe: () => () => {},
-    }),
-    addHook: () => () => {},
-    handle: (contract, handler) => handlers.set(contract.name, handler),
-    notifications: { send: async () => ({ status: "sent" }) },
-  });
-  const handler = handlers.get("companion.usage");
+  const on = fakeServer();
+  const stop = contribute(on.context);
   let listed = 0;
-  const paseo = { providers: { listUsage: async () => (listed++, { providers: [paseoCodex] }) } };
-  const result = await handler({}, { paseo });
+  const result = await on.handlers.get("companion.usage")({}, { paseo: { providers: { listUsage: async () => (listed++, { providers: [paseoCodex] }) } } });
   assert.equal(listed, 1);
   assert.equal(result.codex, "skipped", "Paseo 已有 Codex：不加载共享核心");
-  assert.equal(result.providers[0].plan, "Pro");
   await stop();
-});
 
-test("companion.usage 后台入口：设置里关掉额度后拒绝请求", async () => {
-  const handlers = new Map();
-  const stop = contribute({
-    registerSettings: () => ({
-      read: async () => ({ status: "ready", revision: "1", values: { ...DEFAULT_SETTINGS, usage: false } }),
-      subscribe: () => () => {},
-    }),
-    addHook: () => () => {},
-    handle: (contract, handler) => handlers.set(contract.name, handler),
-    notifications: { send: async () => ({ status: "sent" }) },
-  });
-  await assert.rejects(handlers.get("companion.usage")({}, { paseo: { providers: { listUsage: async () => ({ providers: [] }) } } }), /额度卡片已在/);
-  await stop();
+  const off = fakeServer({ ...DEFAULT_SETTINGS, usage: false });
+  const stopOff = contribute(off.context);
+  await assert.rejects(off.handlers.get("companion.usage")({}, { paseo: { providers: { listUsage: async () => ({ providers: [] }) } } }), /额度卡片已在/);
+  await stopOff();
 });
 
 test("额度显示：剩余百分比、颜色档位、倒计时文案", () => {

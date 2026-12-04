@@ -64,6 +64,8 @@ export function createEmbyCardService(options?: { embyService?: CompanionCardEng
 /** cards/usage/service.mjs：本机 Codex 额度（codex app-server），缓存 5 分钟、手动刷新至少间隔 1 分钟。 */
 export function createCodexUsageService(options?: Record<string, unknown>): {
   readonly methods: { status(params: { force?: boolean } | undefined, context: { signal?: AbortSignal }): Promise<unknown> };
+  /** 结束服务：之后不再启动 codex app-server，正在运行的立即结束。 */
+  dispose(): void;
 };
 
 export const HONGGUO_OPERATIONS: readonly string[];

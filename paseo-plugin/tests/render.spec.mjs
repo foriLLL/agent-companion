@@ -60,7 +60,7 @@ function setup(overrides = {}) {
     mounts: [],
     agentQueries: [],
     toast: { error: (message) => rpcCalls.push(["toast", message]) },
-    usage: { fetchedAt: new Date().toISOString(), providers: [], paseo: "empty", codex: "unavailable" },
+    usage: { fetchedAt: new Date().toISOString(), dataAt: null, providers: [], paseo: "empty", codex: "unavailable" },
     paseo: { agents: { ref: (ref) => ({ setMetadata: async (patch) => metadata.push([ref.key, patch]) }) } },
     rpc(name) {
       // 与宿主的 useRpc 一样：同一个契约返回稳定的函数。
@@ -552,10 +552,12 @@ const mediaCards = (renderer) => renderer.root.findAllByType(MediaPanelComponent
 const hasLabel = (renderer, label) => renderer.root.findAll((node) => node.type === "Pressable" && node.props.accessibilityLabel === label).length > 0;
 const SAMPLE_USAGE = {
   fetchedAt: new Date().toISOString(),
+  dataAt: new Date().toISOString(),
   paseo: "ok",
   codex: "skipped",
   providers: [
     {
+      key: "paseo:codex:0",
       id: "codex",
       name: "Codex",
       plan: "Pro",
@@ -563,6 +565,7 @@ const SAMPLE_USAGE = {
       status: "available",
       error: null,
       stale: false,
+      limitReached: false,
       fetchedAt: null,
       windows: [{ id: "5h", label: "5h", usedPct: 75, resetsAt: new Date(Date.now() + 90 * 60_000).toISOString(), tone: null }],
       balances: [],
@@ -681,9 +684,9 @@ test("伴侣侧栏任务卡片：待处理角标、一键跳下一个待处理�
     { agentId: "p1", serverId: "h1", focusHost: true },
   ]);
 
-  // 行点击同样直接切左边的对话。
+  // P2-05 回归：点任务行只切左边的对话，不带 focusHost（否则会清掉用户在侧栏里设的项目 / 标签筛选）。
   pressByLabel(renderer, "Answer question · Workspace 1");
-  assert.deepEqual(panel.opened.at(-1), { agentId: "p2", serverId: "h1", focusHost: true });
+  assert.deepEqual(panel.opened.at(-1), { agentId: "p2", serverId: "h1" });
 
   // 已完成 5 个：默认显示 3 个 +「再显示 2 个」。
   assert.equal(texts(renderer).filter((text) => text.startsWith("Done ")).length, 3);
@@ -732,7 +735,7 @@ test("伴侣侧栏（手机原生端）：只有额度与任务，零媒体组�
 
 test("额度卡片：后台 pending 时提示正在读取本机 Codex；RPC 失败只给友好提示，不显示原始错误；刷新按钮带 force", async () => {
   const { state, rpcCalls } = setup();
-  state.usage = { fetchedAt: new Date().toISOString(), providers: [], paseo: "unavailable", codex: "pending" };
+  state.usage = { fetchedAt: new Date().toISOString(), dataAt: null, providers: [], paseo: "unavailable", codex: "pending" };
   const renderer = render(companionPanel({ tab: fakeTab({ open: { usage: true, tasks: false, hongguo: false, emby: false } }) }).element());
   await act(async () => {});
   assert.ok(texts(renderer).includes("usage.codexPending"));
@@ -841,4 +844,99 @@ test("标题栏按钮可见性：usage || tasks || (网页端 && (红果 || Emby
   assert.equal(buttons.get("desk").visible, false);
   native.dispose();
   web.dispose();
+});
+
+function usageProvider(overrides = {}) {
+  return { ...SAMPLE_USAGE.providers[0], ...overrides };
+}
+
+const usageOnly = () => fakeTab({ open: { usage: true, tasks: false, hongguo: false, emby: false } });
+
+test("P1-02 回归：标题的更新时间按数据的采样时间（dataAt）算，旧缓存不显示「刚刚」；过期数据注明原因", async () => {
+  const { state } = setup();
+  const now = Date.now();
+  state.usage = {
+    ...SAMPLE_USAGE,
+    fetchedAt: new Date(now).toISOString(),
+    dataAt: new Date(now - 10 * 60_000).toISOString(),
+    providers: [usageProvider({ stale: true, error: "读取本机 Codex 额度失败" })],
+  };
+  const renderer = render(companionPanel({ tab: usageOnly() }).element());
+  await act(async () => {});
+  const shown = texts(renderer);
+  assert.ok(shown.includes(`usage.updated ${JSON.stringify({ time: `usage.minutesAgo ${JSON.stringify({ count: 10 })}` })}`), shown.join(" | "));
+  assert.equal(shown.some((text) => text.includes("usage.justNow")), false);
+  assert.ok(shown.includes(`usage.stale ${JSON.stringify({ message: "读取本机 Codex 额度失败" })}`));
+  act(() => renderer.unmount());
+});
+
+test("P1-06 回归：同一 provider 的多个账号按 key 各自渲染，不共用 React key", async () => {
+  const { state } = setup();
+  state.usage = {
+    ...SAMPLE_USAGE,
+    providers: [usageProvider({ key: "paseo:codex:0", plan: "Pro" }), usageProvider({ key: "paseo:codex:1", plan: "Plus" })],
+  };
+  const errors = [];
+  const previous = console.error;
+  console.error = (...args) => errors.push(args.join(" "));
+  try {
+    const renderer = render(companionPanel({ tab: usageOnly() }).element());
+    await act(async () => {});
+    const blocks = renderer.root.findAll((node) => node.type === "View" && typeof node.props.testID === "string" && node.props.testID.startsWith("usage-provider-"));
+    assert.deepEqual(blocks.map((node) => node.props.testID), ["usage-provider-paseo:codex:0", "usage-provider-paseo:codex:1"]);
+    assert.ok(texts(renderer).includes("Pro") && texts(renderer).includes("Plus"));
+    act(() => renderer.unmount());
+  } finally {
+    console.error = previous;
+  }
+  assert.equal(errors.some((line) => line.includes("same key")), false, errors.join("\n"));
+});
+
+test("P1-07 回归：limitReached 时卡片显示「已达限额」，窗口百分比照常显示", async () => {
+  const { state } = setup();
+  state.usage = { ...SAMPLE_USAGE, providers: [usageProvider({ limitReached: true })] };
+  const renderer = render(companionPanel({ tab: usageOnly() }).element());
+  await act(async () => {});
+  const shown = texts(renderer);
+  assert.ok(shown.includes("usage.limitReached"));
+  assert.ok(shown.includes(`usage.remaining ${JSON.stringify({ pct: 25 })}`));
+  act(() => renderer.unmount());
+});
+
+test("P2-02 回归：pending 续查次数按每一轮刷新计算；收起后不再续查", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout", "setInterval"] });
+  const { state, rpcCalls } = setup();
+  state.usage = { ...SAMPLE_USAGE, providers: [], codex: "pending" };
+  const usageCalls = () => rpcCalls.filter(([name]) => name === "companion.usage").length;
+  const flush = async () => {
+    await act(async () => {});
+  };
+  const tick = async (ms) => {
+    await act(async () => {
+      t.mock.timers.tick(ms);
+    });
+    await flush();
+  };
+  const panel = companionPanel({ tab: usageOnly() });
+  const renderer = render(panel.element());
+  await flush();
+  assert.equal(usageCalls(), 1);
+  // 第一轮：最多续查 12 次。
+  for (let index = 0; index < 20; index += 1) await tick(4_000);
+  assert.equal(usageCalls(), 1 + 12);
+
+  // 手动刷新开启新的一轮：修复前计数沿用上一轮，已经是 12，不再续查。
+  pressByLabel(renderer, "usage.refresh");
+  await flush();
+  assert.equal(usageCalls(), 14);
+  await tick(4_000);
+  assert.equal(usageCalls(), 15, "新一轮重新开始续查");
+
+  // 收起：续查与自动刷新的定时器都取消。
+  pressByLabel(renderer, `companion.collapse ${JSON.stringify({ card: "plugin.usage" })}`);
+  act(() => renderer.update(panel.element()));
+  const before = usageCalls();
+  await tick(10 * 60_000);
+  assert.equal(usageCalls(), before);
+  act(() => renderer.unmount());
 });
