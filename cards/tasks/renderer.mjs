@@ -83,6 +83,7 @@ const ICONS = {
   plus: '<path d="M8 3.2v9.6M3.2 8h9.6"/>',
   edit: '<path d="M10.8 3.1l2.1 2.1-6.9 6.9H3.9V10z"/>',
   done: '<path d="M3.5 8.3l2.9 2.9 6.1-6.5"/>',
+  pin: '<path d="M9.6 2.6l3.8 3.8-1.6.5-2.3 2.3.3 2.6-1.2 1.2-2.4-2.4-2.9 2.9M6.2 10.6L3.8 8.2 5 7l2.6.3 2.3-2.3z"/>',
   color: '<circle cx="8" cy="8" r="5.1"/><circle cx="8" cy="8" r="1.8" fill="currentColor" stroke="none"/>',
   archive: '<path d="M2.8 3.6h10.4v2.6H2.8zM3.8 6.2v5.9a1 1 0 0 0 1 1h6.4a1 1 0 0 0 1-1V6.2M6.6 8.8h2.8"/>'
 };
@@ -259,9 +260,12 @@ ${ROW_STYLE}
       background:transparent;opacity:0;pointer-events:none;transition:opacity .12s ease}
     .task:hover .actions,.task:focus-within .actions{opacity:1;pointer-events:auto}
     .task:hover .meta,.task:focus-within .meta{margin-right:66px}
+    .task[data-pinnable]:hover .meta,.task[data-pinnable]:focus-within .meta{margin-right:88px}
     .icon{display:grid;place-items:center;width:var(--action-size);height:var(--action-size);border-radius:6px;color:var(--muted);transition:background-color .12s ease,color .12s ease}
     .icon:hover{color:currentColor;background:var(--active)}
     .icon[data-action=done]:hover{color:var(--ok);background:color-mix(in srgb,var(--ok) 12%,transparent)}
+    .icon[data-action=pin][aria-pressed=true]{color:var(--cc-card-accent,currentColor)}
+    .task[data-pinned] .actions .icon[data-action=pin]{opacity:1}
     .palette{flex:1;display:flex;align-items:center;justify-content:space-between;gap:4px;padding:10px 10px 10px 16px;min-height:46px}
     .palette button{width:18px;height:18px;border-radius:50%;background:var(--swatch);box-shadow:inset 0 0 0 1px rgba(0,0,0,.12);transition:transform .16s var(--ease)}
     .palette button:hover{transform:scale(1.16)}
@@ -655,6 +659,16 @@ ${TRACE_STYLE}
     item.addEventListener("pointerenter", () => hoverPeek(latest(), item));
     item.addEventListener("pointerleave", schedulePeekClose);
     const actions = element("span", "actions");
+    // 可选能力：宿主声明 threads.pinnable（如 Paseo）时行内多一个置顶 / 取消置顶，经 rpc("pin") 写回；Codex 注入版没有这个按钮。
+    if (threads?.pinnable === true) {
+      item.dataset.pinnable = "";
+      if (task.pinned) item.dataset.pinned = "";
+      const pin = iconButton("pin", task.pinned ? t("取消置顶", "Unpin") : t("置顶", "Pin to top"), () => {
+        void mutate("pin", { threadId: task.threadId, pinned: !latest().pinned });
+      });
+      pin.setAttribute("aria-pressed", task.pinned ? "true" : "false");
+      actions.append(pin);
+    }
     actions.append(
       colorToggle(iconButton("color", t("换颜色", "Change color"), () => { picking = picking === task.threadId ? null : task.threadId; render(); })),
       iconButton("edit", t("改名", "Rename"), () => { picking = null; editing = task.threadId; render(); }),

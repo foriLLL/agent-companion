@@ -155,7 +155,7 @@ export function failedUsageData(previous, message, locale = "zh-CN") {
 
 const REFRESH_ICON = '<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M13.2 8a5.2 5.2 0 1 1-1.3-3.45"/><path d="M13.2 2.8v2.3h-2.3"/></svg>';
 
-export function mount({ root, rpc, effects, signal, host, setHeader, locale = "zh-CN" }) {
+export function mount({ root, rpc, effects, signal, host, setHeader, isVisible, locale = "zh-CN" }) {
   const t = createTranslator(locale);
   const antigravity = host?.id === "antigravity" && typeof host.quota === "function";
   const headerTitle = antigravity ? t("模型额度", "Model Quota") : t("额度", "Usage");
@@ -358,7 +358,8 @@ export function mount({ root, rpc, effects, signal, host, setHeader, locale = "z
 
   effects.listen(button, "click", () => { void refresh(true); });
   // Codex：后台有 5 分钟缓存；Antigravity：不带 force 时取它自己的缓存。每分钟问一次，倒计时文字每 30 秒重算。
-  effects.interval(() => { void refresh(); }, POLL_MS);
+  // 卡片不可见（收起、抽屉关闭）时不轮询；重新可见时 visibilityChanged 立即刷新一次。
+  effects.interval(() => { if (typeof isVisible !== "function" || isVisible()) void refresh(); }, POLL_MS);
   effects.interval(render, TICK_MS);
   void refresh();
   return {
