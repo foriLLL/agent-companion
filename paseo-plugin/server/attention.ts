@@ -170,3 +170,45 @@ export class AttentionHub {
     return { level, delivered, notification };
   }
 }
+
+/**
+ * companion.attention 的订阅者集合（全局伴侣抽屉，每个打开的桌面 / 网页客户端一个）。
+ * 推送失败只影响那一个订阅；dispose 后不再接受订阅也不再推送，与 AttentionHub 的生命周期一起结束。
+ */
+export class AttentionFeed {
+  readonly #subscribers = new Set<(event: AttentionEvent) => unknown>();
+  #disposed = false;
+
+  get size(): number {
+    return this.#subscribers.size;
+  }
+
+  /** 登记一个订阅者，返回退订函数。已 dispose 时直接返回空操作。 */
+  add(push: (event: AttentionEvent) => unknown): () => void {
+    if (this.#disposed) return () => {};
+    this.#subscribers.add(push);
+    return () => {
+      this.#subscribers.delete(push);
+    };
+  }
+
+  /** 推给所有订阅者，返回推送了几个。 */
+  broadcast(event: AttentionEvent): number {
+    if (this.#disposed) return 0;
+    let delivered = 0;
+    for (const push of [...this.#subscribers]) {
+      try {
+        void Promise.resolve(push(event)).catch(() => {});
+        delivered += 1;
+      } catch {
+        // 单个订阅推送失败不影响其它订阅。
+      }
+    }
+    return delivered;
+  }
+
+  dispose(): void {
+    this.#disposed = true;
+    this.#subscribers.clear();
+  }
+}

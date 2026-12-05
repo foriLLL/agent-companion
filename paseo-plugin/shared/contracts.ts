@@ -141,6 +141,16 @@ export const mediaSessionSubscription = defineSubscription({
   ]),
 });
 
+/**
+ * 全局提醒流：桌面 / 网页端的全局伴侣抽屉订阅它，审批 / 提问 / 完成 / 失败提醒都从这里来（唯一来源，
+ * 任务看板卡片自身的提醒关闭），即使红果 / Emby 没有展开也收得到。抽屉只在有媒体播放时显示提醒。
+ */
+export const attentionSubscription = defineSubscription({
+  name: "companion.attention",
+  input: z.object({}),
+  event: attentionEventSchema,
+});
+
 /** 设置页里的诊断：FFmpeg、红果运行时、共享核心是否就绪。 */
 export const statusRpc = defineRpc({
   name: "companion.status",

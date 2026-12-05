@@ -1,5 +1,6 @@
 import type { PluginServerContext } from "@getpaseo/plugin/server";
 import {
+  attentionSubscription,
   attentionTestRpc,
   type CompanionSettings,
   companionSettings,
@@ -13,7 +14,7 @@ import {
   statusRpc,
   usageRpc,
 } from "./shared/contracts.ts";
-import { AttentionHub } from "./server/attention.ts";
+import { AttentionFeed, AttentionHub } from "./server/attention.ts";
 import { type CardService, MediaHost, MediaHostError } from "./server/media-host.ts";
 import { withPlanHint } from "./server/plan-hint.ts";
 import { createCoreLoader } from "./server/core-loader.ts";
@@ -63,11 +64,28 @@ export default function contribute(server: PluginServerContext) {
     log,
   });
 
+  // 提醒推给全局伴侣抽屉（companion.attention，桌面 / 网页端的唯一提醒来源）与仍在用 media.session 的播放面板。
+  const attentionFeed = new AttentionFeed();
   const attention = new AttentionHub({
     getSettings: () => settings.load(),
     notify: (input) => server.notifications.send(input),
-    broadcast: (event) => media.broadcast(event),
+    broadcast: (event) => attentionFeed.broadcast(event) + media.broadcast(event),
     log,
+  });
+
+  server.handle(attentionSubscription, (_input, { push, signal }) => {
+    // 正常情况下订阅一直保持到 signal 中止（客户端停止、断线或插件停止）。
+    return new Promise<void>((resolve) => {
+      if (stopped || signal.aborted) {
+        resolve();
+        return;
+      }
+      const remove = attentionFeed.add((event) => push(event));
+      signal.addEventListener("abort", () => {
+        remove();
+        resolve();
+      }, { once: true });
+    });
   });
 
   // 额度：Paseo 自己的额度为主，本机 Codex（共享核心里的 cards/usage）兜底。服务只建一个，5 分钟缓存跨请求共享。
@@ -197,6 +215,7 @@ export default function contribute(server: PluginServerContext) {
     removePlanHook?.();
     removePlanHook = null;
     for (const remove of removeHooks) remove();
+    attentionFeed.dispose();
     usage.dispose();
     await media.dispose();
     await settings.dispose();

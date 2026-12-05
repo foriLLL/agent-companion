@@ -114,3 +114,31 @@ test("关闭提醒时既不广播也不发通知；通知失败不影响面板�
   assert.deepEqual(result, { level: "pause", delivered: 2, notification: "failed" });
   assert.equal(failing.broadcasts.length, 1);
 });
+
+test("AttentionFeed：companion.attention 订阅者各收一份；退订后不再收；单个推送失败不影响其它；dispose 后不再登记", async () => {
+  const { AttentionFeed } = await import("../server/attention.ts");
+  const feed = new AttentionFeed();
+  const a = [];
+  const b = [];
+  const stopA = feed.add((event) => a.push(event.id));
+  feed.add((event) => b.push(event.id));
+  feed.add(() => {
+    throw new Error("断开的订阅");
+  });
+  feed.add(async () => {
+    throw new Error("异步失败");
+  });
+  const event = permissionEvent(agent, { id: "r1", kind: "tool", name: "Bash", title: "rm" }, AT);
+  assert.equal(feed.broadcast(event), 3, "同步抛错的订阅不计数");
+  stopA();
+  feed.broadcast({ ...event, id: "second" });
+  assert.deepEqual(a, [event.id]);
+  assert.deepEqual(b, [event.id, "second"]);
+  assert.equal(feed.size, 3);
+  feed.dispose();
+  assert.equal(feed.size, 0);
+  assert.equal(feed.broadcast(event), 0);
+  const late = feed.add(() => assert.fail("dispose 后不应再推送"));
+  late();
+  assert.equal(feed.size, 0);
+});
