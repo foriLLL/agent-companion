@@ -18,8 +18,8 @@ const { PIN_KEY, HANDLED_KEY } = await import("../client/tasks-model.ts");
 const { DEFAULT_SETTINGS } = await import("../shared/contracts.ts");
 const { CompanionPanel, DEFAULT_TAB_STATE } = await import("../client/companion-panel.tsx");
 const { DrawerPlaceholder } = await import("../client/drawer-placeholder.tsx");
-const { CompanionHeaderIcon } = await import("../client/header-icon.tsx");
-const { DrawerBridge, drawerBridge } = await import("../client/drawer-bridge.ts");
+const { createHeaderIcon } = await import("../client/header-icon.tsx");
+const { DrawerBridge } = await import("../client/drawer-bridge.ts");
 const { COMPANION_PANEL_ID } = await import("../client/header-buttons.ts");
 const { default: contributeClient } = await import("../index.client.tsx");
 const { COMPANION_ICON } = await import("../shared/brand-icon.ts");
@@ -646,22 +646,25 @@ test("迁移占位（桌面 / 网页端旧标签页）：一句说明 + 打开�
   bridge.detach(controller);
   assert.equal(bridge.attached, false);
 
-  // 真组件：占位按钮打开抽屉；图标组件挂载 / 卸载经全局桥推送。
-  const record = { opens: 0, header: [] };
-  const fake = { ...controller, open: () => (record.opens += 1), setHeaderPresent: (present) => record.header.push(present), setTheme() {}, setWorkspace() {} };
-  drawerBridge.attach(fake);
-  const placeholder = render(React.createElement(DrawerPlaceholder, { theme }));
+  // 真组件：占位按钮打开本 installation 的抽屉；图标组件挂载 / 卸载经本 installation 的桥推送，并带上所在 host。
+  const own = new DrawerBridge();
+  const record = { opens: 0, header: [], hosts: [] };
+  const fake = { ...controller, open: () => (record.opens += 1), setHeaderPresent: (present) => record.header.push(present), setTheme() {}, setWorkspace() {}, setHostId: (id) => record.hosts.push(id) };
+  own.attach(fake);
+  const placeholder = render(React.createElement(DrawerPlaceholder, { theme, bridge: own }));
   assert.ok(texts(placeholder).includes("drawer.moved"));
   pressByLabel(placeholder, "drawer.open");
   assert.equal(record.opens, 1);
   act(() => placeholder.unmount());
+  const CompanionHeaderIcon = createHeaderIcon(own);
   const icon = render(React.createElement(CompanionHeaderIcon, { theme, workspaceId: "w1", size: 16, color: "#fff", layout, host: { id: "h1", label: "Local" } }));
-  assert.equal(drawerBridge.headerCount, 1);
+  assert.equal(own.headerCount, 1);
+  assert.deepEqual(record.hosts, ["h1"], "顶栏图标告诉 hub 自己是哪个 host");
   assert.equal(icon.root.findAll((node) => node.type === "Icon").length, 1);
   act(() => icon.unmount());
-  assert.equal(drawerBridge.headerCount, 0);
+  assert.equal(own.headerCount, 0);
   assert.deepEqual(record.header.slice(-2), [true, false]);
-  drawerBridge.detach(fake);
+  own.detach(fake);
 });
 
 test("额度卡片：后台 pending 时提示正在读取本机 Codex；RPC 失败只给友好提示，不显示原始错误；刷新按钮带 force", async () => {
@@ -722,12 +725,14 @@ test("入口路由（桌面 / 网页端）：不注册左下角媒体入口；�
   assert.equal(globalThis.__DRAWERS__.length, 1, "页面级抽屉启动一次");
   const drawer = globalThis.__DRAWERS__[0];
   assert.equal(drawer.options.jumpScreenId, JUMP_SCREEN_ID);
-  assert.equal(drawer.options.bridge, drawerBridge);
+  const bridge = drawer.options.bridge;
+  assert.ok(bridge instanceof DrawerBridge, "每次 contribute 自己的桥");
 
   // 标题栏按钮：一键切换抽屉，不打开 Explorer 面板；图标是同步主题的自定义组件。
   const button = record.buttons.get("w1");
   assert.equal(button.behavior.kind, "action");
-  assert.equal(button.icon, CompanionHeaderIcon);
+  assert.equal(typeof button.icon, "function", "图标是绑定本 installation 桥的组件");
+  assert.notEqual(button.icon, COMPANION_ICON);
   assert.deepEqual(button.title, { key: "drawer.toggle" });
   button.behavior.onPress();
   assert.equal(drawer.toggles, 1);
@@ -753,7 +758,7 @@ test("入口路由（桌面 / 网页端）：不注册左下角媒体入口；�
   assert.deepEqual(record.screens.filter((item) => /hongguo|emby/.test(item.id)).map((item) => item.id), ["hongguo-screen", "emby-screen"]);
   await stop();
   assert.equal(drawer.stopped, true, "插件停止时卸载抽屉");
-  assert.equal(drawerBridge.attached, false);
+  assert.equal(bridge.attached, false);
 });
 
 test("入口路由（手机原生端）：不启动抽屉；标题栏按钮与命令面板在 Explorer 栏打开额度 + 任务面板；零媒体注册", async () => {

@@ -1,52 +1,55 @@
-// client/web.ts 的全局抽屉接线：页面级单例（热重载 / 重复 contribute 先销毁旧抽屉）、停止时零残留、
-// 原生端不执行、数据源与订阅的对接。共享核心换成假的 createCompanionDrawer。
+// client/web.ts 的全局抽屉接线：多 host 共用一个页面抽屉（每个 installation 各自登记，互不影响）、同 host 热重载替换、
+// 上一版单例的清理、停止时零残留、原生端不执行、语言 / 任务数据源按需 / 订阅的对接。共享核心换成假的 createCompanionDrawer。
 import assert from "node:assert/strict";
 import { register } from "node:module";
 import { test } from "node:test";
 
 register("./helpers/tsx-hooks.mjs", import.meta.url);
 
-const { DRAWER_SINGLETON_KEY, startCompanionDrawer, unwrapReply } = await import("../client/web.ts");
+const { DRAWER_SINGLETON_KEY, drawerLocale, startCompanionDrawer, unwrapReply } = await import("../client/web.ts");
 const { DrawerBridge } = await import("../client/drawer-bridge.ts");
 
 function fakeCore(log) {
   return {
     createCompanionDrawer(options) {
+      let opened = false;
       const drawer = {
         options,
+        sources: null,
         settings: [],
         notices: [],
+        swaps: [],
         disposed: false,
-        open: false,
-        open_() {},
-        close() {},
-        toggle() {
-          drawer.open = !drawer.open;
-          return drawer.open;
-        },
-        isOpen: () => drawer.open,
+        open: () => void (opened = true),
+        close: () => void (opened = false),
+        toggle: () => (opened = !opened),
+        isOpen: () => opened,
         setTheme() {},
         setHeaderPresent() {},
         setWorkspace() {},
         setSettings: (values) => drawer.settings.push(values),
-        notify: (event) => (drawer.notices.push(event), true),
+        setSources: async (sources, settings) => {
+          drawer.sources = sources;
+          drawer.swaps.push({ sources, settings });
+        },
+        notify: (event, focus) => (drawer.notices.push({ event, focus }), true),
         dispose: async () => {
           drawer.disposed = true;
         },
       };
-      drawer.open = false;
       log.drawers.push(drawer);
       return drawer;
     },
   };
 }
 
-function fakeClient(log) {
+function fakeClient(log, name = "A") {
   const subscriptions = [];
   const client = {
+    name,
     i18n: { locale: "en-US" },
     rpc: async (contract, input) => {
-      log.rpc.push([contract.name, input]);
+      log.rpc.push([name, contract.name, input]);
       if (contract.name === "companion.usage") return { fetchedAt: new Date().toISOString(), dataAt: null, providers: [], paseo: "empty", codex: "unavailable" };
       if (contract.name === "media.release") return { released: true };
       return { ok: true, result: { echoed: input.operation } };
@@ -56,13 +59,16 @@ function fakeClient(log) {
       subscriptions.push(handle);
       return handle;
     },
-    openSettings: (id) => log.settings.push(id),
+    openSettings: (id) => log.settings.push([name, id]),
     composers: () => [],
     openScreen: () => {},
     paseo: {
       agents: {
-        subscribe: () => () => log.agentStops.push(1),
-        list: async () => ({ entries: [], pageInfo: { nextCursor: null }, subscription: { release: () => undefined } }),
+        subscribe: () => () => log.agentStops.push(name),
+        list: async () => {
+          log.agentLists.push(name);
+          return { entries: [], pageInfo: { nextCursor: null }, subscription: { release: () => undefined } };
+        },
         ref: () => ({ setMetadata: async () => {} }),
       },
     },
@@ -71,7 +77,7 @@ function fakeClient(log) {
 }
 
 function env() {
-  const log = { drawers: [], rpc: [], settings: [], agentStops: [] };
+  const log = { drawers: [], rpc: [], settings: [], agentStops: [], agentLists: [] };
   globalThis.__RN_OS__ = "web";
   globalThis.document = { body: {} };
   globalThis.localStorage = { getItem: () => null, setItem() {} };
@@ -79,35 +85,113 @@ function env() {
   return log;
 }
 
-test("页面级单例：重复 contribute / 热重载先销毁旧抽屉（释放订阅、撤下桥）再建新的；停止后清掉全局登记", async () => {
+const tick = () => new Promise((resolve) => setImmediate(resolve));
+const realDrawer = (log) => log.drawers[0];
+
+test("R[01] 两个 host：A 播放时 B 加载不影响 A；从 A / B 的入口分别打开切到各自的数据源；卸载 B 后 A 照常可用；最后一个停止才销毁抽屉", async () => {
   const log = env();
-  const bridge = new DrawerBridge();
-  const first = fakeClient(log);
-  const stopFirst = startCompanionDrawer(first.client, { bridge, jumpScreenId: "jump", loadCore: () => fakeCore(log) });
-  assert.equal(typeof stopFirst, "function");
-  assert.ok(globalThis[DRAWER_SINGLETON_KEY]);
-  assert.equal(bridge.attached, true);
-  assert.deepEqual(first.subscriptions.map((item) => item.name), ["companion.settings", "companion.attention"]);
+  const bridgeA = new DrawerBridge();
+  const a = fakeClient(log, "A");
+  const stopA = startCompanionDrawer(a.client, { bridge: bridgeA, jumpScreenId: "jump", loadCore: () => fakeCore(log) });
+  bridgeA.headerMounted("w1", { surface0: "#111" }, "host-a");
+  assert.equal(bridgeA.toggle(), true, "A 打开抽屉");
+  const drawer = realDrawer(log);
+  const sourcesA = drawer.sources;
+  assert.ok(sourcesA, "第一个 host 直接展示");
 
-  const second = fakeClient(log);
-  const stopSecond = startCompanionDrawer(second.client, { bridge, jumpScreenId: "jump", loadCore: () => fakeCore(log) });
-  await new Promise((resolve) => setImmediate(resolve));
-  assert.equal(log.drawers.length, 2);
-  assert.equal(log.drawers[0].disposed, true, "旧抽屉被销毁");
-  assert.equal(log.drawers[1].disposed, false);
-  assert.ok(first.subscriptions.every((item) => item.released), "旧抽屉的订阅全部释放");
-  assert.equal(bridge.attached, true, "旧实例的 detach 不会撤掉新控制器");
-  assert.equal(bridge.toggle(), true);
-  assert.equal(log.drawers[1].open, true, "桥指向新抽屉");
+  // B 加载（A 正在播放）：页面上仍是同一个抽屉，A 的数据源、开关状态与桥都不变。
+  const bridgeB = new DrawerBridge();
+  const b = fakeClient(log, "B");
+  const stopB = startCompanionDrawer(b.client, { bridge: bridgeB, jumpScreenId: "jump", loadCore: () => fakeCore(log) });
+  bridgeB.headerMounted("w9", { surface0: "#111" }, "host-b");
+  await tick();
+  assert.equal(log.drawers.length, 1, "只有一个页面抽屉");
+  assert.equal(drawer.disposed, false);
+  assert.equal(drawer.sources, sourcesA, "B 加载不切走 A 的数据源（A 的播放不中断）");
+  assert.equal(drawer.isOpen(), true);
+  assert.equal(bridgeA.attached, true);
+  assert.equal(bridgeA.isOpen(), true);
+  assert.equal(bridgeB.isOpen(), false, "B 的入口看到的是「抽屉没在展示 B」");
+  assert.ok(a.subscriptions.every((item) => !item.released), "A 的订阅都还在");
 
-  await stopFirst();
-  assert.equal(log.drawers[1].disposed, false, "旧停止函数重复调用不影响新抽屉");
-  await stopSecond();
-  assert.equal(log.drawers[1].disposed, true);
-  assert.equal(globalThis[DRAWER_SINGLETON_KEY], undefined, "停止后清掉全局登记");
-  assert.equal(bridge.attached, false);
-  assert.ok(second.subscriptions.every((item) => item.released));
-  await stopSecond();
+  // 从 B 的入口打开：切到 B 的数据源并保持打开；B 的设置推送此时生效。
+  b.subscriptions.find((item) => item.name === "companion.settings").onEvent({ hongguo: false });
+  assert.deepEqual(drawer.settings, [], "B 还没在展示时，它的设置不改抽屉");
+  assert.equal(bridgeB.toggle(), true);
+  assert.notEqual(drawer.sources, sourcesA);
+  const sourcesB = drawer.sources;
+  assert.deepEqual(drawer.swaps.at(-1).settings, { hongguo: false }, "切到 B 时带上 B 的设置");
+  assert.equal(drawer.isOpen(), true);
+  assert.equal(bridgeA.isOpen(), false);
+  assert.equal(bridgeB.toggle(), false, "同一个 host 的入口再按一次是收起");
+  assert.equal(bridgeA.toggle(), true, "A 的入口：切回 A 并打开");
+  assert.equal(drawer.sources, sourcesA);
+
+  // 额度 / 媒体调用发给当时展示的 host。
+  await sourcesB.usage({ force: false });
+  assert.equal(log.rpc.at(-1)[0], "B");
+  await sourcesA.media.release("hongguo", "t1");
+  assert.deepEqual(log.rpc.at(-1), ["A", "media.release", { card: "hongguo", targetId: "t1" }]);
+
+  // A 的提醒在展示 B 时照常显示，「去处理」走 A。
+  bridgeB.open();
+  a.subscriptions.find((item) => item.name === "companion.attention").onEvent({ id: "perm:1", kind: "permission", agentId: "a1", title: "t", body: "" });
+  assert.equal(drawer.notices.length, 1);
+  assert.equal(typeof drawer.notices[0].focus, "function");
+
+  // 卸载 B（正在展示 B）：切回 A，抽屉不销毁，A 的入口照常工作。
+  await stopB();
+  assert.equal(drawer.disposed, false);
+  assert.equal(drawer.sources, sourcesA, "B 走了，抽屉回到 A");
+  assert.ok(b.subscriptions.every((item) => item.released));
+  assert.equal(bridgeB.attached, false);
+  assert.equal(bridgeA.attached, true);
+  assert.equal(bridgeA.isOpen(), true);
+  assert.equal(bridgeA.toggle(), false);
+  assert.equal(bridgeA.toggle(), true);
+  assert.ok(globalThis[DRAWER_SINGLETON_KEY], "还有 host 在用时保留登记");
+
+  await stopA();
+  assert.equal(drawer.disposed, true, "最后一个 host 停止才销毁抽屉");
+  assert.equal(globalThis[DRAWER_SINGLETON_KEY], undefined);
+  assert.equal(bridgeA.attached, false);
+  await stopA();
+});
+
+test("R[01] 同一个 host 热重载：新登记接手展示（抽屉不关），旧登记撤掉；之后旧停止函数不影响新登记", async () => {
+  const log = env();
+  const oldBridge = new DrawerBridge();
+  const stopOld = startCompanionDrawer(fakeClient(log, "old").client, { bridge: oldBridge, jumpScreenId: "jump", loadCore: () => fakeCore(log) });
+  oldBridge.headerMounted("w1", { surface0: "#111" }, "h1");
+  oldBridge.open();
+  const drawer = realDrawer(log);
+  const oldSources = drawer.sources;
+
+  const newBridge = new DrawerBridge();
+  const stopNew = startCompanionDrawer(fakeClient(log, "new").client, { bridge: newBridge, jumpScreenId: "jump", loadCore: () => fakeCore(log) });
+  assert.equal(drawer.sources, oldSources, "还不知道新登记是哪个 host 时不动");
+  newBridge.headerMounted("w1", { surface0: "#111" }, "h1");
+  await tick();
+  assert.notEqual(drawer.sources, oldSources, "同 host 的新登记接手");
+  assert.equal(drawer.isOpen(), true);
+  assert.equal(oldBridge.isOpen(), false, "旧登记已撤，操作无效");
+  assert.equal(oldBridge.toggle(), false);
+  assert.equal(drawer.isOpen(), true);
+  await stopOld();
+  assert.equal(drawer.disposed, false);
+  assert.equal(newBridge.isOpen(), true);
+  await stopNew();
+  assert.equal(drawer.disposed, true);
+});
+
+test("上一版插件留下的页面单例（只有 stop()）：先停掉它再建 hub，不出现两个抽屉", async () => {
+  const log = env();
+  let stopped = 0;
+  globalThis[DRAWER_SINGLETON_KEY] = { stop: async () => void (stopped += 1) };
+  const stop = startCompanionDrawer(fakeClient(log).client, { bridge: new DrawerBridge(), jumpScreenId: "jump", loadCore: () => fakeCore(log) });
+  assert.equal(stopped, 1);
+  assert.equal(globalThis[DRAWER_SINGLETON_KEY].protocol, 2);
+  await stop();
 });
 
 test("原生端 / 没有 document：不加载共享核心、不建抽屉，返回 null", () => {
@@ -121,27 +205,61 @@ test("原生端 / 没有 document：不加载共享核心、不建抽屉，返�
   assert.equal(loaded, 0);
 });
 
+test("R[08] 语言：中文用中文，其余回退英文；抽屉每次挂载卡片时读当前语言", () => {
+  assert.equal(drawerLocale("zh-CN"), "zh-CN");
+  assert.equal(drawerLocale("zh-Hant-TW"), "zh-CN");
+  assert.equal(drawerLocale("en-US"), "en");
+  assert.equal(drawerLocale("ja"), "en");
+  assert.equal(drawerLocale(undefined), "en");
+  const log = env();
+  const { client } = fakeClient(log);
+  client.i18n = { locale: "zh-CN" };
+  const stop = startCompanionDrawer(client, { bridge: new DrawerBridge(), jumpScreenId: "jump", loadCore: () => fakeCore(log) });
+  const { locale } = realDrawer(log).options;
+  assert.equal(typeof locale, "function", "不是启动时读一次的定值");
+  assert.equal(locale(), "zh-CN");
+  client.i18n = { locale: "fr" };
+  assert.equal(locale(), "en", "切换界面语言后下次挂载即生效");
+  void stop();
+});
+
+test("R[05] 任务数据源按需：没有卡片 acquire 时不读 Agent 列表；acquire 开始读取、全部 release 后结束订阅", async () => {
+  const log = env();
+  const { client } = fakeClient(log);
+  const stop = startCompanionDrawer(client, { bridge: new DrawerBridge(), jumpScreenId: "jump", loadCore: () => fakeCore(log) });
+  const { tasks } = realDrawer(log).sources;
+  await tick();
+  assert.deepEqual(log.agentLists, [], "注册时不读任务");
+  const source = tasks.acquire();
+  assert.equal(typeof source.rpc, "function");
+  assert.equal(source.threads.pinnable, true);
+  await tick();
+  assert.deepEqual(log.agentLists, ["A"]);
+  tasks.release();
+  assert.ok(log.agentStops.length >= 1, "释放后结束订阅");
+  await stop();
+});
+
 test("数据源接线：设置推送 → setSettings；companion.attention → notify；媒体会话只用 ready 的 session，提醒事件不走这一路；额度 / 媒体调用 / 释放走插件 RPC", async () => {
   const log = env();
   const { client, subscriptions } = fakeClient(log);
   const stop = startCompanionDrawer(client, { bridge: new DrawerBridge(), jumpScreenId: "jump", loadCore: () => fakeCore(log) });
-  const drawer = log.drawers[0];
-  assert.equal(drawer.options.locale, "en", "跟随 Paseo 界面语言");
+  const drawer = realDrawer(log);
   drawer.options.openSettings();
-  assert.deepEqual(log.settings, ["companion"]);
+  assert.deepEqual(log.settings, [["A", "companion"]]);
 
   subscriptions.find((item) => item.name === "companion.settings").onEvent({ hongguo: false });
   assert.deepEqual(drawer.settings, [{ hongguo: false }]);
   subscriptions.find((item) => item.name === "companion.attention").onEvent({ id: "perm:1", kind: "permission", agentId: "a1", title: "t", body: "b", pause: true });
   assert.equal(drawer.notices.length, 1);
 
-  const usage = await drawer.options.sources.usage({ force: true });
-  assert.deepEqual(log.rpc.at(-1), ["companion.usage", { force: true }]);
+  const usage = await drawer.sources.usage({ force: true });
+  assert.deepEqual(log.rpc.at(-1), ["A", "companion.usage", { force: true }]);
   assert.equal(Array.isArray(usage.providers), true, "额度结果已转成原版卡片的数据形状");
 
   const ready = [];
   const errors = [];
-  const stopMedia = drawer.options.sources.media.connect("hongguo", "t1", { ready: (session) => ready.push(session), error: (error) => errors.push(error) });
+  const stopMedia = drawer.sources.media.connect("hongguo", "t1", { ready: (session) => ready.push(session), error: (error) => errors.push(error) });
   const media = subscriptions.find((item) => item.name === "media.session");
   assert.deepEqual(media.input, { card: "hongguo", targetId: "t1" });
   media.onEvent({ type: "attention", event: { id: "x" } });
@@ -155,15 +273,16 @@ test("数据源接线：设置推送 → setSettings；companion.attention → n
   media.onEvent({ type: "ready", session: "s2" });
   assert.deepEqual(ready, ["s1"], "结束订阅后不再回调");
 
-  const reply = await drawer.options.sources.media.call({ card: "hongguo", targetId: "t1", operation: "feed.list", params: { page: 1 }, binary: false });
+  const reply = await drawer.sources.media.call({ card: "hongguo", targetId: "t1", operation: "feed.list", params: { page: 1 }, binary: false });
   assert.deepEqual(reply, { echoed: "feed.list" });
-  const call = log.rpc.find(([name]) => name === "media.call");
-  assert.equal(call[1].card, "hongguo");
-  assert.equal(call[1].targetId, "t1");
-  assert.equal(typeof call[1].requestId, "string", "媒体请求带 requestId，可以续取");
-  await drawer.options.sources.media.release("hongguo", "t1");
-  assert.deepEqual(log.rpc.at(-1), ["media.release", { card: "hongguo", targetId: "t1" }]);
+  const call = log.rpc.find(([, name]) => name === "media.call");
+  assert.equal(call[2].card, "hongguo");
+  assert.equal(call[2].targetId, "t1");
+  assert.equal(typeof call[2].requestId, "string", "媒体请求带 requestId，可以续取");
+  await drawer.sources.media.release("hongguo", "t1");
+  assert.deepEqual(log.rpc.at(-1), ["A", "media.release", { card: "hongguo", targetId: "t1" }]);
   await stop();
+  assert.ok(subscriptions.filter((item) => item.name !== "media.session").every((item) => item.released));
 });
 
 test("unwrapReply：成功取结果；失败抛带 code / retryable 的 Error；pending 抛可重试错误", () => {

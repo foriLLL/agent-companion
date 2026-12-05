@@ -4,9 +4,9 @@ import { Platform } from "react-native";
 import { COMPANION_ICON } from "./shared/brand-icon.ts";
 import { WorkspaceBadge } from "./client/badges.tsx";
 import { CompanionPanel } from "./client/companion-panel.tsx";
-import { drawerBridge } from "./client/drawer-bridge.ts";
+import { DrawerBridge } from "./client/drawer-bridge.ts";
 import { DrawerPlaceholder } from "./client/drawer-placeholder.tsx";
-import { CompanionHeaderIcon } from "./client/header-icon.tsx";
+import { createHeaderIcon } from "./client/header-icon.tsx";
 import { COMPANION_PANEL_ID, HeaderButtonRegistry, MEDIA_PANEL_IDS, MEDIA_SCREEN_IDS, syncHeaderButtons } from "./client/header-buttons.ts";
 import { messages } from "./client/i18n.ts";
 import { JUMP_SCREEN_ID, JumpScreen } from "./client/jump-screen.tsx";
@@ -28,18 +28,20 @@ export default function contribute(client: PluginClientContext): PluginCleanup {
   // 左下角不再有任何媒体入口。手机原生端不执行任何 DOM 代码：伴侣面板是 React Native 的额度 + 任务。
   const web = Platform.OS === "web";
   const openSettings = typeof client.openSettings === "function" ? () => client.openSettings("companion") : undefined;
+  // 每个 host 的 installation 一座桥：页面上只有一个抽屉（多 host 共用），从本 host 的入口打开就展示本 host 的数据。
+  const bridge = new DrawerBridge();
   const toggleDrawer = () => {
-    drawerBridge.toggle();
+    bridge.toggle();
   };
 
   if (web) {
-    const stopDrawer = startCompanionDrawer(client, { bridge: drawerBridge, jumpScreenId: JUMP_SCREEN_ID });
+    const stopDrawer = startCompanionDrawer(client, { bridge, jumpScreenId: JUMP_SCREEN_ID });
     if (stopDrawer) cleanups.push(stopDrawer);
   }
 
   // 伴侣面板：手机上是额度 + 任务；桌面 / 网页端保留注册（旧标签页不报「面板不存在」），内容换成打开全局抽屉的占位。
   const CompanionComponent = web
-    ? (props: PluginWorkspacePanelProps) => <DrawerPlaceholder theme={props.theme} />
+    ? (props: PluginWorkspacePanelProps) => <DrawerPlaceholder theme={props.theme} bridge={bridge} />
     : (props: PluginWorkspacePanelProps) => <CompanionPanel {...props} openSettings={openSettings} />;
   cleanups.push(
     client.addWorkspacePanel({
@@ -71,8 +73,8 @@ export default function contribute(client: PluginClientContext): PluginCleanup {
     );
     // 旧版本的红果 / Emby 面板与独立页面：同样只留迁移占位。
     for (const { card, icon, title } of MEDIA) {
-      const PanelComponent = (props: PluginWorkspacePanelProps) => <DrawerPlaceholder theme={props.theme} />;
-      const ScreenComponent = (props: PluginScreenProps) => <DrawerPlaceholder theme={props.theme} />;
+      const PanelComponent = (props: PluginWorkspacePanelProps) => <DrawerPlaceholder theme={props.theme} bridge={bridge} />;
+      const ScreenComponent = (props: PluginScreenProps) => <DrawerPlaceholder theme={props.theme} bridge={bridge} />;
       cleanups.push(
         client.addWorkspacePanel({ id: MEDIA_PANEL_IDS[card], title: messages.message(title), icon, locations: SIDE_LOCATIONS, Component: PanelComponent }),
         client.addScreen({ id: MEDIA_SCREEN_IDS[card], title: messages.message(title), Component: ScreenComponent }),
@@ -114,7 +116,7 @@ export default function contribute(client: PluginClientContext): PluginCleanup {
 
   // 标题栏「伴侣」按钮（所有平台）：桌面 / 网页端一键展开 / 收起全局抽屉（图标组件顺带同步实时主题与工作区），
   // 手机原生端打开 Explorer 栏的伴侣面板。跟着工作区集合（新建补登记、删除 / 归档撤掉）与设置推送走。
-  const headerButtons = new HeaderButtonRegistry(client, web ? { web, onToggle: toggleDrawer, icon: CompanionHeaderIcon } : { web });
+  const headerButtons = new HeaderButtonRegistry(client, web ? { web, onToggle: toggleDrawer, icon: createHeaderIcon(bridge) } : { web });
   const stopSync = syncHeaderButtons(client, headerButtons, (error) =>
     console.warn("[agent-companion] 工作区列表读取失败：", error instanceof Error ? error.message : error),
   );
