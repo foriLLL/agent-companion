@@ -161,25 +161,39 @@ Codex 每次升级都可能改掉类名、data 属性、DOM 层级和打包方�
   `NODE_ENV=production` 下跑它，再 typecheck 与插件用例。
 - 桌面 / 网页端（`Platform.OS === "web"`）的主入口是**页面级全局右侧抽屉**：`client/web.ts` 的 `startCompanionDrawer` 在
   `document.body` 下挂自己的 Shadow DOM（共享核心 `packages/companion-core/src/drawer/drawer.mjs`，经 `createCompanionDrawer` 打进
-  `dist/web.mjs`），不归属任何工作区，切工作区 / 进设置页不卸载、不断播。`globalThis.__AGENT_COMPANION_PASEO_DRAWER__` 是单例登记：
-  热重载或重复 `contribute` 先同步销毁旧抽屉再建新的。外壳与四张卡片 100% 复用原版：`card-shell.mjs`（可选 `onCollapse`）+
+  `dist/web.mjs`），不归属任何工作区，切工作区 / 进设置页不卸载、不断播。Paseo 每个连上的 host 各执行一次 `contribute`，
+  但页面上只有一个抽屉：`globalThis.__AGENT_COMPANION_PASEO_DRAWER__` 是 `client/drawer-hub.ts` 的 `DrawerHub`（`protocol` 不同或是上一版
+  只有 `stop()` 的单例时先整体销毁），每个 installation `register` 自己的数据源 / 设置 / 提醒并作为本 host `DrawerBridge` 的控制器；
+  从哪个 host 的入口打开就经 `setSources` 换成哪个 host 的数据（先释放原 host 的媒体会话与任务订阅），提醒的「去处理」走发出它的 host。
+  只有同一个 host 的新登记（顶栏图标 `host.id` 相同，即热重载）才撤旧登记；卸载某个 host 只撤它自己，最后一个撤掉才销毁抽屉。外壳与四张卡片 100% 复用原版：`card-shell.mjs`（可选 `onCollapse`）+
   `attention-layer.mjs` + 额度 / 任务 / 红果 / Emby 的 `renderer.mjs`，`theme.colors` 映射成 `--cc-*`（`src/theme.mjs`）。
   抽屉偏好（开关、宽度、顺序、外壳折叠态）只写 `localStorage` 的 `paseo-companion.*` 前缀；Emby 默认收起。
   - 标题栏按钮 `icon` 是 `client/header-icon.tsx` 组件：外观是 `COMPANION_ICON`，挂载 / 更新时经 `client/drawer-bridge.ts` 把实时
-    `theme.colors`、`workspaceId` 与「本页有顶栏按钮」推给抽屉；没有顶栏（设置页）时抽屉关着就显示右边缘呼出条、主题改走页面背景 +
-    `prefers-color-scheme` 采样兜底。按钮与命令面板（工作区命令 `open-companion`、全局命令 `toggle-companion-drawer`）都只切换抽屉。
+    `theme.colors`、`workspaceId`、所在 `host.id` 与「本页有顶栏按钮」推给抽屉（`createHeaderIcon(bridge)`，每个 installation 一个）；
+    没有顶栏（设置页）时抽屉关着就显示右边缘呼出条、主题依次采样 `--colors-surface0` / `--colors-background` 变量、`#root` 里应用自己的
+    不透明表面、`body`，最后才看 `prefers-color-scheme`。按钮与命令面板（工作区命令 `open-companion`、全局命令 `toggle-companion-drawer`）都只切换抽屉。
   - 宽屏（`innerWidth >= 900` 且让位后剩余 `>= 560`）给 `#root` 加 `data-companion-room="inset"` + 自有 `<style>` 让位，写入后用
     `getBoundingClientRect().right` 读回（`probeRoom`），没生效就撤销并降级浮层（`diagnostics().roomFallback`）；窄屏 / 降级是顶部留
-    36px 的浮层，Esc 收起（宿主弹层开着、事件已被处理时不拦）。抽屉 `z-index: 900`，低于宿主下拉（1000）与 Modal / Cmd+K（9999）；
-    浮层模式下 body 出现 z ≥ 1000 的可见层时让出指针。左边缘拖拽调宽钳位 300 ~ `min(560, floor(innerWidth * 0.48))`。
-  - 任务卡片的数据源是 `client/drawer-tasks.ts`（原始 `paseo.agents` 订阅，不在 React 里）：置顶 / 完成 / 改名 / 改色写 Agent metadata；
+    36px 的浮层，Esc 收起。层级按 Paseo 0.19 的真实结构：菜单 / Popover 挂在 `body > #overlay-root`（`position: fixed; z-index: 1`，
+    第一次弹出时才建），所以抽屉宿主也是 `z-index: 1` 且在 DOM 里排在 `#overlay-root` 之前（顺序本来就对时不移动，移动会暂停播放），
+    z-index 9999 的 Modal / Cmd+K 自然在上。Esc 在 window 捕获阶段先记下「宿主浮层是否开着」（`#overlay-root` 里有可见、可交互的节点，或
+    body 下 z ≥ 1000 的可见层，或事件已 `preventDefault`），冒泡阶段据此判断，宿主同一事件里关掉菜单也不会连带收起抽屉。
+    左边缘拖拽调宽钳位 300 ~ `min(560, floor(innerWidth * 0.48))`；用户宽度（`prefWidth`，只在拖拽 / `setWidth` 时改）与按窗口钳位的
+    当前宽度分开，缩小窗口不改用户宽度。首份设置到达前（`settings` 为 `undefined` / `null`）只恢复外框，不挂任何卡片、不建媒体会话。
+  - 任务卡片的数据源是 `client/drawer-tasks.ts`（原始 `paseo.agents` 订阅，不在 React 里），由 `sources.tasks.acquire()` / `release()`
+    按任务卡片是否挂着引用计数创建 / 销毁（任务关闭时不读列表、不订阅）；首次或分页读取失败时清掉本轮增量日志、`list` / `watch` 报
+    `TASKS_UNAVAILABLE`，按 1 秒起、最长 30 秒的指数退避重新带订阅 list。置顶 / 完成 / 改名 / 改色写 Agent metadata（任务行的置顶按钮是
+    `cards/tasks/renderer.mjs` 的可选能力 `threads.pinnable`，经 `rpc("pin")` 写 `PIN_KEY`；Codex 注入版不传它，界面不变）；
     点任务先 `client.composers({ agentId })[0].focus()` 切到左边对话（不收起抽屉、不停播），切不过去才 `openScreen(JUMP_SCREEN_ID, { agentId })`。
     卡片自身的提醒关闭（`TASKS_CARD_SETTINGS`），没有 Trace 浮层（`threads.trace === false`）；提醒只来自后台 `companion.attention`
     订阅（`AttentionFeed`）→ `attention-layer`（播放中才打断，pause 级别先暂停，有 agentId 才带「去处理」）。
   - 额度卡片的数据经 `client/usage-card-data.ts` 转成原版卡片的可选 `providers` / `notes` 形状（`cards/usage/renderer.mjs` 的
     `usageSections`，没有这两个字段时 Codex / Antigravity 行为不变）。
   - 红果 / Emby 只在抽屉开着、启用且展开时建 `media.session`；折叠、关抽屉、设置里关掉或卸载都先卸载卡片再 `media.release`。
-    `ready` 的 session 不变不重挂，换新值才重挂。
+    `ready` 的 session 不变不重挂，换新值才重挂。每张卡片的卸载串行化（`state.teardown`）：旧一代播放器的异步 `dispose()` 结束
+    （它最后会清空根节点）之后才按代次复核并挂新的，收起后立刻展开也等上一代卸载完再建会话；所有进行中的卸载 / `media.release`
+    记在 `inflight` 里，`dispose()` 等它们全部结束，重复调用返回同一个 Promise。卡片每次挂载时读当前界面语言（中文用中文，其余英文）；
+    额度卡片只在可见时轮询，重新展开立即刷新。
   - `companion` / `hongguo` / `emby` 工作区面板与红果 / Emby 页面在桌面端保留注册，内容是打开抽屉的迁移占位
     （`client/drawer-placeholder.tsx`），不再有左下角 `addSidebarFooterItem` 媒体入口。
   - 真实 Chromium 冒烟：`node scripts/smoke-paseo-drawer.mjs [--screenshot-dir <dir>]`（先在 `paseo-plugin/` 里 `npm run build`；没有
@@ -217,7 +231,7 @@ Codex 每次升级都可能改掉类名、data 属性、DOM 层级和打包方�
   不用参数属性、enum 等需要转译的语法）与 `npm run typecheck`；根目录的 `npm test` 不包含这些用例。
   组件渲染用例在 `tests/render.spec.mjs`：`tests/helpers/tsx-hooks.mjs` 用 TypeScript 转 `.tsx`，宿主模块换成
   `tests/helpers/mocks/`（其中 `SidebarRow` 与宿主一样在侧栏条目之外抛错；`client/web.ts` 换成假的 `startCompanionDrawer`）。
-  抽屉控制器本身的假 DOM 用例在根目录 `test/paseo-drawer.test.mjs`；`web.ts` 的单例接线用 `loadCore` 注入假核心（`tests/web-drawer.spec.mjs`）。
+  抽屉控制器本身的假 DOM 用例在根目录 `test/paseo-drawer.test.mjs`；`web.ts` 的多 host hub 接线用 `loadCore` 注入假核心（`tests/web-drawer.spec.mjs`）。
 
 ## 代码约定
 - 无 lint/format 配置。风格：2 空格缩进、双引号、分号、ESM
