@@ -64,12 +64,13 @@ export default function contribute(server: PluginServerContext) {
     log,
   });
 
-  // 提醒推给全局伴侣抽屉（companion.attention，桌面 / 网页端的唯一提醒来源）与仍在用 media.session 的播放面板。
+  // 提醒只推给全局伴侣抽屉（companion.attention，桌面 / 网页端的唯一提醒来源）：客户端忽略 media.session 上的提醒，
+  // 所以也只按这一路计数，测试提醒的「已送达」不会把同一个客户端的播放会话重复算进去。
   const attentionFeed = new AttentionFeed();
   const attention = new AttentionHub({
     getSettings: () => settings.load(),
     notify: (input) => server.notifications.send(input),
-    broadcast: (event) => attentionFeed.broadcast(event) + media.broadcast(event),
+    broadcast: (event) => attentionFeed.broadcast(event),
     log,
   });
 

@@ -168,3 +168,30 @@ test("设置推送订阅：先推当前值，之后随修改推送，中止后�
   assert.deepEqual(pushed.map((values) => [values.hongguo, values.emby]), [[true, true], [true, false]]);
   await stop();
 });
+
+test("R[09] 测试提醒只按 companion.attention 计数：一个抽屉客户端算一次，不把它的播放会话订阅重复算进去", async () => {
+  const settings = settingsSource();
+  const server = fakeServer(settings);
+  const stop = contribute(server.context);
+  settings.read.resolve({ status: "ready", revision: "1", values: { ...DEFAULT_SETTINGS } });
+  const sendTest = server.handlers.get("attention.test");
+  assert.equal((await sendTest({})).delivered, 0, "没有抽屉客户端时没有送达");
+
+  const received = [];
+  const controller = new AbortController();
+  const done = server.handlers.get("companion.attention")({}, { push: (event) => received.push(event), signal: controller.signal });
+  const result = await sendTest({});
+  assert.equal(result.delivered, 1, "一个客户端只算一次");
+  assert.equal(received.length, 1);
+  controller.abort();
+  await done;
+  assert.equal((await sendTest({})).delivered, 0, "退订后不再计数");
+
+  // 接线本身：后台的提醒广播只走 AttentionFeed，不再加上 MediaHost 的播放会话数（客户端忽略那一路上的提醒）。
+  const { readFile } = await import("node:fs/promises");
+  const source = await readFile(new URL("../index.server.ts", import.meta.url), "utf8");
+  const wiring = /broadcast:\s*\(event\)\s*=>\s*([^,\n]+)/.exec(source)?.[1] ?? "";
+  assert.match(wiring, /attentionFeed\.broadcast\(event\)/);
+  assert.doesNotMatch(wiring, /media\.broadcast/);
+  await stop();
+});
