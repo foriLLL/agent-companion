@@ -215,3 +215,87 @@ test("同步：先订阅增量再 list；首份快照之前到的增量不丢；
   assert.equal(log.lists[1].page.cursor, "c2");
   source.dispose();
 });
+
+test("R[04] 首次 list 失败：看板报 TASKS_UNAVAILABLE（不当作没有任务），按退避重试成功后恢复；失败期间不攒增量日志", async () => {
+  const lists = [];
+  const errors = [];
+  let updates = null;
+  let fail = true;
+  const client = {
+    paseo: {
+      agents: {
+        subscribe: (handler) => {
+          updates = handler;
+          return () => {};
+        },
+        list: (options) => {
+          lists.push(options);
+          if (fail) return Promise.reject(new Error("daemon not ready"));
+          return Promise.resolve({ entries: [{ agent: raw("a1") }], pageInfo: { nextCursor: null }, subscription: null });
+        },
+        ref: () => ({ setMetadata: async () => {} }),
+      },
+    },
+    composers: () => [],
+    openScreen: () => {},
+  };
+  const source = createPaseoTaskSource(client, { retryBaseMs: 5, listReadyWaitMs: 1_000, onError: (error) => errors.push(error) });
+  await assert.rejects(source.rpc("list"), (error) => error.code === "TASKS_UNAVAILABLE", "首次失败不返回空看板");
+  assert.equal(errors.length, 1);
+  updates({ kind: "upsert", agent: raw("during-outage", { status: "running" }) });
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  assert.ok(lists.length >= 2, "失败后自动重试");
+  fail = false;
+  await new Promise((resolve) => setTimeout(resolve, 120));
+  const board = await source.rpc("list");
+  assert.deepEqual(board.tasks.map((task) => task.threadId), ["a1"], "重试成功后看板恢复，以新快照为准（失败期间的增量没有被攒下来重放）");
+  const retries = lists.length;
+  await new Promise((resolve) => setTimeout(resolve, 60));
+  assert.equal(lists.length, retries, "成功后不再重试");
+  source.dispose();
+});
+
+test("R[04] 分页失败：丢弃本轮快照与日志并重试，成功后用完整的新快照", async () => {
+  const lists = [];
+  let pageFails = 1;
+  const client = {
+    paseo: {
+      agents: {
+        subscribe: () => () => {},
+        list: (options) => {
+          lists.push(options);
+          if (!options.page?.cursor) return Promise.resolve({ entries: [{ agent: raw("p1") }], pageInfo: { nextCursor: "c2" }, subscription: null });
+          if (pageFails-- > 0) return Promise.reject(new Error("page 2 timeout"));
+          return Promise.resolve({ entries: [{ agent: raw("p2") }], pageInfo: { nextCursor: null } });
+        },
+        ref: () => ({ setMetadata: async () => {} }),
+      },
+    },
+    composers: () => [],
+    openScreen: () => {},
+  };
+  const source = createPaseoTaskSource(client, { retryBaseMs: 5, listReadyWaitMs: 1_000, onError: () => {} });
+  await assert.rejects(source.rpc("list"), (error) => error.code === "TASKS_UNAVAILABLE");
+  await new Promise((resolve) => setTimeout(resolve, 60));
+  const board = await source.rpc("list");
+  assert.deepEqual(board.tasks.map((task) => task.threadId).sort(), ["p1", "p2"]);
+  assert.equal(lists.filter((options) => !options.page?.cursor).length, 2, "重新带订阅 list 一次");
+  source.dispose();
+});
+
+test("R[07] 置顶：threads.pinnable 告诉原版任务行显示置顶按钮；pin 写 / 清 PIN_KEY 并校验参数", async () => {
+  const client = fakeClient([raw("a")]);
+  const source = createPaseoTaskSource(client, {});
+  assert.equal(source.threads.pinnable, true);
+  await source.rpc("list");
+  await source.rpc("pin", { threadId: "a", pinned: true });
+  await source.rpc("pin", { threadId: "a", pinned: false });
+  assert.equal(client.log.metadata.length, 2);
+  assert.equal(client.log.metadata[0][0], "a");
+  assert.equal(typeof client.log.metadata[0][1][PIN_KEY], "string");
+  assert.ok(!Number.isNaN(Date.parse(client.log.metadata[0][1][PIN_KEY])));
+  assert.deepEqual(client.log.metadata[1], ["a", { [PIN_KEY]: null }]);
+  await assert.rejects(source.rpc("pin", { threadId: "", pinned: true }));
+  await assert.rejects(source.rpc("pin", { threadId: "a", pinned: "yes" }));
+  source.dispose();
+});

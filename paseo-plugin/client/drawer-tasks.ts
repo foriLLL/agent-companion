@@ -205,10 +205,19 @@ export interface TaskSourceOptions {
   onError?(error: unknown): void;
   /** 只供测试缩短等待。 */
   listReadyWaitMs?: number;
+  /** 读取失败后的重试退避基数（毫秒，指数增长，上限 RETRY_MAX_MS）；只供测试缩短。 */
+  retryBaseMs?: number;
 }
+
+/** 定时器句柄类型（写成别名：client/ 的 DOM 审计会把小写泛型参数当成 HTML 标签）。 */
+type SetTimeoutFn = typeof setTimeout;
+/** 首份快照 / 重连快照读取失败后的重试退避上限。 */
+export const RETRY_MAX_MS = 30_000;
 
 export interface TaskThreads {
   readonly colors: readonly string[];
+  /** 任务行提供置顶 / 取消置顶（原版任务卡片的可选能力，经 rpc("pin") 写 PIN_KEY）。 */
+  readonly pinnable: true;
   readonly titleFallback: false;
   /** 没有会话 Trace：任务行不弹悬停浮层。 */
   readonly trace: false;
@@ -243,6 +252,41 @@ function rpcError(code: string, message: string): Error {
 
 function asRecord(value: unknown): Record<string, unknown> {
   return value !== null && typeof value === "object" && !Array.isArray(value) ? (value as Record<string, unknown>) : {};
+}
+
+/**
+ * 「去处理」/ 点任务：先切到这个 Agent 的对话（composers().focus()，不收起抽屉、不打断播放），
+ * 切不过去时打开跳转页（带 agentId）。不依赖任务订阅，提醒里也能直接用。返回是否已处理。
+ */
+export async function focusPaseoAgent(
+  client: Pick<TaskSourceClient, "composers" | "openScreen">,
+  agentId: string,
+  options: { jumpScreenId?: string; onError?(error: unknown): void } = {},
+): Promise<Done> {
+  const report = (error: unknown) => {
+    try {
+      options.onError?.(error);
+    } catch {
+      // 上报失败不影响跳转。
+    }
+  };
+  try {
+    const composer = client.composers({ agentId })[0];
+    if (composer) {
+      await composer.focus();
+      return true;
+    }
+  } catch (error) {
+    report(error);
+  }
+  if (!options.jumpScreenId) return false;
+  try {
+    client.openScreen({ screenId: options.jumpScreenId, params: { agentId, nonce: String(Date.now()) } });
+    return true;
+  } catch (error) {
+    report(error);
+    return false;
+  }
 }
 
 export function createPaseoTaskSource(client: TaskSourceClient, options: TaskSourceOptions = {}): PaseoTaskSource {
@@ -287,7 +331,11 @@ export function createPaseoTaskSource(client: TaskSourceClient, options: TaskSou
   };
 
   // 与标题栏按钮的工作区同步同一套做法：先订阅增量，再带订阅 list；每一份快照（首次与重连后）都全量对账。
+  // 读取失败（首次 list 或分页）时清掉本轮增量日志、记下失败并按指数退避重新 list 建立快照订阅。
   let journal: AgentUpdateLike[] | null = [];
+  let failure: unknown = null;
+  let attempt = 0;
+  let retryTimer: ReturnType<SetTimeoutFn> | null = null;
   const applyUpdate = (target: Map<string, RawAgent>, update: AgentUpdateLike) => {
     if (update.kind === "upsert" && "agent" in update && update.agent?.id) target.set(update.agent.id, update.agent);
     else if (update.kind === "remove" && "agentId" in update) target.delete(update.agentId);
@@ -301,6 +349,30 @@ export function createPaseoTaskSource(client: TaskSourceClient, options: TaskSou
   let generation = 0;
   let release: { release(): unknown } | null = null;
   let stopSnapshots: (() => void) | null = null;
+  const dropSubscription = () => {
+    stopSnapshots?.();
+    stopSnapshots = null;
+    const current = release;
+    release = null;
+    void Promise.resolve(current?.release()).catch(() => undefined);
+  };
+  const failed = (error: unknown) => {
+    if (stopped) return;
+    report(error);
+    failure = error;
+    generation += 1;
+    journal = null;
+    dropSubscription();
+    // 等首份快照的 list 立即得到失败结果，不再干等。
+    for (const wake of [...readyWaiters]) wake();
+    if (retryTimer) clearTimeout(retryTimer);
+    const delay = Math.min(RETRY_MAX_MS, (options.retryBaseMs ?? 1_000) * 2 ** attempt);
+    attempt += 1;
+    retryTimer = setTimeout(() => {
+      retryTimer = null;
+      if (!stopped) startList();
+    }, delay);
+  };
   const reconcile = async (first: AgentPageLike) => {
     const mine = ++generation;
     const updates = journal ?? [];
@@ -322,34 +394,44 @@ export function createPaseoTaskSource(client: TaskSourceClient, options: TaskSou
     for (const update of updates) applyUpdate(next, update);
     agents.clear();
     for (const [id, agent] of next) agents.set(id, agent);
+    failure = null;
+    attempt = 0;
     recompute();
     markReady();
   };
-  const onSnapshot = (snapshot: AgentPageLike) => {
-    if (stopped) return;
-    if (generation > 0) journal = [];
-    reconcile(snapshot).catch((error: unknown) => {
-      if (!stopped) report(error);
-    });
-  };
-  client.paseo.agents
-    .list({ subscribe: {}, page: { limit: PAGE_SIZE } })
-    .then((result) => {
-      if (stopped) {
-        void result.subscription?.release();
-        return;
-      }
-      release = result.subscription ?? null;
-      if (typeof result.subscription?.subscribe === "function") {
-        stopSnapshots = result.subscription.subscribe({ snapshot: onSnapshot, update: () => undefined });
-      } else {
-        onSnapshot(result);
-      }
-    })
-    .catch((error: unknown) => {
-      if (!stopped) report(error);
-      markReady();
-    });
+  function startList() {
+    journal = [];
+    // 本轮 list 的首份快照沿用 list 发出后攒下的增量；之后的快照（重连）各自从空日志开始。
+    let first = true;
+    const onSnapshot = (snapshot: AgentPageLike) => {
+      if (stopped) return;
+      if (!first) journal = [];
+      first = false;
+      reconcile(snapshot).catch(failed);
+    };
+    client.paseo.agents
+      .list({ subscribe: {}, page: { limit: PAGE_SIZE } })
+      .then((result) => {
+        if (stopped) {
+          void result.subscription?.release();
+          return;
+        }
+        release = result.subscription ?? null;
+        if (typeof result.subscription?.subscribe === "function") {
+          stopSnapshots = result.subscription.subscribe({ snapshot: onSnapshot, update: () => undefined });
+        } else {
+          onSnapshot(result);
+        }
+      })
+      .catch(failed);
+  }
+  startList();
+
+  /** 还没拿到过任何快照且最近一次读取失败：看板不能当作「没有任务」。 */
+  const unavailable = () =>
+    !ready && failure !== null
+      ? rpcError("TASKS_UNAVAILABLE", locale.toLowerCase().startsWith("en") ? "Couldn't load agents. Retrying…" : "读取 Agent 列表失败，正在重试…")
+      : null;
 
   const waitReady = () =>
     ready
@@ -366,6 +448,11 @@ export function createPaseoTaskSource(client: TaskSourceClient, options: TaskSou
 
   const watch = (since: unknown, waitMs: number, signal?: AbortSignal) =>
     new Promise((resolve: (value: Board) => void, reject: (error: Error) => void) => {
+      const down = unavailable();
+      if (down) {
+        reject(down);
+        return;
+      }
       if (since === null || since === undefined || since !== board.sig) {
         resolve(board);
         return;
@@ -418,17 +505,7 @@ export function createPaseoTaskSource(client: TaskSourceClient, options: TaskSou
       return false;
     }
   };
-  const openFallback = (agentId: string): boolean => {
-    if (!options.jumpScreenId) return false;
-    try {
-      client.openScreen({ screenId: options.jumpScreenId, params: { agentId, nonce: String(Date.now()) } });
-      return true;
-    } catch (error) {
-      report(error);
-      return false;
-    }
-  };
-  const focusAgent = async (agentId: string) => (await focusComposer(agentId)) || openFallback(agentId);
+  const focusAgent = (agentId: string) => focusPaseoAgent(client, agentId, { jumpScreenId: options.jumpScreenId, onError: report });
 
   const threadId = (params: Record<string, unknown>): string => {
     const id = params.threadId;
@@ -440,9 +517,12 @@ export function createPaseoTaskSource(client: TaskSourceClient, options: TaskSou
     if (stopped) throw rpcError("CARD_DISABLED", "任务看板已关闭");
     const input = asRecord(params);
     switch (method) {
-      case "list":
+      case "list": {
         await waitReady();
+        const down = unavailable();
+        if (down) throw down;
         return board;
+      }
       case "watch":
         return watch(input.since ?? null, typeof input.waitMs === "number" ? input.waitMs : 20_000, rpcOptions.signal);
       case "remove": {
@@ -462,6 +542,12 @@ export function createPaseoTaskSource(client: TaskSourceClient, options: TaskSou
       case "rename": {
         const name = typeof input.name === "string" && input.name.trim() ? input.name.trim().slice(0, 120) : null;
         await setMetadata(threadId(input), { [TASK_NAME_KEY]: name });
+        return board;
+      }
+      case "pin": {
+        if (typeof input.pinned !== "boolean") throw rpcError("BAD_REQUEST", "置顶参数无效");
+        const pinned = input.pinned;
+        await setMetadata(threadId(input), { [PIN_KEY]: pinned ? new Date().toISOString() : null });
         return board;
       }
       case "recolor": {
@@ -489,6 +575,7 @@ export function createPaseoTaskSource(client: TaskSourceClient, options: TaskSou
 
   const threads: TaskThreads = {
     colors: TASK_COLORS,
+    pinnable: true,
     titleFallback: false,
     trace: false,
     current: () => null,
@@ -517,11 +604,10 @@ export function createPaseoTaskSource(client: TaskSourceClient, options: TaskSou
     dispose() {
       if (stopped) return;
       stopped = true;
+      if (retryTimer) clearTimeout(retryTimer);
+      retryTimer = null;
       stopUpdates();
-      stopSnapshots?.();
-      stopSnapshots = null;
-      void Promise.resolve(release?.release()).catch(() => undefined);
-      release = null;
+      dropSubscription();
       for (const wake of [...waiters]) wake();
       for (const wake of [...readyWaiters]) wake();
       listeners.clear();
