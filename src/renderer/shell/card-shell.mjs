@@ -43,7 +43,8 @@ function isWindowsPage(win) {
 }
 
 // 外框属于平台；业务只能在内层 ShadowRoot 内渲染。
-export function createCardShell({ document: doc = document, hostId = "agent-companion-root", storage = null, locale = "zh-CN" } = {}) {
+// onCollapse(id, collapsed)：可选，卡片折叠状态变化后回调（Paseo 全局抽屉据此释放 / 重连媒体会话）。
+export function createCardShell({ document: doc = document, hostId = "agent-companion-root", storage = null, locale = "zh-CN", onCollapse = null } = {}) {
   const t = createTranslator(locale);
   const windowsPage = isWindowsPage(doc.defaultView);
   const host = doc.createElement("div");
@@ -486,6 +487,9 @@ export function createCardShell({ document: doc = document, hostId = "agent-comp
         syncSummaryDisplay();
         writeCollapsedSet(collapseStorage, collapsedIds);
         nav.scheduleSync();
+        if (typeof onCollapse === "function") {
+          try { onCollapse(id, flag); } catch { /* 回调出错不影响折叠本身。 */ }
+        }
         return flag;
       },
       setHeader(next = {}) {

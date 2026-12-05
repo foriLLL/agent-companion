@@ -858,8 +858,11 @@ ${TRACE_STYLE}
     trace.show(task.threadId, displayName(task));
     trace.setActive(true);
   }
+  // 宿主没有会话 Trace（threads.trace === false，如 Paseo）时不弹悬停浮层。
+  const peekEnabled = threads?.trace !== false;
   function hoverPeek(task, item) {
     cancelPeek();
+    if (!peekEnabled) return;
     // 浮层已经开着时，在条目间移动直接切换，不再等待。
     if (peekItem && peekItem !== item) { openPeek(task, item); return; }
     if (peekItem === item) return;

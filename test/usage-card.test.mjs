@@ -5,7 +5,7 @@ import { EventEmitter } from "node:events";
 import { PassThrough } from "node:stream";
 import { codexCliCandidates, normalizeCodexRateLimits, readCodexRateLimits, resolveCodexCli } from "../cards/usage/codex-usage.mjs";
 import { createService, resolveProxyPort } from "../cards/usage/service.mjs";
-import { antigravityGroupLabel, antigravityWindowLabel, failedUsageData, remainingTone, resetText, shortResetText, shouldUseCompactGrid, shouldUseRings, windowLabel } from "../cards/usage/renderer.mjs";
+import { antigravityGroupLabel, antigravityWindowLabel, failedUsageData, remainingTone, resetText, shortResetText, shouldUseCompactGrid, shouldUseRings, usageSections, windowLabel } from "../cards/usage/renderer.mjs";
 import { createAntigravityHostApi } from "../src/renderer/adapters/antigravity-host-api.mjs";
 
 // 假的 `codex app-server`：按行读 JSON-RPC 请求，按脚本回包，记录收到的方法。
@@ -299,4 +299,32 @@ test("额度展示方式：无分组且不超过两个窗口用全宽细条，�
   assert.equal(shouldUseRings, shouldUseCompactGrid);
   // 长自定义窗口名回退时返回完整字符串，由样式里的 text-overflow:ellipsis 截断不撑破两列。
   assert.equal(antigravityWindowLabel("custom", "Claude Opus Extended Context Window"), "Claude Opus Extended Context Window");
+});
+
+test("额度分组：Codex / Antigravity 原有数据形状不变；可选的 providers（多 provider 宿主）各成一组并排在前面", () => {
+  // Codex 单 provider：没有 providers 字段时与改动前完全一致（一组无标题，剩余 = 100 - 已用）。
+  const codex = { ok: true, limits: [{ windowMinutes: 300, usedPercent: 25, resetsAt: 1_800_000_000, scope: "primary" }, { windowMinutes: 10_080, usedPercent: null, resetsAt: null }] };
+  assert.deepEqual(usageSections(codex), [{ title: "", items: [
+    { label: "5 小时", hint: "primary", remaining: 75, resetsAt: 1_800_000_000, disabled: false },
+    { label: "每周", hint: "", remaining: null, resetsAt: null, disabled: false }
+  ] }]);
+  assert.deepEqual(usageSections({ ...codex, providers: [] }), usageSections(codex), "空 providers 不影响原有分组");
+  assert.deepEqual(usageSections(null), []);
+
+  const multi = usageSections({
+    ...codex,
+    providers: [
+      { title: "Claude · Max", items: [{ label: "5h", hint: "5-hour", remaining: 120.4, resetsAt: 1_800_000_100 }, { label: "周", remaining: -3, resetsAt: "bad" }] },
+      { title: "Kimi", items: [] },
+      null,
+      { title: "Codex · Pro", items: [{ label: "5h", remaining: 33.6, resetsAt: null, disabled: 1 }] }
+    ]
+  });
+  assert.deepEqual(multi.map((section) => section.title), ["Claude · Max", "Codex · Pro", ""], "空 provider 与坏数据跳过，原有 limits 接在后面");
+  assert.deepEqual(multi[0].items, [
+    { label: "5h", hint: "5-hour", remaining: 100, resetsAt: 1_800_000_100, disabled: false },
+    { label: "周", hint: "", remaining: 0, resetsAt: null, disabled: false }
+  ], "剩余百分比钳到 0..100，非数字重置时间置空");
+  assert.deepEqual(multi[1].items[0], { label: "5h", hint: "", remaining: 34, resetsAt: null, disabled: true });
+  assert.equal(shouldUseCompactGrid(multi), true, "多分组用紧凑两列");
 });

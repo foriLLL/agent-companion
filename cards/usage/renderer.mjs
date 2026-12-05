@@ -91,9 +91,34 @@ function agoText(fetchedAt, now = Date.now(), locale = "zh-CN") {
   return minutes < 1 ? "刚刚更新" : minutes < 60 ? `${minutes} 分钟前更新` : `${Math.floor(minutes / 60)} 小时前更新`;
 }
 
+// 多 provider 宿主（如 Paseo：Codex / Claude / Antigravity 各一组）的一组窗口。
+// item.remaining 已是剩余百分比 0..100（或 null），resetsAt 为秒级时间戳，与 Codex 的 limits 同单位。
+function providerSection(provider) {
+  if (!provider || !Array.isArray(provider.items) || !provider.items.length) return null;
+  return {
+    title: typeof provider.title === "string" ? provider.title : "",
+    items: provider.items.map((item) => ({
+      label: String(item?.label ?? ""),
+      hint: typeof item?.hint === "string" ? item.hint : "",
+      remaining: Number.isFinite(item?.remaining) ? Math.round(Math.min(100, Math.max(0, item.remaining))) : null,
+      resetsAt: Number.isFinite(item?.resetsAt) ? item.resetsAt : null,
+      disabled: Boolean(item?.disabled)
+    }))
+  };
+}
+
 // 两家的数据整理成同一种形状：若干组，每组若干窗口（剩余百分比 0..100 或 null）。
+// 第三种来源 data.providers（多 provider 宿主）是可选扩展：Codex / Antigravity 原有数据里没有这个字段，行为不变。
+export function usageSections(data, locale = "zh-CN") {
+  return sectionsOf(data ?? {}, locale);
+}
+
 function sectionsOf(data, locale = "zh-CN") {
   const sections = [];
+  for (const provider of Array.isArray(data.providers) ? data.providers : []) {
+    const section = providerSection(provider);
+    if (section) sections.push(section);
+  }
   for (const group of data.groups ?? []) {
     if (!group.buckets?.length) continue;
     sections.push({ title: antigravityGroupLabel(group, locale), items: group.buckets.map((bucket) => ({
@@ -249,6 +274,14 @@ export function mount({ root, rpc, effects, signal, host, setHeader, locale = "z
     let tone = "";
     if (data.limitReached) { notes.push(t("已用完额度，重置前无法继续使用", "Quota reached. Wait for reset to continue.")); tone = "bad"; }
     if (data.credits !== null && data.credits !== undefined) notes.push(t("积分余额 {n}", "Credits: {n}", { n: Math.floor(data.credits).toLocaleString() }));
+    // 多 provider 宿主附带的说明（余额、单个 provider 读取失败、已达限额）：tone 为 warn / bad 时用提示样式。
+    for (const extra of Array.isArray(data.notes) ? data.notes : []) {
+      const text = typeof extra === "string" ? extra : extra?.text;
+      if (typeof text !== "string" || !text) continue;
+      notes.push(text);
+      if (extra?.tone === "bad") tone = "bad";
+      else if (extra?.tone === "warn") tone ||= "warn";
+    }
     if (!data.ok || data.stale) { notes.push(data.stale ? t("刷新失败，显示的是上次结果：{err}", "Refresh failed, showing cached data: {err}", { err: data.error }) : data.error); tone ||= "warn"; }
     if (data.ok && !sections.length && !notes.length) notes.push(t("这个账号没有返回额度窗口", "No usage windows returned for this account"));
     const message = notes.join(" · ");
