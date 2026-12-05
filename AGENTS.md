@@ -159,21 +159,47 @@ Codex 每次升级都可能改掉类名、data 属性、DOM 层级和打包方�
   开发依赖，daemon 环境里 `NODE_ENV=production` / `omit=dev` 时不加这个就装不上）、`npm run build`；目录安装不跑它，需要先手动构建。
   `scripts/run-paseo-plugin-build.mjs` 按 manifest 原样执行这些步骤；CI 的 `paseo-plugin` job（Ubuntu + Windows）在
   `NODE_ENV=production` 下跑它，再 typecheck 与插件用例。
-- 主入口是「伴侣」面板（`client/companion-panel.tsx`，`locations: ["explorer", "workspace"]`）：标题栏按钮（全端，一键）与命令面板都用
-  `openPanel("companion", { location: "explorer" })` 放进对话流右侧的 Explorer 栏（宿主 `showExplorerSidebar`，宽布局下自动展开）。
-  卡片在 ScrollView 里上下堆叠，展开状态与媒体高度经 `useTabState` 存在面板 tab state；媒体卡片容器必须是明确像素高度
-  （ScrollView 里 `flex: 1` 会塌成 0），收起即卸载 `MediaPanel`（触发 `media.release`）。原生端只渲染额度与任务。
+- 桌面 / 网页端（`Platform.OS === "web"`）的主入口是**页面级全局右侧抽屉**：`client/web.ts` 的 `startCompanionDrawer` 在
+  `document.body` 下挂自己的 Shadow DOM（共享核心 `packages/companion-core/src/drawer/drawer.mjs`，经 `createCompanionDrawer` 打进
+  `dist/web.mjs`），不归属任何工作区，切工作区 / 进设置页不卸载、不断播。`globalThis.__AGENT_COMPANION_PASEO_DRAWER__` 是单例登记：
+  热重载或重复 `contribute` 先同步销毁旧抽屉再建新的。外壳与四张卡片 100% 复用原版：`card-shell.mjs`（可选 `onCollapse`）+
+  `attention-layer.mjs` + 额度 / 任务 / 红果 / Emby 的 `renderer.mjs`，`theme.colors` 映射成 `--cc-*`（`src/theme.mjs`）。
+  抽屉偏好（开关、宽度、顺序、外壳折叠态）只写 `localStorage` 的 `paseo-companion.*` 前缀；Emby 默认收起。
+  - 标题栏按钮 `icon` 是 `client/header-icon.tsx` 组件：外观是 `COMPANION_ICON`，挂载 / 更新时经 `client/drawer-bridge.ts` 把实时
+    `theme.colors`、`workspaceId` 与「本页有顶栏按钮」推给抽屉；没有顶栏（设置页）时抽屉关着就显示右边缘呼出条、主题改走页面背景 +
+    `prefers-color-scheme` 采样兜底。按钮与命令面板（工作区命令 `open-companion`、全局命令 `toggle-companion-drawer`）都只切换抽屉。
+  - 宽屏（`innerWidth >= 900` 且让位后剩余 `>= 560`）给 `#root` 加 `data-companion-room="inset"` + 自有 `<style>` 让位，写入后用
+    `getBoundingClientRect().right` 读回（`probeRoom`），没生效就撤销并降级浮层（`diagnostics().roomFallback`）；窄屏 / 降级是顶部留
+    36px 的浮层，Esc 收起（宿主弹层开着、事件已被处理时不拦）。抽屉 `z-index: 900`，低于宿主下拉（1000）与 Modal / Cmd+K（9999）；
+    浮层模式下 body 出现 z ≥ 1000 的可见层时让出指针。左边缘拖拽调宽钳位 300 ~ `min(560, floor(innerWidth * 0.48))`。
+  - 任务卡片的数据源是 `client/drawer-tasks.ts`（原始 `paseo.agents` 订阅，不在 React 里）：置顶 / 完成 / 改名 / 改色写 Agent metadata；
+    点任务先 `client.composers({ agentId })[0].focus()` 切到左边对话（不收起抽屉、不停播），切不过去才 `openScreen(JUMP_SCREEN_ID, { agentId })`。
+    卡片自身的提醒关闭（`TASKS_CARD_SETTINGS`），没有 Trace 浮层（`threads.trace === false`）；提醒只来自后台 `companion.attention`
+    订阅（`AttentionFeed`）→ `attention-layer`（播放中才打断，pause 级别先暂停，有 agentId 才带「去处理」）。
+  - 额度卡片的数据经 `client/usage-card-data.ts` 转成原版卡片的可选 `providers` / `notes` 形状（`cards/usage/renderer.mjs` 的
+    `usageSections`，没有这两个字段时 Codex / Antigravity 行为不变）。
+  - 红果 / Emby 只在抽屉开着、启用且展开时建 `media.session`；折叠、关抽屉、设置里关掉或卸载都先卸载卡片再 `media.release`。
+    `ready` 的 session 不变不重挂，换新值才重挂。
+  - `companion` / `hongguo` / `emby` 工作区面板与红果 / Emby 页面在桌面端保留注册，内容是打开抽屉的迁移占位
+    （`client/drawer-placeholder.tsx`），不再有左下角 `addSidebarFooterItem` 媒体入口。
+  - 真实 Chromium 冒烟：`node scripts/smoke-paseo-drawer.mjs [--screenshot-dir <dir>]`（先在 `paseo-plugin/` 里 `npm run build`；没有
+    Chrome 时用 `CHROME=<Chromium 内核浏览器路径>`，独立临时 profile）。
+- 手机原生端的主入口是「伴侣」面板（`client/companion-panel.tsx`，`locations: ["explorer", "workspace"]`）：标题栏按钮与命令面板都用
+  `openPanel("companion", { location: "explorer" })` 放进对话流右侧的 Explorer 栏，只有额度与任务（RN 组件），展开状态经 `useTabState`
+  存在面板 tab state。原生端不执行任何 DOM 代码、不注册任何媒体入口。
   `companion.usage` 在后台合并 handler 上下文里的 `paseo.providers.listUsage()` 与共享核心导出的 `createCodexUsageService`
   （`cards/usage/service.mjs`），Paseo 已有 Codex 额度时不启动 `codex app-server`；交给客户端的说明只用固定文案或脱敏短文本。
 - `client/` 里只有 `client/web.ts` 能碰 DOM（懒加载 `companion-core/web`，只在 `Platform.OS === "web"` 时 require）；
-  其它文件不出现 DOM 全局、HTML 标签、`className=`、`onClick=`，tsconfig 不加 DOM lib。
+  其它文件不出现 DOM 全局、HTML 标签、`className=`、`onClick=`，tsconfig 不加 DOM lib。审计命令（必须 0 命中）：
+  `rg -n "document\.|window\.|localStorage|navigator\.|<[a-z]+[ >]|className=|onClick=" paseo-plugin/client/ --glob '!web.ts'`
+  ——TypeScript 里的小写泛型（如 `Promise<unknown>`）也会命中，写成类型别名。
   自定义侧栏视图（`addSidebarView`）里不能用宿主的 `SidebarRow`（它要求侧栏条目上下文，否则抛错），用 RN 原生组件；
   `addSidebarItem` / `addSidebarFooterItem` 里可以用。
 - `useAgents` 默认汇集所有已连接 host：徽标、跳转按 `host.id` 限定（`hosts: [host.id]`），导航带 `serverId`。
 - 媒体字节（HLS 清单、分片、封面）走 `media.bytes`：输出是顶层 `Uint8Array`，元数据装在 `shared/envelope.ts` 的信封头里；
-  卡片服务据 `context.binaryResponse` 直接返回字节。每个面板一个 targetId + `media.session` 订阅（`ready` 带 session 代次，
+  卡片服务据 `context.binaryResponse` 直接返回字节。每张展开的媒体卡片一个 targetId + `media.session` 订阅（`ready` 带 session 代次，
   会话被回收后重建换新值，客户端据此重挂卡片），断开后宽限回收，关闭卡片或插件停止时全部回收；
-  面板的渲染 effect 只管 DOM，只有 targetId 换掉或面板卸载才 `media.release`。
+  抽屉里只有卡片折叠、关抽屉、设置关闭或卸载才 `media.release`。
 - Paseo 插件 RPC 在 daemon 侧 30 秒超时：客户端每个媒体请求带 `requestId`，后台最多等 `MEDIA_WAIT_MS`（20 秒）就回 pending，
   客户端带同一个 requestId 续取（`shared/request-loop.ts`）；卡片取消 / 超时 / 卸载、传输本身失败时经 `media.cancel` 中止后台的这一个请求。
   续取时参数摘要必须一致（否则 `REQUEST_CONFLICT`），方法必须走对通道（`MEDIA_BINARY_OPERATIONS` 与
@@ -190,7 +216,8 @@ Codex 每次升级都可能改掉类名、data 属性、DOM 层级和打包方�
 - 测试：`paseo-plugin/` 里 `npm test`（`node --test tests/*.spec.mjs`，Node 22 直接剥离 `.ts` 类型，import 带 `.ts` 后缀，
   不用参数属性、enum 等需要转译的语法）与 `npm run typecheck`；根目录的 `npm test` 不包含这些用例。
   组件渲染用例在 `tests/render.spec.mjs`：`tests/helpers/tsx-hooks.mjs` 用 TypeScript 转 `.tsx`，宿主模块换成
-  `tests/helpers/mocks/`（其中 `SidebarRow` 与宿主一样在侧栏条目之外抛错）。
+  `tests/helpers/mocks/`（其中 `SidebarRow` 与宿主一样在侧栏条目之外抛错；`client/web.ts` 换成假的 `startCompanionDrawer`）。
+  抽屉控制器本身的假 DOM 用例在根目录 `test/paseo-drawer.test.mjs`；`web.ts` 的单例接线用 `loadCore` 注入假核心（`tests/web-drawer.spec.mjs`）。
 
 ## 代码约定
 - 无 lint/format 配置。风格：2 空格缩进、双引号、分号、ESM
