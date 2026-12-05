@@ -1,11 +1,13 @@
 // Paseo 全局伴侣抽屉控制器（packages/companion-core/src/drawer）的单元测试：手写的最小假 DOM + 注入替身外壳、
-// 提醒层与卡片，验证让位 / probeRoom 降级、窄屏浮层与 Esc、拖拽调宽钳位、媒体会话生命周期、单一提醒来源、
+// 提醒层与卡片，验证让位 / probeRoom 降级、窄屏浮层与 Esc、#overlay-root 层级、拖拽调宽钳位与偏好宽度、
+// 媒体会话生命周期（换代不清空新播放器、释放全部被 dispose 等到）、设置到达前不挂卡片、换 host、单一提醒来源、
 // 主题兜底与卸载零残留。真实 Chromium 里的同一套场景见 scripts/smoke-paseo-drawer.mjs。
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { createCompanionDrawer, TASKS_CARD_SETTINGS } from "../packages/companion-core/src/drawer/drawer.mjs";
 import {
   DRAWER_HOST_ID,
+  DRAWER_Z_INDEX,
   ROOM_ATTR,
   ROOM_STYLE_ID,
   canInset,
@@ -35,7 +37,7 @@ class FakeNode {
     this.attributes = new Map();
     this.dataset = {};
     this.style = new FakeStyle();
-    this.listeners = new Map();
+    this.listeners = [];
     this.hidden = false;
     this.textContent = "";
     this.innerHTML = "";
@@ -45,54 +47,78 @@ class FakeNode {
     this.rect = null;
   }
   get firstElementChild() { return this.children[0] ?? null; }
+  get nextSibling() {
+    if (!this.parentNode) return null;
+    const siblings = this.parentNode.children;
+    return siblings[siblings.indexOf(this) + 1] ?? null;
+  }
+  #detach(node) {
+    if (!node.parentNode) return;
+    node.parentNode.children.splice(node.parentNode.children.indexOf(node), 1);
+    node.parentNode = null;
+  }
   append(...nodes) {
     for (const node of nodes) {
-      node.parentNode?.children.splice(node.parentNode.children.indexOf(node), 1);
+      this.#detach(node);
       node.parentNode = this;
       this.children.push(node);
     }
+  }
+  insertBefore(node, reference) {
+    this.#detach(node);
+    const index = reference ? this.children.indexOf(reference) : -1;
+    node.parentNode = this;
+    if (index < 0) this.children.push(node); else this.children.splice(index, 0, node);
+    this.ownerDocument?.moves?.push(node);
+    return node;
   }
   replaceChildren(...nodes) {
     for (const child of this.children) child.parentNode = null;
     this.children = [];
     this.append(...nodes);
   }
-  remove() {
-    if (!this.parentNode) return;
-    this.parentNode.children.splice(this.parentNode.children.indexOf(this), 1);
-    this.parentNode = null;
-  }
+  remove() { if (this.parentNode) this.#detach(this); }
   setAttribute(name, value) { this.attributes.set(name, String(value)); }
   getAttribute(name) { return this.attributes.has(name) ? this.attributes.get(name) : null; }
   hasAttribute(name) { return this.attributes.has(name); }
   removeAttribute(name) { this.attributes.delete(name); }
-  addEventListener(type, handler) {
-    if (!this.listeners.has(type)) this.listeners.set(type, new Set());
-    this.listeners.get(type).add(handler);
+  addEventListener(type, handler, options) {
+    const capture = options === true || Boolean(options?.capture);
+    this.listeners.push({ type, handler, capture });
   }
-  removeEventListener(type, handler) { this.listeners.get(type)?.delete(handler); }
+  removeEventListener(type, handler, options) {
+    const capture = options === true || Boolean(options?.capture);
+    this.listeners = this.listeners.filter((item) => !(item.type === type && item.handler === handler && item.capture === capture));
+  }
+  /** 先跑捕获阶段的监听，再跑冒泡阶段（与只在 window 上派发的真实顺序一致）。 */
   dispatch(type, event = {}) {
     const payload = { type, defaultPrevented: false, preventDefault() { this.defaultPrevented = true; }, ...event };
-    for (const handler of [...(this.listeners.get(type) ?? [])]) handler(payload);
+    const matching = this.listeners.filter((item) => item.type === type);
+    for (const item of [...matching.filter((entry) => entry.capture), ...matching.filter((entry) => !entry.capture)]) item.handler(payload);
     return payload;
   }
-  listenerCount() { return [...this.listeners.values()].reduce((sum, set) => sum + set.size, 0); }
+  listenerCount() { return this.listeners.length; }
   attachShadow() { this.shadowRoot = new FakeNode(this.ownerDocument, "#shadow"); return this.shadowRoot; }
   querySelector() { return null; }
-  querySelectorAll() { return []; }
-  getBoundingClientRect() { return this.rect ? this.rect() : { left: 0, top: 0, right: 0, bottom: 0, width: 0, height: 0 }; }
-  contains(node) {
-    for (let current = node; current; current = current.parentNode) if (current === this) return true;
-    return false;
+  querySelectorAll(selector) {
+    if (selector === "*") {
+      const all = [];
+      const walk = (node) => { for (const child of node.children) { all.push(child); walk(child); } };
+      walk(this);
+      return all;
+    }
+    return [];
   }
+  getBoundingClientRect() { return this.rect ? this.rect() : { left: 0, top: 0, right: 0, bottom: 0, width: 0, height: 0 }; }
 }
 
-function createEnv({ innerWidth = 1440, innerHeight = 900, roomWorks = true, prefersDark = true, background = "rgb(24, 27, 26)" } = {}) {
+function createEnv({ innerWidth = 1440, innerHeight = 900, roomWorks = true, prefersDark = true, background = "rgb(24, 27, 26)", overlayRoot = false } = {}) {
   const intervals = new Map();
   const frames = new Map();
   const observers = [];
   let sequence = 0;
   const win = new FakeNode(null, "#window");
+  const rootVars = new Map();
   Object.assign(win, {
     innerWidth,
     innerHeight,
@@ -103,7 +129,11 @@ function createEnv({ innerWidth = 1440, innerHeight = 900, roomWorks = true, pre
     clearTimeout: (id) => frames.delete(id),
     setInterval: (callback, ms) => { const id = ++sequence; intervals.set(id, { callback, ms }); return id; },
     clearInterval: (id) => intervals.delete(id),
-    getComputedStyle: (node) => ({ backgroundColor: "rgba(0, 0, 0, 0)", zIndex: "auto", display: "block", visibility: "visible", ...(node.computed ?? {}) }),
+    getComputedStyle: (node) => ({
+      backgroundColor: "rgba(0, 0, 0, 0)", zIndex: "auto", display: "block", visibility: "visible", pointerEvents: "auto", opacity: "1",
+      ...(node.computed ?? {}),
+      getPropertyValue: (name) => (node === doc.documentElement ? rootVars.get(name) ?? "" : "")
+    }),
     MutationObserver: class {
       constructor(callback) { this.callback = callback; this.active = false; observers.push(this); }
       observe(target) { this.active = true; this.target = target; }
@@ -111,6 +141,7 @@ function createEnv({ innerWidth = 1440, innerHeight = 900, roomWorks = true, pre
     }
   });
   const doc = new FakeNode(null, "#document");
+  doc.moves = [];
   doc.defaultView = win;
   doc.createElement = (tag) => new FakeNode(doc, tag);
   doc.documentElement = doc.createElement("html");
@@ -136,8 +167,19 @@ function createEnv({ innerWidth = 1440, innerHeight = 900, roomWorks = true, pre
     const inset = roomWorks && root.getAttribute(ROOM_ATTR) === "inset" && match ? Number(match[1]) : 0;
     return { left: 0, top: 0, right: win.innerWidth - inset, bottom: win.innerHeight, width: win.innerWidth - inset, height: win.innerHeight };
   };
+  // Paseo 0.19 的 getOverlayRoot()：body 下 fixed、inset 0、pointer-events none、z-index 1 的浮层根。
+  const makeOverlayRoot = () => {
+    const overlay = doc.createElement("div");
+    overlay.id = "overlay-root";
+    overlay.computed = { zIndex: "1", pointerEvents: "none" };
+    overlay.rect = () => ({ left: 0, top: 0, right: win.innerWidth, bottom: win.innerHeight, width: win.innerWidth, height: win.innerHeight });
+    doc.body.append(overlay);
+    return overlay;
+  };
+  if (overlayRoot) makeOverlayRoot();
   const flushFrames = () => { for (const [id, callback] of [...frames]) { frames.delete(id); callback(); } };
-  return { win, doc, root, intervals, frames, observers, flushFrames };
+  const notifyObservers = () => { for (const observer of observers) if (observer.active) observer.callback([]); flushFrames(); };
+  return { win, doc, root, rootVars, intervals, frames, observers, flushFrames, notifyObservers, makeOverlayRoot };
 }
 
 function memoryStorage(initial = {}) {
@@ -148,6 +190,12 @@ function memoryStorage(initial = {}) {
     setItem: (key, value) => map.set(key, String(value)),
     removeItem: (key) => map.delete(key)
   };
+}
+
+function deferred() {
+  let resolve;
+  const promise = new Promise((done) => { resolve = done; });
+  return { promise, resolve };
 }
 
 // ---------- 替身外壳 / 提醒层 / 卡片 ----------
@@ -212,45 +260,65 @@ function fakeLayer(log) {
   };
 }
 
+/** 卡片替身：挂载时往自己的根节点里放一个标记节点；dispose 可以设成慢的（log.slowDispose 里取一个 deferred）。 */
 function fakeCard(id, log, { media = false } = {}) {
   return {
     id,
     media,
     manifest: { id, title: id, state: { scope: "target", version: 1 }, layout: { collapsible: true } },
     mount(ctx) {
-      const record = { id, ctx, disposed: false, visible: [] };
+      const record = { id, ctx, disposed: false, visible: [], marker: ctx.root.ownerDocument.createElement("div") };
+      record.marker.id = `${id}-${log.mounts.length}`;
+      ctx.root.replaceChildren(record.marker); // 与真实卡片一致：挂载时接管整个根节点
       log.mounts.push(record);
       return {
         visibilityChanged: ({ visible }) => record.visible.push(visible),
-        dispose: () => { record.disposed = true; }
+        dispose: () => {
+          const slow = log.slowDispose?.shift();
+          if (!slow) { record.disposed = true; return undefined; }
+          return slow.promise.then(() => { record.disposed = true; });
+        }
       };
     }
   };
 }
 
-function setup({ env: envOptions, storage = memoryStorage(), settings, withMedia = true } = {}) {
-  const env = createEnv(envOptions);
-  const log = { mounts: [], connects: [], releases: [], stops: [], focus: [], usage: [], tasksDisposed: 0, errors: [] };
-  const handlers = new Map();
-  const sources = {
-    usage: async ({ force }) => { log.usage.push(force); return { ok: true }; },
-    tasks: { rpc: async () => ({ tasks: [] }), threads: { trace: false }, dispose: () => { log.tasksDisposed += 1; } },
-    focusAgent: (agentId) => log.focus.push(agentId),
-    media: withMedia ? {
+const ALL_ON = { usage: true, tasks: true, hongguo: true, emby: true };
+
+function makeSources(log, handlers, { tag = "A", releaseGate = null } = {}) {
+  return {
+    usage: async ({ force }) => { log.usage.push([tag, force]); return { ok: true }; },
+    tasks: {
+      acquire: () => { log.taskLeases.push([tag, "acquire"]); return { rpc: async () => ({ tasks: [], tag }), threads: { trace: false, tag } }; },
+      release: () => log.taskLeases.push([tag, "release"])
+    },
+    focusAgent: (agentId) => log.focus.push([tag, agentId]),
+    media: {
       connect(card, targetId, callbacks) {
-        log.connects.push([card, targetId]);
+        log.connects.push([card, targetId, tag]);
         handlers.set(card, callbacks);
-        return () => log.stops.push([card, targetId]);
+        return () => log.stops.push([card, targetId, tag]);
       },
       call: async () => ({}),
-      release: async (card, targetId) => { log.releases.push([card, targetId]); return { released: true }; }
-    } : undefined
+      release: async (card, targetId) => {
+        if (releaseGate) await releaseGate.promise;
+        log.releases.push([card, targetId, tag]);
+        return { released: true };
+      }
+    }
   };
+}
+
+function setup({ env: envOptions, storage = memoryStorage(), settings = ALL_ON, locale = "zh-CN", releaseGate = null } = {}) {
+  const env = createEnv(envOptions);
+  const log = { mounts: [], connects: [], releases: [], stops: [], focus: [], usage: [], taskLeases: [], errors: [], slowDispose: [] };
+  const handlers = new Map();
+  const sources = makeSources(log, handlers, { releaseGate });
   const drawer = createCompanionDrawer({
     document: env.doc,
     storage,
-    locale: "zh-CN",
-    settings,
+    locale,
+    settings: settings ?? undefined,
     cards: [fakeCard("usage", log), fakeCard("tasks", log), fakeCard("hongguo", log, { media: true }), fakeCard("emby", log, { media: true })],
     createShell: fakeShell(log),
     createAttentionLayer: fakeLayer(log),
@@ -259,14 +327,17 @@ function setup({ env: envOptions, storage = memoryStorage(), settings, withMedia
     openSettings: () => log.focus.push("settings"),
     onError: (error) => log.errors.push(error)
   });
-  const shadow = env.doc.getElementById(DRAWER_HOST_ID).shadowRoot;
+  const host = env.doc.getElementById(DRAWER_HOST_ID);
+  const shadow = host.shadowRoot;
   const panel = shadow.children.find((node) => node.className === "panel");
   const edge = shadow.children.find((node) => node.className === "edge");
   const resize = panel.children.find((node) => node.className === "resize");
-  return { env, log, drawer, handlers, storage, panel, edge, resize, sources };
+  const empty = () => panel.children.find((node) => node.className === "scroller").children.find((node) => node.className === "empty");
+  return { env, log, drawer, handlers, storage, host, panel, edge, resize, sources, empty };
 }
 
 const tick = () => new Promise((resolve) => setImmediate(resolve));
+const mountsOf = (log, id) => log.mounts.filter((item) => item.id === id);
 
 // ---------- 纯逻辑 ----------
 test("布局纯逻辑：宽度钳位 300 ~ min(560, 48vw)；让位条件；probeRoom 判定；排序", () => {
@@ -300,7 +371,7 @@ test("主题兜底：按页面背景与 prefers-color-scheme 判亮暗；全透�
 
 // ---------- 控制器 ----------
 test("宽屏让位：#root 只加 data-companion-room 属性 + 自有 <style>，probeRoom 读回生效；不写 #root 的 style / class", () => {
-  const { env, drawer, panel } = setup();
+  const { env, drawer, panel, host } = setup();
   assert.equal(drawer.isOpen(), false);
   assert.equal(env.root.hasAttribute(ROOM_ATTR), false, "关闭时不让位");
   drawer.open();
@@ -314,9 +385,62 @@ test("宽屏让位：#root 只加 data-companion-room 属性 + 自有 <style>，
   assert.equal(env.root.style.props.size, 0);
   assert.equal(env.root.className, "");
   assert.equal(panel.dataset.mode, "inset");
-  assert.equal(env.doc.getElementById(DRAWER_HOST_ID).style.cssText.includes("z-index:900"), true, "层级低于宿主弹层（1000 / 9999）");
+  assert.ok(host.style.cssText.includes(`z-index:${DRAWER_Z_INDEX}`));
   drawer.close();
   assert.equal(env.root.hasAttribute(ROOM_ATTR), false, "关闭即撤销让位");
+});
+
+test("R[03] 层级：抽屉 z-index 1 且在 DOM 里排在 Paseo 的 #overlay-root 之前（之后才建的 #overlay-root 也在它后面），宿主菜单 / Modal 全部盖在抽屉上", () => {
+  assert.equal(DRAWER_Z_INDEX, 1, "与 #overlay-root 同级，DOM 顺序在前即在下");
+  // 宿主先建了 #overlay-root：抽屉插在它前面。
+  const early = setup({ env: { overlayRoot: true } });
+  const bodyIds = () => early.env.doc.body.children.map((node) => node.id);
+  assert.deepEqual(bodyIds(), ["root", DRAWER_HOST_ID, "overlay-root"]);
+  // 宿主之后才建 #overlay-root（getOverlayRoot 追加到 body 末尾）：自然在抽屉之后，抽屉不移动（移动会暂停播放）。
+  const late = setup();
+  late.drawer.open();
+  late.env.makeOverlayRoot();
+  late.env.notifyObservers();
+  assert.deepEqual(late.env.doc.body.children.map((node) => node.id), ["root", DRAWER_HOST_ID, "overlay-root"]);
+  assert.equal(late.env.doc.moves.length, 0, "顺序本来就对时不移动抽屉");
+  // 有人把 #overlay-root 挪到抽屉前面：把抽屉移回它之前。
+  const overlay = late.env.doc.getElementById("overlay-root");
+  late.env.doc.body.insertBefore(overlay, late.host);
+  late.env.doc.moves.length = 0;
+  late.env.notifyObservers();
+  assert.deepEqual(late.env.doc.body.children.map((node) => node.id), ["root", DRAWER_HOST_ID, "overlay-root"]);
+});
+
+test("R[03] Esc：#overlay-root 里有打开的菜单时，这一次 Esc 归宿主（即使宿主同一事件里就关掉了菜单），下一次 Esc 才收起浮层抽屉", () => {
+  const env0 = { innerWidth: 820, overlayRoot: true };
+  const { env, drawer } = setup({ env: env0 });
+  drawer.open();
+  assert.equal(drawer.diagnostics().mode, "overlay");
+  const overlay = env.doc.getElementById("overlay-root");
+  const menu = env.doc.createElement("div");
+  menu.computed = { pointerEvents: "auto", zIndex: "10" };
+  menu.rect = () => ({ left: 500, top: 60, right: 760, bottom: 300, width: 260, height: 240 });
+  // 宿主的 Esc 监听（Paseo 的 dispatchTopOverlayKeyDown）：同步关掉最上层菜单，不调 preventDefault。
+  env.win.addEventListener("keydown", (event) => { if (event.key === "Escape") menu.remove(); });
+  overlay.append(menu);
+  env.notifyObservers();
+  assert.equal(drawer.diagnostics().hostOverlay, true, "#overlay-root 里的可见菜单算宿主浮层");
+  env.win.dispatch("keydown", { key: "Escape" });
+  assert.equal(overlay.children.length, 0, "宿主关掉了自己的菜单");
+  assert.equal(drawer.isOpen(), true, "同一次 Esc 不再收起抽屉");
+  env.win.dispatch("keydown", { key: "Escape" });
+  assert.equal(drawer.isOpen(), false, "下一次 Esc 收起浮层抽屉");
+
+  // #overlay-root 本身（pointer-events:none、空的）不算浮层；零尺寸 / 不可交互的子节点也不算。
+  drawer.open();
+  const idle = env.doc.createElement("div");
+  idle.computed = { pointerEvents: "none" };
+  idle.rect = () => ({ left: 0, top: 0, right: 820, bottom: 900, width: 820, height: 900 });
+  overlay.append(idle, env.doc.createElement("span"));
+  env.notifyObservers();
+  assert.equal(drawer.diagnostics().hostOverlay, false);
+  env.win.dispatch("keydown", { key: "Escape" });
+  assert.equal(drawer.isOpen(), false);
 });
 
 test("probeRoom 失败（宿主样式不让收缩）：撤销属性，降级为浮层并记入诊断", () => {
@@ -328,24 +452,23 @@ test("probeRoom 失败（宿主样式不让收缩）：撤销属性，降级为�
   assert.equal(panel.dataset.mode, "overlay");
 });
 
-test("窄屏浮层：不让位；Esc 收起；宿主弹层开着、事件已被处理或让位模式下 Esc 不拦", () => {
+test("窄屏浮层：不让位；Esc 收起；body 级 Modal（z ≥ 1000）开着、事件已被处理或让位模式下 Esc 不拦", () => {
   const { env, drawer } = setup({ env: { innerWidth: 820 } });
   drawer.open();
   assert.equal(drawer.diagnostics().mode, "overlay");
   assert.equal(drawer.diagnostics().roomFallback, "narrow");
   assert.equal(env.root.hasAttribute(ROOM_ATTR), false);
 
-  // 宿主 Modal（body 下 z-index ≥ 1000 的可见层）：Esc 留给宿主。
   const modal = env.doc.createElement("div");
   modal.computed = { zIndex: "9999" };
   modal.rect = () => ({ left: 0, top: 0, right: 820, bottom: 900, width: 820, height: 900 });
   env.doc.body.append(modal);
-  env.observers[0].callback([]);
-  assert.equal(drawer.diagnostics().hostOverlay, true, "宿主弹层出现时让出指针");
+  env.notifyObservers();
+  assert.equal(drawer.diagnostics().hostOverlay, true);
   env.win.dispatch("keydown", { key: "Escape" });
   assert.equal(drawer.isOpen(), true);
   modal.remove();
-  env.observers[0].callback([]);
+  env.notifyObservers();
   assert.equal(drawer.diagnostics().hostOverlay, false);
 
   env.win.dispatch("keydown", { key: "Escape", defaultPrevented: true });
@@ -353,18 +476,16 @@ test("窄屏浮层：不让位；Esc 收起；宿主弹层开着、事件已被�
   env.win.dispatch("keydown", { key: "Escape" });
   assert.equal(drawer.isOpen(), false);
 
-  // 宽屏让位模式下 Esc 不收起（不是浮层，不挡任何东西）。
   env.win.innerWidth = 1440;
   drawer.open();
   assert.equal(drawer.diagnostics().mode, "inset");
   env.win.dispatch("keydown", { key: "Escape" });
-  assert.equal(drawer.isOpen(), true);
+  assert.equal(drawer.isOpen(), true, "让位模式下 Esc 不收起");
 });
 
 test("窗口缩放：从宽到窄自动改为浮层并撤销让位，回到宽屏再让位", () => {
   const { env, drawer } = setup();
   drawer.open();
-  assert.equal(drawer.diagnostics().mode, "inset");
   env.win.innerWidth = 800;
   env.win.dispatch("resize");
   env.flushFrames();
@@ -378,7 +499,6 @@ test("窗口缩放：从宽到窄自动改为浮层并撤销让位，回到宽�
 
 test("拖拽调宽：左边缘拖动钳位到 300 ~ min(560, 48vw)，松手才写进 paseo-companion.drawer", () => {
   const { env, drawer, resize, storage } = setup({ env: { innerWidth: 1000 } });
-  // 1000 宽：默认 380 让位后剩 620 ≥ 560，可以让位。
   drawer.open();
   assert.equal(drawer.diagnostics().mode, "inset");
   resize.dispatch("pointerdown", { button: 0, pointerId: 1 });
@@ -395,6 +515,24 @@ test("拖拽调宽：左边缘拖动钳位到 300 ~ min(560, 48vw)，松手才�
   assert.match(env.doc.getElementById(ROOM_STYLE_ID).textContent, /calc\(100% - 300px\)/);
 });
 
+test("R[11] 缩小窗口只钳位当前宽度，不改用户选的宽度；窗口变回宽屏后恢复用户宽度", () => {
+  const storage = memoryStorage({ "paseo-companion.drawer": JSON.stringify({ open: true, width: 520, order: [] }) });
+  const { env, drawer } = setup({ storage });
+  assert.equal(drawer.diagnostics().width, 520);
+  env.win.innerWidth = 1000;
+  env.win.dispatch("resize");
+  env.flushFrames();
+  assert.equal(drawer.diagnostics().width, 480, "当前窗口下钳位");
+  assert.equal(drawer.diagnostics().prefWidth, 520);
+  drawer.close();
+  drawer.open();
+  assert.equal(JSON.parse(storage.getItem("paseo-companion.drawer")).width, 520, "开关抽屉时存的仍是用户宽度");
+  env.win.innerWidth = 1440;
+  env.win.dispatch("resize");
+  env.flushFrames();
+  assert.equal(drawer.diagnostics().width, 520, "回到宽屏恢复用户宽度");
+});
+
 test("偏好按设备记忆：打开状态、宽度、顺序都在 paseo-companion.* 前缀下；Emby 默认收起", () => {
   const storage = memoryStorage({ "paseo-companion.drawer": JSON.stringify({ open: true, width: 420, order: ["tasks", "usage"] }) });
   const { drawer, log } = setup({ storage });
@@ -407,12 +545,38 @@ test("偏好按设备记忆：打开状态、宽度、顺序都在 paseo-compani
   for (const key of storage.map.keys()) assert.ok(key.startsWith("paseo-companion.") || key.startsWith("agent-companion.paseo.card."), key);
 });
 
+test("R[05] 恢复上次打开的抽屉：首份设置到达前只恢复外框，不挂任何卡片、不建媒体会话、不取任务订阅；到达后只挂启用的卡片", async () => {
+  const storage = memoryStorage({ "paseo-companion.drawer": JSON.stringify({ open: true, width: 380, order: [] }) });
+  const { drawer, log, empty, edge } = setup({ storage, settings: null });
+  assert.equal(drawer.isOpen(), true, "外框照常恢复");
+  assert.equal(drawer.diagnostics().settingsReady, false);
+  assert.deepEqual(log.mounts, []);
+  assert.deepEqual(log.connects, []);
+  assert.deepEqual(log.taskLeases, []);
+  assert.equal(empty().hidden, false);
+  assert.match(empty().textContent, /正在读取/);
+  assert.equal(log.shell.entries.get("hongguo").outer.hidden, true, "设置未到时卡片槽位也不显示");
+
+  drawer.setSettings({ usage: true, tasks: false, hongguo: false, emby: true });
+  assert.deepEqual(log.mounts.map((item) => item.id), ["usage"], "只挂启用的卡片");
+  assert.deepEqual(log.connects, [], "红果关闭、Emby 收起：没有媒体会话");
+  assert.deepEqual(log.taskLeases, [], "任务关闭：不取任务订阅");
+  assert.equal(empty().hidden, true);
+
+  drawer.setSettings({ usage: true, tasks: true, hongguo: false, emby: true });
+  assert.deepEqual(log.taskLeases, [["A", "acquire"]], "打开任务时才开始订阅");
+  drawer.setSettings({ usage: true, tasks: false, hongguo: false, emby: true });
+  await tick();
+  assert.deepEqual(log.taskLeases, [["A", "acquire"], ["A", "release"]], "关闭任务时释放订阅");
+  assert.equal(edge.hidden, true);
+});
+
 test("额度 / 任务：首次打开才挂载；任务卡片拿到关闭自身提醒的设置、Paseo threads 与 tasks 提醒入口；额度 status 走数据源", async () => {
   const { drawer, log } = setup();
   assert.equal(log.mounts.length, 0, "抽屉没打开过时不挂任何卡片");
   drawer.open();
-  const usage = log.mounts.find((item) => item.id === "usage");
-  const tasks = log.mounts.find((item) => item.id === "tasks");
+  const usage = mountsOf(log, "usage")[0];
+  const tasks = mountsOf(log, "tasks")[0];
   assert.ok(usage && tasks);
   assert.deepEqual(tasks.ctx.settings, TASKS_CARD_SETTINGS);
   assert.equal(tasks.ctx.settings.alertAttention, "off");
@@ -421,20 +585,42 @@ test("额度 / 任务：首次打开才挂载；任务卡片拿到关闭自身�
   assert.equal(typeof tasks.ctx.attention.notify, "function");
   assert.equal(usage.ctx.attention, undefined, "额度卡片没有提醒能力");
   await usage.ctx.rpc("status", { force: true });
-  assert.deepEqual(log.usage, [true]);
+  assert.deepEqual(log.usage, [["A", true]]);
   await assert.rejects(usage.ctx.rpc("other"), (error) => error.code === "RPC_UNKNOWN_METHOD");
 
-  // 关闭抽屉：额度 / 任务不卸载，只标为不可见；再打开不重挂。
   drawer.close();
   assert.equal(usage.disposed, false);
   assert.deepEqual(usage.visible, [false]);
   drawer.open();
-  assert.equal(log.mounts.filter((item) => item.id === "usage").length, 1);
-  // 设置里关掉：卸载并隐藏。
-  drawer.setSettings({ usage: false });
+  assert.equal(mountsOf(log, "usage").length, 1);
+  drawer.setSettings({ ...ALL_ON, usage: false });
   await tick();
   assert.equal(usage.disposed, true);
   assert.equal(log.shell.entries.get("usage").outer.hidden, true);
+});
+
+test("R[08] 卡片每次挂载都取当前语言：切换界面语言后重新展开的卡片用新语言", async () => {
+  let current = "zh-CN";
+  const env = createEnv();
+  const log = { mounts: [], connects: [], releases: [], stops: [], focus: [], usage: [], taskLeases: [], errors: [], slowDispose: [] };
+  const handlers = new Map();
+  const drawer = createCompanionDrawer({
+    document: env.doc, storage: memoryStorage(), locale: () => current, settings: ALL_ON,
+    cards: [fakeCard("usage", log), fakeCard("hongguo", log, { media: true })],
+    createShell: fakeShell(log), createAttentionLayer: fakeLayer(log),
+    createMediaRpc: ({ transport }) => (operation, params) => transport({ operation, params }),
+    sources: makeSources(log, handlers)
+  });
+  drawer.open();
+  handlers.get("hongguo").ready("s1");
+  assert.equal(mountsOf(log, "hongguo")[0].ctx.locale, "zh-CN");
+  current = "en";
+  log.shell.entries.get("hongguo").setCollapsed(true);
+  await tick();
+  log.shell.entries.get("hongguo").setCollapsed(false);
+  handlers.get("hongguo").ready("s2");
+  assert.equal(mountsOf(log, "hongguo")[1].ctx.locale, "en");
+  await drawer.dispose();
 });
 
 test("媒体会话：红果展开即连接，Emby 收起不连；同一 session 不重挂、新 session 重挂；折叠 / 关抽屉 / 关设置都立即 media.release", async () => {
@@ -442,27 +628,25 @@ test("媒体会话：红果展开即连接，Emby 收起不连；同一 session 
   drawer.open();
   assert.deepEqual(log.connects.map(([card]) => card), ["hongguo"]);
   const [, firstTarget] = log.connects[0];
-  assert.equal(log.mounts.some((item) => item.id === "hongguo"), false, "ready 之前只显示连接中");
+  assert.equal(mountsOf(log, "hongguo").length, 0, "ready 之前只显示连接中");
   handlers.get("hongguo").ready("s1");
-  assert.equal(log.mounts.filter((item) => item.id === "hongguo").length, 1);
+  assert.equal(mountsOf(log, "hongguo").length, 1);
   handlers.get("hongguo").ready("s1");
-  assert.equal(log.mounts.filter((item) => item.id === "hongguo").length, 1, "宽限期内重连（同一 session）不重挂，播放不中断");
+  assert.equal(mountsOf(log, "hongguo").length, 1, "宽限期内重连（同一 session）不重挂，播放不中断");
   handlers.get("hongguo").ready("s2");
-  assert.equal(log.mounts.filter((item) => item.id === "hongguo").length, 2, "会话被回收重建（新 session）重挂卡片");
-  assert.equal(log.mounts.filter((item) => item.id === "hongguo")[0].disposed, true);
+  await tick();
+  assert.equal(mountsOf(log, "hongguo").length, 2, "会话被回收重建（新 session）重挂卡片");
+  assert.equal(mountsOf(log, "hongguo")[0].disposed, true);
 
-  // 折叠红果：卸载播放器 → media.release → 结束订阅。
   log.shell.entries.get("hongguo").setCollapsed(true);
   await tick();
-  assert.deepEqual(log.releases, [["hongguo", firstTarget]]);
-  assert.deepEqual(log.stops, [["hongguo", firstTarget]]);
-  assert.equal(log.mounts.filter((item) => item.id === "hongguo")[1].disposed, true);
-  // 重新展开：新 targetId。
+  assert.deepEqual(log.releases, [["hongguo", firstTarget, "A"]]);
+  assert.deepEqual(log.stops, [["hongguo", firstTarget, "A"]]);
+  assert.equal(mountsOf(log, "hongguo")[1].disposed, true);
   log.shell.entries.get("hongguo").setCollapsed(false);
   const secondTarget = drawer.diagnostics().cards.hongguo.targetId;
   assert.ok(secondTarget && secondTarget !== firstTarget);
 
-  // 展开 Emby、关抽屉：两个会话都释放。
   log.shell.entries.get("emby").setCollapsed(false);
   assert.deepEqual(log.connects.map(([card]) => card), ["hongguo", "hongguo", "emby"]);
   drawer.close();
@@ -470,16 +654,94 @@ test("媒体会话：红果展开即连接，Emby 收起不连；同一 session 
   assert.deepEqual(log.releases.slice(1).map(([card]) => card).sort(), ["emby", "hongguo"]);
   assert.equal(drawer.diagnostics().cards.hongguo.targetId, null);
 
-  // 设置里关掉正在播放的红果：立即释放。
   drawer.open();
+  await tick();
   handlers.get("hongguo").ready("s3");
   const releasesBefore = log.releases.length;
-  drawer.setSettings({ hongguo: false });
+  drawer.setSettings({ ...ALL_ON, hongguo: false });
   await tick();
   assert.equal(log.releases.length, releasesBefore + 1);
   assert.equal(log.releases.at(-1)[0], "hongguo");
   assert.equal(log.shell.entries.get("hongguo").outer.hidden, true);
   assert.equal(log.connects.filter(([card]) => card === "hongguo").length, 3, "关闭后不再连接");
+});
+
+test("R[02] 会话换代：旧播放器的异步 dispose 结束（清空根节点）之后才挂新播放器，新播放器不会被清掉", async () => {
+  const { drawer, log, handlers } = setup();
+  drawer.open();
+  handlers.get("hongguo").ready("s1");
+  const root = log.shell.entries.get("hongguo").root;
+  const first = mountsOf(log, "hongguo")[0];
+  assert.deepEqual(root.children.map((node) => node.id), [first.marker.id]);
+  const slow = deferred();
+  log.slowDispose.push(slow);
+  handlers.get("hongguo").ready("s2");
+  handlers.get("hongguo").ready("s3");
+  await tick();
+  assert.equal(mountsOf(log, "hongguo").length, 1, "旧实例还在卸载：新实例先不挂");
+  slow.resolve();
+  await tick();
+  await tick();
+  const mounted = mountsOf(log, "hongguo");
+  assert.equal(mounted.length, 2, "连续两次换代只挂最新一代");
+  assert.deepEqual(root.children.map((node) => node.id), [mounted[1].marker.id], "根节点里是新播放器，没有被旧实例清空");
+  assert.equal(drawer.diagnostics().cards.hongguo.mounted, true);
+
+  // 收起后立刻展开：上一代还没卸载完时新会话等它结束再挂，同样不会被清空。
+  const slow2 = deferred();
+  log.slowDispose.push(slow2);
+  log.shell.entries.get("hongguo").setCollapsed(true);
+  log.shell.entries.get("hongguo").setCollapsed(false);
+  assert.equal(log.connects.filter(([card]) => card === "hongguo").length, 1, "上一代卸载完成前不建新会话");
+  slow2.resolve();
+  await tick();
+  await tick();
+  assert.equal(log.connects.filter(([card]) => card === "hongguo").length, 2);
+  handlers.get("hongguo").ready("s9");
+  await tick();
+  const latest = mountsOf(log, "hongguo").at(-1);
+  assert.deepEqual(root.children.map((node) => node.id), [latest.marker.id]);
+});
+
+test("R[06] 关闭抽屉后立即卸载：dispose 一直等到折叠 / 关闭时发起的 media.release 完成；重复调用返回同一个 Promise", async () => {
+  const gate = deferred();
+  const { drawer, log, handlers } = setup({ releaseGate: gate });
+  drawer.open();
+  handlers.get("hongguo").ready("s1");
+  drawer.close();
+  assert.equal(drawer.diagnostics().inflight > 0, true, "关闭时发起的释放在进行中");
+  let finished = false;
+  const disposing = drawer.dispose();
+  assert.equal(drawer.dispose(), disposing, "重复 stop 等同一批清理");
+  void disposing.then(() => { finished = true; });
+  await tick();
+  await tick();
+  assert.equal(finished, false, "media.release 没完成之前 dispose 不报告结束");
+  assert.deepEqual(log.releases, []);
+  gate.resolve();
+  await disposing;
+  assert.equal(finished, true);
+  assert.equal(log.releases.length, 1);
+  assert.equal(log.stops.length, 1);
+});
+
+test("换 host（setSources）：释放原 host 的媒体会话与任务订阅（发给原 host），再按新 host 的数据源与设置挂载", async () => {
+  const { drawer, log, handlers } = setup();
+  drawer.open();
+  handlers.get("hongguo").ready("s1");
+  const [, targetA] = log.connects[0];
+  const handlersB = new Map();
+  const sourcesB = makeSources(log, handlersB, { tag: "B" });
+  const done = drawer.setSources(sourcesB, { usage: true, tasks: true, hongguo: true, emby: false });
+  await done;
+  await tick();
+  assert.deepEqual(log.releases, [["hongguo", targetA, "A"]], "原 host 的会话释放发给原 host");
+  assert.deepEqual(log.taskLeases, [["A", "acquire"], ["A", "release"], ["B", "acquire"]]);
+  assert.equal(log.connects.at(-1)[2], "B", "红果在新 host 上重新连接");
+  const usage = mountsOf(log, "usage").at(-1);
+  await usage.ctx.rpc("status", {});
+  assert.deepEqual(log.usage.at(-1), ["B", false]);
+  assert.equal(log.shell.entries.get("emby").outer.hidden, true, "用新 host 的设置");
 });
 
 test("媒体会话出错：卡片显示错误、释放会话，不留半挂的播放器", async () => {
@@ -492,7 +754,7 @@ test("媒体会话出错：卡片显示错误、释放会话，不留半挂的�
   assert.equal(drawer.diagnostics().cards.hongguo.mounted, false);
 });
 
-test("单一提醒来源：companion.attention 事件经提醒层显示；有 agentId 才带「去处理」，点了切到对应 Agent", () => {
+test("单一提醒来源：companion.attention 事件经提醒层显示；有 agentId 才带「去处理」，点了走发出提醒的 host", () => {
   const { drawer, log } = setup();
   assert.equal(drawer.notify({ id: "perm:a1:1", kind: "permission", agentId: "a1", title: "部署", body: "等你审批", pause: true }), true);
   const [notice] = log.layer.notices;
@@ -503,18 +765,21 @@ test("单一提醒来源：companion.attention 事件经提醒层显示；有 ag
   assert.equal(notice.key, "a1");
   assert.equal(notice.action.label, "去处理");
   notice.action.run();
-  assert.deepEqual(log.focus, ["a1"]);
+  assert.deepEqual(log.focus, [["A", "a1"]]);
+  const viaB = [];
+  drawer.notify({ id: "perm:b1:1", kind: "permission", agentId: "b1", title: "B", body: "" }, (agentId) => viaB.push(agentId));
+  log.layer.notices[1].action.run();
+  assert.deepEqual(viaB, ["b1"], "提醒来自另一个 host 时用它自己的跳转");
   drawer.notify({ id: "done:a2:1", kind: "done", agentId: "a2", title: "补单测", body: "完成" });
-  assert.equal(log.layer.notices[1].tone, "done");
-  assert.equal(log.layer.notices[1].sticky, false);
+  assert.equal(log.layer.notices[2].tone, "done");
+  assert.equal(log.layer.notices[2].sticky, false);
   drawer.notify({ id: "test:1", kind: "permission", title: "测试提醒", body: "" });
-  assert.equal(log.layer.notices[2].action, null, "测试提醒（没有 agentId）不显示「去处理」");
+  assert.equal(log.layer.notices[3].action, null, "测试提醒（没有 agentId）不显示「去处理」");
   assert.equal(drawer.notify({ kind: "done" }), false, "没有 id 的事件忽略");
 });
 
 test("顶栏在场 / 主题：有顶栏按钮时用推送的主题、不显示呼出条；没有时显示右边缘呼出条并按页面背景采样亮暗", () => {
-  const { env, drawer, edge } = setup({ env: { background: "rgb(255, 255, 255)" } });
-  const host = env.doc.getElementById(DRAWER_HOST_ID);
+  const { env, drawer, edge, host } = setup({ env: { background: "rgb(255, 255, 255)" } });
   assert.equal(edge.hidden, false, "还没有顶栏组件登记时显示呼出条");
   assert.equal(env.intervals.size, 1, "没有顶栏推送时定时采样页面背景");
   assert.equal(host.style.getPropertyValue("color-scheme"), "light", "白底页面用亮色");
@@ -527,7 +792,6 @@ test("顶栏在场 / 主题：有顶栏按钮时用推送的主题、不显示�
   assert.equal(host.style.getPropertyValue("color-scheme"), "dark", "顶栏推送的主题优先");
   assert.equal(host.style.getPropertyValue("--cc-card-bg"), "#212423", "卡片底色映射自 theme.colors.surface1");
 
-  // 进入设置页（顶栏图标卸载）：推送的暗色与白底页面不一致 → 改用采样兜底。
   drawer.setHeaderPresent(false);
   assert.equal(host.style.getPropertyValue("color-scheme"), "light");
   assert.equal(edge.hidden, false);
@@ -536,28 +800,46 @@ test("顶栏在场 / 主题：有顶栏按钮时用推送的主题、不显示�
   assert.equal(edge.hidden, true, "打开后呼出条隐藏");
 });
 
+test("R[10] 无顶栏页的主题采样：优先宿主主题变量与 #root 里应用自己的表面，不被 body 上按系统偏好给的底色带偏", () => {
+  // 系统深色（body 是 index.html 按 prefers-color-scheme 给的 #181b1a），应用主题是浅色。
+  const a = setup({ env: { background: "rgb(24, 27, 26)", prefersDark: true } });
+  const appSurface = a.env.doc.createElement("div");
+  appSurface.computed = { backgroundColor: "rgb(255, 255, 255)" };
+  a.env.root.append(appSurface);
+  a.drawer.setHeaderPresent(true);
+  a.drawer.setHeaderPresent(false);
+  assert.equal(a.host.style.getPropertyValue("color-scheme"), "light", "#root 里的应用表面优先于 body");
+
+  const b = setup({ env: { background: "rgb(24, 27, 26)", prefersDark: true } });
+  b.env.rootVars.set("--colors-surface0", "#fafafa");
+  b.drawer.setHeaderPresent(true);
+  b.drawer.setHeaderPresent(false);
+  assert.equal(b.host.style.getPropertyValue("color-scheme"), "light", "宿主主题变量最优先");
+
+  const c = setup({ env: { background: "rgba(0, 0, 0, 0)", prefersDark: false } });
+  assert.equal(c.host.style.getPropertyValue("color-scheme"), "light", "什么都采样不到时看系统偏好");
+});
+
 test("卸载零残留：移除宿主节点、让位样式与 #root 属性、监听、定时器、观察器；释放全部媒体会话与任务订阅", async () => {
-  const { env, drawer, log, handlers } = setup();
+  const { env, drawer, log, handlers } = setup({ env: { overlayRoot: true } });
   drawer.open();
   handlers.get("hongguo").ready("s1");
   assert.ok(env.win.listenerCount() > 0);
   const done = drawer.dispose();
-  // 同步部分：DOM、样式、属性、监听立即消失（热重载时新抽屉马上就能建）。
   assert.equal(env.doc.getElementById(DRAWER_HOST_ID), null);
   assert.equal(env.doc.getElementById(ROOM_STYLE_ID), null);
   assert.equal(env.root.hasAttribute(ROOM_ATTR), false);
   assert.equal(env.win.listenerCount(), 0);
   assert.equal(env.intervals.size, 0);
   assert.equal(env.frames.size, 0);
-  assert.ok(env.observers.every((observer) => !observer.active));
+  assert.ok(env.observers.every((observer) => !observer.active), "body 与 #overlay-root 的观察器都断开");
   await done;
   assert.equal(log.releases.length, 1);
   assert.equal(log.stops.length, 1);
   assert.ok(log.mounts.every((item) => item.disposed));
   assert.equal(log.layer.disposed, true);
   assert.equal(log.shell.disposed, true);
-  assert.equal(log.tasksDisposed, 1);
-  // 卸载后的调用都是空操作。
+  assert.deepEqual(log.taskLeases, [["A", "acquire"], ["A", "release"]], "任务订阅还回去");
   drawer.open();
   assert.equal(drawer.isOpen(), false);
   assert.equal(drawer.notify({ id: "x", kind: "done" }), false);

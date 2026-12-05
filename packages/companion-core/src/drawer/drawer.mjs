@@ -7,11 +7,12 @@
 //   - 自有界面不依赖宿主：抽屉、呼出条都在自己的 ShadowRoot 里，宿主结构全变了也照样能开；
 //   - 让位只在 #root 上增删 data-companion-room 属性 + 自有 <style>，写入后同步读回位置（probeRoom），
 //     没生效就撤销并降级为浮层；不改写原生 style / class；
-//   - 层级低于宿主的下拉菜单（1000）与 Modal / Command Center（9999）。
+//   - 层级在宿主 #overlay-root（Paseo 0.19 的菜单 / Popover / Modal / Command Center 全部 portal 到这里，fixed + z-index 1）
+//     之下：抽屉 z-index 1 且在 DOM 里排在 #overlay-root 之前，任何宿主浮层都盖在抽屉上面。
 //
 // 依赖全部注入（cards / createShell / createAttentionLayer / createMediaRpc / sources），Node 里可以用替身测试。
 import { mountCardInRoot } from "../card-host.mjs";
-import { drawerThemeVariables, fallbackThemeColors, isDarkColor } from "../theme.mjs";
+import { drawerThemeVariables, fallbackThemeColors, isDarkColor, parseColor } from "../theme.mjs";
 import {
   DRAWER_HOST_ID,
   DRAWER_Z_INDEX,
@@ -35,6 +36,8 @@ const DEFAULT_COLLAPSED = ["emby"];
 /** 任务看板卡片自身的提醒全部关闭：审批与完成提醒只由插件后台 companion.attention 一路推送，避免重复。 */
 export const TASKS_CARD_SETTINGS = Object.freeze({ alertAttention: "off", alertDone: "off", switcher: false, switcherAll: false, autoAdd: false });
 const THEME_POLL_MS = 3000;
+/** Paseo 0.19 把所有锚定菜单、Popover、Modal、Command Center portal 到这里（position:fixed; z-index:1）。 */
+const OVERLAY_ROOT_ID = "overlay-root";
 
 const BRAND_SVG = '<svg viewBox="0 0 16 16" aria-hidden="true"><rect x="2.25" y="2.25" width="4.75" height="4.75" rx="1.4"/><rect x="2.25" y="9" width="4.75" height="4.75" rx="1.4"/><rect x="9" y="9" width="4.75" height="4.75" rx="1.4"/><path d="M11.4 1.9c.2 1.55.8 2.15 2.35 2.35-1.55.2-2.15.8-2.35 2.35-.2-1.55-.8-2.15-2.35-2.35 1.55-.2 2.15-.8 2.35-2.35Z"/></svg>';
 const GEAR_SVG = '<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M2.5 5h5.25m3.5 0h2.25M2.5 11h2.25m3.5 0h5.25"/><circle cx="9.5" cy="5" r="1.75"/><circle cx="6.5" cy="11" r="1.75"/></svg>';
@@ -51,7 +54,6 @@ const CHROME_STYLE = `
   .panel:not([data-open]){display:none}
   .panel[data-mode=overlay]{top:${OVERLAY_TOP}px;border-top:1px solid var(--cc-drawer-border,rgba(0,0,0,.1));border-top-left-radius:12px;
     box-shadow:var(--cc-drawer-shadow,-14px 0 32px rgba(15,23,42,.14));overflow:hidden}
-  .panel[data-mode=overlay][data-host-overlay]{pointer-events:none}
   .bar{flex:none;display:flex;align-items:center;gap:2px;height:40px;padding:0 6px 0 14px;user-select:none;-webkit-user-select:none;
     -webkit-app-region:drag}
   .panel[data-mode=overlay] .bar{-webkit-app-region:no-drag}
@@ -97,40 +99,51 @@ function createTargetId(random = Math.random, now = Date.now) {
 
 /**
  * options:
- *   document, storage（localStorage）, locale（"zh-CN" | "en"）
+ *   document, storage（localStorage）, locale（"zh-CN" | "en"，或返回它的函数：每次挂卡片时取当前语言）
  *   cards: [{ id, manifest, mount, media? }]；createShell / createAttentionLayer：原版外壳与提醒层；
  *   createMediaRpc({ cardId, transport, signal })：媒体卡片的 rpc（二进制 / 清理方法通道）
- *   sources:
+ *   sources（可用 setSources 换成另一个 host 的数据源）:
  *     usage({ force }) → Promise<额度卡片数据>
- *     tasks: { rpc(method, params, options), threads }（任务看板的数据源）
+ *     tasks: { acquire() → { rpc, threads }, release() }（任务卡片挂载时取、卸载时还；也接受直接的 { rpc, threads }）
  *     media: { connect(card, targetId, { ready(session), error(err) }) → stop,
  *              call({ card, targetId, operation, params, binary, signal }) → Promise, release(card, targetId) → Promise }
  *     focusAgent(agentId)：提醒里的「去处理」
- *   settings：插件设置（usage / tasks / hongguo / emby 开关）；theme：Paseo theme.colors
- *   openSettings()：齿轮；onError(error)
+ *   settings：插件设置（usage / tasks / hongguo / emby 开关）。不传时在首份设置到达（setSettings）之前只恢复抽屉外框，不挂任何卡片。
+ *   theme：Paseo theme.colors；openSettings()：齿轮；onError(error)
  */
 export function createCompanionDrawer(options = {}) {
   const doc = options.document ?? globalThis.document;
   const win = doc.defaultView ?? globalThis;
-  const locale = options.locale === "en" ? "en" : "zh-CN";
-  const t = (zh, en) => (locale === "en" ? en : zh);
-  const sources = options.sources ?? {};
+  const localeOf = () => {
+    let value = options.locale;
+    if (typeof value === "function") { try { value = value(); } catch { value = null; } }
+    return value === "en" ? "en" : "zh-CN";
+  };
+  // 外框文案在创建时定语言；卡片每次挂载都取当前语言（重新展开即换成新语言）。
+  const chromeLocale = localeOf();
+  const t = (zh, en) => (chromeLocale === "en" ? en : zh);
+  let sources = options.sources ?? {};
   const report = (error) => { try { options.onError?.(error); } catch {} };
   const store = prefixedStorage(options.storage ?? win.localStorage);
   if (store.getItem(COLLAPSE_KEY) === null) store.setItem(COLLAPSE_KEY, JSON.stringify(DEFAULT_COLLAPSED));
   const prefs = readDrawerPrefs(store);
   const cards = (options.cards ?? []).filter((card) => card?.id && card.manifest && typeof card.mount === "function");
   let order = orderCards(cards.map((card) => card.id), prefs.order);
-  let width = clampDrawerWidth(prefs.width, win.innerWidth);
+  // 用户选的宽度（只在拖拽 / setWidth 时变）与当前窗口下实际使用的宽度分开：窗口变窄只钳位后者。
+  let prefWidth = clampDrawerWidth(prefs.width, Number.POSITIVE_INFINITY);
+  let width = clampDrawerWidth(prefWidth, win.innerWidth);
   let isOpen = false;
   let mode = "overlay";
   let roomFallback = null;
   let headerPresent = false;
   let explicitTheme = options.theme ?? null;
   let appliedTheme = null;
+  let settingsReady = options.settings !== undefined && options.settings !== null;
   let settings = { usage: true, tasks: true, hongguo: true, emby: true, ...(options.settings ?? {}) };
   let disposed = false;
+  let disposing = null;
   let layoutFrame = null;
+  let overlayFrame = null;
   let themeTimer = null;
   let hostOverlay = false;
   let workspaceId = null;
@@ -139,6 +152,14 @@ export function createCompanionDrawer(options = {}) {
   const listen = (target, type, handler, opts) => {
     target?.addEventListener?.(type, handler, opts);
     cleanups.push(() => target?.removeEventListener?.(type, handler, opts));
+  };
+  // 所有进行中的卸载 / 释放（含折叠、关抽屉、换 host 时发起的）：dispose 等它们全部结束。
+  const inflight = new Set();
+  const track = (promise) => {
+    inflight.add(promise);
+    const done = () => inflight.delete(promise);
+    promise.then(done, done);
+    return promise;
   };
 
   // ---------- DOM ----------
@@ -186,7 +207,6 @@ export function createCompanionDrawer(options = {}) {
   const empty = doc.createElement("p");
   empty.className = "empty";
   empty.hidden = true;
-  empty.textContent = t("所有卡片都已在 Agent Companion 设置里关闭", "All cards are turned off in Agent Companion settings");
   panel.append(resize, bar, scroller);
   const edge = doc.createElement("button");
   edge.type = "button";
@@ -200,11 +220,12 @@ export function createCompanionDrawer(options = {}) {
   const states = new Map();
   const entryOf = (state) => state.entry;
   const isCollapsed = (state) => Boolean(entryOf(state)?.collapsed);
+  const isEnabled = (state) => settingsReady && state.enabled;
   const shell = options.createShell({
     document: doc,
     hostId: "agent-companion-drawer-shell",
     storage: store,
-    locale,
+    locale: chromeLocale,
     onCollapse: (id) => { if (!disposed) syncCard(states.get(id)); }
   });
   const shellExtra = doc.createElement("style");
@@ -212,62 +233,105 @@ export function createCompanionDrawer(options = {}) {
   shell.root.append(shellExtra);
   scroller.append(shell.host, empty);
   // 提醒层的主题变量从抽屉宿主镜像（宿主上写的就是 --cc-* 变量）。
-  const layer = options.createAttentionLayer({ document: doc, source: host, onError: report, locale });
+  const layer = options.createAttentionLayer({ document: doc, source: host, onError: report, locale: chromeLocale });
   const alerts = layer.forCard("companion");
 
   for (const card of cards) {
-    const state = { id: card.id, card, entry: null, handle: null, media: null, enabled: settings[card.id] !== false, error: null };
+    const state = { id: card.id, card, entry: null, handle: null, lease: null, media: null, teardown: null, resync: false, enabled: settings[card.id] !== false };
     state.entry = shell.add(card.manifest, () => retry(state));
     states.set(card.id, state);
     wireDrag(state);
   }
   shell.reorder(order);
-  doc.body.append(host);
+  placeHost();
+
+  // ---------- 卸载串行化 ----------
+  // 同一张卡片的根节点上，上一代实例的异步 dispose 结束（它最后会清空根节点）之前不挂下一代，
+  // 否则旧实例会把新播放器清掉。
+  function teardown(state, handle) {
+    if (!handle) return state.teardown ?? Promise.resolve();
+    const previous = state.teardown ?? Promise.resolve();
+    const current = previous.then(() => handle.dispose()).catch(report);
+    state.teardown = current;
+    track(current);
+    current.then(() => { if (state.teardown === current) state.teardown = null; });
+    return current;
+  }
+  /** 上一代卸载完成后重新按当前状态同步这张卡片（只排一次）。 */
+  function resyncAfterTeardown(state) {
+    if (state.resync || !state.teardown) return;
+    state.resync = true;
+    state.teardown.then(() => {
+      state.resync = false;
+      if (!disposed) syncCard(state);
+    });
+  }
 
   // ---------- 卡片挂载 ----------
-
-  function cardRpc(state) {
+  function cardRpc(state, taskSource) {
     if (state.id === "usage") {
-      return (method, params) => (method === "status" && typeof sources.usage === "function"
-        ? sources.usage({ force: params?.force === true })
+      const usage = sources.usage;
+      return (method, params) => (method === "status" && typeof usage === "function"
+        ? usage({ force: params?.force === true })
         : Promise.reject(Object.assign(new Error(`不支持的方法：${method}`), { code: "RPC_UNKNOWN_METHOD" })));
     }
-    if (state.id === "tasks") return sources.tasks?.rpc;
+    if (state.id === "tasks") return taskSource?.rpc;
     return null;
   }
 
+  /** 任务数据源按需取用：卡片挂载时 acquire（开始订阅），卸载时 release（结束订阅）。 */
+  function acquireTasks() {
+    const source = sources.tasks;
+    if (!source) return { source: null, release: null };
+    if (typeof source.acquire !== "function") return { source, release: null };
+    const lease = source.acquire();
+    let released = false;
+    return { source: lease, release: () => { if (!released) { released = true; source.release?.(); } } };
+  }
+
   function mountPlain(state) {
-    if (state.handle || !state.enabled) return;
+    if (state.handle || !isEnabled(state)) return;
+    if (state.teardown) { resyncAfterTeardown(state); return; }
     const entry = entryOf(state);
+    let lease = null;
     try {
       entry.clearError();
+      if (state.id === "tasks") lease = acquireTasks();
       state.handle = mountCardInRoot(entry.root, {
         definition: state.card,
-        locale,
+        locale: localeOf(),
         storage: options.storage ?? win.localStorage,
-        rpc: cardRpc(state),
-        visible: isOpen,
+        rpc: cardRpc(state, lease?.source),
+        visible: isOpen && !isCollapsed(state),
         requestOpen: () => api.open(),
         onHeader: (header) => entry.setHeader(header),
         onError: report,
         ...(state.id === "tasks"
-          ? { settings: TASKS_CARD_SETTINGS, threads: sources.tasks?.threads, attention: (effects) => layer.forCard("tasks", effects) }
+          ? { settings: TASKS_CARD_SETTINGS, threads: lease?.source?.threads, attention: (effects) => layer.forCard("tasks", effects) }
           : {})
       });
+      state.lease = lease?.release ?? null;
       state.unobserve = layer.observe(entry.root);
     } catch (error) {
       state.handle = null;
+      try { lease?.release?.(); } catch {}
       entry.showError(error);
       report(error);
     }
   }
 
-  async function unmountPlain(state) {
+  function unmountPlain(state) {
     const handle = state.handle;
+    const lease = state.lease;
     state.handle = null;
+    state.lease = null;
     state.unobserve?.();
     state.unobserve = null;
-    if (handle) await handle.dispose();
+    if (!handle) {
+      try { lease?.(); } catch (error) { report(error); }
+      return state.teardown ?? Promise.resolve();
+    }
+    return track(teardown(state, handle).then(() => { try { lease?.(); } catch (error) { report(error); } }));
   }
 
   function waitingText(root, text) {
@@ -279,15 +343,18 @@ export function createCompanionDrawer(options = {}) {
 
   function startMedia(state) {
     if (state.media || !sources.media) return;
+    if (state.teardown) { resyncAfterTeardown(state); return; }
     const entry = entryOf(state);
-    const media = { targetId: createTargetId(), session: null, handle: null, stop: null, unobserve: null };
+    // 会话归属当时的数据源（host）：之后换了 host，释放仍发给原来的 host。
+    const source = sources.media;
+    const media = { targetId: createTargetId(), source, session: null, handle: null, stop: null, unobserve: null, gen: 0 };
     state.media = media;
     entry.clearError();
     waitingText(entry.root, t("正在连接…", "Connecting…"));
     const ready = (session) => {
       if (state.media !== media || disposed) return;
       // 宽限期内重连是同一个 session：卡片继续播放；会话被回收后重建会换新值，重挂卡片。
-      if (media.session === session && media.handle) return;
+      if (media.session === session) return;
       media.session = session;
       remountMedia(state, media);
     };
@@ -298,7 +365,7 @@ export function createCompanionDrawer(options = {}) {
       report(error);
     };
     try {
-      media.stop = sources.media.connect(state.id, media.targetId, { ready, error: failed });
+      media.stop = source.connect(state.id, media.targetId, { ready, error: failed });
     } catch (error) {
       failed(error);
     }
@@ -309,71 +376,83 @@ export function createCompanionDrawer(options = {}) {
     const previous = media.handle;
     media.handle = null;
     media.unobserve?.();
-    if (previous) void previous.dispose();
-    try {
-      media.handle = mountCardInRoot(entry.root, {
-        definition: state.card,
-        locale,
-        storage: options.storage ?? win.localStorage,
-        createRpc: (signal) => options.createMediaRpc({
-          cardId: state.id,
-          signal,
-          transport: ({ operation, params, binary, signal: requestSignal }) =>
-            sources.media.call({ card: state.id, targetId: media.targetId, operation, params, binary, signal: requestSignal })
-        }),
-        onHeader: (header) => entry.setHeader(header),
-        confirmAction: (request) => Promise.resolve(Boolean(win.confirm?.([request?.title, request?.message].filter(Boolean).join("\n\n")))),
-        onError: report
-      });
-      media.unobserve = layer.observe(entry.root);
-    } catch (error) {
-      entry.showError(error);
-      report(error);
-    }
+    media.unobserve = null;
+    const generation = ++media.gen;
+    const mount = () => {
+      if (state.media !== media || media.gen !== generation || disposed) return;
+      try {
+        media.handle = mountCardInRoot(entry.root, {
+          definition: state.card,
+          locale: localeOf(),
+          storage: options.storage ?? win.localStorage,
+          createRpc: (signal) => options.createMediaRpc({
+            cardId: state.id,
+            signal,
+            transport: ({ operation, params, binary, signal: requestSignal }) =>
+              media.source.call({ card: state.id, targetId: media.targetId, operation, params, binary, signal: requestSignal })
+          }),
+          onHeader: (header) => entry.setHeader(header),
+          confirmAction: (request) => Promise.resolve(Boolean(win.confirm?.([request?.title, request?.message].filter(Boolean).join("\n\n")))),
+          onError: report
+        });
+        media.unobserve = layer.observe(entry.root);
+      } catch (error) {
+        entry.showError(error);
+        report(error);
+      }
+    };
+    // 旧一代播放器先卸载完（它最后清空根节点），再按代次复核后挂新的。
+    if (previous) teardown(state, previous);
+    if (state.teardown) state.teardown.then(mount);
+    else mount();
   }
 
-  /** 收起卡片、关闭抽屉、设置里关掉或卸载：卸载播放器（发出 playback.stop），立即 media.release，结束订阅。 */
-  async function stopMedia(state) {
+  /** 收起卡片、关闭抽屉、设置里关掉、换 host 或卸载：卸载播放器（发出 playback.stop），media.release，结束订阅。 */
+  function stopMedia(state) {
     const media = state.media;
-    if (!media) return;
+    if (!media) return state.teardown ?? Promise.resolve();
     state.media = null;
+    media.gen += 1;
     media.unobserve?.();
+    media.unobserve = null;
     const handle = media.handle;
     media.handle = null;
-    try { await handle?.dispose(); } catch (error) { report(error); }
-    try { await sources.media?.release?.(state.id, media.targetId); } catch (error) { report(error); }
-    try { media.stop?.(); } catch (error) { report(error); }
+    return track(teardown(state, handle).then(async () => {
+      try { await media.source?.release?.(state.id, media.targetId); } catch (error) { report(error); }
+      try { media.stop?.(); } catch (error) { report(error); }
+    }));
   }
 
   /** 一张卡片该处于的状态：媒体卡片只在抽屉开着、启用且展开时挂载；额度 / 任务首次打开后常驻，关闭时只标为不可见。 */
   function syncCard(state) {
     if (!state || disposed) return;
     const entry = entryOf(state);
-    entry.outer.hidden = !state.enabled;
+    const enabled = isEnabled(state);
+    entry.outer.hidden = !enabled;
     if (state.card.media) {
-      if (state.enabled && isOpen && !isCollapsed(state)) startMedia(state);
+      if (enabled && isOpen && !isCollapsed(state)) startMedia(state);
       else void stopMedia(state);
       return;
     }
-    if (!state.enabled) { void unmountPlain(state); return; }
+    if (!enabled) { void unmountPlain(state); return; }
     if (isOpen) mountPlain(state);
     state.handle?.setVisible(isOpen && !isCollapsed(state));
   }
 
   function syncAll() {
     for (const state of states.values()) syncCard(state);
-    const anyEnabled = [...states.values()].some((state) => state.enabled);
-    empty.hidden = anyEnabled;
-    shell.setEmptyState?.({ enabled: anyEnabled, count: [...states.values()].filter((state) => state.enabled).length });
+    const enabledCount = [...states.values()].filter((state) => isEnabled(state)).length;
+    empty.textContent = settingsReady
+      ? t("所有卡片都已在 Agent Companion 设置里关闭", "All cards are turned off in Agent Companion settings")
+      : t("正在读取 Agent Companion 设置…", "Loading Agent Companion settings…");
+    empty.hidden = settingsReady && enabledCount > 0;
+    shell.setEmptyState?.({ enabled: enabledCount > 0, count: enabledCount });
     syncEdge();
   }
 
   function retry(state) {
-    if (state.card.media) {
-      void stopMedia(state).then(() => syncCard(state));
-      return;
-    }
-    void unmountPlain(state).then(() => syncCard(state));
+    const settle = state.card.media ? stopMedia(state) : unmountPlain(state);
+    void settle.then(() => syncCard(state));
   }
 
   // ---------- 拖拽排序 ----------
@@ -422,15 +501,29 @@ export function createCompanionDrawer(options = {}) {
   }
 
   // ---------- 主题 ----------
+  const solid = (value) => (value && parseColor(value) ? value : null);
+  const backgroundOf = (node) => solid(win.getComputedStyle?.(node)?.backgroundColor);
+  /**
+   * 没有顶栏推送时的兜底采样，按可信度：宿主主题变量（Unistyles 写在 :root 上）→ #root 里应用自己的可见表面 →
+   * body（index.html 按系统偏好给的底色，可能与应用主题不一致）→ 由调用方再退到 prefers-color-scheme。
+   */
   function sampleBackground() {
-    const root = doc.getElementById?.("root");
-    const candidates = [doc.body, root, root?.firstElementChild, root?.firstElementChild?.firstElementChild];
-    for (const node of candidates) {
-      if (!node) continue;
-      const color = win.getComputedStyle?.(node)?.backgroundColor;
-      if (color && !/^rgba\(\s*0,\s*0,\s*0,\s*0\s*\)$/i.test(color) && color !== "transparent") return color;
+    const rootStyle = win.getComputedStyle?.(doc.documentElement);
+    for (const name of ["--colors-surface0", "--colors-background"]) {
+      const value = solid(rootStyle?.getPropertyValue?.(name)?.trim());
+      if (value) return value;
     }
-    return null;
+    let level = [doc.getElementById?.("root")].filter(Boolean);
+    for (let depth = 0; depth < 4 && level.length; depth += 1) {
+      const next = [];
+      for (const node of level) {
+        const color = backgroundOf(node);
+        if (color) return color;
+        next.push(...[...(node.children ?? [])].slice(0, 6));
+      }
+      level = next;
+    }
+    return doc.body ? backgroundOf(doc.body) : null;
   }
   function fallbackColors() {
     return fallbackThemeColors({ background: sampleBackground(), prefersDark: Boolean(win.matchMedia?.("(prefers-color-scheme: dark)")?.matches) });
@@ -460,6 +553,26 @@ export function createCompanionDrawer(options = {}) {
   }
   const scheme = win.matchMedia?.("(prefers-color-scheme: dark)");
   listen(scheme, "change", refreshTheme);
+
+  // ---------- 层级：排在宿主 #overlay-root 之前 ----------
+  function overlayRoot() {
+    const node = doc.getElementById?.(OVERLAY_ROOT_ID);
+    return node && node.parentNode === doc.body ? node : null;
+  }
+  /** 抽屉与 #overlay-root 同为 z-index 1，DOM 顺序在前的在下面：保证抽屉在它之前。 */
+  function placeHost() {
+    if (disposed || !doc.body) return;
+    const overlay = overlayRoot();
+    if (!overlay) {
+      if (host.parentNode !== doc.body) doc.body.append(host);
+      return;
+    }
+    for (let node = host.parentNode === doc.body ? host.nextSibling : null; node; node = node.nextSibling) {
+      if (node === overlay) return;
+    }
+    // 只有顺序不对时才移动（移动会让正在播放的视频暂停；宿主正常只会把 #overlay-root 追加在后面）。
+    doc.body.insertBefore(host, overlay);
+  }
 
   // ---------- 布局：宽屏让位 / 窄屏浮层 ----------
   let roomStyle = null;
@@ -491,7 +604,7 @@ export function createCompanionDrawer(options = {}) {
   function applyLayout() {
     if (disposed) return;
     layoutFrame = null;
-    width = clampDrawerWidth(width, win.innerWidth);
+    width = clampDrawerWidth(prefWidth, win.innerWidth);
     panel.style.setProperty("--drawer-w", `${Math.min(width, Math.max(0, win.innerWidth || width))}px`);
     let next = "overlay";
     if (isOpen && canInset(win.innerWidth, width)) next = probeRoom() ? "inset" : "overlay";
@@ -511,16 +624,30 @@ export function createCompanionDrawer(options = {}) {
     layoutFrame = typeof raf === "function" ? raf.call(win, applyLayout) : win.setTimeout(applyLayout, 16);
   }
   function syncEdge() {
-    const anyEnabled = [...states.values()].some((state) => state.enabled);
+    const anyEnabled = !settingsReady || [...states.values()].some((state) => isEnabled(state));
     edge.hidden = isOpen || headerPresent || !anyEnabled;
   }
   listen(win, "resize", scheduleLayout);
 
-  // 浮层模式下宿主弹出 Modal / Command Center / 下拉菜单（body 下 z-index ≥ 1000 的可见层）：抽屉让出指针，
-  // Esc 也留给宿主关它自己的弹层。层级上抽屉本来就在这些弹层之下。
+  // 宿主浮层：#overlay-root 里可见、可交互的菜单 / Popover / Modal / Command Center，或 body 下 z-index ≥ 1000 的可见层
+  // （react-native-web Modal 的 portal）。它们本来就盖在抽屉之上；这里只用来决定 Esc 归谁。
+  function visibleBox(node) {
+    const style = win.getComputedStyle?.(node);
+    if (!style || style.display === "none" || style.visibility === "hidden" || style.pointerEvents === "none" || style.opacity === "0") return false;
+    const rect = node.getBoundingClientRect?.();
+    return Boolean(rect && rect.width > 0 && rect.height > 0);
+  }
   function hostOverlayVisible() {
+    const overlay = overlayRoot();
+    if (overlay) {
+      let seen = 0;
+      for (const node of overlay.querySelectorAll?.("*") ?? []) {
+        if ((seen += 1) > 400) break;
+        if (visibleBox(node)) return true;
+      }
+    }
     for (const node of [...(doc.body?.children ?? [])]) {
-      if (node === host || node.id === "root" || /^(SCRIPT|STYLE|LINK|TEMPLATE)$/.test(node.tagName ?? "")) continue;
+      if (node === host || node === overlay || node.id === "root" || /^(SCRIPT|STYLE|LINK|TEMPLATE)$/.test(node.tagName ?? "")) continue;
       const style = win.getComputedStyle?.(node);
       if (!style || style.display === "none" || style.visibility === "hidden") continue;
       const z = Number.parseInt(style.zIndex, 10);
@@ -531,19 +658,48 @@ export function createCompanionDrawer(options = {}) {
     return false;
   }
   function syncHostOverlay() {
-    hostOverlay = isOpen && mode === "overlay" && hostOverlayVisible();
-    if (hostOverlay) panel.dataset.hostOverlay = ""; else delete panel.dataset.hostOverlay;
+    overlayFrame = null;
+    hostOverlay = isOpen && hostOverlayVisible();
+  }
+  function scheduleOverlaySync() {
+    if (overlayFrame !== null || disposed) return;
+    const raf = win.requestAnimationFrame;
+    overlayFrame = typeof raf === "function" ? raf.call(win, syncHostOverlay) : win.setTimeout(syncHostOverlay, 16);
+  }
+  let watchedOverlay = null;
+  let overlayObserver = null;
+  function watchOverlay() {
+    const overlay = overlayRoot();
+    if (overlay === watchedOverlay) return;
+    overlayObserver?.disconnect();
+    overlayObserver = null;
+    watchedOverlay = overlay;
+    if (!overlay || typeof win.MutationObserver !== "function") return;
+    overlayObserver = new win.MutationObserver(scheduleOverlaySync);
+    overlayObserver.observe(overlay, { childList: true, subtree: true });
   }
   if (typeof win.MutationObserver === "function" && doc.body) {
-    const observer = new win.MutationObserver(() => syncHostOverlay());
+    const observer = new win.MutationObserver(() => {
+      placeHost();
+      watchOverlay();
+      scheduleOverlaySync();
+    });
     observer.observe(doc.body, { childList: true });
-    cleanups.push(() => observer.disconnect());
+    cleanups.push(() => observer.disconnect(), () => { overlayObserver?.disconnect(); overlayObserver = null; });
   }
+  watchOverlay();
 
-  // Esc：只在浮层模式下收起；宿主弹层开着、事件已被处理或焦点在宿主输入框里时不拦。
+  // Esc：只在浮层模式下收起。按下的那一刻（window 捕获阶段，早于宿主任何监听）宿主有浮层开着、或事件已被处理，
+  // 这次 Esc 就归宿主（关它自己的菜单 / 弹窗），一次 Esc 只关最上层。
+  let escForHost = false;
   listen(win, "keydown", (event) => {
-    if (event.key !== "Escape" || !isOpen || mode !== "overlay" || event.defaultPrevented) return;
-    if (hostOverlayVisible()) return;
+    if (event.key === "Escape") escForHost = Boolean(event.defaultPrevented) || hostOverlayVisible();
+  }, true);
+  listen(win, "keydown", (event) => {
+    if (event.key !== "Escape") return;
+    const forHost = escForHost || event.defaultPrevented;
+    escForHost = false;
+    if (forHost || !isOpen || mode !== "overlay") return;
     api.close();
   });
 
@@ -574,8 +730,18 @@ export function createCompanionDrawer(options = {}) {
   listen(gear, "click", () => { try { options.openSettings?.(); } catch (error) { report(error); } });
   listen(edge, "click", () => api.open());
 
+  function applySettings(values) {
+    if (values === null || values === undefined) {
+      settingsReady = false;
+    } else {
+      settingsReady = true;
+      settings = { usage: true, tasks: true, hongguo: true, emby: true, ...values };
+    }
+    for (const state of states.values()) state.enabled = settings[state.id] !== false;
+  }
+
   function persist() {
-    writeDrawerPrefs(store, { open: isOpen, width, order });
+    writeDrawerPrefs(store, { open: isOpen, width: prefWidth, order });
   }
 
   const api = {
@@ -614,17 +780,34 @@ export function createCompanionDrawer(options = {}) {
       refreshTheme();
     },
     setWorkspace(id) { workspaceId = typeof id === "string" ? id : null; },
-    /** 插件设置推送：关掉的卡片立即隐藏并清理（媒体卡片 media.release）。 */
+    /** 插件设置推送：关掉的卡片立即隐藏并清理（媒体卡片 media.release）。null 表示设置尚未到达：只留外框。 */
     setSettings(values) {
-      if (disposed || !values) return;
-      settings = { ...settings, ...values };
-      for (const state of states.values()) state.enabled = settings[state.id] !== false;
+      if (disposed) return;
+      applySettings(values);
       syncAll();
     },
-    /** 插件后台 companion.attention 推来的提醒：只在有媒体播放时显示，pause 级别先暂停再显示「去处理」。 */
-    notify(event) {
+    /**
+     * 换成另一个 host 的数据源：先卸载全部卡片、释放原 host 的媒体会话与任务订阅，再按新数据源重新挂载。
+     * 返回的 Promise 在原 host 的资源全部释放后完成。
+     */
+    setSources(next, nextSettings) {
+      if (disposed) return Promise.resolve();
+      const work = [];
+      for (const state of states.values()) work.push(stopMedia(state), unmountPlain(state));
+      sources = next ?? {};
+      // 同时换成新 host 的设置（undefined 表示不变，null 表示尚未到达），避免先按旧 host 的开关挂一遍。
+      if (nextSettings !== undefined) applySettings(nextSettings);
+      syncAll();
+      return Promise.allSettled(work).then(() => undefined);
+    },
+    /**
+     * 插件后台 companion.attention 推来的提醒：只在有媒体播放时显示，pause 级别先暂停再显示「去处理」。
+     * focus 是发出提醒的那个 host 的跳转（多 host 时提醒可能来自当前没展示的 host）。
+     */
+    notify(event, focus) {
       if (disposed || !event?.id) return false;
       const agentId = typeof event.agentId === "string" && event.agentId ? event.agentId : null;
+      const go = typeof focus === "function" ? focus : sources.focusAgent;
       const attention = event.kind !== "done";
       try {
         return alerts.notify({
@@ -634,8 +817,8 @@ export function createCompanionDrawer(options = {}) {
           text: String(event.body ?? ""),
           pause: event.pause === true,
           sticky: event.kind === "permission" || event.kind === "question",
-          action: agentId && typeof sources.focusAgent === "function"
-            ? { label: t("去处理", "Open"), run: () => { void sources.focusAgent(agentId); } }
+          action: agentId && typeof go === "function"
+            ? { label: t("去处理", "Open"), run: () => { void go(agentId); } }
             : null
         });
       } catch (error) {
@@ -643,9 +826,11 @@ export function createCompanionDrawer(options = {}) {
         return false;
       }
     },
+    /** 用户调宽（拖拽或显式设置）：更新偏好宽度。 */
     setWidth(next, { persist: save = true } = {}) {
       if (disposed) return width;
-      width = clampDrawerWidth(next, win.innerWidth);
+      prefWidth = clampDrawerWidth(next, win.innerWidth);
+      width = prefWidth;
       if (layoutFrame === null) applyLayout(); else scheduleLayout();
       if (save) persist();
       return width;
@@ -654,45 +839,51 @@ export function createCompanionDrawer(options = {}) {
       open: isOpen,
       mode,
       width,
+      prefWidth,
       roomFallback,
       headerPresent,
       hostOverlay,
+      settingsReady,
       workspaceId,
+      inflight: inflight.size,
       order: [...order],
       cards: Object.fromEntries([...states.values()].map((state) => [state.id, {
-        enabled: state.enabled,
+        enabled: isEnabled(state),
         collapsed: isCollapsed(state),
         mounted: Boolean(state.handle || state.media?.handle),
         targetId: state.media?.targetId ?? null
       }]))
     }),
     /**
-     * 停用 / 热重载 / 卸载：先同步移除全部 DOM、样式、#root 属性与监听，再释放媒体会话（media.release）与卡片。
-     * 返回的 Promise 在所有释放请求结束后完成。
+     * 停用 / 热重载 / 卸载：先同步移除全部 DOM、样式、#root 属性与监听，再等所有卸载与 media.release 结束
+     * （包括之前折叠 / 关闭时已经发起、还在进行的）。重复调用返回同一个 Promise。
      */
-    async dispose() {
-      if (disposed) return;
+    dispose() {
+      if (disposing) return disposing;
       disposed = true;
       isOpen = false;
-      if (layoutFrame !== null) {
-        win.cancelAnimationFrame?.(layoutFrame);
-        win.clearTimeout?.(layoutFrame);
-        layoutFrame = null;
+      for (const frame of [layoutFrame, overlayFrame]) {
+        if (frame === null) continue;
+        win.cancelAnimationFrame?.(frame);
+        win.clearTimeout?.(frame);
       }
+      layoutFrame = null;
+      overlayFrame = null;
       if (themeTimer !== null) { win.clearInterval?.(themeTimer); themeTimer = null; }
       for (const cleanup of cleanups.splice(0)) { try { cleanup(); } catch {} }
       clearRoom();
       roomStyle?.remove();
       roomStyle = null;
-      const pending = [];
-      for (const state of states.values()) {
-        pending.push(stopMedia(state), unmountPlain(state));
-      }
+      const work = [];
+      for (const state of states.values()) work.push(stopMedia(state), unmountPlain(state));
       try { layer.dispose(); } catch (error) { report(error); }
       try { shell.dispose(); } catch (error) { report(error); }
       host.remove();
-      try { sources.tasks?.dispose?.(); } catch (error) { report(error); }
-      await Promise.allSettled(pending);
+      disposing = (async () => {
+        await Promise.allSettled(work);
+        while (inflight.size) await Promise.allSettled([...inflight]);
+      })();
+      return disposing;
     }
   };
 

@@ -8,8 +8,11 @@ export const INSET_MIN_VIEWPORT = 900;
 export const INSET_MIN_REMAINING = 560;
 /** 浮层模式从桌面顶栏下方开始，不盖住顶栏按钮。 */
 export const OVERLAY_TOP = 36;
-/** 抽屉与呼出条的层级：低于 Paseo 的下拉菜单 / Popover（1000）与 Modal、Command Center（9999）。 */
-export const DRAWER_Z_INDEX = 900;
+/**
+ * 抽屉与呼出条的层级：与 Paseo 的 #overlay-root（position:fixed; z-index:1，菜单 / Popover / Modal / Command Center
+ * 全部 portal 在里面）同级且在 DOM 中排在它之前，因此任何宿主浮层都盖在抽屉上面；同时仍高于 #root 里的普通内容。
+ */
+export const DRAWER_Z_INDEX = 1;
 /** 本机偏好（展开态、宽度、卡片顺序、折叠态）的 localStorage 前缀，与 Codex 注入版的 key 分开。 */
 export const STORAGE_PREFIX = "paseo-companion.";
 export const PREFS_KEY = "drawer";

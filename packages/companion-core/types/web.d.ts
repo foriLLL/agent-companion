@@ -82,14 +82,21 @@ export interface CompanionDrawerMediaHandlers {
   error(error: unknown): void;
 }
 
+export interface CompanionDrawerTaskSource {
+  rpc(method: string, params?: unknown, options?: { signal?: AbortSignal; timeoutMs?: number }): Promise<unknown>;
+  readonly threads: unknown;
+}
+
 export interface CompanionDrawerSources {
   /** 额度卡片的数据（cards/usage/renderer.mjs 的数据形状，可带 providers / notes）。 */
   usage?(input: { force: boolean }): Promise<unknown>;
-  /** 任务看板的数据源：与 Codex 注入版任务卡片后台同名的方法（list / watch / remove …）与 threads 接口。 */
+  /**
+   * 任务看板的数据源：任务卡片挂载时 acquire（开始订阅），卸载时 release（结束订阅）。
+   * 取到的对象提供与 Codex 注入版任务卡片后台同名的方法（list / watch / remove …）与 threads 接口。
+   */
   tasks?: {
-    rpc(method: string, params?: unknown, options?: { signal?: AbortSignal; timeoutMs?: number }): Promise<unknown>;
-    readonly threads: unknown;
-    dispose?(): void;
+    acquire(): CompanionDrawerTaskSource;
+    release(): void;
   };
   media?: {
     connect(card: CompanionCardId, targetId: string, handlers: CompanionDrawerMediaHandlers): () => void;
@@ -117,8 +124,10 @@ export interface CreateCompanionDrawerOptions {
   /** 浏览器 document；插件 tsconfig 不带 DOM 库，这里用 unknown。 */
   readonly document?: unknown;
   readonly storage?: unknown;
-  readonly locale?: "zh-CN" | "en";
-  readonly sources: CompanionDrawerSources;
+  /** 固定语言，或每次挂卡片时调用以取当前语言。 */
+  readonly locale?: "zh-CN" | "en" | (() => "zh-CN" | "en");
+  readonly sources?: CompanionDrawerSources;
+  /** 不传时在首份 setSettings 之前只恢复抽屉外框，不挂任何卡片。 */
   readonly settings?: CompanionDrawerSettings;
   readonly theme?: CompanionThemeColors | null;
   readonly openSettings?: () => void;
@@ -129,9 +138,12 @@ export interface CompanionDrawerDiagnostics {
   readonly open: boolean;
   readonly mode: "inset" | "overlay";
   readonly width: number;
+  readonly prefWidth: number;
   readonly roomFallback: string | null;
   readonly headerPresent: boolean;
   readonly hostOverlay: boolean;
+  readonly settingsReady: boolean;
+  readonly inflight: number;
   readonly workspaceId: string | null;
   readonly order: readonly string[];
   readonly cards: Readonly<Record<string, { enabled: boolean; collapsed: boolean; mounted: boolean; targetId: string | null }>>;
@@ -145,8 +157,11 @@ export interface CompanionDrawer {
   setTheme(colors: CompanionThemeColors): void;
   setHeaderPresent(present: boolean): void;
   setWorkspace(workspaceId: string | null): void;
-  setSettings(values: CompanionDrawerSettings): void;
-  notify(event: CompanionAttentionEvent): boolean;
+  setSettings(values: CompanionDrawerSettings | null): void;
+  /** 换成另一个 host 的数据源；原 host 的资源全部释放后完成。 */
+  setSources(sources: CompanionDrawerSources | null, settings?: CompanionDrawerSettings | null): Promise<void>;
+  /** focus：发出提醒的 host 的「去处理」。 */
+  notify(event: CompanionAttentionEvent, focus?: (agentId: string) => unknown): boolean;
   setWidth(width: number, options?: { persist?: boolean }): number;
   diagnostics(): CompanionDrawerDiagnostics;
   dispose(): Promise<void>;
