@@ -14,9 +14,10 @@ import { resolveSmokeChrome } from "./smoke-chrome-path.mjs";
 // Paseo 全局伴侣抽屉冒烟：独立临时 Chrome profile，页面仿 Paseo 0.19 的 #root（expo-reset 样式 + 顶栏 + 对话区），
 // 加载实体化后的 companion-core/dist/web.mjs（原版 card-shell、attention-layer 与四张原版卡片），
 // 额度与任务看板的数据走插件里真实的 client/usage-card-data.ts 与 client/drawer-tasks.ts（现场用 TypeScript 转成 JS）。
-// 验证：宽屏让位 + probeRoom、probe 失败降级、窄屏浮层 + Esc、宿主弹层避让、拖拽调宽钳位、拖拽排序、
-// 额度多 provider 渲染、任务看板点任务走 composers().focus()、媒体卡片折叠 / 关闭即 media.release、提醒暂停、
-// 右边缘呼出条、卸载零残留。
+// 验证：宽屏让位 + probeRoom、probe 失败降级、窄屏浮层 + Esc、与 Paseo 0.19 真实 #overlay-root（fixed、z-index 1）的
+// 层级（菜单盖在抽屉上可点、一次 Esc 只关最上层）与 z-index 9999 Modal、拖拽调宽钳位、拖拽排序、额度多 provider 渲染与
+// 关闭时暂停轮询、任务看板点任务走 composers().focus() 与置顶、媒体卡片换代不清空新播放器、折叠 / 关闭即 media.release、
+// 提醒暂停、右边缘呼出条、卸载零残留。
 //   先在 paseo-plugin/ 里 npm run build；node scripts/smoke-paseo-drawer.mjs [--screenshot-dir <dir>]
 const shotIndex = process.argv.indexOf("--screenshot-dir");
 const shotDir = shotIndex > 0 ? process.argv[shotIndex + 1] : null;
@@ -123,7 +124,12 @@ try {
     const { usageCardData } = await import("/client/usage-card-data.ts");
     const { createPaseoTaskSource } = await import("/client/drawer-tasks.ts");
     const iso = (offsetMinutes) => new Date(Date.now() + offsetMinutes * 60_000).toISOString();
-    globalThis.log = { focus: [], screens: [], metadata: [], connect: [], release: [], calls: [], usage: 0, errors: [] };
+    globalThis.log = { focus: [], screens: [], metadata: [], connect: [], release: [], calls: [], usage: 0, errors: [], taskLeases: 0 };
+    // 记下 60 秒一次的额度轮询回调，冒烟里手动触发，检查抽屉关着时不再请求。
+    globalThis.polls = [];
+    const realSetInterval = window.setInterval.bind(window);
+    window.setInterval = (callback, ms, ...rest) => { if (ms === 60000) polls.push(callback); return realSetInterval(callback, ms, ...rest); };
+    globalThis.mediaHandlers = {};
     const agents = [
       { id: "a-perm", title: "部署到生产环境", status: "idle", requiresAttention: true, attentionReason: "permission", attentionTimestamp: iso(-2), createdAt: iso(-60), updatedAt: iso(-2), cwd: "/Users/x/projects/shop", metadata: {}, pendingPermissions: [{ kind: "tool", name: "Bash", title: "rm -rf dist && deploy" }] },
       { id: "a-run", title: "重构支付模块", status: "running", createdAt: iso(-30), updatedAt: iso(-1), lastUserMessageAt: iso(-5), cwd: "/Users/x/projects/pay", metadata: {} },
@@ -152,7 +158,7 @@ try {
       ],
     };
     globalThis.media = {
-      connect(card, targetId, handlers) { log.connect.push([card, targetId]); setTimeout(() => handlers.ready("s-" + card), 20); return () => log.connect.push(["stop", card, targetId]); },
+      connect(card, targetId, handlers) { log.connect.push([card, targetId]); mediaHandlers[card] = handlers; setTimeout(() => handlers.ready("s-" + card), 20); return () => log.connect.push(["stop", card, targetId]); },
       async call({ card, operation }) { log.calls.push([card, operation]); throw Object.assign(new Error("冒烟环境没有媒体后台"), { code: "CORE_UNAVAILABLE", retryable: false }); },
       async release(card, targetId) { log.release.push([card, targetId]); return { released: true }; },
     };
@@ -163,11 +169,28 @@ try {
       onError: (error) => log.errors.push(String(error?.message ?? error)),
       sources: {
         usage: async () => { log.usage += 1; return usageCardData(usageResult, "zh-CN"); },
-        tasks, media, focusAgent: (id) => tasks.focusAgent(id),
+        tasks: { acquire: () => { log.taskLeases += 1; return tasks; }, release: () => { log.taskLeases -= 1; } },
+        media, focusAgent: (id) => tasks.focusAgent(id),
       },
     });
     drawer.setTheme({ surface0: "#181b1a", surface1: "#212423", surface2: "#2a2d2c", foreground: "#e8e8e8", foregroundMuted: "#9a9a9a", border: "#2f3231", accent: "#20b26b", statusWarning: "#f09c42", statusDanger: "#f06d67", statusSuccess: "#19c37d" });
     drawer.setHeaderPresent(true);
+    // Paseo 0.19 的 getOverlayRoot()：第一次弹出菜单时才在 body 末尾建 div#overlay-root（fixed、inset 0、pointer-events none、z-index 1），
+    // 菜单（锚定弹层，层内 z-index 10）挂在它里面。
+    const overlay = document.createElement("div");
+    overlay.id = "overlay-root";
+    overlay.style.cssText = "position:fixed;inset:0;pointer-events:none;z-index:1";
+    document.body.append(overlay);
+    // 宿主的 Esc：关闭最上层的菜单（Paseo 的 dispatchTopOverlayKeyDown），不 preventDefault。
+    window.addEventListener("keydown", (event) => { if (event.key === "Escape") overlay.lastElementChild?.remove(); });
+    globalThis.openMenu = (left, top) => {
+      const menu = document.createElement("div");
+      menu.className = "menu";
+      menu.style.cssText = "position:absolute;left:" + left + "px;top:" + top + "px;width:260px;height:180px;pointer-events:auto;z-index:10;background:#333";
+      menu.addEventListener("click", () => { globalThis.menuClicks = (globalThis.menuClicks ?? 0) + 1; });
+      overlay.append(menu);
+      return menu;
+    };
   })()`);
   const shadow = `document.getElementById("agent-companion-drawer").shadowRoot`;
   const shellRoot = `${shadow}.querySelector(".scroller > div").shadowRoot`;
@@ -184,7 +207,18 @@ try {
   assert.equal(await evaluate(`document.getElementById("root").getAttribute("style")`), null, "不写 #root 的内联 style");
   const panelRect = await evaluate(`(() => { const r = ${shadow}.querySelector(".panel").getBoundingClientRect(); return { left: r.left, top: r.top, right: r.right, bottom: r.bottom }; })()`);
   assert.deepEqual(panelRect, { left: 1440 - diag.width, top: 0, right: 1440, bottom: 900 });
-  assert.equal(await evaluate(`getComputedStyle(document.getElementById("agent-companion-drawer")).zIndex`), "900", "抽屉层级低于宿主弹层");
+  assert.equal(await evaluate(`getComputedStyle(document.getElementById("agent-companion-drawer")).zIndex`), "1", "与 #overlay-root 同级");
+  assert.deepEqual(await evaluate(`[...document.body.children].map((node) => node.id).filter((id) => id === "agent-companion-drawer" || id === "overlay-root")`), ["agent-companion-drawer", "overlay-root"], "抽屉排在 #overlay-root 之前：宿主菜单盖在抽屉上");
+  // 宽屏让位模式：抽屉区域里弹出的宿主菜单在最上面，可以点。
+  await evaluate(`openMenu(1440 - 300, 120)`);
+  assert.equal(await evaluate(`document.elementFromPoint(1440 - 200, 200)?.className`), "menu", "让位模式下宿主菜单盖在抽屉上");
+  await mouse("mousePressed", 1440 - 200, 200);
+  await mouse("mouseReleased", 1440 - 200, 200);
+  assert.equal(await evaluate(`globalThis.menuClicks`), 1, "菜单可以点");
+  await key("Escape");
+  assert.equal(await evaluate(`document.querySelectorAll("#overlay-root .menu").length`), 0, "Esc 关闭菜单");
+  assert.equal(await evaluate(`drawer.isOpen()`), true, "让位模式 Esc 不收起抽屉");
+  assert.equal(await evaluate(`document.elementFromPoint(1440 - 200, 200)?.id`), "agent-companion-drawer", "菜单关闭后指针回到抽屉");
   assert.equal(await evaluate(`getComputedStyle(${shadow}.querySelector(".bar")).webkitAppRegion ?? "drag"`), "drag", "让位模式顶部是窗口拖动带");
 
   // ---------- 2. 四张原版卡片：顺序、Emby 默认收起、额度多 provider ----------
@@ -209,6 +243,11 @@ try {
   await waitFor(`log.focus.includes("a-done")`, "点任务切到左边对话");
   assert.equal(await evaluate(`drawer.isOpen()`), true, "点任务不收起抽屉");
   assert.deepEqual(await evaluate(`log.screens`), [], "能切到对话时不走跳转页");
+  assert.equal(await evaluate(`log.taskLeases`), 1, "任务卡片挂着时取用一份任务数据源");
+  // 置顶：Paseo 的任务行带置顶按钮（threads.pinnable），写 agent-companion.pinnedAt。
+  assert.equal(await evaluate(`${cardRoot("tasks")}.querySelector('li[data-id="a-run"] [data-action="pin"]').getAttribute("aria-pressed")`), "false");
+  await evaluate(`${cardRoot("tasks")}.querySelector('li[data-id="a-run"] [data-action="pin"]').click()`);
+  await waitFor(`log.metadata.some(([id, patch]) => id === "a-run" && typeof patch["agent-companion.pinnedAt"] === "string")`, "置顶写 metadata");
   // 完成 ✓：写 HANDLED_KEY，任务从看板移出并出现撤销条。
   await evaluate(`${cardRoot("tasks")}.querySelector('li[data-id="a-done"] [data-action="done"]').click()`);
   await waitFor(`log.metadata.some(([id, patch]) => id === "a-done" && typeof patch["agent-companion.handledAt"] === "string")`, "完成写 metadata");
@@ -224,6 +263,13 @@ try {
   await waitFor(`log.release.some(([card, id]) => card === "hongguo" && id === ${JSON.stringify(firstTarget)})`, "折叠红果立即 media.release");
   await evaluate(`${slot("hongguo")}.querySelector(".slot-bar").click()`);
   await waitFor(`drawer.diagnostics().cards.hongguo.targetId && drawer.diagnostics().cards.hongguo.targetId !== ${JSON.stringify(firstTarget)}`, "重新展开换新 targetId");
+
+  // ---------- 4b. 会话换代：旧播放器卸载完才挂新的，新播放器不会被旧实例清空 ----------
+  await waitFor(`drawer.diagnostics().cards.hongguo.mounted && ${cardRoot("hongguo")}.querySelector(".hg-panel")`, "红果卡片挂载");
+  await evaluate(`mediaHandlers.hongguo.ready("s-hongguo-2")`);
+  await new Promise((resolve) => setTimeout(resolve, 400));
+  assert.equal(await evaluate(`drawer.diagnostics().cards.hongguo.mounted`), true, "换代后新播放器已挂载");
+  assert.ok(await evaluate(`Boolean(${cardRoot("hongguo")}.querySelector(".hg-panel"))`), "换代后新播放器的界面还在（没被旧实例清空）");
 
   // ---------- 5. 提醒：companion.attention 事件只在媒体播放时显示，pause 级别先暂停 ----------
   assert.equal(await evaluate(`drawer.notify({ id: "perm:x:1", kind: "permission", agentId: "a-perm", title: "部署到生产环境", body: "等你审批", pause: true })`), false, "没在播放时不打断");
@@ -301,17 +347,35 @@ try {
   assert.equal(await evaluate(`Math.round(${shadow}.querySelector(".panel").getBoundingClientRect().top)`), 36, "浮层从顶栏下方开始");
   assert.notEqual(await evaluate(`getComputedStyle(${shadow}.querySelector(".panel")).boxShadow`), "none", "浮层带阴影");
   await screenshot("drawer-overlay-narrow.png");
-  await evaluate(`(() => { const modal = document.createElement("div"); modal.id = "host-modal"; modal.style.cssText = "position:fixed;inset:0;z-index:9999;background:rgba(0,0,0,.4)"; document.body.append(modal); })()`);
-  await waitFor(`${shadow}.querySelector(".panel").hasAttribute("data-host-overlay")`, "宿主弹层出现时让出指针");
-  assert.equal(await evaluate(`document.elementFromPoint(800, 300)?.id`), "host-modal", "宿主弹层盖在抽屉之上");
+  // Paseo 菜单（#overlay-root 里，pointer-events auto）弹在抽屉区域：在最上层、可点；一次 Esc 只关菜单，下一次才收起抽屉。
+  await evaluate(`openMenu(500, 120)`);
+  assert.equal(await evaluate(`document.elementFromPoint(600, 200)?.className`), "menu", "浮层模式下宿主菜单盖在抽屉上");
+  await mouse("mousePressed", 600, 200);
+  await mouse("mouseReleased", 600, 200);
+  assert.equal(await evaluate(`globalThis.menuClicks`), 2, "菜单可以点");
   await key("Escape");
-  assert.equal(await evaluate(`drawer.isOpen()`), true, "宿主弹层开着时 Esc 不收起抽屉");
+  assert.equal(await evaluate(`document.querySelectorAll("#overlay-root .menu").length`), 0, "第一次 Esc 关闭菜单");
+  assert.equal(await evaluate(`drawer.isOpen()`), true, "同一次 Esc 不收起抽屉");
+  assert.equal(await evaluate(`document.elementFromPoint(600, 200)?.id`), "agent-companion-drawer", "菜单关闭后指针回到抽屉");
+  // z-index 9999 的 Modal / Cmd+K（body 直接子节点）：盖在抽屉上，开着时 Esc 不收起抽屉。
+  await evaluate(`(() => { const modal = document.createElement("div"); modal.id = "host-modal"; modal.style.cssText = "position:fixed;inset:0;z-index:9999;background:rgba(0,0,0,.4)"; document.body.append(modal); })()`);
+  await waitFor(`drawer.diagnostics().hostOverlay`, "识别宿主 Modal");
+  assert.equal(await evaluate(`document.elementFromPoint(800, 300)?.id`), "host-modal", "宿主 Modal 盖在抽屉之上");
+  await key("Escape");
+  assert.equal(await evaluate(`drawer.isOpen()`), true, "宿主 Modal 开着时 Esc 不收起抽屉");
   await evaluate(`document.getElementById("host-modal").remove()`);
-  await waitFor(`!${shadow}.querySelector(".panel").hasAttribute("data-host-overlay")`, "弹层关闭后恢复");
+  await waitFor(`!drawer.diagnostics().hostOverlay`, "Modal 关闭后恢复");
   await key("Escape");
   await waitFor(`!drawer.isOpen()`, "Esc 收起浮层抽屉");
   await waitFor(`log.release.filter(([card]) => card === "hongguo").length >= 2`, "关闭抽屉释放红果会话");
   assert.equal(await evaluate(`drawer.diagnostics().cards.hongguo.mounted`), false);
+
+  // 额度轮询：抽屉关着时 60 秒轮询不请求；重新打开立即刷新。
+  assert.ok(await evaluate(`polls.length`) >= 1, "额度卡片登记了 60 秒轮询");
+  const usageClosed = await evaluate(`log.usage`);
+  await evaluate(`polls.forEach((callback) => callback())`);
+  await new Promise((resolve) => setTimeout(resolve, 100));
+  assert.equal(await evaluate(`log.usage`), usageClosed, "抽屉关着时轮询不请求额度");
 
   // ---------- 10. 无顶栏页面：右边缘呼出条 ----------
   await viewport(1440, 900);
@@ -320,6 +384,10 @@ try {
   assert.equal(await evaluate(`${shadow}.querySelector(".edge").hidden`), false, "无顶栏页面显示呼出条");
   await evaluate(`${shadow}.querySelector(".edge").click()`);
   await waitFor(`drawer.isOpen() && drawer.diagnostics().mode === "inset"`, "呼出条打开抽屉");
+  await waitFor(`log.usage > ${usageClosed}`, "重新打开立即刷新额度");
+  const usageOpen = await evaluate(`log.usage`);
+  await evaluate(`polls.forEach((callback) => callback())`);
+  await waitFor(`log.usage > ${usageOpen}`, "抽屉开着时轮询照常请求");
   assert.equal(await evaluate(`${shadow}.querySelector(".edge").hidden`), true, "打开后呼出条隐藏");
   // 亮色主题：没有顶栏推送时按页面背景采样。
   await evaluate(`document.body.style.background = "#ffffff"; document.querySelector(".app").style.background = "#ffffff"`);
@@ -335,6 +403,7 @@ try {
   assert.equal(await evaluate(`document.getElementById("agent-companion-attention")`), null, "移除提醒层");
   assert.equal(await evaluate(`[...document.getElementById("root").attributes].map((a) => a.name).filter((n) => n.startsWith("data-companion")).length`), 0, "#root 不留 data-companion-*");
   assert.ok(await evaluate(`log.release.length`) > releasedBefore, "卸载时 media.release 正在播放的会话");
+  assert.equal(await evaluate(`log.taskLeases`), 0, "卸载时还回任务数据源");
   assert.equal(await evaluate(`Math.round(document.getElementById("root").getBoundingClientRect().right)`), 1440, "#root 恢复全宽");
   const errors = await evaluate(`log.errors.filter((message) => !/冒烟环境没有媒体后台/.test(message))`);
   assert.deepEqual(errors, []);
