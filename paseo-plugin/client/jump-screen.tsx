@@ -17,7 +17,7 @@ let lastJumpedKey: string | null = null;
 type ScreenState = "jumping" | "none" | "unsupported" | "disabled" | "invalid";
 
 /**
- * 「跳到下一个待处理 Agent」。全局命令拿不到导航，只能打开插件页面；
+ * 「跳到下一个待处理 Agent」（params.agentId 存在时直接打开那个 Agent，供全局抽屉兜底）。全局命令拿不到导航，只能打开插件页面；
  * 这个页面一出现就跳到当前 host 上下一个待处理的 Agent，没有时显示提示。
  */
 export function JumpScreen({ theme, layout, navigation, params, host }: PluginScreenProps) {
@@ -34,7 +34,22 @@ export function JumpScreen({ theme, layout, navigation, params, host }: PluginSc
   const tasksEnabled = settings.status === "ready" ? settings.values.tasks : settings.status === "error" ? true : null;
   const settingsInvalid = settings.status === "invalid";
 
+  const directAgent = typeof params.agentId === "string" && params.agentId ? params.agentId : null;
+
   useEffect(() => {
+    // 全局抽屉里点任务 / 「去处理」的兜底：切不到对话（composer 不可用）时带 agentId 打开本页，直接打开这个 Agent。
+    // 不带 focusHost，不清掉用户在侧栏里设的筛选。
+    if (directAgent) {
+      if (handledNonce.current === nonce) return undefined;
+      handledNonce.current = nonce;
+      setState("jumping");
+      try {
+        navigation?.openAgent({ agentId: directAgent, serverId: host.id });
+      } catch (error) {
+        console.warn("[agent-companion] 跳转失败：", error instanceof Error ? error.message : error);
+      }
+      return undefined;
+    }
     const decision = decideJump({
       nonce,
       handledNonce: handledNonce.current,
@@ -76,7 +91,7 @@ export function JumpScreen({ theme, layout, navigation, params, host }: PluginSc
     handledNonce.current = nonce;
     setState(decision.action);
     return undefined;
-  }, [nonce, navigation, pending, tasksEnabled, settingsInvalid, tick]);
+  }, [nonce, directAgent, navigation, host.id, pending, tasksEnabled, settingsInvalid, tick]);
 
   const text =
     state === "jumping"

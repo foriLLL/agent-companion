@@ -1,0 +1,530 @@
+// 全局抽屉里原版任务看板卡片（cards/tasks/renderer.mjs）的数据源：把 Paseo 的实时 Agent 快照换成
+// 卡片后台的看板格式（list / watch / remove / restore / rename / recolor …），卡片界面原样复用。
+// 纯逻辑，不碰 DOM：只用插件客户端的 paseo.agents（订阅 + setMetadata）、composers 与 openScreen。
+//
+// - 只列前台 Agent：后台 helper、内部 Agent、已归档的不显示；
+// - 状态：待审批 / 提问 → asking，进行中 → running，失败 → interrupted，完成 → idle（有未读结果时 unread），关闭 → stopped；
+// - 「完成，移出看板」写 HANDLED_KEY，之后有新动静（新消息、新的审批或结果）又回到看板；置顶（PIN_KEY）排在同档最前；
+//   改名、换颜色也写在 agent metadata 上，多端同步；
+// - 点任务优先 composers({ agentId }).focus() 切换左边对话（不收起抽屉、不中断播放、不清空侧栏筛选），兜底才打开跳转页。
+import { HANDLED_KEY, PIN_KEY } from "./tasks-model.ts";
+
+export const TASK_NAME_KEY = "agent-companion.taskName";
+export const TASK_COLOR_KEY = "agent-companion.taskColor";
+/** 与 Codex / Antigravity 适配器的看板颜色一致（下标即 metadata 里存的颜色）。 */
+export const TASK_COLORS: readonly string[] = ["#3fb37f", "#3b8ff0", "#f08a36", "#ee6b8f", "#a07ae8", "#1fb0bc", "#e6b422", "#3f3ca8"];
+/** 看板最多列这么多个；需要你处理的、进行中的、有未读结果的总是列出，其余按最近活动截断。 */
+export const BOARD_LIMIT = 40;
+const PAGE_SIZE = 200;
+const LIST_READY_WAIT_MS = 3_000;
+
+export interface PermissionLike {
+  readonly kind?: string;
+  readonly name?: string;
+  readonly title?: string;
+  readonly description?: string;
+}
+
+/** Paseo 的 Agent 快照（paseo.agents.list / agent_update 里的 agent）里用到的字段。 */
+export interface RawAgent {
+  readonly id: string;
+  readonly title?: string | null;
+  readonly status?: string;
+  readonly requiresAttention?: boolean;
+  readonly attentionReason?: string | null;
+  readonly attentionTimestamp?: string | null;
+  readonly archivedAt?: string | null;
+  readonly background?: boolean;
+  readonly internal?: boolean;
+  readonly createdAt?: string;
+  readonly updatedAt?: string;
+  readonly lastUserMessageAt?: string | null;
+  readonly metadata?: Readonly<Record<string, unknown>> | null;
+  readonly cwd?: string | null;
+  readonly pendingPermissions?: readonly PermissionLike[] | null;
+  readonly lastError?: string | null;
+}
+
+export type BoardStatus = "asking" | "interrupted" | "running" | "idle" | "stopped";
+
+export interface BoardTask {
+  readonly threadId: string;
+  readonly aliases: readonly string[];
+  readonly status: BoardStatus;
+  readonly unread: boolean;
+  readonly turnAt: number | null;
+  readonly updatedAt: number | null;
+  readonly name: string;
+  readonly suggestedName: string | null;
+  readonly customName: string | null;
+  readonly summary: string;
+  readonly projectId: string | null;
+  readonly color: number;
+  readonly plan: null;
+  readonly activity: string | null;
+  readonly pinned: boolean;
+}
+
+export interface Board {
+  readonly tasks: readonly BoardTask[];
+  readonly revision: number;
+  readonly sig: string;
+}
+
+/** 写成别名，避免小写泛型参数被客户端 DOM 审计当成标签。 */
+type Outcome = unknown;
+type Done = boolean;
+
+function time(value: unknown): number {
+  return typeof value === "string" ? Date.parse(value) : Number.NaN;
+}
+
+/**
+ * 最近一次「有动静」：用户发消息、Agent 需要你处理或给出结果。不用 updatedAt——写 metadata 也会刷新它，
+ * 标记已处理后会立即又冒出来。
+ */
+export function lastActivity(agent: RawAgent): number {
+  const values = [time(agent.lastUserMessageAt), time(agent.attentionTimestamp), time(agent.createdAt)].filter(Number.isFinite);
+  return values.length ? Math.max(...values) : 0;
+}
+
+export function isBoardAgent(agent: RawAgent): boolean {
+  return !agent.background && !agent.internal && !agent.archivedAt;
+}
+
+/** 「完成，移出看板」之后没有新动静。 */
+export function isHandledAgent(agent: RawAgent): boolean {
+  const handled = time(agent.metadata?.[HANDLED_KEY]);
+  return Number.isFinite(handled) && handled >= lastActivity(agent);
+}
+
+export function taskStatus(agent: RawAgent): { status: BoardStatus; unread: boolean } {
+  const permission = (agent.requiresAttention && agent.attentionReason === "permission") || (agent.pendingPermissions?.length ?? 0) > 0;
+  if (permission) return { status: "asking", unread: true };
+  if (agent.status === "running" || agent.status === "initializing") return { status: "running", unread: false };
+  if (agent.status === "error" || agent.attentionReason === "error") return { status: "interrupted", unread: Boolean(agent.requiresAttention) };
+  const finished = Boolean(agent.requiresAttention) && agent.attentionReason === "finished";
+  if (agent.status === "closed" && !finished) return { status: "stopped", unread: false };
+  return { status: "idle", unread: finished };
+}
+
+function colorIndex(agent: RawAgent): number {
+  const stored = agent.metadata?.[TASK_COLOR_KEY];
+  if (typeof stored === "number" && Number.isInteger(stored) && stored >= 0 && stored < TASK_COLORS.length) return stored;
+  let hash = 0;
+  for (const char of agent.id) hash = (hash * 31 + char.charCodeAt(0)) >>> 0;
+  return hash % TASK_COLORS.length;
+}
+
+function summaryOf(agent: RawAgent, status: BoardStatus, locale: string): string {
+  const en = locale.toLowerCase().startsWith("en");
+  if (status === "asking") {
+    const request = agent.pendingPermissions?.[0];
+    const subject = (request?.title || request?.description || request?.name || "").trim();
+    if (!subject) return "";
+    if (request?.kind === "question") return en ? `Question: ${subject}` : `在等你回答：${subject}`;
+    return en ? `Approval: ${subject}` : `等你审批：${subject}`;
+  }
+  if (status === "interrupted" && typeof agent.lastError === "string") return agent.lastError.replace(/\s+/g, " ").trim().slice(0, 160);
+  return "";
+}
+
+/** 看板任务：过滤、映射、排序（置顶在前，然后最近活动在前）并截断。卡片自己再按「需要处理 → 未读 → 进行中」分档。 */
+export function boardTasks(agents: Iterable<RawAgent>, locale = "zh-CN"): BoardTask[] {
+  const tasks: (BoardTask & { activity_: number; pinnedAt: number })[] = [];
+  for (const agent of agents) {
+    if (!isBoardAgent(agent) || isHandledAgent(agent)) continue;
+    const { status, unread } = taskStatus(agent);
+    const title = typeof agent.title === "string" && agent.title.trim() ? agent.title.trim() : null;
+    const customName = agent.metadata?.[TASK_NAME_KEY];
+    const activity = lastActivity(agent);
+    const updated = time(agent.updatedAt);
+    const pinnedAt = time(agent.metadata?.[PIN_KEY]);
+    tasks.push({
+      threadId: agent.id,
+      aliases: [],
+      status,
+      unread,
+      turnAt: activity || null,
+      updatedAt: Number.isFinite(updated) ? updated : activity || null,
+      name: title ?? `Agent ${agent.id.slice(0, 8)}`,
+      suggestedName: title,
+      customName: typeof customName === "string" && customName.trim() ? customName.trim() : null,
+      summary: summaryOf(agent, status, locale),
+      projectId: typeof agent.cwd === "string" && agent.cwd ? agent.cwd : null,
+      color: colorIndex(agent),
+      plan: null,
+      activity: null,
+      pinned: Number.isFinite(pinnedAt),
+      activity_: activity,
+      pinnedAt: Number.isFinite(pinnedAt) ? pinnedAt : 0,
+    });
+  }
+  tasks.sort((left, right) =>
+    Number(right.pinned) - Number(left.pinned)
+    || right.pinnedAt - left.pinnedAt
+    || right.activity_ - left.activity_
+    || (left.threadId < right.threadId ? -1 : 1));
+  const important = (task: BoardTask) => task.status === "asking" || task.status === "interrupted" || task.status === "running" || task.unread || task.pinned;
+  let rest = Math.max(0, BOARD_LIMIT - tasks.filter(important).length);
+  return tasks
+    .filter((task) => important(task) || rest-- > 0)
+    .map(({ activity_: _activity, pinnedAt: _pinnedAt, ...task }) => task);
+}
+
+export function boardSignature(tasks: readonly BoardTask[]): string {
+  return JSON.stringify(tasks.map((task) => [task.threadId, task.status, task.unread, task.turnAt, task.name, task.customName, task.summary, task.color, task.pinned]));
+}
+
+/** createPaseoTaskSource 用到的那部分插件客户端（测试里用假的）。 */
+export interface TaskSourceClient {
+  readonly paseo: {
+    readonly agents: {
+      list(options: { subscribe?: {}; page?: { limit: number; cursor?: string } }): Promise<AgentPageLike & {
+        subscription?: { release(): unknown; subscribe?(observer: { snapshot(page: AgentPageLike): void; update(message: unknown): void }): () => void } | null;
+      }>;
+      subscribe(handler: (update: AgentUpdateLike) => void): () => void;
+      ref(agentId: string): { setMetadata(patch: Record<string, string | number | null>): Promise<Outcome> };
+    };
+  };
+  composers(selector: { agentId: string }): readonly { focus(): Promise<Outcome> }[];
+  openScreen(input: { screenId: string; params?: Record<string, string> }): void;
+}
+
+interface AgentPageLike {
+  readonly entries: readonly unknown[];
+  readonly pageInfo?: { readonly nextCursor?: string | null } | null;
+}
+
+type AgentUpdateLike = { kind: "upsert"; agent: RawAgent } | { kind: "remove"; agentId: string } | { kind: string };
+
+export interface TaskSourceOptions {
+  locale?: string;
+  /** 兜底跳转页（JumpScreen）：带 agentId 时直接打开这个 Agent。 */
+  jumpScreenId?: string;
+  onError?(error: unknown): void;
+  /** 只供测试缩短等待。 */
+  listReadyWaitMs?: number;
+}
+
+export interface TaskThreads {
+  readonly colors: readonly string[];
+  readonly titleFallback: false;
+  /** 没有会话 Trace：任务行不弹悬停浮层。 */
+  readonly trace: false;
+  current(): null;
+  title(id: string): string | null;
+  has(id: string): boolean;
+  projectLabel(projectId: string): string | null;
+  reveal(id: string): Promise<{ ok: boolean }>;
+  setMarks(): void;
+  setRowAction(): void;
+  subscribe(listener: () => void): () => void;
+}
+
+export interface PaseoTaskSource {
+  rpc(method: string, params?: unknown, options?: { signal?: AbortSignal }): Promise<Outcome>;
+  readonly threads: TaskThreads;
+  /** 「去处理」：先切到这个 Agent 的对话，切不过去时打开跳转页。返回是否已处理。 */
+  focusAgent(agentId: string): Promise<Done>;
+  board(): Board;
+  dispose(): void;
+}
+
+function entryAgent(entry: unknown): RawAgent | null {
+  if (!entry || typeof entry !== "object") return null;
+  const value = "agent" in entry ? (entry as { agent: unknown }).agent : entry;
+  return value && typeof value === "object" && typeof (value as RawAgent).id === "string" ? (value as RawAgent) : null;
+}
+
+function rpcError(code: string, message: string): Error {
+  return Object.assign(new Error(message), { code });
+}
+
+function asRecord(value: unknown): Record<string, unknown> {
+  return value !== null && typeof value === "object" && !Array.isArray(value) ? (value as Record<string, unknown>) : {};
+}
+
+export function createPaseoTaskSource(client: TaskSourceClient, options: TaskSourceOptions = {}): PaseoTaskSource {
+  const locale = options.locale ?? "zh-CN";
+  const report = (error: unknown) => {
+    try {
+      options.onError?.(error);
+    } catch {
+      // 上报失败不影响看板。
+    }
+  };
+  const agents = new Map<string, RawAgent>();
+  let board: Board = { tasks: [], revision: 0, sig: boardSignature([]) };
+  let ready = false;
+  let stopped = false;
+  const waiters = new Set<() => void>();
+  const listeners = new Set<() => void>();
+  const readyWaiters = new Set<() => void>();
+
+  const recompute = () => {
+    const tasks = boardTasks(agents.values(), locale);
+    const sig = boardSignature(tasks);
+    if (sig === board.sig) {
+      board = { ...board, tasks };
+      return;
+    }
+    board = { tasks, revision: board.revision + 1, sig };
+    for (const wake of [...waiters]) wake();
+    for (const listener of [...listeners]) {
+      try {
+        listener();
+      } catch (error) {
+        report(error);
+      }
+    }
+  };
+  const markReady = () => {
+    if (ready) return;
+    ready = true;
+    for (const wake of [...readyWaiters]) wake();
+    readyWaiters.clear();
+  };
+
+  // 与标题栏按钮的工作区同步同一套做法：先订阅增量，再带订阅 list；每一份快照（首次与重连后）都全量对账。
+  let journal: AgentUpdateLike[] | null = [];
+  const applyUpdate = (target: Map<string, RawAgent>, update: AgentUpdateLike) => {
+    if (update.kind === "upsert" && "agent" in update && update.agent?.id) target.set(update.agent.id, update.agent);
+    else if (update.kind === "remove" && "agentId" in update) target.delete(update.agentId);
+  };
+  const stopUpdates = client.paseo.agents.subscribe((update) => {
+    if (stopped) return;
+    journal?.push(update);
+    applyUpdate(agents, update);
+    recompute();
+  });
+  let generation = 0;
+  let release: { release(): unknown } | null = null;
+  let stopSnapshots: (() => void) | null = null;
+  const reconcile = async (first: AgentPageLike) => {
+    const mine = ++generation;
+    const updates = journal ?? [];
+    journal = updates;
+    const next = new Map<string, RawAgent>();
+    let page = first;
+    for (;;) {
+      for (const entry of page.entries) {
+        const agent = entryAgent(entry);
+        if (agent) next.set(agent.id, agent);
+      }
+      const cursor = page.pageInfo?.nextCursor;
+      if (!cursor) break;
+      page = await client.paseo.agents.list({ page: { limit: PAGE_SIZE, cursor } });
+      if (stopped || mine !== generation) return;
+    }
+    if (stopped || mine !== generation) return;
+    journal = null;
+    for (const update of updates) applyUpdate(next, update);
+    agents.clear();
+    for (const [id, agent] of next) agents.set(id, agent);
+    recompute();
+    markReady();
+  };
+  const onSnapshot = (snapshot: AgentPageLike) => {
+    if (stopped) return;
+    if (generation > 0) journal = [];
+    reconcile(snapshot).catch((error: unknown) => {
+      if (!stopped) report(error);
+    });
+  };
+  client.paseo.agents
+    .list({ subscribe: {}, page: { limit: PAGE_SIZE } })
+    .then((result) => {
+      if (stopped) {
+        void result.subscription?.release();
+        return;
+      }
+      release = result.subscription ?? null;
+      if (typeof result.subscription?.subscribe === "function") {
+        stopSnapshots = result.subscription.subscribe({ snapshot: onSnapshot, update: () => undefined });
+      } else {
+        onSnapshot(result);
+      }
+    })
+    .catch((error: unknown) => {
+      if (!stopped) report(error);
+      markReady();
+    });
+
+  const waitReady = () =>
+    ready
+      ? Promise.resolve()
+      : new Promise((resolve: (value?: unknown) => void) => {
+          const timer = setTimeout(done, options.listReadyWaitMs ?? LIST_READY_WAIT_MS);
+          function done() {
+            clearTimeout(timer);
+            readyWaiters.delete(done);
+            resolve();
+          }
+          readyWaiters.add(done);
+        });
+
+  const watch = (since: unknown, waitMs: number, signal?: AbortSignal) =>
+    new Promise((resolve: (value: Board) => void, reject: (error: Error) => void) => {
+      if (since === null || since === undefined || since !== board.sig) {
+        resolve(board);
+        return;
+      }
+      if (signal?.aborted) {
+        reject(rpcError("ABORTED", "请求已取消"));
+        return;
+      }
+      const cleanup = () => {
+        clearTimeout(timer);
+        waiters.delete(wake);
+        signal?.removeEventListener("abort", abort);
+      };
+      const wake = () => {
+        cleanup();
+        resolve(board);
+      };
+      const abort = () => {
+        cleanup();
+        reject(rpcError("ABORTED", "请求已取消"));
+      };
+      const timer = setTimeout(wake, Math.max(0, Math.min(waitMs, 60_000)));
+      waiters.add(wake);
+      signal?.addEventListener("abort", abort, { once: true });
+    });
+
+  const setMetadata = async (agentId: string, patch: Record<string, string | number | null>) => {
+    await client.paseo.agents.ref(agentId).setMetadata(patch);
+    // 订阅稍后会带来同样的结果；先在本地合并，返回给卡片的看板立即反映这次修改。
+    const agent = agents.get(agentId);
+    if (agent) {
+      const metadata: Record<string, unknown> = { ...(agent.metadata ?? {}) };
+      for (const [key, value] of Object.entries(patch)) {
+        if (value === null) delete metadata[key];
+        else metadata[key] = value;
+      }
+      agents.set(agentId, { ...agent, metadata });
+    }
+    recompute();
+  };
+
+  const focusComposer = async (agentId: string): Promise<Done> => {
+    try {
+      const composer = client.composers({ agentId })[0];
+      if (!composer) return false;
+      await composer.focus();
+      return true;
+    } catch (error) {
+      report(error);
+      return false;
+    }
+  };
+  const openFallback = (agentId: string): boolean => {
+    if (!options.jumpScreenId) return false;
+    try {
+      client.openScreen({ screenId: options.jumpScreenId, params: { agentId, nonce: String(Date.now()) } });
+      return true;
+    } catch (error) {
+      report(error);
+      return false;
+    }
+  };
+  const focusAgent = async (agentId: string) => (await focusComposer(agentId)) || openFallback(agentId);
+
+  const threadId = (params: Record<string, unknown>): string => {
+    const id = params.threadId;
+    if (typeof id !== "string" || !id) throw rpcError("BAD_REQUEST", "缺少任务 id");
+    return id;
+  };
+
+  async function rpc(method: string, params?: unknown, rpcOptions: { signal?: AbortSignal } = {}): Promise<Outcome> {
+    if (stopped) throw rpcError("CARD_DISABLED", "任务看板已关闭");
+    const input = asRecord(params);
+    switch (method) {
+      case "list":
+        await waitReady();
+        return board;
+      case "watch":
+        return watch(input.since ?? null, typeof input.waitMs === "number" ? input.waitMs : 20_000, rpcOptions.signal);
+      case "remove": {
+        const id = threadId(input);
+        const index = board.tasks.findIndex((task) => task.threadId === id);
+        const task = index >= 0 ? board.tasks[index] : null;
+        await setMetadata(id, { [HANDLED_KEY]: new Date().toISOString() });
+        return { ...board, removed: task ? { task, index } : null };
+      }
+      case "restore": {
+        const task = asRecord(input.task);
+        const id = typeof task.threadId === "string" ? task.threadId : "";
+        if (!id) throw rpcError("BAD_REQUEST", "缺少任务 id");
+        await setMetadata(id, { [HANDLED_KEY]: null });
+        return board;
+      }
+      case "rename": {
+        const name = typeof input.name === "string" && input.name.trim() ? input.name.trim().slice(0, 120) : null;
+        await setMetadata(threadId(input), { [TASK_NAME_KEY]: name });
+        return board;
+      }
+      case "recolor": {
+        const color = input.color;
+        if (typeof color !== "number" || !Number.isInteger(color) || color < 0 || color >= TASK_COLORS.length) throw rpcError("BAD_REQUEST", "颜色无效");
+        await setMetadata(threadId(input), { [TASK_COLOR_KEY]: color });
+        return board;
+      }
+      case "seen":
+      case "add":
+        // Paseo 自己在用户打开 Agent 时清掉「需要关注」；看板里的 Agent 本来就是全部前台 Agent。
+        return board;
+      case "visit":
+        return { ok: true };
+      case "recent":
+        return { recent: [] };
+      case "open": {
+        const id = threadId(input);
+        return { ok: await focusAgent(id) };
+      }
+      default:
+        throw rpcError(method === "trace" ? "CARD_DISABLED" : "RPC_UNKNOWN_METHOD", `任务看板不支持 ${method}`);
+    }
+  }
+
+  const threads: TaskThreads = {
+    colors: TASK_COLORS,
+    titleFallback: false,
+    trace: false,
+    current: () => null,
+    title: (id) => {
+      const title = agents.get(id)?.title;
+      return typeof title === "string" && title.trim() ? title.trim() : null;
+    },
+    has: (id) => agents.has(id),
+    projectLabel: (projectId) => projectId.split(/[\\/]/).filter(Boolean).at(-1) ?? null,
+    reveal: async (id) => ({ ok: await focusComposer(id) }),
+    setMarks: () => undefined,
+    setRowAction: () => undefined,
+    subscribe(listener) {
+      listeners.add(listener);
+      return () => {
+        listeners.delete(listener);
+      };
+    },
+  };
+
+  return {
+    rpc,
+    threads,
+    focusAgent,
+    board: () => board,
+    dispose() {
+      if (stopped) return;
+      stopped = true;
+      stopUpdates();
+      stopSnapshots?.();
+      stopSnapshots = null;
+      void Promise.resolve(release?.release()).catch(() => undefined);
+      release = null;
+      for (const wake of [...waiters]) wake();
+      for (const wake of [...readyWaiters]) wake();
+      listeners.clear();
+    },
+  };
+}

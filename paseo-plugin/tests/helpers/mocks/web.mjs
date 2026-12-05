@@ -1,14 +1,37 @@
-// client/web.ts 替身：记录每次挂载与卸载，不碰 DOM。
-export function mountMediaCard(_container, options) {
-  const record = { options, disposed: false };
-  globalThis.__PASEO__.mounts.push(record);
-  return {
-    dispose: async () => {
-      record.disposed = true;
+// client/web.ts 替身：不碰 DOM。startCompanionDrawer 记录调用，把一个假的抽屉控制器登记到桥上，
+// 返回的停止函数撤下控制器并记一笔，供入口路由测试检查「网页端启动抽屉、原生端不启动」。
+export function startCompanionDrawer(client, options) {
+  const record = { client, options, stopped: false, toggles: 0, opens: 0, open: false, theme: null, headerPresent: null, workspaceId: null };
+  const controller = {
+    open: () => {
+      record.opens += 1;
+      record.open = true;
     },
-    setTheme: () => {},
-    isPlaying: () => globalThis.__PASEO__.playing === true,
-    pauseMedia: () => {},
+    close: () => {
+      record.open = false;
+    },
+    toggle: () => {
+      record.toggles += 1;
+      record.open = !record.open;
+      return record.open;
+    },
+    isOpen: () => record.open,
+    setTheme: (theme) => {
+      record.theme = theme;
+    },
+    setHeaderPresent: (present) => {
+      record.headerPresent = present;
+    },
+    setWorkspace: (workspaceId) => {
+      record.workspaceId = workspaceId;
+    },
+  };
+  record.controller = controller;
+  (globalThis.__DRAWERS__ ??= []).push(record);
+  options.bridge.attach(controller);
+  return async () => {
+    record.stopped = true;
+    options.bridge.detach(controller);
   };
 }
 export function isWebPlatform() {

@@ -14,6 +14,7 @@ const WEB_MOCK = new URL("./mocks/web.mjs", import.meta.url).href;
 export async function resolve(specifier, context, nextResolve) {
   if (Object.hasOwn(MOCKS, specifier)) return { url: MOCKS[specifier], shortCircuit: true };
   if (specifier === "./web.ts" && context.parentURL?.includes("/client/")) return { url: WEB_MOCK, shortCircuit: true };
+  if (specifier === "./client/web.ts" && context.parentURL?.endsWith("/index.client.tsx")) return { url: WEB_MOCK, shortCircuit: true };
   return nextResolve(specifier, context);
 }
 

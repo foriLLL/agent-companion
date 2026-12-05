@@ -1,14 +1,14 @@
-import type { PluginButtonRegistration, PluginClientContext, PluginText } from "@getpaseo/plugin/client";
+import type { PluginButtonIcon, PluginButtonRegistration, PluginClientContext, PluginText } from "@getpaseo/plugin/client";
 import { COMPANION_ICON } from "../shared/brand-icon.ts";
-import { type CompanionSettings, DEFAULT_SETTINGS, type MediaCardId, settingsSubscription } from "../shared/contracts.ts";
+import { type CompanionSettings, DEFAULT_SETTINGS, settingsSubscription } from "../shared/contracts.ts";
 import { messages } from "./i18n.ts";
 
-export const MEDIA_PANEL_IDS: Readonly<Record<MediaCardId, string>> = { hongguo: "hongguo", emby: "emby" };
-export const MEDIA_SCREEN_IDS: Readonly<Record<MediaCardId, string>> = { hongguo: "hongguo-screen", emby: "emby-screen" };
-/** 伴侣侧栏：额度、任务、红果、Emby 上下堆叠，默认放在对话流右侧的 Explorer 栏。 */
+/** 桌面 / 网页端旧标签页的迁移占位仍按这些 id 注册（内容只是一句说明 + 打开全局抽屉）。 */
+export const MEDIA_PANEL_IDS = { hongguo: "hongguo", emby: "emby" } as const;
+export const MEDIA_SCREEN_IDS = { hongguo: "hongguo-screen", emby: "emby-screen" } as const;
+/** 伴侣面板：手机原生端放在 Explorer 栏（额度 + 任务）；桌面 / 网页端是指向全局抽屉的占位。 */
 export const COMPANION_PANEL_ID = "companion";
 
-type PanelLocation = "workspace" | "explorer";
 type OpenPanelClient = Pick<PluginClientContext, "openPanel">;
 
 /** 决定标题栏按钮是否显示的设置项。 */
@@ -20,35 +20,41 @@ export function companionVisible(flags: CompanionFlags, web: boolean): boolean {
 }
 
 /**
- * 打开伴侣侧栏。location: "explorer" 时 Paseo（0.18.2 起）把面板放进工作区右侧的 Explorer 栏：
+ * 手机原生端打开伴侣侧栏。location: "explorer" 时 Paseo（0.18.2 起）把面板放进工作区右侧的 Explorer 栏：
  * 栏收起时先展开（宽布局），已经打开时只切到这个面板，不另开标签页，也不盖住对话流。
  */
 export function openCompanionPanel(client: OpenPanelClient, workspaceId: string): void {
   client.openPanel(COMPANION_PANEL_ID, { workspaceId, location: "explorer" });
 }
 
-/**
- * 单独打开红果 / Emby。默认放在对话旁的 Explorer 栏；「放大看」时传 "workspace"，作为工作区标签页打开
- * （之后也可以拖到别的分屏）。
- */
-export function openMediaPanel(client: OpenPanelClient, workspaceId: string, card: MediaCardId, location: PanelLocation = "explorer"): void {
-  client.openPanel(MEDIA_PANEL_IDS[card], { workspaceId, location });
+export interface HeaderButtonOptions {
+  /** 桌面 / 网页端（Platform.OS === "web"）。 */
+  web?: boolean;
+  /** 桌面 / 网页端点按钮：展开 / 收起全局伴侣抽屉。没给时退回打开 Explorer 面板。 */
+  onToggle?: () => void;
+  /** 桌面 / 网页端的图标（同步实时主题给抽屉的轻量组件）；缺省用原版品牌图标。 */
+  icon?: PluginButtonIcon;
 }
 
 /**
- * 标题栏按钮按工作区注册（addHeaderButton 需要 workspaceId），点一下就在对话流右边打开伴侣侧栏。
- * 由 syncHeaderButtons 按工作区集合增删登记、按设置推送更新可见性；不依赖任何界面组件恰好被渲染。
+ * 标题栏按钮按工作区注册（addHeaderButton 需要 workspaceId）：桌面 / 网页端点一下展开 / 收起全局伴侣抽屉，
+ * 手机原生端在对话流右边打开伴侣面板。由 syncHeaderButtons 按工作区集合增删登记、按设置推送更新可见性；
+ * 不依赖任何界面组件恰好被渲染。
  */
 export class HeaderButtonRegistry {
   readonly #client: PluginClientContext;
   readonly #web: boolean;
+  readonly #onToggle: (() => void) | null;
+  readonly #icon: PluginButtonIcon;
   readonly #buttons = new Map<string, PluginButtonRegistration<PluginText>>();
   #flags: CompanionFlags = pickFlags(DEFAULT_SETTINGS);
   #disposed = false;
 
-  constructor(client: PluginClientContext, options: { web?: boolean } = {}) {
+  constructor(client: PluginClientContext, options: HeaderButtonOptions = {}) {
     this.#client = client;
     this.#web = options.web ?? true;
+    this.#onToggle = this.#web && typeof options.onToggle === "function" ? options.onToggle : null;
+    this.#icon = (this.#web && options.icon) || COMPANION_ICON;
   }
 
   get size(): number {
@@ -96,11 +102,12 @@ export class HeaderButtonRegistry {
   }
 
   #button(workspaceId: string) {
+    const toggle = this.#onToggle;
     return {
-      title: messages.message("companion.open"),
-      icon: COMPANION_ICON,
+      title: messages.message(toggle ? "drawer.toggle" : "companion.open"),
+      icon: this.#icon,
       visible: companionVisible(this.#flags, this.#web),
-      behavior: { kind: "action" as const, onPress: () => openCompanionPanel(this.#client, workspaceId) },
+      behavior: { kind: "action" as const, onPress: () => (toggle ? toggle() : openCompanionPanel(this.#client, workspaceId)) },
     };
   }
 }

@@ -2,48 +2,45 @@ import type { PluginCleanup } from "@getpaseo/plugin";
 import type { PluginClientContext, PluginScreenProps, PluginWorkspacePanelProps } from "@getpaseo/plugin/client";
 import { Platform } from "react-native";
 import { COMPANION_ICON } from "./shared/brand-icon.ts";
-import type { MediaCardId } from "./shared/contracts.ts";
 import { WorkspaceBadge } from "./client/badges.tsx";
 import { CompanionPanel } from "./client/companion-panel.tsx";
-import {
-  COMPANION_PANEL_ID,
-  HeaderButtonRegistry,
-  MEDIA_PANEL_IDS,
-  MEDIA_SCREEN_IDS,
-  openMediaPanel,
-  syncHeaderButtons,
-} from "./client/header-buttons.ts";
+import { drawerBridge } from "./client/drawer-bridge.ts";
+import { DrawerPlaceholder } from "./client/drawer-placeholder.tsx";
+import { CompanionHeaderIcon } from "./client/header-icon.tsx";
+import { COMPANION_PANEL_ID, HeaderButtonRegistry, MEDIA_PANEL_IDS, MEDIA_SCREEN_IDS, syncHeaderButtons } from "./client/header-buttons.ts";
 import { messages } from "./client/i18n.ts";
 import { JUMP_SCREEN_ID, JumpScreen } from "./client/jump-screen.tsx";
-import { MediaSidebarItem } from "./client/media-entry.tsx";
-import { MediaPanel } from "./client/media-panel.tsx";
 import { SettingsScreen } from "./client/settings-screen.tsx";
 import { TasksView } from "./client/tasks-view.tsx";
+import { startCompanionDrawer } from "./client/web.ts";
 
-const MEDIA: readonly { card: MediaCardId; icon: string }[] = [
-  { card: "hongguo", icon: "Popcorn" },
-  { card: "emby", icon: "Tv" },
-];
+const MEDIA = [
+  { card: "hongguo", icon: "Popcorn", title: "plugin.hongguo" },
+  { card: "emby", icon: "Tv", title: "plugin.emby" },
+] as const;
 
 /** 面板既能放在对话流右侧的 Explorer 栏，也能拖到主区域当标签页。 */
 const SIDE_LOCATIONS = ["explorer", "workspace"] as const;
 
 export default function contribute(client: PluginClientContext): PluginCleanup {
   const cleanups: PluginCleanup[] = [];
-  // 红果 / Emby 的界面依赖浏览器（Shadow DOM、MSE、hls.js）：iOS / Android 不注册任何媒体入口，
-  // 伴侣侧栏在手机上也只有额度与任务。
+  // 桌面 / 网页端：额度、任务看板、红果、Emby 都在页面级的全局右侧伴侣抽屉里（原版外壳与卡片，切工作区不收起、不断播），
+  // 左下角不再有任何媒体入口。手机原生端不执行任何 DOM 代码：伴侣面板是 React Native 的额度 + 任务。
   const web = Platform.OS === "web";
-  const headerButtons = new HeaderButtonRegistry(client, { web });
   const openSettings = typeof client.openSettings === "function" ? () => client.openSettings("companion") : undefined;
+  const toggleDrawer = () => {
+    drawerBridge.toggle();
+  };
 
-  // 伴侣侧栏（所有平台）：对话流右侧上下堆叠额度、任务（桌面 / 网页端再加红果、Emby）。
-  const CompanionComponent = (props: PluginWorkspacePanelProps) => (
-    <CompanionPanel
-      {...props}
-      openSettings={openSettings}
-      popOutMedia={web ? (card) => openMediaPanel(client, props.workspaceId, card, "workspace") : undefined}
-    />
-  );
+  if (web) {
+    const stopDrawer = startCompanionDrawer(client, { bridge: drawerBridge, jumpScreenId: JUMP_SCREEN_ID });
+    if (stopDrawer) cleanups.push(stopDrawer);
+  }
+
+  // 伴侣面板：手机上是额度 + 任务；桌面 / 网页端保留注册（旧标签页不报「面板不存在」），内容换成打开全局抽屉的占位。
+  const CompanionComponent = web
+    ? (props: PluginWorkspacePanelProps) => <DrawerPlaceholder theme={props.theme} />
+    : (props: PluginWorkspacePanelProps) => <CompanionPanel {...props} openSettings={openSettings} />;
   cleanups.push(
     client.addWorkspacePanel({
       id: COMPANION_PANEL_ID,
@@ -55,12 +52,33 @@ export default function contribute(client: PluginClientContext): PluginCleanup {
     client.addCommandCenterItem({
       id: "open-companion",
       context: "workspace",
-      title: messages.message("companion.open"),
+      title: messages.message(web ? "drawer.toggle" : "companion.open"),
       icon: COMPANION_ICON,
-      keywords: ["companion", "伴侣", "usage", "额度", "tasks", "任务", "sidebar", "侧栏"],
-      onSelect: ({ openPanel }) => openPanel(COMPANION_PANEL_ID, { location: "explorer" }),
+      keywords: ["companion", "伴侣", "drawer", "抽屉", "usage", "额度", "tasks", "任务", "sidebar", "侧栏"],
+      onSelect: ({ openPanel }) => (web ? toggleDrawer() : openPanel(COMPANION_PANEL_ID, { location: "explorer" })),
     }),
   );
+  if (web) {
+    cleanups.push(
+      client.addCommandCenterItem({
+        id: "toggle-companion-drawer",
+        context: "global",
+        title: messages.message("drawer.toggle"),
+        icon: COMPANION_ICON,
+        keywords: ["companion", "伴侣", "drawer", "抽屉", "hongguo", "红果", "短剧", "emby", "usage", "额度", "tasks", "任务"],
+        onSelect: () => toggleDrawer(),
+      }),
+    );
+    // 旧版本的红果 / Emby 面板与独立页面：同样只留迁移占位。
+    for (const { card, icon, title } of MEDIA) {
+      const PanelComponent = (props: PluginWorkspacePanelProps) => <DrawerPlaceholder theme={props.theme} />;
+      const ScreenComponent = (props: PluginScreenProps) => <DrawerPlaceholder theme={props.theme} />;
+      cleanups.push(
+        client.addWorkspacePanel({ id: MEDIA_PANEL_IDS[card], title: messages.message(title), icon, locations: SIDE_LOCATIONS, Component: PanelComponent }),
+        client.addScreen({ id: MEDIA_SCREEN_IDS[card], title: messages.message(title), Component: ScreenComponent }),
+      );
+    }
+  }
 
   // 任务：所有平台。
   cleanups.push(
@@ -94,39 +112,9 @@ export default function contribute(client: PluginClientContext): PluginCleanup {
     }),
   );
 
-  if (web) {
-    for (const { card, icon } of MEDIA) {
-      const title = messages.message(card === "hongguo" ? "plugin.hongguo" : "plugin.emby");
-      const PanelComponent = (props: PluginWorkspacePanelProps) => <MediaPanel {...props} cardId={card} />;
-      const ScreenComponent = (props: PluginScreenProps) => <MediaPanel {...props} cardId={card} />;
-      cleanups.push(
-        client.addWorkspacePanel({ id: MEDIA_PANEL_IDS[card], title, icon, locations: SIDE_LOCATIONS, Component: PanelComponent }),
-        client.addScreen({ id: MEDIA_SCREEN_IDS[card], title, Component: ScreenComponent }),
-        client.addCommandCenterItem({
-          id: `open-${card}`,
-          context: "workspace",
-          title: messages.message(card === "hongguo" ? "media.openHongguo" : "media.openEmby"),
-          icon,
-          keywords: card === "hongguo" ? ["hongguo", "红果", "短剧", "drama"] : ["emby", "video", "影视"],
-          // 默认打开在对话流旁边（Explorer 栏），不盖住对话；之后可以拖到主区域，或用全屏页面。
-          onSelect: ({ openPanel }) => openPanel(MEDIA_PANEL_IDS[card], { location: "explorer" }),
-        }),
-        client.addCommandCenterItem({
-          id: `open-${card}-screen`,
-          context: "global",
-          title: messages.message(card === "hongguo" ? "media.openHongguoScreen" : "media.openEmbyScreen"),
-          icon,
-          keywords: card === "hongguo" ? ["hongguo", "红果", "短剧"] : ["emby"],
-          onSelect: ({ openScreen }) => openScreen({ screenId: MEDIA_SCREEN_IDS[card] }),
-        }),
-      );
-    }
-    cleanups.push(
-      client.addSidebarFooterItem({ id: "media", title: messages.message("media.header"), Component: MediaSidebarItem }),
-    );
-  }
-
-  // 标题栏「伴侣」按钮（所有平台）：跟着工作区集合（新建补登记、删除 / 归档撤掉）与设置推送走，不依赖徽标是否显示。
+  // 标题栏「伴侣」按钮（所有平台）：桌面 / 网页端一键展开 / 收起全局抽屉（图标组件顺带同步实时主题与工作区），
+  // 手机原生端打开 Explorer 栏的伴侣面板。跟着工作区集合（新建补登记、删除 / 归档撤掉）与设置推送走。
+  const headerButtons = new HeaderButtonRegistry(client, web ? { web, onToggle: toggleDrawer, icon: CompanionHeaderIcon } : { web });
   const stopSync = syncHeaderButtons(client, headerButtons, (error) =>
     console.warn("[agent-companion] 工作区列表读取失败：", error instanceof Error ? error.message : error),
   );

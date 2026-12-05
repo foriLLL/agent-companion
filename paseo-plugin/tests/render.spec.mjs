@@ -10,19 +10,20 @@ globalThis.IS_REACT_ACT_ENVIRONMENT = true;
 const React = await import("react");
 const { act, create } = await import("react-test-renderer");
 const { TasksView } = await import("../client/tasks-view.tsx");
-const { MediaPanel } = await import("../client/media-panel.tsx");
 const { WorkspaceBadge } = await import("../client/badges.tsx");
-const { JumpScreen } = await import("../client/jump-screen.tsx");
+const { JUMP_SCREEN_ID, JumpScreen } = await import("../client/jump-screen.tsx");
 const { SettingsScreen } = await import("../client/settings-screen.tsx");
 const { HeaderButtonRegistry, syncHeaderButtons } = await import("../client/header-buttons.ts");
 const { PIN_KEY, HANDLED_KEY } = await import("../client/tasks-model.ts");
 const { DEFAULT_SETTINGS } = await import("../shared/contracts.ts");
-const { CompanionPanel, MEDIA_HEIGHTS, DEFAULT_TAB_STATE } = await import("../client/companion-panel.tsx");
+const { CompanionPanel, DEFAULT_TAB_STATE } = await import("../client/companion-panel.tsx");
+const { DrawerPlaceholder } = await import("../client/drawer-placeholder.tsx");
+const { CompanionHeaderIcon } = await import("../client/header-icon.tsx");
+const { DrawerBridge, drawerBridge } = await import("../client/drawer-bridge.ts");
 const { COMPANION_PANEL_ID } = await import("../client/header-buttons.ts");
 const { default: contributeClient } = await import("../index.client.tsx");
 const { COMPANION_ICON } = await import("../shared/brand-icon.ts");
 const { findSvgIconProblem } = await import("@getpaseo/plugin");
-const MediaPanelComponent = MediaPanel;
 
 const theme = { colors: new Proxy({}, { get: (_target, key) => `#${String(key)}` }) };
 const layout = { compact: false, platform: "web" };
@@ -167,95 +168,6 @@ test("渲染替身与宿主一致：SidebarRow 在侧栏条目之外抛错", asy
   }
 });
 
-function mediaPanel(extra = {}) {
-  const opened = [];
-  return {
-    opened,
-    element: () =>
-      React.createElement(MediaPanel, {
-        theme,
-        layout,
-        host: { id: "h1", label: "Local" },
-        cardId: "emby",
-        navigation: { openAgent: (input) => opened.push(input), openWorkspace() {} },
-        ...extra,
-      }),
-  };
-}
-
-function lastSession(subscriptions) {
-  return subscriptions.filter((item) => item.name === "media.session").at(-1);
-}
-
-test("P1-02 / R2-P1-06 回归：切换语言不销毁卡片与播放、不释放后台会话；同一 session 重连不重挂，新 session 重挂", () => {
-  const { state, rpcCalls, subscriptions } = setup();
-  const panel = mediaPanel();
-  const renderer = render(panel.element());
-  assert.equal(state.mounts.length, 0, "ready 之前不挂载");
-  act(() => lastSession(subscriptions).onEvent({ type: "ready", session: "s1" }));
-  assert.equal(state.mounts.length, 1);
-  const targetId = lastSession(subscriptions).input.targetId;
-
-  // 宽限期内断线重连：同一个 session，不重挂。
-  act(() => lastSession(subscriptions).onEvent({ type: "ready", session: "s1" }));
-  assert.equal(state.mounts.length, 1);
-
-  // 播放中切换语言：卡片（以及它的播放器）原样保留，不发任何媒体 RPC，订阅的 targetId 不变。
-  state.playing = true;
-  const before = rpcCalls.filter(([name]) => name.startsWith("media.")).length;
-  state.locale = "en";
-  act(() => renderer.update(panel.element()));
-  assert.equal(state.mounts.length, 1, "没有重建卡片");
-  assert.equal(state.mounts[0].disposed, false, "正在进行的播放没有被销毁");
-  assert.equal(rpcCalls.filter(([name]) => name.startsWith("media.")).length, before, "没有 release，也不需要 stop");
-  assert.equal(lastSession(subscriptions).input.targetId, targetId);
-
-  // 过了宽限期才重连：后台已回收旧会话、换了新 session，卡片按新语言重挂。
-  act(() => lastSession(subscriptions).onEvent({ type: "ready", session: "s2" }));
-  assert.equal(state.mounts.length, 2);
-  assert.equal(state.mounts[0].disposed, true);
-  assert.equal(state.mounts[1].options.locale, "en");
-  assert.equal(rpcCalls.filter(([name]) => name === "media.release").length, 0);
-
-  // 面板卸载：释放一次。
-  act(() => renderer.unmount());
-  assert.deepEqual(
-    rpcCalls.filter(([name]) => name === "media.release"),
-    [["media.release", { card: "emby", targetId }]],
-  );
-  assert.equal(state.mounts[1].disposed, true);
-});
-
-test("P1-06：卡片 transport 带 requestId 调用，取消走 media.cancel", async () => {
-  const { state, rpcCalls, subscriptions } = setup();
-  render(mediaPanel().element());
-  act(() => lastSession(subscriptions).onEvent({ type: "ready", session: "s1" }));
-  const { transport } = state.mounts[0].options;
-  await transport.call("home.get", {}, "req-1");
-  await transport.cancel("req-1");
-  const targetId = lastSession(subscriptions).input.targetId;
-  assert.deepEqual(rpcCalls.filter(([name]) => name.startsWith("media.")), [
-    ["media.call", { card: "emby", targetId, operation: "home.get", params: {}, requestId: "req-1" }],
-    ["media.cancel", { card: "emby", targetId, requestId: "req-1" }],
-  ]);
-});
-
-test("P2-05：没有 agentId 的提醒（测试提醒）不显示「去处理」，真实 Agent 的提醒跳到本 host", () => {
-  const { state, subscriptions } = setup();
-  const panel = mediaPanel();
-  const renderer = render(panel.element());
-  act(() => lastSession(subscriptions).onEvent({ type: "ready", session: "s1" }));
-  // 替身的 isPlaying 读 state.playing：提醒只在有媒体播放时出现。
-  state.playing = true;
-  const event = { id: "e1", kind: "permission", agentId: null, workspaceId: null, title: "T", body: "B", pause: false, at: "x" };
-  act(() => lastSession(subscriptions).onEvent({ type: "attention", event }));
-  assert.ok(texts(renderer).includes("T"));
-  assert.equal(renderer.root.findAll((node) => node.type === "Pressable" && node.props.accessibilityLabel === "media.goHandle").length, 0);
-  act(() => lastSession(subscriptions).onEvent({ type: "attention", event: { ...event, id: "e2", agentId: "a9" } }));
-  pressByLabel(renderer, "media.goHandle");
-  assert.deepEqual(panel.opened, [{ agentId: "a9", serverId: "h1", focusHost: true }]);
-});
-
 test("P1-09 回归：工作区徽标只统计本 host 的 Agent", () => {
   const { state } = setup();
   state.agents = [agent("h2", "x1", { requiresAttention: true, attentionReason: "permission" })];
@@ -313,6 +225,20 @@ test("P2-03 回归：首次快照为空时不消费请求，Agent 晚到后仍�
   state.agents = [agent("h1", "late-agent", { requiresAttention: true, attentionReason: "permission" })];
   act(() => renderer.update(jumpScreen("h1", "late", opened)));
   assert.deepEqual(opened, [{ agentId: "late-agent", serverId: "h1", focusHost: true }]);
+  act(() => renderer.unmount());
+});
+
+test("跳转页带 agentId（全局抽屉的兜底）：直接打开那个 Agent，不带 focusHost；同一 nonce 只跳一次", () => {
+  const { state } = setup();
+  state.agents = [agent("h1", "p1", { requiresAttention: true, attentionReason: "permission" })];
+  const opened = [];
+  const element = (nonce) =>
+    React.createElement(JumpScreen, { theme, layout, host: { id: "h1", label: "h1" }, params: { nonce, agentId: "target" }, navigation: { openAgent: (input) => opened.push(input), openWorkspace() {} } });
+  const renderer = render(element("x1"));
+  act(() => renderer.update(element("x1")));
+  assert.deepEqual(opened, [{ agentId: "target", serverId: "h1" }]);
+  act(() => renderer.update(element("x2")));
+  assert.equal(opened.length, 2);
   act(() => renderer.unmount());
 });
 
@@ -529,9 +455,9 @@ function fakeTab(initial) {
   return tab;
 }
 
-function companionPanel({ tab = fakeTab(undefined), os = "web", ...extra } = {}) {
+function companionPanel({ tab = fakeTab(undefined), os = "ios", ...extra } = {}) {
   const opened = [];
-  const calls = { settings: 0, popOut: [] };
+  const calls = { settings: 0 };
   const element = () =>
     React.createElement(CompanionPanel, {
       theme,
@@ -546,7 +472,6 @@ function companionPanel({ tab = fakeTab(undefined), os = "web", ...extra } = {})
       openSettings: () => {
         calls.settings += 1;
       },
-      popOutMedia: (card) => calls.popOut.push(card),
       ...extra,
     });
   return { tab, opened, calls, element };
@@ -554,8 +479,6 @@ function companionPanel({ tab = fakeTab(undefined), os = "web", ...extra } = {})
 
 const sectionIds = (renderer) =>
   renderer.root.findAll((node) => typeof node.type === "string" && typeof node.props.testID === "string" && node.props.testID.startsWith("companion-section-")).map((node) => node.props.testID.slice("companion-section-".length));
-const frame = (renderer, card) => renderer.root.findAll((node) => node.type === "View" && node.props.testID === `media-frame-${card}`)[0] ?? null;
-const mediaCards = (renderer) => renderer.root.findAllByType(MediaPanelComponent).map((node) => node.props.cardId);
 const hasLabel = (renderer, label) => renderer.root.findAll((node) => node.type === "Pressable" && node.props.accessibilityLabel === label).length > 0;
 const SAMPLE_USAGE = {
   fetchedAt: new Date().toISOString(),
@@ -580,24 +503,23 @@ const SAMPLE_USAGE = {
   ],
 };
 
-test("伴侣侧栏（网页端）：额度 → 任务 → 红果 → Emby 上下堆叠；Emby 默认收起，红果在明确高度的容器里", async () => {
+test("伴侣面板（手机原生端）：额度 → 任务上下堆叠，零媒体组件、零媒体 RPC、零 DOM 抽屉", async () => {
   const { state, subscriptions, rpcCalls } = setup();
+  globalThis.__RN_OS__ = "ios";
   state.usage = SAMPLE_USAGE;
-  const panel = companionPanel();
-  const renderer = render(panel.element());
+  // 旧版本 tab state 里红果 / Emby 是展开的：忽略这两项，额度与任务照常。
+  const tab = fakeTab({ open: { usage: true, tasks: true, hongguo: true, emby: true }, heights: { hongguo: "tall", emby: "tall" } });
+  const renderer = render(companionPanel({ tab }).element());
   await act(async () => {});
-  assert.deepEqual(sectionIds(renderer), ["usage", "tasks", "hongguo", "emby"]);
-  // 顶部胶囊：四张卡片各一个，加一个齿轮。
-  for (const card of ["plugin.usage", "plugin.tasks", "plugin.hongguo", "plugin.emby"]) {
+  assert.deepEqual(sectionIds(renderer), ["usage", "tasks"]);
+  for (const card of ["plugin.usage", "plugin.tasks"]) {
     assert.ok(hasLabel(renderer, `companion.toggle ${JSON.stringify({ card })}`), `${card} 有切换胶囊`);
   }
-  // 红果展开、Emby 收起：只挂一个播放器，只订阅一个媒体会话。
-  assert.deepEqual(mediaCards(renderer), ["hongguo"]);
-  assert.equal(frame(renderer, "emby"), null);
-  assert.deepEqual(subscriptions.filter((item) => item.name === "media.session").map((item) => item.input.card), ["hongguo"]);
-  // ScrollView 里不能靠 flex 撑高：播放器容器是明确的像素高度。
-  assert.equal(frame(renderer, "hongguo").props.style.height, MEDIA_HEIGHTS.standard);
-  assert.equal(frame(renderer, "hongguo").props.style.flex, undefined);
+  assert.equal(hasLabel(renderer, `companion.toggle ${JSON.stringify({ card: "plugin.hongguo" })}`), false);
+  assert.equal(hasLabel(renderer, `companion.toggle ${JSON.stringify({ card: "plugin.emby" })}`), false);
+  assert.equal(subscriptions.filter((item) => item.name === "media.session").length, 0);
+  assert.equal(rpcCalls.filter(([name]) => name.startsWith("media.") || name === "companion.status").length, 0);
+  assert.equal(renderer.root.findAll((node) => typeof node.type === "string" && node.props.testID === "drawer-placeholder").length, 0, "原生端不是迁移占位");
   // 额度：读一次，显示剩余百分比与重置倒计时。
   assert.deepEqual(rpcCalls.filter(([name]) => name === "companion.usage"), [["companion.usage", {}]]);
   const shown = texts(renderer);
@@ -609,69 +531,42 @@ test("伴侣侧栏（网页端）：额度 → 任务 → 红果 → Emby 上下
   assert.equal(fill.props.style.width, "25%");
   assert.equal(fill.props.style.backgroundColor, "#statusWarning", "剩余 25% 用警告色");
   act(() => renderer.unmount());
+  globalThis.__RN_OS__ = "web";
 });
 
-test("伴侣侧栏：展开 / 收起与高度写进 tab state 并保持；收起媒体卡片立即卸载播放器并 media.release", async () => {
-  const { state, rpcCalls, subscriptions } = setup();
+test("伴侣面板（手机原生端）：展开 / 收起写进 tab state 并保持；损坏的 state 逐项兜底", async () => {
+  setup();
+  globalThis.__RN_OS__ = "ios";
   const panel = companionPanel();
   const renderer = render(panel.element());
   await act(async () => {});
-  const hongguoTarget = subscriptions.find((item) => item.name === "media.session" && item.input.card === "hongguo").input.targetId;
-
-  // 点 Emby 标题展开：写进 tab state，宿主带着新 state 重渲染。
-  pressByLabel(renderer, `companion.expand ${JSON.stringify({ card: "plugin.emby" })}`);
-  assert.equal(panel.tab.writes.at(-1).open.emby, true);
-  act(() => renderer.update(panel.element()));
-  assert.deepEqual(mediaCards(renderer), ["hongguo", "emby"]);
-
-  // 红果高度：标准 → 加高。
-  pressByLabel(renderer, `companion.height ${JSON.stringify({ card: "plugin.hongguo", value: "companion.heightStandard" })}`);
-  act(() => renderer.update(panel.element()));
-  assert.equal(frame(renderer, "hongguo").props.style.height, MEDIA_HEIGHTS.tall);
-
-  // 收起红果：播放器卸载，后台立即回收这个 targetId（不会收起后继续转码）。
-  pressByLabel(renderer, `companion.collapse ${JSON.stringify({ card: "plugin.hongguo" })}`);
-  act(() => renderer.update(panel.element()));
-  assert.deepEqual(mediaCards(renderer), ["emby"]);
-  assert.deepEqual(rpcCalls.filter(([name]) => name === "media.release"), [["media.release", { card: "hongguo", targetId: hongguoTarget }]]);
-  assert.ok(state.mounts.every((mount) => mount.options.cardId !== "hongguo" || mount.disposed));
-
-  // 同一个 tab（切走再切回来）：展开偏好与高度原样保留。
-  const persisted = panel.tab.state;
-  assert.deepEqual(persisted, { open: { usage: true, tasks: true, hongguo: false, emby: true }, heights: { hongguo: "tall", emby: "standard" } });
+  pressByLabel(renderer, `companion.toggle ${JSON.stringify({ card: "plugin.tasks" })}`);
+  assert.deepEqual(panel.tab.writes.at(-1), { open: { usage: true, tasks: false } });
   act(() => renderer.unmount());
-  const again = render(companionPanel({ tab: fakeTab(persisted) }).element());
+  const partial = render(companionPanel({ tab: fakeTab({ open: { tasks: false, usage: "x" } }) }).element());
   await act(async () => {});
-  assert.deepEqual(mediaCards(again), ["emby"]);
-  act(() => again.unmount());
-
-  // 旧的 / 损坏的 state：逐项兜底，不整体丢弃。
-  const partial = render(companionPanel({ tab: fakeTab({ open: { emby: true, usage: "x" } }) }).element());
-  await act(async () => {});
-  assert.deepEqual(mediaCards(partial), ["hongguo", "emby"]);
+  assert.deepEqual(sectionIds(partial), ["usage", "tasks"]);
   act(() => partial.unmount());
-  assert.deepEqual(DEFAULT_TAB_STATE.open, { usage: true, tasks: true, hongguo: true, emby: false });
+  assert.deepEqual(DEFAULT_TAB_STATE.open, { usage: true, tasks: true });
+  globalThis.__RN_OS__ = "web";
 });
 
-test("伴侣侧栏：齿轮打开插件设置；媒体卡片可以放大到独立标签页", async () => {
+test("伴侣面板：齿轮打开插件设置；宿主不支持 openSettings 时不显示齿轮", async () => {
   setup();
   const panel = companionPanel();
   const renderer = render(panel.element());
   await act(async () => {});
   pressByLabel(renderer, "companion.settings");
   assert.equal(panel.calls.settings, 1);
-  pressByLabel(renderer, `companion.popOut ${JSON.stringify({ card: "plugin.hongguo" })}`);
-  assert.deepEqual(panel.calls.popOut, ["hongguo"]);
+  assert.equal(hasLabel(renderer, `companion.popOut ${JSON.stringify({ card: "plugin.hongguo" })}`), false, "没有媒体放大按钮");
   act(() => renderer.unmount());
-
-  // 宿主不支持 openSettings 时不显示齿轮。
   const bare = render(companionPanel({ openSettings: undefined }).element());
   await act(async () => {});
   assert.equal(hasLabel(bare, "companion.settings"), false);
   act(() => bare.unmount());
 });
 
-test("伴侣侧栏任务卡片：待处理角标、一键跳下一个待处理（只切左边对话，带 serverId）；已完成过多时折叠「更多」", async () => {
+test("伴侣面板任务卡片（手机原生端）：待处理角标、一键跳下一个待处理（只切左边对话，带 serverId）；已完成过多时折叠「更多」", async () => {
   const { state } = setup();
   state.agents = [
     agent("h1", "p1", { requiresAttention: true, attentionReason: "permission", title: "Approve deploy", lastActivityAt: "2026-12-02T00:00:00.000Z" }),
@@ -705,40 +600,68 @@ test("伴侣侧栏任务卡片：待处理角标、一键跳下一个待处理�
   act(() => renderer.unmount());
 });
 
-test("伴侣侧栏：设置里关掉的卡片不显示；全关时给出提示", async () => {
-  const { state, subscriptions, rpcCalls } = setup();
-  state.settings = { ...state.settings, values: { ...DEFAULT_SETTINGS, usage: false, hongguo: false } };
+test("伴侣面板：设置里关掉的卡片不显示；全关时给出提示", async () => {
+  const { state, rpcCalls } = setup();
+  state.settings = { ...state.settings, values: { ...DEFAULT_SETTINGS, usage: false } };
   const renderer = render(companionPanel().element());
   await act(async () => {});
-  assert.deepEqual(sectionIds(renderer), ["tasks", "emby"]);
+  assert.deepEqual(sectionIds(renderer), ["tasks"]);
   assert.equal(rpcCalls.filter(([name]) => name === "companion.usage").length, 0, "额度关闭时不请求");
-  assert.equal(subscriptions.filter((item) => item.name === "media.session").length, 0, "Emby 默认收起，红果关闭：没有媒体会话");
   act(() => renderer.unmount());
 
-  state.settings = { ...state.settings, values: { ...DEFAULT_SETTINGS, usage: false, tasks: false, hongguo: false, emby: false } };
+  state.settings = { ...state.settings, values: { ...DEFAULT_SETTINGS, usage: false, tasks: false } };
   const empty = render(companionPanel().element());
   assert.deepEqual(sectionIds(empty), []);
   assert.ok(texts(empty).includes("companion.empty"));
   act(() => empty.unmount());
 });
 
-test("伴侣侧栏（手机原生端）：只有额度与任务，零媒体组件、零媒体 RPC，即使 tab state 里媒体卡片是展开的", async () => {
-  const { state, subscriptions, rpcCalls } = setup();
-  globalThis.__RN_OS__ = "ios";
-  state.usage = SAMPLE_USAGE;
-  const tab = fakeTab({ open: { usage: true, tasks: true, hongguo: true, emby: true }, heights: { hongguo: "tall", emby: "tall" } });
-  const renderer = render(companionPanel({ os: "ios", tab, popOutMedia: undefined }).element());
-  await act(async () => {});
-  assert.deepEqual(sectionIds(renderer), ["usage", "tasks"]);
-  assert.deepEqual(mediaCards(renderer), []);
-  assert.equal(hasLabel(renderer, `companion.toggle ${JSON.stringify({ card: "plugin.hongguo" })}`), false);
-  assert.equal(hasLabel(renderer, `companion.toggle ${JSON.stringify({ card: "plugin.emby" })}`), false);
-  assert.equal(state.mounts.length, 0);
-  assert.equal(subscriptions.filter((item) => item.name === "media.session").length, 0);
-  assert.equal(rpcCalls.filter(([name]) => name.startsWith("media.") || name === "companion.status").length, 0);
-  assert.ok(texts(renderer).includes("Codex"), "额度照常显示");
-  act(() => renderer.unmount());
-  globalThis.__RN_OS__ = "web";
+test("迁移占位（桌面 / 网页端旧标签页）：一句说明 + 打开全局抽屉；图标组件把主题 / 工作区 / 顶栏在场推给抽屉", async () => {
+  setup();
+  const bridge = new DrawerBridge();
+  assert.equal(bridge.toggle(), false, "没有控制器时是空操作");
+  const calls = [];
+  const controller = {
+    open: () => calls.push("open"),
+    close: () => calls.push("close"),
+    toggle: () => (calls.push("toggle"), true),
+    isOpen: () => false,
+    setTheme: (colors) => calls.push(["theme", colors.surface0]),
+    setHeaderPresent: (present) => calls.push(["header", present]),
+    setWorkspace: (id) => calls.push(["workspace", id]),
+  };
+  // 图标先于控制器出现：登记后补发。
+  const token = bridge.headerMounted("w1", { surface0: "#111" });
+  bridge.attach(controller);
+  assert.deepEqual(calls, [["theme", "#111"], ["workspace", "w1"], ["header", true]]);
+  calls.length = 0;
+  bridge.headerUpdated(token, "w2", { surface0: "#fff" });
+  assert.deepEqual(calls, [["workspace", "w2"], ["theme", "#fff"]]);
+  calls.length = 0;
+  bridge.headerUnmounted(token);
+  assert.deepEqual(calls, [["header", false]]);
+  // 热重载：新控制器先登记，旧控制器的 detach 不能把它撤掉。
+  bridge.detach({});
+  assert.equal(bridge.attached, true);
+  bridge.detach(controller);
+  assert.equal(bridge.attached, false);
+
+  // 真组件：占位按钮打开抽屉；图标组件挂载 / 卸载经全局桥推送。
+  const record = { opens: 0, header: [] };
+  const fake = { ...controller, open: () => (record.opens += 1), setHeaderPresent: (present) => record.header.push(present), setTheme() {}, setWorkspace() {} };
+  drawerBridge.attach(fake);
+  const placeholder = render(React.createElement(DrawerPlaceholder, { theme }));
+  assert.ok(texts(placeholder).includes("drawer.moved"));
+  pressByLabel(placeholder, "drawer.open");
+  assert.equal(record.opens, 1);
+  act(() => placeholder.unmount());
+  const icon = render(React.createElement(CompanionHeaderIcon, { theme, workspaceId: "w1", size: 16, color: "#fff", layout, host: { id: "h1", label: "Local" } }));
+  assert.equal(drawerBridge.headerCount, 1);
+  assert.equal(icon.root.findAll((node) => node.type === "Icon").length, 1);
+  act(() => icon.unmount());
+  assert.equal(drawerBridge.headerCount, 0);
+  assert.deepEqual(record.header.slice(-2), [true, false]);
+  drawerBridge.detach(fake);
 });
 
 test("额度卡片：后台 pending 时提示正在读取本机 Codex；RPC 失败只给友好提示，不显示原始错误；刷新按钮带 force", async () => {
@@ -758,77 +681,107 @@ test("额度卡片：后台 pending 时提示正在读取本机 Codex；RPC 失�
   act(() => renderer.unmount());
 });
 
-test("入口路由：伴侣面板注册在 Explorer 栏；标题栏按钮、命令面板都用 location: \"explorer\" 打开在对话旁", async () => {
-  setup();
-  const contribute = contributeClient;
-  const panels = [];
-  const commands = [];
-  const buttons = new Map();
-  const opened = [];
-  const settingsOpened = [];
+function routeClient() {
+  const record = { panels: [], commands: [], screens: [], buttons: new Map(), opened: [], footer: 0, subscribed: [] };
   const client = {
-    addWorkspacePanel: (item) => (panels.push(item), () => {}),
-    addCommandCenterItem: (item) => (commands.push(item), () => {}),
+    addWorkspacePanel: (item) => (record.panels.push(item), () => {}),
+    addCommandCenterItem: (item) => (record.commands.push(item), () => {}),
     addSidebarView: () => () => {},
     addWorkspaceRowBadgeItem: () => () => {},
-    addScreen: () => () => {},
+    addScreen: (item) => (record.screens.push(item), () => {}),
     addSettingsScreen: () => () => {},
-    addSidebarFooterItem: () => () => {},
-    addHeaderButton({ workspaceId, button }) {
-      buttons.set(workspaceId, button);
-      return { update: (next) => buttons.set(workspaceId, next), remove: () => buttons.delete(workspaceId) };
+    addSidebarFooterItem: () => {
+      record.footer += 1;
+      return () => {};
     },
-    openPanel: (id, options) => opened.push([id, options]),
-    openSettings: (id) => settingsOpened.push(id),
+    addHeaderButton({ workspaceId, button }) {
+      record.buttons.set(workspaceId, button);
+      return { update: (next) => record.buttons.set(workspaceId, next), remove: () => record.buttons.delete(workspaceId) };
+    },
+    openPanel: (id, options) => record.opened.push([id, options]),
+    openSettings: () => {},
     paseo: {
       workspaces: {
         list: async () => ({ entries: [{ id: "w1" }], subscription: { release: () => undefined } }),
         subscribe: () => () => undefined,
       },
     },
-    subscribe: () => Object.assign(() => {}, { ready: Promise.resolve(), release: async () => undefined }),
+    subscribe: (contract) => (record.subscribed.push(contract.name), Object.assign(() => {}, { ready: Promise.resolve(), release: async () => undefined })),
   };
+  return { client, record };
+}
 
-  for (const os of ["web", "ios"]) {
-    globalThis.__RN_OS__ = os;
-    panels.length = 0;
-    commands.length = 0;
-    buttons.clear();
-    opened.length = 0;
-    const stop = contribute(client);
-    await new Promise((resolve) => setImmediate(resolve));
-    const companion = panels.find((item) => item.id === COMPANION_PANEL_ID);
-    assert.ok(companion, `${os}：伴侣面板全端注册`);
-    // 品牌图标：面板、标题栏按钮、命令面板都用原版 Agent Companion 图标（不再是撞脸 Explorer 的 PanelRight）。
-    assert.equal(companion.icon, COMPANION_ICON);
-    assert.equal(buttons.get("w1").icon, COMPANION_ICON);
-    assert.equal(commands.find((item) => item.id === "open-companion").icon, COMPANION_ICON);
-    assert.deepEqual([...companion.locations], ["explorer", "workspace"]);
+test("入口路由（桌面 / 网页端）：不注册左下角媒体入口；标题栏按钮、命令面板切换全局抽屉；旧面板改为迁移占位", async () => {
+  setup();
+  globalThis.__RN_OS__ = "web";
+  globalThis.__DRAWERS__ = [];
+  const { client, record } = routeClient();
+  const stop = contributeClient(client);
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(record.footer, 0, "桌面端没有 addSidebarFooterItem");
+  assert.equal(globalThis.__DRAWERS__.length, 1, "页面级抽屉启动一次");
+  const drawer = globalThis.__DRAWERS__[0];
+  assert.equal(drawer.options.jumpScreenId, JUMP_SCREEN_ID);
+  assert.equal(drawer.options.bridge, drawerBridge);
 
-    // 标题栏按钮（全端）：一键打开伴侣侧栏，不走菜单。
-    const button = buttons.get("w1");
-    assert.equal(button.behavior.kind, "action");
-    assert.equal(button.visible, true);
-    button.behavior.onPress();
-    assert.deepEqual(opened.at(-1), [COMPANION_PANEL_ID, { workspaceId: "w1", location: "explorer" }]);
+  // 标题栏按钮：一键切换抽屉，不打开 Explorer 面板；图标是同步主题的自定义组件。
+  const button = record.buttons.get("w1");
+  assert.equal(button.behavior.kind, "action");
+  assert.equal(button.icon, CompanionHeaderIcon);
+  assert.deepEqual(button.title, { key: "drawer.toggle" });
+  button.behavior.onPress();
+  assert.equal(drawer.toggles, 1);
+  assert.deepEqual(record.opened, [], "网页端不打开 Explorer 面板");
 
-    // 命令面板「打开伴侣侧栏（对话旁）」。
-    const workspaceOpened = [];
-    commands.find((item) => item.id === "open-companion").onSelect({ openPanel: (id, options) => workspaceOpened.push([id, options]) });
-    assert.deepEqual(workspaceOpened, [[COMPANION_PANEL_ID, { location: "explorer" }]]);
+  // 命令面板：工作区命令与全局命令都切换抽屉。
+  const workspaceOpened = [];
+  record.commands.find((item) => item.id === "open-companion").onSelect({ openPanel: (id, options) => workspaceOpened.push([id, options]) });
+  record.commands.find((item) => item.id === "toggle-companion-drawer").onSelect({});
+  assert.equal(drawer.toggles, 3);
+  assert.deepEqual(workspaceOpened, []);
+  assert.equal(record.commands.find((item) => item.id === "toggle-companion-drawer").context, "global");
+  assert.equal(record.commands.some((item) => /^open-(hongguo|emby)/.test(item.id)), false, "没有单独的媒体命令");
 
-    const media = panels.filter((item) => item.id === "hongguo" || item.id === "emby");
-    if (os === "web") {
-      assert.deepEqual(media.map((item) => [item.id, [...item.locations]]), [["hongguo", ["explorer", "workspace"]], ["emby", ["explorer", "workspace"]]]);
-      const mediaOpened = [];
-      commands.find((item) => item.id === "open-hongguo").onSelect({ openPanel: (id, options) => mediaOpened.push([id, options]) });
-      assert.deepEqual(mediaOpened, [["hongguo", { location: "explorer" }]], "红果默认打开在对话旁");
-    } else {
-      assert.deepEqual(media, [], "手机上不注册媒体面板");
-      assert.equal(commands.some((item) => item.id.startsWith("open-hongguo") || item.id.startsWith("open-emby")), false);
-    }
-    await stop();
+  // 伴侣 / 红果 / Emby 面板与红果 / Emby 页面保留注册，内容是打开抽屉的占位。
+  assert.deepEqual(record.panels.map((item) => item.id), [COMPANION_PANEL_ID, "hongguo", "emby"]);
+  assert.equal(record.panels[0].icon, COMPANION_ICON);
+  for (const panel of record.panels) {
+    const placeholder = render(React.createElement(panel.Component, { theme, layout }));
+    assert.equal(placeholder.root.findAll((node) => typeof node.type === "string" && node.props.testID === "drawer-placeholder").length, 1, `${panel.id} 是迁移占位`);
+    act(() => placeholder.unmount());
   }
+  assert.deepEqual(record.screens.filter((item) => /hongguo|emby/.test(item.id)).map((item) => item.id), ["hongguo-screen", "emby-screen"]);
+  await stop();
+  assert.equal(drawer.stopped, true, "插件停止时卸载抽屉");
+  assert.equal(drawerBridge.attached, false);
+});
+
+test("入口路由（手机原生端）：不启动抽屉；标题栏按钮与命令面板在 Explorer 栏打开额度 + 任务面板；零媒体注册", async () => {
+  setup();
+  globalThis.__RN_OS__ = "ios";
+  globalThis.__DRAWERS__ = [];
+  const { client, record } = routeClient();
+  const stop = contributeClient(client);
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(globalThis.__DRAWERS__.length, 0, "原生端不执行 DOM 代码");
+  assert.equal(record.footer, 0);
+  const button = record.buttons.get("w1");
+  assert.equal(button.icon, COMPANION_ICON);
+  assert.deepEqual(button.title, { key: "companion.open" });
+  button.behavior.onPress();
+  assert.deepEqual(record.opened.at(-1), [COMPANION_PANEL_ID, { workspaceId: "w1", location: "explorer" }]);
+  const workspaceOpened = [];
+  record.commands.find((item) => item.id === "open-companion").onSelect({ openPanel: (id, options) => workspaceOpened.push([id, options]) });
+  assert.deepEqual(workspaceOpened, [[COMPANION_PANEL_ID, { location: "explorer" }]]);
+  assert.equal(record.commands.some((item) => item.id === "toggle-companion-drawer"), false);
+  assert.deepEqual(record.panels.map((item) => [item.id, [...item.locations]]), [[COMPANION_PANEL_ID, ["explorer", "workspace"]]]);
+  assert.equal(record.screens.some((item) => /hongguo|emby/.test(item.id)), false);
+  assert.equal(record.subscribed.some((name) => name === "media.session" || name === "companion.attention"), false);
+  const panel = render(React.createElement(record.panels[0].Component, { theme, layout: { compact: false, platform: "ios" }, host: { id: "h1", label: "Local" }, navigation: { openAgent() {} }, tab: fakeTab(undefined) }));
+  await act(async () => {});
+  assert.deepEqual(sectionIds(panel), ["usage", "tasks"], "原生端是 RN 额度 + 任务面板");
+  act(() => panel.unmount());
+  await stop();
   globalThis.__RN_OS__ = "web";
 });
 
