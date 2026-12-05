@@ -64,4 +64,93 @@ export function mountCompanionCard(container: unknown, options: MountCompanionCa
 export function bareOperation(cardId: CompanionCardId, method: string): string;
 export function isBinaryOperation(cardId: CompanionCardId, method: string): boolean;
 export function themeVariables(colors?: CompanionThemeColors, options?: { font?: string }): Record<string, string>;
+export function drawerThemeVariables(colors?: CompanionThemeColors, options?: { font?: string }): Record<string, string>;
 export function isDarkColor(value: string): boolean;
+
+/** 插件后台 companion.attention 推来的提醒（与 paseo-plugin/shared/contracts.ts 的 AttentionEvent 同形）。 */
+export interface CompanionAttentionEvent {
+  readonly id: string;
+  readonly kind: "permission" | "question" | "done" | "failed";
+  readonly agentId: string | null;
+  readonly title: string;
+  readonly body: string;
+  readonly pause: boolean;
+}
+
+export interface CompanionDrawerMediaHandlers {
+  ready(session: string): void;
+  error(error: unknown): void;
+}
+
+export interface CompanionDrawerSources {
+  /** 额度卡片的数据（cards/usage/renderer.mjs 的数据形状，可带 providers / notes）。 */
+  usage?(input: { force: boolean }): Promise<unknown>;
+  /** 任务看板的数据源：与 Codex 注入版任务卡片后台同名的方法（list / watch / remove …）与 threads 接口。 */
+  tasks?: {
+    rpc(method: string, params?: unknown, options?: { signal?: AbortSignal; timeoutMs?: number }): Promise<unknown>;
+    readonly threads: unknown;
+    dispose?(): void;
+  };
+  media?: {
+    connect(card: CompanionCardId, targetId: string, handlers: CompanionDrawerMediaHandlers): () => void;
+    call(request: {
+      card: CompanionCardId;
+      targetId: string;
+      operation: string;
+      params: unknown;
+      binary: boolean;
+      signal: AbortSignal;
+    }): Promise<unknown>;
+    release(card: CompanionCardId, targetId: string): Promise<unknown>;
+  };
+  focusAgent?(agentId: string): Promise<unknown> | unknown;
+}
+
+export interface CompanionDrawerSettings {
+  readonly usage?: boolean;
+  readonly tasks?: boolean;
+  readonly hongguo?: boolean;
+  readonly emby?: boolean;
+}
+
+export interface CreateCompanionDrawerOptions {
+  /** 浏览器 document；插件 tsconfig 不带 DOM 库，这里用 unknown。 */
+  readonly document?: unknown;
+  readonly storage?: unknown;
+  readonly locale?: "zh-CN" | "en";
+  readonly sources: CompanionDrawerSources;
+  readonly settings?: CompanionDrawerSettings;
+  readonly theme?: CompanionThemeColors | null;
+  readonly openSettings?: () => void;
+  readonly onError?: (error: unknown) => void;
+}
+
+export interface CompanionDrawerDiagnostics {
+  readonly open: boolean;
+  readonly mode: "inset" | "overlay";
+  readonly width: number;
+  readonly roomFallback: string | null;
+  readonly headerPresent: boolean;
+  readonly hostOverlay: boolean;
+  readonly workspaceId: string | null;
+  readonly order: readonly string[];
+  readonly cards: Readonly<Record<string, { enabled: boolean; collapsed: boolean; mounted: boolean; targetId: string | null }>>;
+}
+
+export interface CompanionDrawer {
+  open(): void;
+  close(): void;
+  toggle(): boolean;
+  isOpen(): boolean;
+  setTheme(colors: CompanionThemeColors): void;
+  setHeaderPresent(present: boolean): void;
+  setWorkspace(workspaceId: string | null): void;
+  setSettings(values: CompanionDrawerSettings): void;
+  notify(event: CompanionAttentionEvent): boolean;
+  setWidth(width: number, options?: { persist?: boolean }): number;
+  diagnostics(): CompanionDrawerDiagnostics;
+  dispose(): Promise<void>;
+}
+
+/** 页面级全局右侧抽屉（原版 card-shell + attention-layer + 四张原版卡片）。单例由调用方保证。 */
+export function createCompanionDrawer(options: CreateCompanionDrawerOptions): CompanionDrawer;

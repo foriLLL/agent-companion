@@ -1,17 +1,23 @@
-// Paseo 插件在桌面 / 网页端（React Native Web）复用仓库现有的红果、Emby 卡片界面。
-// 构建脚本把本文件连同卡片 renderer、媒体库与 hls.js 打成 dist/web.mjs；插件只在
-// Platform.OS === "web" 时由 client/web.ts 懒加载它，iOS / Android 不会执行这里的任何代码。
+// Paseo 插件在桌面 / 网页端（React Native Web）复用仓库现有的卡片界面。
+// 构建脚本把本文件连同卡片 renderer、平台外壳（card-shell / attention-layer）、媒体库与 hls.js 打成 dist/web.mjs；
+// 插件只在 Platform.OS === "web" 时由 client/web.ts 懒加载它，iOS / Android 不会执行这里的任何代码。
 //
 // 这里扮演 Codex 注入版里「平台运行时」的角色：给卡片一个 ShadowRoot 和与原平台同形的 ctx
 // （rpc / storage / effects / signal / setHeader / confirmAction …），卡片代码原样复用。
+// - createCompanionDrawer：页面级全局右侧抽屉，原版外壳 + 额度 / 任务看板 / 红果 / Emby 四张卡片；
+// - mountCompanionCard：在给定节点里挂单张媒体卡片（保留给单卡场景与测试）。
 import { mount as mountHongguo } from "../../../cards/hongguo/renderer.mjs";
 import { mount as mountEmby } from "../../../cards/emby/renderer.mjs";
-import { createEffects } from "../../../src/renderer/platform/effects.mjs";
-import { createStore } from "../../../src/renderer/platform/storage.mjs";
-import { createTranslator } from "../../../src/renderer/platform/i18n.mjs";
+import { mount as mountUsage } from "../../../cards/usage/renderer.mjs";
+import { mount as mountTasks } from "../../../cards/tasks/renderer.mjs";
+import { createCardShell } from "../../../src/renderer/shell/card-shell.mjs";
+import { createAttentionLayer } from "../../../src/renderer/shell/attention-layer.mjs";
 
 import { bareOperation, createCardRpc as createScopedRpc } from "./card-rpc.mjs";
 import { CARD_CHANNELS } from "./card-channels.mjs";
+import { createCardStorage, mountCardInRoot } from "./card-host.mjs";
+import { themeVariables, drawerThemeVariables, isDarkColor, fallbackThemeColors } from "./theme.mjs";
+import { createCompanionDrawer as createDrawer } from "./drawer/drawer.mjs";
 
 export { bareOperation };
 
@@ -52,115 +58,7 @@ export function createCardRpc({ cardId, transport, signal, timeoutMs }) {
   return createScopedRpc({ cardId, transport, signal, timeoutMs, binary: definition?.binary, cleanup: definition?.cleanup });
 }
 
-/** 本地存档：与原平台同一个 createStore，落在 localStorage（设备本地，用于倍速之类的偏好）。 */
-export function createCardStorage({ manifest, signal, storage = globalThis.localStorage, onError }) {
-  const stores = new Map();
-  const assertActive = () => {
-    if (signal.aborted) throw Object.assign(new Error("卡片实例已卸载"), { code: "STATE_DISPOSED" });
-  };
-  function namespace(name = "state", options = {}) {
-    const version = options.version ?? manifest.state.version;
-    const cacheKey = JSON.stringify([name, version]);
-    if (stores.has(cacheKey)) return stores.get(cacheKey);
-    const store = createStore({
-      ...options,
-      storage,
-      namespace: `agent-companion.paseo.card.${manifest.id}.${encodeURIComponent(name)}`,
-      version,
-      onError
-    });
-    const guarded = { key: store.key, diagnostics: () => store.diagnostics() };
-    for (const method of ["read", "write", "update"]) {
-      guarded[method] = (...args) => { assertActive(); return store[method](...args); };
-    }
-    stores.set(cacheKey, guarded);
-    return guarded;
-  }
-  const facade = { namespace };
-  for (const method of ["read", "write", "update", "diagnostics"]) {
-    facade[method] = (...args) => namespace()[method](...args);
-  }
-  return facade;
-}
-
-/** 把 Paseo 主题色换成卡片样式使用的 CSS 变量（与 Codex 适配器写的是同一组变量）。 */
-export function themeVariables(colors = {}, { font } = {}) {
-  const bg = colors.surface0 || "#ffffff";
-  const fg = colors.foreground || "#1f1f1f";
-  const dark = isDarkColor(bg);
-  const muted = colors.foregroundMuted || (dark ? "#a3a3a3" : "#6b6b6b");
-  const border = colors.border || (dark ? "rgba(255,255,255,.12)" : "rgba(0,0,0,.1)");
-  const raised = colors.surface1 || bg;
-  const accent = colors.accent || (dark ? "#19c37d" : "#10a37f");
-  const fontFamily = font || "-apple-system, BlinkMacSystemFont, \"Segoe UI\", \"PingFang SC\", \"Hiragino Sans GB\", sans-serif";
-  return {
-    "color-scheme": dark ? "dark" : "light",
-    "--hg-panel-bg": bg,
-    "--hg-panel-color": fg,
-    "--hg-panel-radius": "0px",
-    "--hg-panel-shadow": "none",
-    "--hg-header-bg": raised,
-    "--hg-header-color": muted,
-    "--hg-divider": border,
-    "--hg-font-family": fontFamily,
-    "--hg-font-weight": "445",
-    "--cc-card-bg": bg,
-    "--cc-card-surface": bg,
-    "--cc-card-fg": fg,
-    "--cc-card-fg-muted": muted,
-    "--cc-card-border": border,
-    "--cc-card-border-strong": colors.surface2 || border,
-    "--cc-card-input-bg": raised,
-    "--cc-card-radius": "0px",
-    "--cc-card-row-radius": "8px",
-    "--cc-card-pad-x": "16px",
-    "--cc-card-shadow": "none",
-    "--cc-card-font": fontFamily,
-    "--cc-card-hover": dark ? "rgba(255,255,255,.06)" : "rgba(0,0,0,.045)",
-    "--cc-card-active": dark ? "rgba(255,255,255,.10)" : "rgba(0,0,0,.075)",
-    "--cc-card-focus": accent,
-    "--cc-card-accent": accent,
-    "--cc-card-gap": "12px",
-    "--cc-section-title-size": "13px",
-    "--cc-section-title-weight": "600",
-    "--cc-section-title-color": fg,
-    "--cc-bar-track": `color-mix(in srgb, ${fg} ${dark ? "11%" : "8%"}, transparent)`,
-    "--cc-bar-fill": fg,
-    "--cc-warn": colors.statusWarning || (dark ? "#f09c42" : "#9f4f0c"),
-    "--cc-danger": colors.statusDanger || (dark ? "#f06d67" : "#c42b25"),
-    "--cc-ok": colors.statusSuccess || (dark ? "#19c37d" : "#10a37f"),
-    "--color-token-text-primary": fg,
-    "--color-token-text-tertiary": muted,
-    "--color-token-focus-border": accent,
-    "--color-token-main-surface-primary": bg,
-    "--emby-accent": accent,
-    "--emby-danger": colors.statusDanger || (dark ? "#f06d67" : "#c42b25"),
-    "--emby-focus": accent
-  };
-}
-
-export function isDarkColor(value) {
-  const rgb = parseColor(value);
-  if (!rgb) return false;
-  const [r, g, b] = rgb.map((channel) => {
-    const c = channel / 255;
-    return c <= 0.03928 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4;
-  });
-  return 0.2126 * r + 0.7152 * g + 0.0722 * b < 0.4;
-}
-
-function parseColor(value) {
-  const text = String(value ?? "").trim();
-  let match = /^#([0-9a-f]{3,8})$/i.exec(text);
-  if (match) {
-    let hex = match[1];
-    if (hex.length === 3 || hex.length === 4) hex = [...hex.slice(0, 3)].map((c) => c + c).join("");
-    if (hex.length < 6) return null;
-    return [0, 2, 4].map((offset) => parseInt(hex.slice(offset, offset + 2), 16));
-  }
-  match = /^rgba?\(\s*([\d.]+)[\s,]+([\d.]+)[\s,]+([\d.]+)/i.exec(text);
-  return match ? match.slice(1, 4).map(Number) : null;
-}
+export { createCardStorage, themeVariables, drawerThemeVariables, isDarkColor, fallbackThemeColors };
 
 const HOST_STYLE = "display:block;position:relative;width:100%;height:100%;min-height:0;overflow:auto;";
 const ROOT_STYLE = ":host{display:block;height:100%;background:var(--cc-card-bg);color:var(--cc-card-fg);"
@@ -187,48 +85,22 @@ export function mountCompanionCard(container, options = {}) {
   host.setAttribute("style", HOST_STYLE);
   container.appendChild(host);
   const shadow = host.attachShadow({ mode: "open" });
-
-  const controller = new AbortController();
-  const signal = controller.signal;
-  const reportError = (error) => {
-    try { options.onError?.(error); } catch {}
-  };
-  const effects = createEffects({ signal, onError: reportError });
-  const locale = options.locale === "en" ? "en" : "zh-CN";
-  const t = createTranslator(locale);
-  let visible = true;
-  let disposed = false;
-
   const applyTheme = (colors) => {
-    const variables = themeVariables(colors ?? {});
-    for (const [name, value] of Object.entries(variables)) host.style.setProperty(name, value);
+    for (const [name, value] of Object.entries(themeVariables(colors ?? {}))) host.style.setProperty(name, value);
   };
   applyTheme(options.theme);
 
-  const rpc = createCardRpc({ cardId: definition.manifest.id, transport: options.transport, signal, timeoutMs: options.timeoutMs });
-  const ctx = {
-    root: shadow,
-    manifest: definition.manifest,
-    settings: {},
-    locale,
-    t,
-    signal,
-    storage: createCardStorage({ manifest: definition.manifest, signal, onError: reportError }),
-    rpc,
-    effects,
-    reportError,
-    isVisible: () => visible,
-    requestOpen: () => {},
-    setHeader: (header) => { if (!signal.aborted) { try { options.onHeader?.(header ?? {}); } catch {} } },
-    ...(typeof options.confirmAction === "function" ? { confirmAction: (request) => options.confirmAction(request) } : {})
-  };
-
-  let handle = null;
+  let card;
   try {
-    handle = definition.mount(ctx) ?? null;
+    card = mountCardInRoot(shadow, {
+      definition,
+      locale: options.locale,
+      createRpc: (signal) => createCardRpc({ cardId: definition.manifest.id, transport: options.transport, signal, timeoutMs: options.timeoutMs }),
+      onHeader: options.onHeader,
+      confirmAction: options.confirmAction,
+      onError: options.onError
+    });
   } catch (error) {
-    controller.abort();
-    void effects.dispose();
     host.remove();
     throw error;
   }
@@ -237,38 +109,57 @@ export function mountCompanionCard(container, options = {}) {
   baseStyle.textContent = ROOT_STYLE;
   shadow.prepend(baseStyle);
 
-  const mediaElements = () => [...shadow.querySelectorAll("video, audio")];
-
   return {
     cardId: definition.manifest.id,
-    api: handle?.api ?? null,
+    api: card.api,
     setTheme: applyTheme,
-    setVisible(next) {
-      const value = Boolean(next);
-      if (value === visible) return;
-      visible = value;
-      try { handle?.visibilityChanged?.({ visible: value }); } catch (error) { reportError(error); }
-    },
-    /** 是否有未暂停、未结束的媒体在播。提醒只在有媒体播放时打断用户。 */
-    isPlaying() {
-      return mediaElements().some((media) => !media.paused && !media.ended);
-    },
-    /** 暂停卡片里所有正在播放的媒体，返回暂停了几个。 */
-    pauseMedia() {
-      let paused = 0;
-      for (const media of mediaElements()) {
-        if (media.paused || media.ended) continue;
-        try { media.pause(); paused += 1; } catch {}
-      }
-      return paused;
-    },
+    setVisible: (next) => card.setVisible(next),
+    isPlaying: () => card.isPlaying(),
+    pauseMedia: () => card.pauseMedia(),
     async dispose() {
-      if (disposed) return;
-      disposed = true;
-      controller.abort();
-      try { await handle?.dispose?.(); } catch (error) { reportError(error); }
-      try { await effects.dispose(); } catch (error) { reportError(error); }
+      await card.dispose();
       host.remove();
     }
   };
+}
+
+// 全局抽屉里的四张卡片：与各自 cards/<id>/manifest.json 的标题、布局一致（可折叠的吸顶标题条）。
+// media：红果 / Emby，走插件的媒体 RPC 与播放会话；其余两张由插件提供数据源。
+export const DRAWER_CARDS = Object.freeze([
+  Object.freeze({
+    id: "usage", mount: mountUsage,
+    manifest: Object.freeze({
+      id: "usage", title: "额度", titles: { en: "Usage" }, version: 1, state: { scope: "global", version: 1 },
+      layout: { height: "content", minHeight: 0, scroll: "outer", collapsible: true }
+    })
+  }),
+  Object.freeze({
+    id: "tasks", mount: mountTasks,
+    manifest: Object.freeze({
+      id: "tasks", title: "任务看板", titles: { en: "Task Board" }, version: 1, state: { scope: "global", version: 1 },
+      layout: { height: "content", minHeight: 0, scroll: "outer", collapsible: true }
+    })
+  }),
+  Object.freeze({
+    id: "hongguo", mount: mountHongguo, media: true,
+    manifest: Object.freeze({ ...CARD_DEFINITIONS.hongguo.manifest, layout: { height: "viewport", minHeight: 320, scroll: "inner", collapsible: true } })
+  }),
+  Object.freeze({
+    id: "emby", mount: mountEmby, media: true,
+    manifest: Object.freeze({ ...CARD_DEFINITIONS.emby.manifest, layout: { height: "viewport", minHeight: 320, scroll: "inner", collapsible: true } })
+  })
+]);
+
+/**
+ * 页面级全局右侧抽屉（单例由调用方保证）：原版 card-shell 外壳 + attention-layer 提醒层 + 四张原版卡片。
+ * 参数见 drawer/drawer.mjs；这里补上卡片定义、外壳与提醒层的实现和媒体卡片的 RPC 通道。
+ */
+export function createCompanionDrawer(options = {}) {
+  return createDrawer({
+    cards: DRAWER_CARDS,
+    createShell: createCardShell,
+    createAttentionLayer,
+    createMediaRpc: ({ cardId, transport, signal }) => createCardRpc({ cardId, transport, signal }),
+    ...options
+  });
 }
