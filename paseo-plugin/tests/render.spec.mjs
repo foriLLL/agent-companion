@@ -242,6 +242,65 @@ test("跳转页带 agentId（全局抽屉的兜底）：直接打开那个 Agent
   act(() => renderer.unmount());
 });
 
+test("R[12] 跳转失败不会永远停在「正在跳转」：导航抛错显示可重试提示且不消费 nonce，重试成功后才算跳过；没有导航能力时直接说明", () => {
+  const { state } = setup();
+  state.agents = [agent("h1", "p1", { requiresAttention: true, attentionReason: "permission" })];
+  const opened = [];
+  let broken = true;
+  const navigation = {
+    openAgent: (input) => {
+      if (broken) throw new Error("navigation not ready");
+      opened.push(input);
+    },
+    openWorkspace() {},
+  };
+  const warn = console.warn;
+  console.warn = () => {};
+  try {
+    const direct = render(React.createElement(JumpScreen, { theme, layout, host: { id: "h1", label: "h1" }, params: { nonce: "f1", agentId: "target" }, navigation }));
+    assert.ok(texts(direct).includes("tasks.jumpFailed"), "失败时不显示「正在跳转」");
+    assert.equal(texts(direct).includes("tasks.jumping"), false);
+    broken = false;
+    pressByLabel(direct, "tasks.retry");
+    assert.deepEqual(opened, [{ agentId: "target", serverId: "h1" }], "重试再次发起跳转（nonce 没被失败的那次消费）");
+    assert.ok(texts(direct).includes("tasks.jumping"));
+    act(() => direct.unmount());
+
+    const none = render(React.createElement(JumpScreen, { theme, layout, host: { id: "h1", label: "h1" }, params: { nonce: "f3", agentId: "target" } }));
+    assert.ok(texts(none).includes("tasks.jumpUnsupported"), "没有导航能力：说明打不开，而不是一直显示正在跳转");
+    act(() => none.unmount());
+  } finally {
+    console.warn = warn;
+  }
+});
+
+test("R[12] 轮转跳转（不带 agentId）导航抛错：显示可重试提示，重试成功", () => {
+  const { state } = setup();
+  state.agents = [agent("h1", "p1", { requiresAttention: true, attentionReason: "permission" })];
+  const opened = [];
+  let broken = true;
+  const navigation = {
+    openAgent: (input) => {
+      if (broken) throw new Error("navigation not ready");
+      opened.push(input);
+    },
+    openWorkspace() {},
+  };
+  const warn = console.warn;
+  console.warn = () => {};
+  try {
+    const renderer = render(React.createElement(JumpScreen, { theme, layout, host: { id: "h1", label: "h1" }, params: { nonce: "c1" }, navigation }));
+    assert.ok(texts(renderer).includes("tasks.jumpFailed"));
+    assert.deepEqual(opened, []);
+    broken = false;
+    pressByLabel(renderer, "tasks.retry");
+    assert.deepEqual(opened, [{ agentId: "p1", serverId: "h1", focusHost: true }]);
+    act(() => renderer.unmount());
+  } finally {
+    console.warn = warn;
+  }
+});
+
 test("R2-P2-04：设置无效时显示单独提示且不反复设定时器；显示「暂无待处理」后晚到的 Agent 仍触发本次跳转", () => {
   const { state } = setup();
   state.agents = [];

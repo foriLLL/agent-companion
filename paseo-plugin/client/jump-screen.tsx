@@ -1,6 +1,6 @@
 import { type PluginScreenProps, useAgents, useSettings, useTranslation } from "@getpaseo/plugin/client";
 import { useEffect, useMemo, useRef, useState } from "react";
-import { Text, View } from "react-native";
+import { Pressable, Text, View } from "react-native";
 import { companionSettings } from "../shared/contracts.ts";
 import { messages } from "./i18n.ts";
 import { compareTasks, decideJump, isPendingAgent } from "./tasks-model.ts";
@@ -14,7 +14,7 @@ export const JUMP_LATE_MS = 30_000;
 // 上次跳到的 Agent（ref.key，含 host），用来在多个待处理 Agent 之间轮转。只活在本次客户端会话里。
 let lastJumpedKey: string | null = null;
 
-type ScreenState = "jumping" | "none" | "unsupported" | "disabled" | "invalid";
+type ScreenState = "jumping" | "none" | "unsupported" | "disabled" | "invalid" | "failed";
 
 /**
  * 「跳到下一个待处理 Agent」（params.agentId 存在时直接打开那个 Agent，供全局抽屉兜底）。全局命令拿不到导航，只能打开插件页面；
@@ -41,13 +41,21 @@ export function JumpScreen({ theme, layout, navigation, params, host }: PluginSc
     // 不带 focusHost，不清掉用户在侧栏里设的筛选。
     if (directAgent) {
       if (handledNonce.current === nonce) return undefined;
-      handledNonce.current = nonce;
-      setState("jumping");
+      // 先确认有导航能力；跳转成功发起后才消费 nonce，失败时显示可重试的提示（不会一直停在「正在打开」）。
+      if (!navigation) {
+        handledNonce.current = nonce;
+        setState("unsupported");
+        return undefined;
+      }
       try {
-        navigation?.openAgent({ agentId: directAgent, serverId: host.id });
+        navigation.openAgent({ agentId: directAgent, serverId: host.id });
       } catch (error) {
         console.warn("[agent-companion] 跳转失败：", error instanceof Error ? error.message : error);
+        setState("failed");
+        return undefined;
       }
+      handledNonce.current = nonce;
+      setState("jumping");
       return undefined;
     }
     const decision = decideJump({
@@ -81,6 +89,7 @@ export function JumpScreen({ theme, layout, navigation, params, host }: PluginSc
         navigation?.openAgent({ agentId: decision.target.id, serverId: decision.target.hostId, focusHost: true });
       } catch (error) {
         console.warn("[agent-companion] 跳转失败：", error instanceof Error ? error.message : error);
+        setState("failed");
         return undefined;
       }
       lastJumpedKey = decision.target.key;
@@ -93,17 +102,27 @@ export function JumpScreen({ theme, layout, navigation, params, host }: PluginSc
     return undefined;
   }, [nonce, directAgent, navigation, host.id, pending, tasksEnabled, settingsInvalid, tick]);
 
-  const text =
-    state === "jumping"
-      ? t("tasks.jumping")
-      : state === "disabled"
-        ? t("media.disabled")
-        : state === "invalid"
-          ? t("tasks.settingsInvalid")
-          : t("tasks.nonePending");
+  const TEXT_KEYS = {
+    jumping: "tasks.jumping",
+    disabled: "media.disabled",
+    invalid: "tasks.settingsInvalid",
+    failed: "tasks.jumpFailed",
+    unsupported: "tasks.jumpUnsupported",
+    none: "tasks.nonePending",
+  } as const;
   return (
-    <View style={{ flex: 1, padding: layout.compact ? 16 : 24, backgroundColor: theme.colors.surface0, justifyContent: "center" }}>
-      <Text style={{ color: theme.colors.foregroundMuted, fontSize: 13, textAlign: "center" }}>{text}</Text>
+    <View style={{ flex: 1, padding: layout.compact ? 16 : 24, backgroundColor: theme.colors.surface0, justifyContent: "center", alignItems: "center", gap: 12 }}>
+      <Text style={{ color: theme.colors.foregroundMuted, fontSize: 13, textAlign: "center" }}>{t(TEXT_KEYS[state])}</Text>
+      {state === "failed" ? (
+        <Pressable
+          accessibilityRole="button"
+          accessibilityLabel={t("tasks.retry")}
+          style={{ paddingHorizontal: 12, paddingVertical: 6, borderRadius: 7, borderWidth: 1, borderColor: theme.colors.border }}
+          onPress={() => setTick((value) => value + 1)}
+        >
+          <Text style={{ color: theme.colors.foreground, fontSize: 12 }}>{t("tasks.retry")}</Text>
+        </Pressable>
+      ) : null}
     </View>
   );
 }
