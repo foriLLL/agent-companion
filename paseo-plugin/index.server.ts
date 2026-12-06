@@ -20,12 +20,19 @@ import { withPlanHint } from "./server/plan-hint.ts";
 import { createCoreLoader } from "./server/core-loader.ts";
 import { SettingsCache } from "./server/settings-cache.ts";
 import { type CodexUsageServiceLike, UsageHub } from "./server/usage.ts";
+import { createCliUsageRefresher, type UsageRefresherLike } from "./server/usage-cli.ts";
 
 type Core = typeof import("@agent-companion/companion-core/server");
 
 const log = (message: string) => console.log(message);
 
-export default function contribute(server: PluginServerContext) {
+/** 只供测试注入；Paseo 调 contribute(server) 时全部用默认实现。 */
+export interface ContributeDeps {
+  /** 额度刷新器；默认经本机 Paseo 命令行（paseo usage --refresh）。null 关闭。 */
+  usageRefresher?: UsageRefresherLike | null;
+}
+
+export default function contribute(server: PluginServerContext, deps: ContributeDeps = {}) {
   const settings = new SettingsCache(server.registerSettings(companionSettings));
   let stopped = false;
 
@@ -91,8 +98,10 @@ export default function contribute(server: PluginServerContext) {
 
   // 额度：Paseo 自己的额度为主，本机 Codex（共享核心里的 cards/usage）兜底。服务只建一个，5 分钟缓存跨请求共享。
   // 服务的生命周期归 UsageHub：插件停止时 dispose 结束正在运行的 codex app-server。
+  // Antigravity 这类手动额度源只有经 Paseo 命令行（paseo usage --refresh）才会拉取，插件 API 只能读缓存。
   const usage = new UsageHub({
     loadCodex: async () => (await loadCore()).createCodexUsageService() as CodexUsageServiceLike,
+    refresher: deps.usageRefresher === undefined ? createCliUsageRefresher() : deps.usageRefresher,
     log,
   });
   server.handle(usageRpc, async ({ force }, { paseo }) => {

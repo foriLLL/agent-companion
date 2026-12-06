@@ -290,3 +290,35 @@ test("unwrapReply：成功取结果；失败抛带 code / retryable 的 Error；
   assert.throws(() => unwrapReply({ ok: false, error: { code: "X", message: "坏了", retryable: false } }), (error) => error.code === "X" && error.retryable === false);
   assert.throws(() => unwrapReply({ pending: true }), (error) => error.code === "RPC_PENDING" && error.retryable === true);
 });
+
+// ── 实机问题回归 ──────────────────────────────────────────────────────────
+
+test("实机回归 #3：额度 RPC 回 refresh: pending 时接着续查同一次刷新（最多两轮），卡片拿到完整的 Antigravity + Codex", async () => {
+  const log = env();
+  const { client } = fakeClient(log);
+  const replies = [
+    { fetchedAt: new Date().toISOString(), dataAt: null, providers: [], paseo: "empty", codex: "skipped", refresh: "pending" },
+    { fetchedAt: new Date().toISOString(), dataAt: null, providers: [], paseo: "empty", codex: "skipped", refresh: "pending" },
+    {
+      fetchedAt: new Date().toISOString(), dataAt: null, paseo: "ok", codex: "skipped", refresh: "done",
+      providers: [{ key: "paseo:antigravity:0", id: "antigravity", name: "Antigravity", plan: null, source: "paseo", status: "available", error: null, stale: false, limitReached: false, fetchedAt: null,
+        windows: [{ id: "w", label: "Gemini · 5h", usedPct: 1, resetsAt: null, tone: null }], balances: [] }],
+    },
+  ];
+  client.rpc = async (contract, input) => {
+    log.rpc.push(["A", contract.name, input]);
+    return replies.shift();
+  };
+  const stop = startCompanionDrawer(client, { bridge: new DrawerBridge(), jumpScreenId: "jump", loadCore: () => fakeCore(log) });
+  const usage = await realDrawer(log).sources.usage({ force: true });
+  assert.deepEqual(log.rpc.map(([, , input]) => input), [{ force: true }, {}, {}], "第一次带 force，续查不再 force");
+  assert.deepEqual(usage.providers.map((provider) => provider.title), ["Antigravity"]);
+  // 一直 pending 时最多续查两轮就交给卡片（卡片显示「正在刷新额度…」，下一次轮询再取）。
+  const pending = { fetchedAt: new Date().toISOString(), dataAt: null, providers: [], paseo: "empty", codex: "skipped", refresh: "pending" };
+  replies.push(pending, pending, pending, pending);
+  const still = await realDrawer(log).sources.usage({});
+  assert.equal(log.rpc.length, 6);
+  assert.equal(replies.length, 1);
+  assert.ok(still.notes.some((note) => note.text.startsWith("Refreshing usage")));
+  await stop();
+});

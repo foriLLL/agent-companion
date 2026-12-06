@@ -63,6 +63,9 @@ export interface StartDrawerOptions {
 
 type Registry = Record<string, unknown>;
 
+/** 额度刷新回 pending 时最多再续查几轮（每轮服务端最多等 15 秒）。 */
+export const USAGE_REFRESH_FOLLOW_UPS = 2;
+
 function warn(scope: string, error: unknown): void {
   console.warn(`[agent-companion] ${scope}:`, error instanceof Error ? error.message : error);
 }
@@ -110,7 +113,12 @@ export function startCompanionDrawer(client: DrawerClient, options: StartDrawerO
   let taskSource: PaseoTaskSource | null = null;
   let taskUsers = 0;
   const sources: CompanionDrawerSources = {
-    usage: async ({ force }) => usageCardData(await client.rpc(usageRpc, force ? { force: true } : {}), currentLocale()),
+    usage: async ({ force }) => {
+      let result = await client.rpc(usageRpc, force ? { force: true } : {});
+      // 命令行刷新还没完成（后台继续）：接着等同一次刷新，最多再两轮，避免首次打开只看到一半来源。
+      for (let round = 0; round < USAGE_REFRESH_FOLLOW_UPS && result.refresh === "pending"; round += 1) result = await client.rpc(usageRpc, {});
+      return usageCardData(result, currentLocale());
+    },
     tasks: {
       acquire() {
         taskUsers += 1;

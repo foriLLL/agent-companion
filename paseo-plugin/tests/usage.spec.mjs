@@ -5,7 +5,9 @@ import { test } from "node:test";
 import { createCodexUsageService } from "@agent-companion/companion-core/server";
 import contribute from "../index.server.ts";
 import { createCoreLoader } from "../server/core-loader.ts";
-import { fromCodexSnapshot, fromPaseoProvider, fromPaseoProviders, LOCAL_CODEX_KEY, mergeUsage, UsageHub, windowLabel } from "../server/usage.ts";
+import { AUTO_REFRESH_COOLDOWN_MS, fromCodexSnapshot, fromPaseoProvider, fromPaseoProviders, LOCAL_CODEX_KEY, mergeUsage, UsageHub, windowLabel } from "../server/usage.ts";
+import { countNotFetched, createCliUsageRefresher, paseoCliCommand, UsageCliError } from "../server/usage-cli.ts";
+import { usageCardData } from "../client/usage-card-data.ts";
 import { DEFAULT_SETTINGS, usageRpc } from "../shared/contracts.ts";
 import {
   compactWindowLabel,
@@ -77,6 +79,27 @@ function fakeCodexService(impl) {
     },
   };
   return { calls, service };
+}
+
+/** 假的命令行刷新器：probe 返回 not_fetched 个数；refresh 可挂起（gate）或失败。 */
+function fakeRefresher({ missing = 1, gate = null, fail = null, onRefresh = null } = {}) {
+  const calls = { probe: 0, refresh: 0, signals: [] };
+  return {
+    calls,
+    probe: async (signal) => {
+      calls.probe += 1;
+      calls.signals.push(signal);
+      if (fail === "probe") throw new Error(`boom ${SECRET}`);
+      return typeof missing === "function" ? missing() : missing;
+    },
+    refresh: async (signal) => {
+      calls.refresh += 1;
+      calls.signals.push(signal);
+      if (gate) await gate.promise;
+      if (fail === "refresh") throw new UsageCliError("CLI_FAILED");
+      onRefresh?.();
+    },
+  };
 }
 
 /** 真实的 cards/usage 服务（经共享核心），readImpl 换成脚本：不会启动真的 codex。 */
@@ -453,15 +476,17 @@ test("额度脱敏：没有 Codex 命令行时不显示 Codex 行；共享核心
 
 test("companion.usage 后台入口：用 handler 上下文里的 paseo.providers.listUsage；额度关闭时拒绝", async () => {
   const on = fakeServer();
-  const stop = contribute(on.context);
+  const refresher = fakeRefresher({ missing: 0 });
+  const stop = contribute(on.context, { usageRefresher: refresher });
   let listed = 0;
   const result = await on.handlers.get("companion.usage")({}, { paseo: { providers: { listUsage: async () => (listed++, { providers: [paseoCodex] }) } } });
   assert.equal(listed, 1);
+  assert.equal(refresher.calls.probe, 1, "入口接上了刷新器：首次读取检查一次有没有没拉取过的手动额度源");
   assert.equal(result.codex, "skipped", "Paseo 已有 Codex：不加载共享核心");
   await stop();
 
   const off = fakeServer({ ...DEFAULT_SETTINGS, usage: false });
-  const stopOff = contribute(off.context);
+  const stopOff = contribute(off.context, { usageRefresher: null });
   await assert.rejects(off.handlers.get("companion.usage")({}, { paseo: { providers: { listUsage: async () => ({ providers: [] }) } } }), /额度卡片已在/);
   await stopOff();
 });
@@ -522,4 +547,201 @@ test("额度显示：余额数字加千分位、去掉无意义的长小数", ()
   assert.equal(formatBalanceText("$12.50 / $50.00"), "$12.50 / $50.00");
   assert.equal(formatBalanceText("$1234.5 / $5000"), "$1,234.50 / $5,000.00");
   assert.equal(formatBalanceText("1200 / 5000 credits"), "1,200 / 5,000 credits");
+});
+
+// ── 实机问题 #3：Antigravity 这类手动额度源要经命令行刷新 ──────────────────────
+
+const agyNotFetchedYet = { providers: [paseoCodex] };
+const antigravity = {
+  providerId: "antigravity",
+  displayName: "Antigravity",
+  status: "available",
+  planLabel: null,
+  windows: [
+    { id: "gemini-weekly", label: "Gemini · Weekly", usedPct: 1.2, resetsAt: "2026-12-12T21:51:29Z", tone: "ok" },
+    { id: "gemini-5h", label: "Gemini · 5h", usedPct: 1.0, resetsAt: "2026-12-06T12:51:29Z", tone: "ok" },
+    { id: "3p-weekly", label: "Claude and GPT · Weekly", usedPct: 55.9, resetsAt: "2026-12-10T12:09:30Z", tone: "ok" },
+    { id: "3p-5h", label: "Claude and GPT · 5h", usedPct: 0, resetsAt: null, tone: "ok" },
+  ],
+};
+const codex30d = {
+  providerId: "codex",
+  displayName: "Codex (someone@example.com)",
+  status: "available",
+  planLabel: "free",
+  windows: [{ id: "30d", label: "30-day", usedPct: 0, resetsAt: "2026-12-30T00:00:00Z" }],
+  balances: [{ id: "credits", label: "Credits", remaining: 57004.356958, unit: "credits" }],
+};
+
+/** daemon 缓存：旧版 listUsage 在手动源刷新前不含 Antigravity（not_fetched 被整条丢掉），刷新后才有。 */
+function daemonCache() {
+  const state = { refreshed: false, lists: 0 };
+  return {
+    state,
+    listUsage: async () => {
+      state.lists += 1;
+      return state.refreshed ? { providers: [codex30d, antigravity] } : { providers: [codex30d] };
+    },
+  };
+}
+
+test("实机回归 #3：首次读取发现手动额度源 not_fetched → 经命令行刷新 → 重新读缓存，Antigravity 4 个窗口与 Codex 一起返回", async () => {
+  const cache = daemonCache();
+  const refresher = fakeRefresher({ missing: 1, onRefresh: () => (cache.state.refreshed = true) });
+  const hub = new UsageHub({ loadCodex: async () => assert.fail("Paseo 已有 Codex，不该加载本机兜底"), refresher, now: () => NOW });
+  const result = await hub.read({}, cache.listUsage);
+  assert.equal(refresher.calls.probe, 1);
+  assert.equal(refresher.calls.refresh, 1);
+  assert.equal(result.refresh, "done");
+  assert.deepEqual(result.providers.map((provider) => [provider.id, provider.windows.length]), [["codex", 1], ["antigravity", 4]]);
+  assert.doesNotThrow(() => usageRpc.output.parse(result));
+  const card = usageCardData(result, "zh-CN");
+  assert.deepEqual(card.providers.map((provider) => provider.items.map((item) => item.label)), [["30天"], ["Gemini · 周", "Gemini · 5h", "Claude & GPT · 周", "Claude & GPT · 5h"]]);
+  assert.deepEqual(card.notes.map((note) => note.text), ["Codex 57,004 credits"], "余额单位不重复（没有「Credits 57,004 credits」）");
+  assert.equal(card.providers[1].items[2].hint, "Claude and GPT · Weekly", "完整名称留在悬停提示");
+  hub.dispose();
+});
+
+test("实机回归 #3：自动检查有 5 分钟冷却（没有 not_fetched 时不刷新，也不每次都起子进程）；冷却过后再查一次", async () => {
+  let now = NOW;
+  const refresher = fakeRefresher({ missing: 0 });
+  const hub = new UsageHub({ loadCodex: async () => fakeCodexService(() => codexSnapshot).service, refresher, now: () => now });
+  const list = async () => ({ providers: [paseoCodex] });
+  const first = await hub.read({}, list);
+  assert.equal(first.refresh, undefined, "检查过、不需要刷新：不标 refresh");
+  await hub.read({}, list);
+  now += AUTO_REFRESH_COOLDOWN_MS - 1;
+  await hub.read({}, list);
+  assert.deepEqual([refresher.calls.probe, refresher.calls.refresh], [1, 0]);
+  now += 2;
+  await hub.read({}, list);
+  assert.deepEqual([refresher.calls.probe, refresher.calls.refresh], [2, 0]);
+  hub.dispose();
+});
+
+test("实机回归 #3：手动刷新一定走命令行刷新（不先 probe）；20 秒内再点沿用；之后的自动检查也进入冷却", async () => {
+  let now = NOW;
+  const cache = daemonCache();
+  const refresher = fakeRefresher({ missing: 1, onRefresh: () => (cache.state.refreshed = true) });
+  const hub = new UsageHub({ loadCodex: async () => fakeCodexService(() => codexSnapshot).service, refresher, now: () => now });
+  const result = await hub.read({ force: true }, cache.listUsage);
+  assert.deepEqual([refresher.calls.probe, refresher.calls.refresh], [0, 1]);
+  assert.equal(result.refresh, "done");
+  assert.ok(result.providers.some((provider) => provider.id === "antigravity"));
+  now += 5_000;
+  assert.equal((await hub.read({ force: true }, cache.listUsage)).refresh, "done");
+  await hub.read({}, cache.listUsage);
+  assert.deepEqual([refresher.calls.probe, refresher.calls.refresh], [0, 1]);
+  now += 30_000;
+  await hub.read({ force: true }, cache.listUsage);
+  assert.equal(refresher.calls.refresh, 2);
+  hub.dispose();
+});
+
+test("实机回归 #3：刷新超过等待时间回 refresh: pending（先给缓存数据）；续查与并发请求都等同一次刷新，不起第二个子进程", async () => {
+  const cache = daemonCache();
+  const gate = deferred();
+  const refresher = fakeRefresher({ missing: 1, gate, onRefresh: () => (cache.state.refreshed = true) });
+  const hub = new UsageHub({ loadCodex: async () => fakeCodexService(() => codexSnapshot).service, refresher, refreshWaitMs: 20, now: () => NOW });
+  const first = await hub.read({ force: true }, cache.listUsage);
+  assert.equal(first.refresh, "pending");
+  assert.deepEqual(first.providers.map((provider) => provider.id), ["codex"], "先给缓存里已有的");
+  assert.ok(usageCardData(first, "zh-CN").notes.some((note) => note.text === "正在刷新额度（含 Antigravity 等手动刷新的来源）…"));
+  const again = hub.read({ force: true }, cache.listUsage);
+  const follow = hub.read({}, cache.listUsage);
+  gate.resolve();
+  const [forced, followed] = await Promise.all([again, follow]);
+  assert.equal(refresher.calls.refresh, 1, "单飞");
+  assert.equal(forced.refresh, "done");
+  assert.equal(followed.refresh, "done");
+  assert.ok(followed.providers.some((provider) => provider.id === "antigravity"));
+  hub.dispose();
+});
+
+test("实机回归 #3：命令行失败——自动检查静默、手动刷新标 failed；日志只有固定文案，不带上游原文", async () => {
+  const logs = [];
+  const probeFails = fakeRefresher({ fail: "probe" });
+  const hub = new UsageHub({ loadCodex: async () => fakeCodexService(() => codexSnapshot).service, refresher: probeFails, log: (line) => logs.push(line), now: () => NOW });
+  const auto = await hub.read({}, async () => agyNotFetchedYet);
+  assert.equal(auto.refresh, undefined);
+  const refreshFails = fakeRefresher({ fail: "refresh" });
+  const hub2 = new UsageHub({ loadCodex: async () => fakeCodexService(() => codexSnapshot).service, refresher: refreshFails, log: (line) => logs.push(line), now: () => NOW });
+  const forced = await hub2.read({ force: true }, async () => agyNotFetchedYet);
+  assert.equal(forced.refresh, "failed");
+  assert.equal(usageCardData(forced, "zh-CN").notes[0].text, "刷新额度失败，显示的是缓存数据");
+  assert.equal(JSON.stringify([auto, forced, logs]).includes("SYNTHETIC_TEST_VALUE"), false);
+  assert.ok(logs.every((line) => line.startsWith("[agent-companion] 经命令行刷新 Paseo 额度未完成（")));
+  hub.dispose();
+  hub2.dispose();
+});
+
+test("实机回归 #3：插件停止时正在跑的刷新收到中止信号（结束子进程），之后不再启动", async () => {
+  const gate = deferred();
+  const refresher = fakeRefresher({ missing: 1, gate });
+  const hub = new UsageHub({ loadCodex: async () => fakeCodexService(() => codexSnapshot).service, refresher, refreshWaitMs: 10, now: () => NOW });
+  await hub.read({ force: true }, async () => agyNotFetchedYet);
+  const signal = refresher.calls.signals.at(-1);
+  assert.equal(signal.aborted, false);
+  hub.dispose();
+  assert.equal(signal.aborted, true);
+  gate.resolve();
+  await assert.rejects(hub.read({ force: true }, async () => agyNotFetchedYet), (error) => error.code === "RPC_UNAVAILABLE");
+  assert.equal(refresher.calls.refresh, 1);
+});
+
+test("usage-cli：命令固定为 PASEO_CLI usage [--refresh] --json，继承 daemon 环境；数 not_fetched；输出异常报固定文案", async () => {
+  const runs = [];
+  const env = { PASEO_HOME: "/tmp/paseo-home", PASEO_CLI: "/Applications/Paseo.app/Contents/Resources/bin/paseo" };
+  const refresher = createCliUsageRefresher({
+    env,
+    command: "/opt/paseo",
+    timeoutMs: 1234,
+    run: async (command, args, options) => {
+      runs.push({ command, args, timeoutMs: options.timeoutMs, env: options.env });
+      return JSON.stringify([{ report: { status: "available" } }, { report: { status: "not_fetched" } }, { report: { status: "not_fetched" } }]);
+    },
+  });
+  const controller = new AbortController();
+  assert.equal(await refresher.probe(controller.signal), 2);
+  await refresher.refresh(controller.signal);
+  assert.deepEqual(runs.map((run) => [run.command, run.args, run.timeoutMs]), [["/opt/paseo", ["usage", "--json"], 1234], ["/opt/paseo", ["usage", "--refresh", "--json"], 1234]]);
+  assert.equal(runs[0].env, env);
+  controller.abort();
+  await assert.rejects(refresher.probe(controller.signal), (error) => error.code === "CLI_ABORTED");
+  assert.throws(() => countNotFetched("not json"), (error) => error.code === "CLI_BAD_OUTPUT");
+  assert.throws(() => countNotFetched("{}"), (error) => error.code === "CLI_BAD_OUTPUT");
+  assert.equal(countNotFetched("[]"), 0);
+  assert.equal(paseoCliCommand({ PASEO_CLI: "/abs/paseo" }, () => true), "/abs/paseo");
+  assert.equal(paseoCliCommand({ PASEO_CLI: "/abs/paseo" }, () => false), "paseo", "PASEO_CLI 不存在时退回 PATH");
+  assert.equal(paseoCliCommand({ PASEO_CLI: "relative/paseo" }, () => true), "paseo", "只接受绝对路径");
+});
+
+test("usage-cli：真实子进程——找不到命令、非零退出、超时、取消都报固定文案，不带原始输出", async () => {
+  const { mkdtemp, writeFile, chmod, rm } = await import("node:fs/promises");
+  const { tmpdir } = await import("node:os");
+  const { join } = await import("node:path");
+  const dir = await mkdtemp(join(tmpdir(), "agent-companion-usage-cli-"));
+  try {
+    const script = async (name, body) => {
+      const path = join(dir, name);
+      await writeFile(path, `#!/bin/sh\n${body}\n`);
+      await chmod(path, 0o755);
+      return path;
+    };
+    const missing = createCliUsageRefresher({ command: join(dir, "nope"), env: {} });
+    await assert.rejects(missing.probe(new AbortController().signal), (error) => error.code === "CLI_NOT_FOUND" && !error.message.includes(dir));
+    const failing = createCliUsageRefresher({ command: await script("fail.sh", `echo "${SECRET}" >&2; exit 3`), env: {} });
+    await assert.rejects(failing.refresh(new AbortController().signal), (error) => error.code === "CLI_FAILED" && !error.message.includes("SYNTHETIC"));
+    const hanging = await script("hang.sh", "sleep 5");
+    const slow = createCliUsageRefresher({ command: hanging, env: {}, timeoutMs: 100 });
+    await assert.rejects(slow.probe(new AbortController().signal), (error) => error.code === "CLI_TIMEOUT");
+    const controller = new AbortController();
+    const cancelled = createCliUsageRefresher({ command: hanging, env: {}, timeoutMs: 10_000 }).refresh(controller.signal);
+    setTimeout(() => controller.abort(), 50);
+    await assert.rejects(cancelled, (error) => error.code === "CLI_ABORTED");
+    const ok = createCliUsageRefresher({ command: await script("ok.sh", `[ "$1 $2" = "usage --json" ] && echo '[{"report":{"status":"not_fetched"}}]'`), env: {} });
+    assert.equal(await ok.probe(new AbortController().signal), 1);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
 });

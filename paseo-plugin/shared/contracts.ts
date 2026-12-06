@@ -224,6 +224,11 @@ export const usageResultSchema = z.object({
   paseo: z.enum(["ok", "empty", "unavailable"]),
   /** skipped：Paseo 已有 Codex 额度；pending：本机读取还没完成，稍后再取；unavailable：本机没有 Codex。 */
   codex: z.enum(["skipped", "ok", "pending", "error", "unavailable"]),
+  /**
+   * 经 Paseo 命令行的刷新（手动刷新，或有手动额度源如 Antigravity 还没拉取过时自动触发）：
+   * pending 表示还在进行、这次先给缓存里的数据，稍后再取；没有触发刷新时省略。
+   */
+  refresh: z.enum(["done", "pending", "failed"]).optional(),
 });
 export type UsageResult = z.infer<typeof usageResultSchema>;
 

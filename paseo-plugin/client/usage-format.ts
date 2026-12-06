@@ -145,10 +145,13 @@ const ZH_WINDOW_WORDS: readonly [RegExp, string][] = [
   [/\b1d\b/g, "日"],
 ];
 
-/** 窗口名精简：中文界面把 Weekly / Daily / 5-hour / 7d 之类换成「周」「日」「5h」。英文界面原样。 */
+/**
+ * 窗口名精简：中文界面把 Weekly / Daily / 5-hour / 7d 之类换成「周」「日」「5h」；
+ * 两种语言都把「Claude and GPT」这类并列写成「Claude & GPT」（Antigravity 的 4 个窗口在窄抽屉里不折行）。完整名称留在 hint。
+ */
 export function compactWindowLabel(label: string, locale: string): string {
-  if (locale.toLowerCase().startsWith("en")) return label;
-  let text = label;
+  let text = label.replace(/\s+and\s+/gi, " & ");
+  if (locale.toLowerCase().startsWith("en")) return text.replace(/\s+/g, " ").trim();
   for (const [pattern, replacement] of ZH_WINDOW_WORDS) text = text.replace(pattern, replacement);
   return text.replace(/\s+/g, " ").trim();
 }

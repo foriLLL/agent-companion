@@ -1,8 +1,11 @@
 // 伴侣侧栏的「额度」：Paseo 自己的额度（providers.listUsage）为主，本机 Codex 额度（codex app-server，
 // 复用 cards/usage 的读取与 5 分钟缓存）兜底。Paseo 已经给出 Codex 额度时不再启动 codex app-server。
+// providers.listUsage 只读 daemon 缓存，手动额度源（Antigravity）要经 Paseo 命令行刷新（server/usage-cli.ts）：
+// 手动刷新时、以及发现有手动源还没拉取过时（每 5 分钟最多查一次）触发；单飞、限时，插件停止时结束子进程。
 // 交给客户端和写进日志的只有百分比、重置时间、套餐名与固定文案的错误分类，绝不透传上游错误原文
 // （可能含 Authorization 头、token、路径或命令输出）。
 import type { UsageProvider, UsageResult, UsageWindow } from "../shared/contracts.ts";
+import type { UsageRefresherLike } from "./usage-cli.ts";
 
 type Tone = "default" | "ok" | "warning" | "danger";
 
@@ -75,6 +78,14 @@ export interface CodexUsageServiceLike {
 export const PASEO_USAGE_TIMEOUT_MS = 8_000;
 /** 本机兜底的总预算：加载共享核心 + 读取（首次要启动 codex app-server）。 */
 export const CODEX_USAGE_WAIT_MS = 15_000;
+/** 一次 RPC 里各步加起来的预算（daemon 侧 30 秒超时，留出余量）。 */
+export const USAGE_READ_BUDGET_MS = 27_000;
+/** 等 Paseo 命令行刷新的时间（实测全部额度源刷新约 12 秒）；没完成就先回缓存数据并标 pending，刷新在后台继续。 */
+export const PASEO_REFRESH_WAIT_MS = 15_000;
+/** 自动检查「有没有手动额度源还没拉取过」的冷却：无论结果如何，5 分钟内不再检查，避免反复起子进程。 */
+export const AUTO_REFRESH_COOLDOWN_MS = 5 * 60_000;
+/** 手动刷新的最小间隔：刚刷新完又点，直接用刚才的结果。 */
+export const FORCE_REFRESH_MIN_INTERVAL_MS = 20_000;
 
 export function isCodexProvider(id: string): boolean {
   return id === "codex" || id.startsWith("codex:") || id.startsWith("codex-");
@@ -281,6 +292,12 @@ export function mergeUsage(paseo: PaseoUsageOutcome, codex: CodexUsageOutcome, n
   };
 }
 
+/** 刷新失败的日志文案：命令行错误只用它自带的固定文案，其余按类别；原文一律不记。 */
+function refreshErrorText(error: unknown): string {
+  if (error instanceof Error && error.name === "UsageCliError") return error.message;
+  return classifyUsageError(error);
+}
+
 function withTimeout<T>(promise: Promise<T>, ms: number): Promise<{ done: true; value: T } | { done: false }> {
   let timer: ReturnType<typeof setTimeout> | undefined;
   const timeout = new Promise<{ done: false }>((resolve) => {
@@ -306,7 +323,15 @@ export interface UsageHubOptions {
   codexWaitMs?: number;
   now?: () => number;
   log?: (message: string) => void;
+  /** 经 Paseo 命令行刷新 daemon 的额度缓存；没有时只读缓存（旧行为）。 */
+  refresher?: UsageRefresherLike | null;
+  refreshWaitMs?: number;
+  autoRefreshCooldownMs?: number;
+  readBudgetMs?: number;
 }
+
+type RefreshOutcome = "refreshed" | "unchanged" | "failed";
+type RefreshState = "done" | "pending" | "failed" | null;
 
 type PaseoRead = { ok: true; providers: readonly PaseoUsageProviderLike[] } | { ok: false };
 
@@ -324,6 +349,17 @@ export class UsageHub {
   #paseoLast: readonly PaseoUsageProviderLike[] | null = null;
   /** 进行中的本机读取：pending 后的续查、并发的手动刷新都等同一次读取的结果，不会被旧缓存提前「完成」。 */
   #codexReading: Promise<CodexUsageOutcome> | null = null;
+  readonly #refresher: UsageRefresherLike | null;
+  readonly #refreshWaitMs: number;
+  readonly #autoCooldownMs: number;
+  readonly #budgetMs: number;
+  /** 进行中的命令行刷新（单飞）：并发请求、pending 后的续查都等同一次。 */
+  #refreshing: Promise<RefreshOutcome> | null = null;
+  #refreshingForce = false;
+  /** 上一次自动检查 / 手动刷新开始的时间（冷却用）；-Infinity 表示还没有过。 */
+  #lastCheckAt = Number.NEGATIVE_INFINITY;
+  /** 上一次刷新成功完成的时间。 */
+  #lastRefreshedAt = Number.NEGATIVE_INFINITY;
 
   constructor(options: UsageHubOptions) {
     this.#loadCodex = options.loadCodex;
@@ -331,6 +367,10 @@ export class UsageHub {
     this.#codexWaitMs = options.codexWaitMs ?? CODEX_USAGE_WAIT_MS;
     this.#now = options.now ?? Date.now;
     this.#log = options.log ?? (() => {});
+    this.#refresher = options.refresher ?? null;
+    this.#refreshWaitMs = options.refreshWaitMs ?? PASEO_REFRESH_WAIT_MS;
+    this.#autoCooldownMs = options.autoRefreshCooldownMs ?? AUTO_REFRESH_COOLDOWN_MS;
+    this.#budgetMs = options.readBudgetMs ?? USAGE_READ_BUDGET_MS;
   }
 
   get disposed(): boolean {
@@ -339,13 +379,19 @@ export class UsageHub {
 
   async read(input: { force?: boolean }, listPaseo: (() => Promise<PaseoUsageListLike>) | null): Promise<UsageResult> {
     this.#assertLive();
+    const deadline = this.#now() + this.#budgetMs;
+    const refresh = listPaseo ? await this.#refreshPaseo(input.force === true) : null;
+    this.#assertLive();
     const paseo = await this.#readPaseo(listPaseo);
     this.#assertLive();
+    // 命令行刷新用掉的时间从本机兜底的等待里扣（至少留 1 秒），整次 RPC 不超过 daemon 的超时。
+    const codexWait = Math.min(this.#codexWaitMs, Math.max(1_000, deadline - this.#now()));
     const codex: CodexUsageOutcome = paseoHasCodex(paseo.status === "ok" ? fromPaseoProviders(paseo.providers) : [])
       ? { status: "skipped" }
-      : await this.#readCodex(input.force === true);
+      : await this.#readCodex(input.force === true, codexWait);
     this.#assertLive();
-    return mergeUsage(paseo, codex, this.#now);
+    const result = mergeUsage(paseo, codex, this.#now);
+    return refresh ? { ...result, refresh } : result;
   }
 
   /** 插件停止：之后的请求一律拒绝，不再启动 codex app-server，正在运行的立即结束。 */
@@ -361,6 +407,65 @@ export class UsageHub {
 
   #assertLive(): void {
     if (this.disposed) throw new UsageHubStoppedError();
+  }
+
+  /**
+   * 需要时经命令行刷新 daemon 的额度缓存，最多等 refreshWaitMs。
+   * - 手动刷新：真正刷新（刚刷新完 20 秒内再点则沿用）；进行中的自动检查结束后接着刷新；
+   * - 普通读取：有进行中的刷新就等它；否则冷却过了才检查一次 not_fetched，有才刷新。
+   * 返回 null 表示这次没有触发刷新。
+   */
+  async #refreshPaseo(force: boolean): Promise<RefreshState> {
+    const refresher = this.#refresher;
+    if (!refresher) return null;
+    const now = this.#now();
+    let reading = this.#refreshing;
+    if (force) {
+      if (!(reading && this.#refreshingForce)) {
+        if (!reading && now - this.#lastRefreshedAt < FORCE_REFRESH_MIN_INTERVAL_MS) return "done";
+        reading = this.#startRefresh(refresher, "force", reading);
+      }
+    } else if (!reading) {
+      if (now - this.#lastCheckAt < this.#autoCooldownMs) return null;
+      reading = this.#startRefresh(refresher, "auto", null);
+    }
+    const result = await withTimeout(reading, this.#refreshWaitMs);
+    if (!result.done) return "pending";
+    if (result.value === "refreshed") {
+      // 刷新前发出的 listUsage 可能还在路上：之后的读取不再接它，重新读一次。
+      this.#paseoReading = null;
+      return "done";
+    }
+    // 自动检查失败（例如没有命令行）不打扰；手动刷新失败才在卡片上说明。
+    return result.value === "failed" && force ? "failed" : null;
+  }
+
+  #startRefresh(refresher: UsageRefresherLike, mode: "auto" | "force", previous: Promise<RefreshOutcome> | null): Promise<RefreshOutcome> {
+    this.#lastCheckAt = this.#now();
+    const signal = this.#lifecycle.signal;
+    const run = async (): Promise<RefreshOutcome> => {
+      // 手动刷新撞上进行中的自动检查：等它结束再刷新，不并发起两个子进程。
+      if (previous) await previous;
+      if (signal.aborted) return "failed";
+      if (mode === "auto" && (await refresher.probe(signal)) === 0) return "unchanged";
+      await refresher.refresh(signal);
+      this.#lastRefreshedAt = this.#now();
+      return "refreshed";
+    };
+    const reading: Promise<RefreshOutcome> = run()
+      .catch((error: unknown) => {
+        if (!signal.aborted) this.#log(`[agent-companion] 经命令行刷新 Paseo 额度未完成（${refreshErrorText(error)}）`);
+        return "failed" as const;
+      })
+      .finally(() => {
+        if (this.#refreshing === reading) {
+          this.#refreshing = null;
+          this.#refreshingForce = false;
+        }
+      });
+    this.#refreshing = reading;
+    this.#refreshingForce = mode === "force";
+    return reading;
   }
 
   async #readPaseo(listPaseo: (() => Promise<PaseoUsageListLike>) | null): Promise<PaseoUsageOutcome> {
@@ -392,14 +497,14 @@ export class UsageHub {
     return this.#paseoLast ? { status: "ok", providers: this.#paseoLast } : { status: "unavailable" };
   }
 
-  async #readCodex(force: boolean): Promise<CodexUsageOutcome> {
+  async #readCodex(force: boolean, waitMs = this.#codexWaitMs): Promise<CodexUsageOutcome> {
     if (!this.#codexReading) {
       const reading = this.#startCodexRead(force).finally(() => {
         if (this.#codexReading === reading) this.#codexReading = null;
       });
       this.#codexReading = reading;
     }
-    const result = await withTimeout(this.#codexReading, this.#codexWaitMs);
+    const result = await withTimeout(this.#codexReading, waitMs);
     return result.done ? result.value : { status: "pending" };
   }
 

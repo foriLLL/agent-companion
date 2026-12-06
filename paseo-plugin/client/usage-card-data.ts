@@ -88,6 +88,11 @@ export function usageCardData(result: UsageResult, locale: string): UsageCardDat
       notes.push({ text: message, tone: provider.status === "error" ? "warn" : "" });
     }
   }
+  if (result.refresh === "pending") {
+    notes.push({ text: text(locale, "正在刷新额度（含 Antigravity 等手动刷新的来源）…", "Refreshing usage (including manual sources like Antigravity)…"), tone: "" });
+  } else if (result.refresh === "failed") {
+    notes.push({ text: text(locale, "刷新额度失败，显示的是缓存数据", "Couldn't refresh usage; showing cached data"), tone: "warn" });
+  }
   if (result.codex === "pending") {
     notes.push({ text: text(locale, "正在读取本机 Codex 额度…", "Reading Codex usage on this machine…"), tone: "" });
   } else if (providers.length === 0 && notes.length === 0) {
