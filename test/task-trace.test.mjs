@@ -106,3 +106,35 @@ test("buildTimelineLayout：进行中的段在 tick 推进时保持向右平滑�
   assert.ok(afterTick > atDraw, "折叠后活跃尾段仍随 tick 继续向右生长");
   assert.ok(longLive.widthAt(134 * s) > longLive.widthAt(132 * s));
 });
+
+test("turnStats：速度 = 输出 token ÷ 模型用时；token 没上报显示「—」并说明原因；第四格始终是速度", async () => {
+  const { turnStats } = await import("../cards/tasks/trace.mjs");
+  const t = (zh, _en, vars = {}) => zh.replace(/\{(\w+)\}/g, (_, key) => String(vars[key] ?? ""));
+  const segments = [
+    { kind: "think", lane: "model", start: 0, end: 4000 },
+    { kind: "tool", lane: "shell", start: 4000, end: 10_000 },
+    { kind: "reply", lane: "model", start: 10_000, end: 14_000 },
+    { kind: "think", lane: "model", start: 14_000, end: null },
+  ];
+  const base = { start: 0, end: 20_000, ttftMs: null, segments };
+
+  const ok = turnStats({ ...base, tokens: { output: 1200, reasoning: 300 } }, 20_000, t);
+  assert.deepEqual(ok.map(([value, label]) => [value, label]), [["20s", "回合用时"], ["8.0s", "模型"], ["1.2k", "输出 token"], ["150/s", "token 速度"]]);
+  assert.match(ok[3][3], /输出 token ÷ 模型用时/);
+  assert.match(ok[3][3], /1200 ÷ 8\.0s ≈ 150/);
+  assert.match(ok[0][3], /模型 8\.0s、工具 6\.0s/);
+
+  const unknown = turnStats({ ...base, tokens: { output: null } }, 20_000, t);
+  assert.deepEqual([unknown[2][0], unknown[3][0], unknown[3][1]], ["—", "—", "token 速度"]);
+  assert.match(unknown[2][3], /没有上报输出 token/);
+  assert.match(unknown[3][3], /无法计算：这个 provider 没有上报输出 token/);
+
+  assert.equal(turnStats({ ...base }, 20_000, t)[2][0], "—", "没有 tokens 字段也是未上报");
+  const zero = turnStats({ ...base, tokens: { output: 0 } }, 20_000, t);
+  assert.deepEqual([zero[2][0], zero[3][0]], ["0", "—"]);
+  assert.match(zero[3][3], /还没有输出 token/);
+  const noModel = turnStats({ start: 0, end: 5000, segments: [], tokens: { output: 10 } }, 5000, t);
+  assert.match(noModel[3][3], /还没有结束的模型段/);
+  const ttft = turnStats({ ...base, ttftMs: 1500, tokens: { output: 10 } }, 20_000, t);
+  assert.deepEqual([ttft[1][0], ttft[1][1]], ["1.5s", "首字"]);
+});

@@ -468,3 +468,20 @@ test("任务数据源接线：rpc(\"trace\") 按需订阅该 Agent 的 timeline�
   assert.equal(timeline.log.unsubscribes, 1, "看板卸载 / 换 host 时退订");
   assert.equal(source.traceSubscriptions(), 0);
 });
+
+test("token 没上报（ACP 只报上下文用量，如 Antigravity）：tokens.output 为 null，不当成 0，也不挂 tok/s", () => {
+  seq = 0;
+  const recorder = new TraceRecorder();
+  recorder.history([
+    entry(0, { type: "user_message", text: "hi" }),
+    entry(10, { type: "reasoning", text: "think" }),
+    entry(20, { type: "assistant_message", text: "done" }),
+  ]);
+  const onlyContext = recorder.build({ status: "idle", model: "gemini-4-neon", lastUsage: { contextWindowMaxTokens: 1_048_576, contextWindowUsedTokens: 5000 } }, ms(30));
+  assert.equal(onlyContext.turns[0].tokens.output, null);
+  assert.equal(onlyContext.turns[0].segments.some((segment) => segment.tokens), false);
+  const none = recorder.build({ status: "idle", model: "gemini-4-neon", lastUsage: null }, ms(30));
+  assert.equal(none.turns[0].tokens.output, null);
+  const reported = recorder.build({ status: "idle", model: "x", lastUsage: { outputTokens: 0 } }, ms(30));
+  assert.equal(reported.turns[0].tokens.output, 0, "报了 0 就是 0");
+});

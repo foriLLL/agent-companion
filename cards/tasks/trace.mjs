@@ -237,6 +237,11 @@ export const TRACE_STYLE = `
   .stat:first-child{box-shadow:none}
   .stat b{display:block;font-size:14px;font-weight:600;line-height:1.3;font-variant-numeric:tabular-nums;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
   .stat span{display:block;font-size:11px;color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .stat{cursor:help;outline:none}
+  .stat:hover,.stat:focus-visible{background:color-mix(in srgb,currentColor 3.5%,transparent)}
+  .stat-tip{margin-top:-4px;padding:6px 10px;border-radius:8px;font-size:11.5px;line-height:1.45;color:var(--muted);
+    background:color-mix(in srgb,currentColor 3%,transparent);box-shadow:inset 0 0 0 1px var(--line)}
+  .stat-tip[hidden]{display:none}
   .tl{display:grid;grid-template-columns:auto 1fr;border-radius:10px;box-shadow:inset 0 0 0 1px var(--line);overflow:hidden}
   .tl-labels{display:grid;grid-auto-rows:34px;grid-template-rows:28px;box-shadow:1px 0 0 var(--line);z-index:1}
   .tl-controls{display:flex;align-items:center;gap:4px;padding:0 7px;background:color-mix(in srgb,currentColor 2.2%,transparent);box-shadow:inset 0 -1px 0 var(--line)}
@@ -365,6 +370,47 @@ const compact = (value) => (value >= 10_000 ? `${Math.round(value / 1000)}k` : v
 const clock = (ms) => new Date(ms).toLocaleTimeString("zh-CN", { hour: "2-digit", minute: "2-digit", hour12: false });
 const clockSec = (ms) => new Date(ms).toLocaleTimeString("zh-CN", { hour12: false });
 
+/**
+ * 统计条的四格：[显示值, 标签, key, 悬停说明]。悬停说明写清口径，算不出来时写原因。
+ * - 输出 token：tokens.output 为 null / 缺失表示宿主没有上报（如 Paseo 里经 ACP 接入的 Antigravity），显示「—」而不是 0。
+ * - token 速度 = 本回合输出 token ÷ 模型用时；模型用时是模型泳道（思考 + 回复）已结束段的时长之和，不含工具与等你。
+ */
+export function turnStats(turn, current, t) {
+  const tokens = turn.tokens ?? {};
+  const output = Number.isFinite(tokens.output) ? Math.max(0, tokens.output) : null;
+  const reasoning = Number.isFinite(tokens.reasoning) ? tokens.reasoning : 0;
+  const closed = turn.segments.filter((segment) => segment.end !== null);
+  const busy = closed.filter((segment) => segment.lane === "model").reduce((sum, segment) => sum + segment.end - segment.start, 0);
+  const toolMs = closed.filter((segment) => segment.kind === "tool").reduce((sum, segment) => sum + segment.end - segment.start, 0);
+  const running = turn.end === null;
+  const elapsed = (turn.end ?? current) - turn.start;
+  const speed = output && busy > 0 ? Math.round((output * 1000) / busy) : null;
+  const approx = t("历史回合的段起点按相邻事件推算，是近似值。", "Segment starts in past turns are inferred, so this is approximate.");
+
+  const elapsedHint = [
+    running ? t("本回合到现在的用时", "Elapsed time so far in this turn") : t("本回合从开始到结束的用时", "Total turn duration"),
+    t("其中模型 {model}、工具 {tool}（并行的工具时间会重叠计算）。", "Model {model}, tools {tool} (parallel tools overlap).", { model: seconds(busy) || "0s", tool: seconds(toolMs) || "0s" }),
+  ].join("。");
+  const second = Number.isFinite(turn.ttftMs)
+    ? [seconds(turn.ttftMs), t("首字", "TTFT"), null, t("首字（TTFT）：从回合开始到模型输出第一个 token 的时间。", "Time from turn start to the first output token.")]
+    : [seconds(busy), t("模型", "Model"), null, t("模型用时：模型泳道里思考与回复段的时长之和，不含工具与等你。", "Model time: sum of thinking and reply segments, excluding tools and waiting.")];
+  const outputCell = output === null
+    ? ["—", t("输出 token", "Output"), null, t("这个 provider 没有上报输出 token（如 Paseo 里经 ACP 接入的 Antigravity），无法统计。", "This provider does not report output tokens (e.g. Antigravity over ACP in Paseo).")]
+    : [compact(output), t("输出 token", "Output"), null, t("本回合输出 {out} token，其中推理 {reason}。", "{out} output tokens this turn ({reason} reasoning).", { out: output, reason: reasoning })];
+  const formula = t("token 速度 = 本回合输出 token ÷ 模型用时（思考 + 回复，不含工具与等你）。", "Speed = output tokens ÷ model time (thinking + reply; excludes tools and waiting).");
+  let speedHint;
+  if (speed !== null) speedHint = `${formula}${t("现在是 {out} ÷ {busy} ≈ {speed} token/s。", " Now {out} ÷ {busy} ≈ {speed} tok/s.", { out: output, busy: seconds(busy), speed })}${approx}`;
+  else if (output === null) speedHint = `${formula}${t("无法计算：这个 provider 没有上报输出 token。", " Unavailable: the provider does not report output tokens.")}`;
+  else if (output === 0) speedHint = `${formula}${t("无法计算：本回合还没有输出 token。", " Unavailable: no output tokens yet.")}`;
+  else speedHint = `${formula}${t("无法计算：还没有结束的模型段。", " Unavailable: no finished model segment yet.")}`;
+  return [
+    [seconds(elapsed), t("回合用时", "Turn"), "elapsed", elapsedHint],
+    second,
+    outputCell,
+    [speed === null ? "—" : `${speed}/s`, t("token 速度", "Speed"), null, speedHint],
+  ];
+}
+
 export function createTraceView({ rpc, effects, signal, threads, element, fail, isVisible, locale = "zh-CN" }) {
   const t = createTranslator(locale);
   const kindText = (kind) => (KIND_LABEL[kind] ? t(KIND_LABEL[kind][0], KIND_LABEL[kind][1]) : kind);
@@ -449,16 +495,10 @@ export function createTraceView({ rpc, effects, signal, threads, element, fail, 
   }
 
   function statOf(turn) {
-    const tokens = turn.tokens ?? { output: 0, reasoning: 0 };
-    const busy = turn.segments.filter((segment) => segment.lane === "model" && segment.end !== null).reduce((sum, segment) => sum + segment.end - segment.start, 0);
-    const toolMs = turn.segments.filter((segment) => segment.kind === "tool" && segment.end !== null).reduce((sum, segment) => sum + segment.end - segment.start, 0);
-    return [
-      [seconds((turn.end ?? now()) - turn.start), t("回合用时", "Turn"), "elapsed", turn.end === null ? t("本回合到现在的用时", "Elapsed time in current turn") : t("本回合从开始到结束的用时", "Total turn duration")],
-      Number.isFinite(turn.ttftMs) ? [seconds(turn.ttftMs), t("首字", "TTFT"), null, t("从开始到模型输出第一个 token", "Time to first token")] : [seconds(busy), t("模型", "Model"), null, t("模型思考与输出的总用时", "Total model time")],
-      [compact(tokens.output), t("输出 token", "Output"), null, t("输出 {out} token，其中推理 {reason}；工具用时 {tool}", "{out} output tokens ({reason} reasoning); tool time {tool}", { out: tokens.output, reason: tokens.reasoning, tool: seconds(toolMs) })],
-      busy > 0 && tokens.output ? [`${Math.round(tokens.output * 1000 / busy)}/s`, t("token 速度", "Speed"), null, t("输出 token ÷ 模型用时", "Output tokens / model time")] : [seconds(toolMs), t("工具", "Tools"), null, t("工具调用的总用时", "Total tool time")]
-    ];
+    return turnStats(turn, now(), t);
   }
+  // 正在悬停 / 聚焦的统计格序号：浮层定时重画时据此恢复说明，不会一闪而过。
+  let hoveredStat = null;
 
   function segmentTitle(segment, current) {
     const duration = (segment.end ?? current) - segment.start;
@@ -665,11 +705,23 @@ export function createTraceView({ rpc, effects, signal, threads, element, fail, 
     head.append(status);
 
     const stats = element("div", "stats");
-    for (const [value, label, key, hint] of statOf(lastTurn)) {
+    // 悬停 / 聚焦某一格时，在统计条下方显示这一格的口径说明（原生 title 要等约 1 秒，且 .stats 会裁掉浮层）。
+    const statTip = element("div", "stat-tip");
+    statTip.setAttribute("role", "note");
+    statTip.hidden = true;
+    const showTip = (index, hint) => { hoveredStat = index; statTip.textContent = hint; statTip.hidden = false; };
+    const hideTip = () => { hoveredStat = null; statTip.hidden = true; };
+    for (const [index, [value, label, key, hint]] of statOf(lastTurn).entries()) {
       const cell = element("div", "stat");
-      cell.title = hint;
+      cell.tabIndex = 0;
+      cell.setAttribute("aria-label", `${label} ${value}：${hint}`);
       const strong = element("b", "", value);
       cell.append(strong, element("span", "", label));
+      cell.addEventListener("mouseenter", () => showTip(index, hint));
+      cell.addEventListener("focus", () => showTip(index, hint));
+      if (hoveredStat === index) showTip(index, hint);
+      cell.addEventListener("mouseleave", hideTip);
+      cell.addEventListener("blur", hideTip);
       if (key === "elapsed" && lastTurn.end === null) live.push({ kind: "elapsed", node: strong, turn: lastTurn });
       stats.append(cell);
     }
@@ -893,7 +945,7 @@ export function createTraceView({ rpc, effects, signal, threads, element, fail, 
     const timeline = element("div", "tl");
     timeline.append(labels, scrollBox);
     const plan = planSection(data.plan, lastTurn, current);
-    root.replaceChildren(...[head, stats, plan, timeline, foot].filter(Boolean));
+    root.replaceChildren(...[head, stats, statTip, plan, timeline, foot].filter(Boolean));
     // 停在最右边时跟随最新进度；用户往回翻看时不打扰。
     if (pinned) scrollBox.scrollLeft = scrollBox.scrollWidth;
     else scrollBox.scrollLeft = previousLeft;

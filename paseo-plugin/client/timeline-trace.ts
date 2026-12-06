@@ -39,7 +39,8 @@ export interface TraceTurn {
   readonly asking: boolean;
   readonly segments: readonly TraceSegment[];
   readonly notes: readonly { readonly at: number; readonly text: string }[];
-  readonly tokens: { readonly input: number; readonly output: number; readonly reasoning: number };
+  /** output 为 null：provider 没有上报输出 token（如经 ACP 接入的 Antigravity 只报上下文用量），卡片显示「—」。 */
+  readonly tokens: { readonly input: number; readonly output: number | null; readonly reasoning: number };
 }
 
 export interface TracePlanStep {
@@ -705,7 +706,7 @@ export class TraceRecorder {
         asking: waiting,
         segments: waiting ? [] : [{ kind: "think", lane: "model", start: Math.min(synthetic.start, now), end: null, label: this.#text("思考中", "Thinking") }],
         notes: [],
-        tokens: { input: 0, output: 0, reasoning: 0 },
+        tokens: { input: 0, output: null, reasoning: 0 },
       });
     }
     const plan = this.#plan && this.#planVisible(this.#plan) ? this.#planOut(this.#plan) : null;
@@ -783,9 +784,10 @@ export class TraceRecorder {
     }
     // token：实时事件给的回合 usage；历史只有最后一个已结束回合可以用 agent.lastUsage。
     const usage = turn.usage ?? (isLast && !live && agent?.lastUsage ? agent.lastUsage : null);
-    const output = Math.max(0, Math.round(usage?.outputTokens ?? 0));
+    const reported = typeof usage?.outputTokens === "number" && Number.isFinite(usage.outputTokens);
+    const output = reported ? Math.max(0, Math.round(usage!.outputTokens as number)) : null;
     const input = Math.max(0, Math.round((usage?.inputTokens ?? 0) + (usage?.cachedInputTokens ?? 0)));
-    if (output > 0) {
+    if (output !== null && output > 0) {
       const busy = segments.filter((segment) => segment.lane === "model" && segment.end !== null).reduce((sum, segment) => sum + ((segment.end as number) - segment.start), 0);
       const tail = segments.findLastIndex((segment) => segment.lane === "model" && segment.end !== null);
       if (tail >= 0) segments[tail] = { ...segments[tail], tokens: { output, reasoning: 0, perSecond: busy > 0 ? Math.round((output * 1000) / busy) : null } };
