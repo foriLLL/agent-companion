@@ -169,3 +169,25 @@ export interface CompanionDrawer {
 
 /** 页面级全局右侧抽屉（原版 card-shell + attention-layer + 四张原版卡片）。单例由调用方保证。 */
 export function createCompanionDrawer(options: CreateCompanionDrawerOptions): CompanionDrawer;
+
+export interface CreateSidebarTaskBarsOptions {
+  /** 页面的 document（类型上不依赖 DOM 库）。 */
+  readonly document: unknown;
+  readonly window?: unknown;
+  readonly onError?: (error: unknown) => void;
+}
+
+/** Paseo 侧栏工作区行左侧的任务色竖条（只增删 data-companion-mark / data-companion-color，样式在插件自有 <style> 里）。 */
+export interface SidebarTaskBars {
+  /** key = sidebarRowKey(hostId, workspaceId)；colors 为看板顺序的任务颜色（#rrggbb），空数组 / null 撤掉。 */
+  set(key: string, colors: readonly string[] | null): void;
+  /** 立即同步一次（平时下一帧合并处理）。 */
+  flush(): void;
+  readonly size: number;
+  /** 撤掉本实例画的全部属性、样式与观察器；页面上最后一个实例停止时扫掉全部残留。 */
+  dispose(): void;
+}
+
+export const MAX_BAR_SEGMENTS: number;
+export function sidebarRowKey(hostId: string, workspaceId: string): string;
+export function createSidebarTaskBars(options: CreateSidebarTaskBarsOptions): SidebarTaskBars;

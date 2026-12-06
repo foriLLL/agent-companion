@@ -48,11 +48,11 @@ test("标记已处理：之后没有新动静就归到其他，有新动静回�
   assert.equal(isHandled(agent("b", { metadata: { [HANDLED_KEY]: "not a date" } })), false);
 });
 
-test("排序：分组优先，组内置顶在前，再按最近活动", () => {
+test("排序：分组优先，组内置顶在前，再按创建时间（新建的在前），不看最近活动", () => {
   const list = [
-    agent("old", { lastActivityAt: "2026-12-01T00:00:00.000Z" }),
-    agent("new", { lastActivityAt: "2026-12-03T00:00:00.000Z" }),
-    agent("pinned", { lastActivityAt: "2026-11-01T00:00:00.000Z", metadata: { [PIN_KEY]: "2026-12-01T00:00:00.000Z" } }),
+    agent("old", { createdAt: "2026-12-01T00:00:00.000Z", lastActivityAt: "2026-12-05T00:00:00.000Z" }),
+    agent("new", { createdAt: "2026-12-03T00:00:00.000Z" }),
+    agent("pinned", { createdAt: "2026-11-01T00:00:00.000Z", metadata: { [PIN_KEY]: "2026-12-01T00:00:00.000Z" } }),
     agent("running", { status: "running" }),
     agent("pending", { requiresAttention: true, attentionReason: "permission" }),
   ];
@@ -60,7 +60,7 @@ test("排序：分组优先，组内置顶在前，再按最近活动", () => {
 });
 
 test("跳到下一个待处理：按看板顺序轮转，跳过后台 agent", () => {
-  const pending = (id, at) => agent(id, { requiresAttention: true, attentionReason: "permission", lastActivityAt: at });
+  const pending = (id, at) => agent(id, { requiresAttention: true, attentionReason: "permission", createdAt: at });
   const list = [
     pending("a", "2026-12-03T10:00:00.000Z"),
     pending("b", "2026-12-03T11:00:00.000Z"),
@@ -73,6 +73,32 @@ test("跳到下一个待处理：按看板顺序轮转，跳过后台 agent", ()
   assert.equal(nextPendingAgent(list, "gone").id, "b");
   assert.equal(nextPendingAgent([agent("idle")], null), null);
   assert.equal(nextInRotation([], "x"), null);
+});
+
+test("点击不跳序：点开刚完成的任务（Paseo 清掉 requiresAttention / attentionReason，并刷新 updatedAt = lastActivityAt）不换组、不换位置", () => {
+  const at = (day, hour = 0) => `2026-12-0${day}T${String(hour).padStart(2, "0")}:00:00.000Z`;
+  const before = [
+    agent("asking", { requiresAttention: true, attentionReason: "permission", createdAt: at(1) }),
+    agent("running", { status: "running", createdAt: at(2) }),
+    agent("fresh", { requiresAttention: true, attentionReason: "finished", createdAt: at(3), lastActivityAt: at(3, 5) }),
+    agent("read", { createdAt: at(4), lastActivityAt: at(4, 1) }),
+    agent("older", { requiresAttention: true, attentionReason: "finished", createdAt: at(2), lastActivityAt: at(5) }),
+    agent("pinned", { createdAt: at(1), metadata: { [PIN_KEY]: at(1) } }),
+    agent("closed", { status: "closed", createdAt: at(3) }),
+  ];
+  const order = (list) => [...list].sort(compareTasks).map((item) => `${taskGroup(item)}:${item.id}`);
+  const expected = order(before);
+  // 依次点开每一个任务：Paseo 清掉「需要关注」，updatedAt（即 lastActivityAt）刷新到「现在」。
+  let current = before;
+  for (const clicked of before.map((item) => item.id)) {
+    current = current.map((item) =>
+      item.id === clicked && item.attentionReason !== "permission"
+        ? { ...item, requiresAttention: false, attentionReason: null, lastActivityAt: "2026-12-06T12:00:00.000Z" }
+        : item,
+    );
+    assert.deepEqual(order(current), expected, `点开 ${clicked} 后顺序不变`);
+  }
+  assert.deepEqual(expected, ["pending:asking", "running:running", "done:pinned", "done:read", "done:fresh", "done:older", "other:closed"]);
 });
 
 test("工作区徽标：待审批优先于等待输入，出错单独一枚；后台 agent 不算", () => {

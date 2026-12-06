@@ -7,7 +7,8 @@
 // - 两种习惯（插件设置 tasksAutoAdd）：默认「自动显示活跃会话」——所有前台 Agent 自动上看板，点 ✓ 写 HANDLED_KEY 移出，
 //   之后有新动静（新消息、新的审批或结果）又回到看板；关掉后是「手动精选」——只列点「+ 加入看板」加入（ADDED_KEY）的会话，
 //   直到点 ✓ 移出。两种模式下，当前打开的会话不在看板里时，原版卡片顶栏都会出现「+ 加入看板」；
-// - 置顶（PIN_KEY）排在同档最前；改名、换颜色也写在 agent metadata 上，多端同步；
+// - 置顶（PIN_KEY）排在同档最前；其余按「加入看板」的先后稳定排列（boardTasks / boardOrderKey），点开、看过一个任务
+//   （Paseo 清掉 requiresAttention / attentionTimestamp）不改变位置；改名、换颜色也写在 agent metadata 上，多端同步；
 // - threads.current()：插件 API 只给 composers({ focused: true })（不带 agentId），按同一时刻 composers({ agentId }) 返回的
 //   是同一个对象认出当前会话；路由 / 焦点信号（web.ts 提供）与低频轮询触发重新识别，变化时通知卡片；
 // - 点任务优先 composers({ agentId }).focus() 切换左边对话（不收起抽屉、不中断播放、不清空侧栏筛选），兜底才打开跳转页；
@@ -23,7 +24,7 @@ export const TASK_COLOR_KEY = "agent-companion.taskColor";
 export const ADDED_KEY = "agent-companion.boardAddedAt";
 /** 与 Codex / Antigravity 适配器的看板颜色一致（下标即 metadata 里存的颜色）。 */
 export const TASK_COLORS: readonly string[] = ["#3fb37f", "#3b8ff0", "#f08a36", "#ee6b8f", "#a07ae8", "#1fb0bc", "#e6b422", "#3f3ca8"];
-/** 看板最多列这么多个；需要你处理的、进行中的、有未读结果的总是列出，其余按最近活动截断。 */
+/** 看板最多列这么多个；需要你处理的、进行中的、有未读结果的总是列出，其余按看板顺序（新加入的在前）截断。 */
 export const BOARD_LIMIT = 40;
 const PAGE_SIZE = 200;
 const LIST_READY_WAIT_MS = 3_000;
@@ -111,6 +112,18 @@ export function isBoardAgent(agent: RawAgent): boolean {
   return !agent.background && !agent.internal && !agent.archivedAt;
 }
 
+/**
+ * 看板里的稳定位置：点「+ 加入看板」的时间（ADDED_KEY），没点过就是 Agent 的创建时间。
+ * 不用 lastActivity：其中的 attentionTimestamp 在用户点开 Agent 时会被 Paseo 清空，任务会在眼前往下掉；
+ * 也不用 updatedAt / lastActivityAt（写 metadata、清掉「需要关注」都会刷新）。
+ */
+export function boardOrderKey(agent: RawAgent): number {
+  const added = time(agent.metadata?.[ADDED_KEY]);
+  if (Number.isFinite(added)) return added;
+  const created = time(agent.createdAt);
+  return Number.isFinite(created) ? created : 0;
+}
+
 /** 「完成，移出看板」之后没有新动静。 */
 export function isHandledAgent(agent: RawAgent): boolean {
   const handled = time(agent.metadata?.[HANDLED_KEY]);
@@ -166,9 +179,12 @@ function summaryOf(agent: RawAgent, status: BoardStatus, locale: string): string
   return "";
 }
 
-/** 看板任务：过滤、映射、排序（置顶在前，然后最近活动在前）并截断。卡片自己再按「需要处理 → 未读 → 进行中」分档。 */
+/**
+ * 看板任务：过滤、映射、排序并截断。顺序只取决于置顶与加入看板的先后（新加入的在前，见 boardOrderKey），
+ * 不取决于未读、需要关注这类点开就会变的状态。卡片自己再按状态分档（需要处理 → 进行中 → 已回复），同档保持这里的顺序。
+ */
 export function boardTasks(agents: Iterable<RawAgent>, locale = "zh-CN", autoAdd = true): BoardTask[] {
-  const tasks: (BoardTask & { activity_: number; pinnedAt: number; added: boolean })[] = [];
+  const tasks: (BoardTask & { order: number; pinnedAt: number; added: boolean })[] = [];
   for (const agent of agents) {
     if (!isOnBoard(agent, autoAdd)) continue;
     const { status, unread } = taskStatus(agent);
@@ -194,7 +210,7 @@ export function boardTasks(agents: Iterable<RawAgent>, locale = "zh-CN", autoAdd
       activity: null,
       pinned: Number.isFinite(pinnedAt),
       workspaceId: typeof agent.workspaceId === "string" && agent.workspaceId ? agent.workspaceId : null,
-      activity_: activity,
+      order: boardOrderKey(agent),
       pinnedAt: Number.isFinite(pinnedAt) ? pinnedAt : 0,
       added: isAddedAgent(agent),
     });
@@ -202,7 +218,7 @@ export function boardTasks(agents: Iterable<RawAgent>, locale = "zh-CN", autoAdd
   tasks.sort((left, right) =>
     Number(right.pinned) - Number(left.pinned)
     || right.pinnedAt - left.pinnedAt
-    || right.activity_ - left.activity_
+    || right.order - left.order
     || (left.threadId < right.threadId ? -1 : 1));
   // 你亲手加入的也总是列出，不被「最近活动」截断。
   const important = (task: (typeof tasks)[number]) =>
@@ -210,7 +226,7 @@ export function boardTasks(agents: Iterable<RawAgent>, locale = "zh-CN", autoAdd
   let rest = Math.max(0, BOARD_LIMIT - tasks.filter(important).length);
   return tasks
     .filter((task) => important(task) || rest-- > 0)
-    .map(({ activity_: _activity, pinnedAt: _pinnedAt, added: _added, ...task }) => task);
+    .map(({ order: _order, pinnedAt: _pinnedAt, added: _added, ...task }) => task);
 }
 
 export function boardSignature(tasks: readonly BoardTask[]): string {

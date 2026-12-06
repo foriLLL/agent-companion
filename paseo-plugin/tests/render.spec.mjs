@@ -45,6 +45,7 @@ function agent(hostId, id, overrides = {}) {
     attentionReason: null,
     background: false,
     lastActivityAt: "2026-12-01T00:00:00.000Z",
+    createdAt: "2026-12-01T00:00:00.000Z",
     metadata: {},
     ...overrides,
   };
@@ -192,9 +193,9 @@ function jumpScreen(hostId, nonce, opened) {
 test("P1-09 / P2-03 回归：跳转只在本 host 的待处理 Agent 里轮转，并带上 serverId；任务关闭时不跳", () => {
   const { state } = setup();
   state.agents = [
-    agent("h2", "same", { requiresAttention: true, attentionReason: "permission", lastActivityAt: "2026-12-02T00:00:00.000Z" }),
+    agent("h2", "same", { requiresAttention: true, attentionReason: "permission", createdAt: "2026-12-02T00:00:00.000Z" }),
     agent("h1", "same", { requiresAttention: true, attentionReason: "permission" }),
-    agent("h1", "b", { requiresAttention: true, attentionReason: "permission", lastActivityAt: "2026-11-30T00:00:00.000Z" }),
+    agent("h1", "b", { requiresAttention: true, attentionReason: "permission", createdAt: "2026-11-30T00:00:00.000Z" }),
   ];
   const opened = [];
   const renderer = render(jumpScreen("h1", "n1", opened));
@@ -777,11 +778,13 @@ test("入口路由（桌面 / 网页端）：不注册左下角媒体入口；�
   setup();
   globalThis.__RN_OS__ = "web";
   globalThis.__DRAWERS__ = [];
+  globalThis.__SIDEBAR_BARS__ = [];
   const { client, record } = routeClient();
   const stop = contributeClient(client);
   await new Promise((resolve) => setImmediate(resolve));
   assert.equal(record.footer, 0, "桌面端没有 addSidebarFooterItem");
   assert.equal(globalThis.__DRAWERS__.length, 1, "页面级抽屉启动一次");
+  assert.equal(globalThis.__SIDEBAR_BARS__.length, 1, "侧栏任务色竖条绘制器建一个");
   const drawer = globalThis.__DRAWERS__[0];
   assert.equal(drawer.options.jumpScreenId, JUMP_SCREEN_ID);
   const bridge = drawer.options.bridge;
@@ -817,6 +820,7 @@ test("入口路由（桌面 / 网页端）：不注册左下角媒体入口；�
   assert.deepEqual(record.screens.filter((item) => /hongguo|emby/.test(item.id)).map((item) => item.id), ["hongguo-screen", "emby-screen"]);
   await stop();
   assert.equal(drawer.stopped, true, "插件停止时卸载抽屉");
+  assert.equal(globalThis.__SIDEBAR_BARS__[0].disposed, true, "插件停止时撤掉侧栏竖条");
   assert.equal(bridge.attached, false);
 });
 
@@ -824,10 +828,12 @@ test("入口路由（手机原生端）：不启动抽屉；标题栏按钮与�
   setup();
   globalThis.__RN_OS__ = "ios";
   globalThis.__DRAWERS__ = [];
+  globalThis.__SIDEBAR_BARS__ = [];
   const { client, record } = routeClient();
   const stop = contributeClient(client);
   await new Promise((resolve) => setImmediate(resolve));
   assert.equal(globalThis.__DRAWERS__.length, 0, "原生端不执行 DOM 代码");
+  assert.equal(globalThis.__SIDEBAR_BARS__.length, 0, "原生端不建侧栏竖条");
   assert.equal(record.footer, 0);
   const button = record.buttons.get("w1");
   assert.equal(button.icon, COMPANION_ICON);
@@ -1055,11 +1061,10 @@ test("任务卡片：7px 状态色点替代线框图标；待处理行有暖色�
   act(() => renderer.unmount());
 });
 
-// ---------- 侧栏工作区色条 / 任务视图色带（与抽屉看板共用同一份数据源） ----------
+// ---------- 侧栏工作区行左侧任务色竖条 / 任务视图色带（与抽屉看板共用同一份数据源） ----------
 
 const { createTaskBoardStore } = await import("../client/task-board-store.ts");
 const { ADDED_KEY, TASK_COLORS, TASK_COLOR_KEY, taskColorIndex } = await import("../client/drawer-tasks.ts");
-const { COLOR_BAR, MAX_COLOR_BARS, TaskColorBars } = await import("../client/badges.tsx");
 const { TASK_STRIPE_WIDTH } = await import("../client/tasks-view.tsx");
 
 const boardIso = (minutes) => new Date(Date.UTC(2026, 11, 6, 9, 0) + minutes * 60_000).toISOString();
@@ -1092,87 +1097,115 @@ function boardClient(agents) {
 const flush = async () => {
   for (let index = 0; index < 5; index += 1) await act(async () => await new Promise((resolve) => setImmediate(resolve)));
 };
-const badgeElement = (store, workspaceId = "w1") => React.createElement(WorkspaceBadge, { theme, layout, host: { id: "h1", label: "A" }, workspaceId, taskStore: store });
-/** 色条图标渲染出来的每段颜色与宽度（宿主把 icon 组件原样渲染，传 size / color）。 */
-function bars(renderer) {
-  const badge = renderer.root.findAll((node) => node.type === "WorkspaceRowBadge" && typeof node.props.icon === "function")[0];
-  if (!badge) return null;
-  const icon = render(React.createElement(badge.props.icon, { size: 12, color: "#999" }));
-  const row = icon.root.find((node) => node.type === "View" && node.props.testID === "workspace-task-colors");
-  const segments = row.findAll((node) => node.type === "View" && node.props.testID === "workspace-task-color");
-  return { label: badge.props.label, a11y: badge.props.accessibilityLabel, segments: segments.map((node) => [node.props.style.backgroundColor, node.props.style.width, node.props.style.height]) };
+/** 侧栏竖条绘制器替身（真实的在共享核心 drawer/sidebar-bars.mjs，DOM 行为见 test/paseo-drawer.test.mjs）。 */
+function fakeRowBars() {
+  const rows = new Map();
+  const calls = [];
+  return {
+    rows,
+    calls,
+    set(key, colors) {
+      calls.push([key, colors]);
+      if (colors?.length) rows.set(key, [...colors]);
+      else rows.delete(key);
+    },
+  };
 }
+const badgeElement = (store, rowBars, workspaceId = "w1") =>
+  React.createElement(WorkspaceBadge, { theme, layout, host: { id: "h1", label: "A" }, workspaceId, taskStore: store, rowBars });
+const badgeLabels = (renderer) => renderer.root.findAll((node) => node.type === "WorkspaceRowBadge").map((node) => node.props.label);
 
-test("侧栏色条：一个任务一段宽条、多个任务并排短条（与看板同色、同顺序）；别的工作区的任务不算；与审批徽标并排", async () => {
+test("工作区行徽标不再画横躺的任务色条：只有待审批 / 等待输入 / 出错文字徽标，没有看板任务也不多一行", async () => {
   const { state } = setup();
+  const client = boardClient([boardAgent("a1", { metadata: { [TASK_COLOR_KEY]: 2 } })]);
+  const store = createTaskBoardStore(client);
+  state.agents = [agent("h1", "p1", { requiresAttention: true, attentionReason: "permission" })];
+  const renderer = render(badgeElement(store, fakeRowBars()));
+  await flush();
+  assert.deepEqual(badgeLabels(renderer), ["badge.permission"]);
+  assert.equal(renderer.root.findAll((node) => node.type === "WorkspaceRowBadge" && typeof node.props.icon === "function").length, 0, "没有自定义色条图标");
+  assert.equal(renderer.root.findAll((node) => typeof node.props.testID === "string" && node.props.testID.startsWith("workspace-task-color")).length, 0);
+  // 没有审批 / 出错时整个徽标为空：行恢复原本紧凑的高度。
+  state.agents = [];
+  act(() => renderer.update(badgeElement(store, fakeRowBars())));
+  await flush();
+  assert.equal(renderer.toJSON(), null);
+  act(() => renderer.unmount());
+  store.dispose();
+});
+
+test("侧栏左侧竖条：按看板顺序把本工作区的任务颜色交给 rowBars（键 = host.id:workspaceId）；改色、加入、移出实时同步，卸载撤掉", async () => {
+  setup();
   const agents = [
     boardAgent("a1", { metadata: { [TASK_COLOR_KEY]: 2 } }),
     boardAgent("a2", { workspaceId: "w2", metadata: { [TASK_COLOR_KEY]: 5 } }),
   ];
   const client = boardClient(agents);
   const store = createTaskBoardStore(client);
-  state.agents = [agent("h1", "p1", { requiresAttention: true, attentionReason: "permission" })];
-  const renderer = render(badgeElement(store));
+  const rowBars = fakeRowBars();
+  const renderer = render(badgeElement(store, rowBars));
   await flush();
-  assert.deepEqual(bars(renderer), { label: undefined, a11y: 'badge.boardOne {"name":"Task a1"}', segments: [[TASK_COLORS[2], COLOR_BAR.singleWidth, COLOR_BAR.height]] });
-  const kinds = renderer.root.findAll((node) => node.type === "WorkspaceRowBadge").map((node) => (typeof node.props.icon === "function" ? "colors" : node.props.label));
-  assert.deepEqual(kinds, ["colors", "badge.permission"], "色条在审批 / 输入 / 出错徽标旁边");
+  assert.deepEqual([...rowBars.rows], [["h1:w1", [TASK_COLORS[2]]]], "别的工作区的任务不算");
 
-  // 第二个任务进到 w1：两段短条，按看板顺序（最近活动在前）。
-  act(() => client.push({ kind: "upsert", agent: boardAgent("a3", { lastUserMessageAt: boardIso(0), metadata: { [TASK_COLOR_KEY]: 7 } }) }));
+  // 第二个任务进到 w1（更晚创建，看板上排在前面）。
+  act(() => client.push({ kind: "upsert", agent: boardAgent("a3", { createdAt: boardIso(-10), metadata: { [TASK_COLOR_KEY]: 7 } }) }));
   await flush();
-  assert.deepEqual(bars(renderer).segments, [
-    [TASK_COLORS[7], COLOR_BAR.width, COLOR_BAR.height],
-    [TASK_COLORS[2], COLOR_BAR.width, COLOR_BAR.height],
-  ]);
-  assert.equal(bars(renderer).a11y, 'badge.boardMany {"count":2,"names":"Task a3、Task a1"}');
+  assert.deepEqual(rowBars.rows.get("h1:w1"), [TASK_COLORS[7], TASK_COLORS[2]]);
 
   // 改色（TASK_COLOR_KEY）：立刻同步。
   act(() => client.push({ kind: "upsert", agent: boardAgent("a1", { metadata: { [TASK_COLOR_KEY]: 0 } }) }));
   await flush();
-  assert.deepEqual(bars(renderer).segments.map(([color]) => color), [TASK_COLORS[7], TASK_COLORS[0]]);
+  assert.deepEqual(rowBars.rows.get("h1:w1"), [TASK_COLORS[7], TASK_COLORS[0]]);
 
-  // 移出看板（HANDLED_KEY 晚于最后活动）、删除：色条随之消失。
+  // 移出看板（HANDLED_KEY 晚于最后活动）、删除：竖条随之变短 / 消失。
   act(() => client.push({ kind: "upsert", agent: boardAgent("a1", { metadata: { [TASK_COLOR_KEY]: 0, [HANDLED_KEY]: boardIso(5) } }) }));
   await flush();
-  assert.deepEqual(bars(renderer).segments.map(([color]) => color), [TASK_COLORS[7]]);
+  assert.deepEqual(rowBars.rows.get("h1:w1"), [TASK_COLORS[7]]);
   act(() => client.push({ kind: "remove", agentId: "a3" }));
   await flush();
-  assert.equal(bars(renderer), null, "工作区没有看板任务时不画色条");
-  assert.deepEqual(renderer.root.findAll((node) => node.type === "WorkspaceRowBadge").map((node) => node.props.label), ["badge.permission"]);
+  assert.equal(rowBars.rows.has("h1:w1"), false, "工作区没有看板任务时撤掉竖条");
 
-  // 卸载：释放共用数据源（releaseDelayMs 0）。
+  act(() => client.push({ kind: "upsert", agent: boardAgent("a4", { metadata: { [TASK_COLOR_KEY]: 4 } }) }));
+  await flush();
+  assert.deepEqual(rowBars.rows.get("h1:w1"), [TASK_COLORS[4]]);
+  // 卸载：撤掉竖条、释放共用数据源（releaseDelayMs 0）。
   act(() => renderer.unmount());
+  assert.equal(rowBars.rows.size, 0);
   assert.equal(store.active, false);
   assert.equal(client.log.stopped, 1);
   store.dispose();
 });
 
-test("侧栏色条：关掉「自动显示活跃会话」只画手动加入（boardAddedAt）的任务；超过上限显示 +N；关掉「任务」不订阅", async () => {
+test("侧栏左侧竖条：关掉「自动显示活跃会话」只画手动加入的任务；关掉「任务」撤掉竖条且不订阅；手机端（没有 rowBars）不订阅看板", async () => {
   const { state } = setup();
-  const agents = Array.from({ length: MAX_COLOR_BARS + 2 }, (_value, index) =>
-    boardAgent(`t${index}`, { updatedAt: boardIso(-index), metadata: { [TASK_COLOR_KEY]: index % TASK_COLORS.length } }),
-  );
-  agents[3].metadata[ADDED_KEY] = boardIso(1);
+  const agents = [0, 1, 2].map((index) => boardAgent(`t${index}`, { metadata: { [TASK_COLOR_KEY]: index } }));
+  agents[1].metadata[ADDED_KEY] = boardIso(1);
   const client = boardClient(agents);
   const store = createTaskBoardStore(client);
-  const renderer = render(badgeElement(store));
+  const rowBars = fakeRowBars();
+  const renderer = render(badgeElement(store, rowBars));
   await flush();
-  const all = bars(renderer);
-  assert.equal(all.segments.length, MAX_COLOR_BARS);
-  assert.equal(all.label, "+2");
+  assert.equal(rowBars.rows.get("h1:w1").length, 3);
 
   state.settings = { ...state.settings, values: { ...state.settings.values, tasksAutoAdd: false }, revision: 2 };
-  act(() => renderer.update(badgeElement(store)));
+  act(() => renderer.update(badgeElement(store, rowBars)));
   await flush();
-  assert.deepEqual(bars(renderer).segments.map(([color]) => color), [TASK_COLORS[3]], "与抽屉看板同一规则：只剩手动加入的");
+  assert.deepEqual(rowBars.rows.get("h1:w1"), [TASK_COLORS[1]], "与抽屉看板同一规则：只剩手动加入的");
 
   state.settings = { ...state.settings, values: { ...state.settings.values, tasks: false }, revision: 3 };
-  act(() => renderer.update(badgeElement(store)));
+  act(() => renderer.update(badgeElement(store, rowBars)));
   await flush();
   assert.equal(renderer.toJSON(), null);
+  assert.equal(rowBars.rows.size, 0, "关掉任务撤掉竖条");
   assert.equal(store.active, false, "关掉任务后不再持有数据源");
   act(() => renderer.unmount());
+
+  // 手机原生端：没有 rowBars，不为侧栏订阅看板。
+  state.settings = { ...state.settings, values: { ...state.settings.values, tasks: true }, revision: 4 };
+  const native = render(badgeElement(store, undefined));
+  await flush();
+  assert.equal(store.active, false);
+  act(() => native.unmount());
   store.dispose();
 });
 
@@ -1230,14 +1263,4 @@ test("任务视图：每行最左侧 3px 圆角色带，颜色与看板一致（
   const row = renderer.root.find((node) => node.type === "Pressable" && node.props.accessibilityLabel === "Colored · Workspace 1");
   const firstView = row.findAll((node) => node.type === "View")[0];
   assert.equal(firstView.props.testID, "task-color-stripe");
-});
-
-test("色条图标：同样的颜色序列沿用同一个图标组件（宿主不必重新解析）", () => {
-  setup();
-  const renderer = render(React.createElement(TaskColorBars, { colors: ["#111", "#222"], names: ["a", "b"] }));
-  const first = renderer.root.find((node) => node.type === "WorkspaceRowBadge").props.icon;
-  act(() => renderer.update(React.createElement(TaskColorBars, { colors: ["#111", "#222"], names: ["a", "c"] })));
-  assert.equal(renderer.root.find((node) => node.type === "WorkspaceRowBadge").props.icon, first);
-  act(() => renderer.update(React.createElement(TaskColorBars, { colors: ["#111"], names: ["a"] })));
-  assert.notEqual(renderer.root.find((node) => node.type === "WorkspaceRowBadge").props.icon, first);
 });

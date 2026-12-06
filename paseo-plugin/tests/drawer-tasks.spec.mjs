@@ -7,6 +7,7 @@ import {
   BOARD_LIMIT,
   TASK_COLOR_KEY,
   TASK_NAME_KEY,
+  boardOrderKey,
   boardTasks,
   createPaseoTaskSource,
   isAddedAgent,
@@ -77,20 +78,53 @@ test("映射：待审批 → asking（带审批摘要）；运行中 → running
   assert.equal(boardTasks([raw("q", { requiresAttention: true, attentionReason: "permission", pendingPermissions: [{ kind: "question", title: "Which DB?" }] })], "en")[0].summary, "Question: Which DB?");
 });
 
-test("排序与截断：置顶在前，然后最近活动在前；重要任务不被截断", () => {
+test("排序与截断：置顶在前，然后按加入看板的先后（ADDED_KEY，没有就是创建时间，新的在前），与最近活动无关；重要任务不被截断", () => {
   const tasks = boardTasks([
-    raw("old", { lastUserMessageAt: iso(-50) }),
-    raw("new", { lastUserMessageAt: iso(-5) }),
-    raw("pinned", { lastUserMessageAt: iso(-90), metadata: { [PIN_KEY]: iso(-1) } }),
+    raw("b-old", { createdAt: iso(-50), lastUserMessageAt: iso(-1), attentionTimestamp: iso(-1) }),
+    raw("a-new", { createdAt: iso(-5) }),
+    raw("c-readded", { createdAt: iso(-500), metadata: { [ADDED_KEY]: iso(-2) } }),
+    raw("pinned", { createdAt: iso(-90), metadata: { [PIN_KEY]: iso(-1) } }),
   ]);
-  assert.deepEqual(tasks.map((task) => task.threadId), ["pinned", "new", "old"]);
+  assert.deepEqual(tasks.map((task) => task.threadId), ["pinned", "c-readded", "a-new", "b-old"]);
   assert.equal(tasks[0].pinned, true);
+  assert.equal(boardOrderKey(raw("x", { createdAt: iso(-7) })), Date.parse(iso(-7)));
+  assert.equal(boardOrderKey(raw("x", { createdAt: iso(-7), metadata: { [ADDED_KEY]: iso(-3) } })), Date.parse(iso(-3)));
 
-  const many = Array.from({ length: BOARD_LIMIT + 10 }, (_, index) => raw(`idle-${index}`, { lastUserMessageAt: iso(-index) }));
+  const many = Array.from({ length: BOARD_LIMIT + 10 }, (_, index) => raw(`idle-${index}`, { createdAt: iso(-index) }));
   many.push(raw("ask", { requiresAttention: true, attentionReason: "permission", createdAt: iso(-999) }));
   const limited = boardTasks(many);
   assert.equal(limited.length, BOARD_LIMIT);
   assert.ok(limited.some((task) => task.threadId === "ask"), "最旧的待审批任务也保留");
+});
+
+test("点击不跳序：点开需要关注的 Agent（Paseo 清掉 requiresAttention / attentionReason / attentionTimestamp，刷新 updatedAt）后看板顺序完全不变", async () => {
+  const agents = [
+    raw("asking", { createdAt: iso(-10), requiresAttention: true, attentionReason: "permission", attentionTimestamp: iso(-1), pendingPermissions: [{ kind: "question", title: "Q" }] }),
+    raw("finished", { createdAt: iso(-40), requiresAttention: true, attentionReason: "finished", attentionTimestamp: iso(-2), lastUserMessageAt: iso(-30) }),
+    raw("closed-finished", { status: "closed", createdAt: iso(-20), requiresAttention: true, attentionReason: "finished", attentionTimestamp: iso(-3) }),
+    raw("failed", { status: "error", createdAt: iso(-30), requiresAttention: true, attentionReason: "error", attentionTimestamp: iso(-4) }),
+    raw("running", { status: "running", createdAt: iso(-50) }),
+    raw("read", { createdAt: iso(-25) }),
+    raw("pinned", { createdAt: iso(-90), metadata: { [PIN_KEY]: iso(-80) } }),
+  ];
+  const client = fakeClient(agents);
+  const source = createPaseoTaskSource(client, { currentPollMs: 0 });
+  await source.rpc("list");
+  const ids = () => source.board().tasks.map((task) => task.threadId);
+  const before = ids();
+  assert.deepEqual(before, ["pinned", "asking", "closed-finished", "read", "failed", "finished", "running"]);
+  assert.equal(source.board().tasks.find((task) => task.threadId === "finished").unread, true);
+  for (const agent of agents) {
+    // 点开 = Paseo 的 clear_agent_attention：需要关注的标记与时间清空，updatedAt 刷新（审批要你点了才算处理，不清）。
+    if (agent.attentionReason === "permission") continue;
+    client.push({ kind: "upsert", agent: { ...agent, requiresAttention: false, attentionReason: null, attentionTimestamp: null, updatedAt: iso(5) } });
+    await source.rpc("seen", { threadId: agent.id });
+    assert.deepEqual(ids(), before, `点开 ${agent.id} 后顺序不变`);
+  }
+  const after = Object.fromEntries(source.board().tasks.map((task) => [task.threadId, [task.status, task.unread]]));
+  assert.deepEqual(after.finished, ["idle", false], "未读提醒随点开消失");
+  assert.deepEqual(after["closed-finished"], ["stopped", false], "已关闭的会话看过后从「已回复」变成「已停止」，位置照旧");
+  source.dispose();
 });
 
 test("「完成」只隐藏到下一次动静：updatedAt 变化（写 metadata 会刷新它）不算新动静", () => {

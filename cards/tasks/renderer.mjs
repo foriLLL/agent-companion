@@ -50,25 +50,43 @@ const PEEK_MAX_WIDTH = 720;
 const PEEK_MIN_WIDTH = 420;
 const SILENT_CODES = new Set(["ABORTED", "RPC_CANCELLED", "RPC_STALE_GENERATION", "CARD_DISABLED", "STATE_DISPOSED"]);
 // 左侧状态图标。需要人处理的（提问、中断、无响应）排最前，没看过的会跳动提醒；
-// 其次是没看过的新回复（图标摇晃提醒），进行中的放后面。
+// 进行中的其次，已回复 / 已停止的放后面（没看过的新回复只靠图标摇晃提醒，不改位置）。
 const STATUS = {
   asking: { label: "在等你回答", en: "Waiting for your reply", icon: "ask", human: true },
   interrupted: { label: "已中断，需要你处理", en: "Interrupted, needs attention", icon: "alert", human: true },
   stalled: { label: "长时间无响应，需要你看看", en: "Stalled, please check", icon: "alert", human: true },
   running: { label: "进行中", en: "Running", icon: "spin" },
   idle: { label: "已回复", en: "Replied", icon: "reply" },
-  // 用户自己点停止：不算需要处理，排在已回复之后。
+  // 用户自己点停止：不算需要处理，与已回复同档（同档按加入顺序）。
   stopped: { label: "已停止", en: "Stopped", icon: "stopped" },
   archived: { label: "已归档", en: "Archived", icon: "gone" },
   missing: { label: "找不到记录", en: "Session not found", icon: "gone" }
 };
-function rankOf(task) {
+// 看板的显示档位只看状态，不看 unread：点开 / 看过一个任务（seen、Paseo 清掉「需要关注」）只改未读提醒，
+// 不能让它在眼前换位置。已回复与已停止同档：Paseo 里看过一个已关闭的会话，状态会从「已回复（未读）」变成「已停止」。
+export function rankOf(task) {
   const status = STATUS[task.status];
-  if (!status) return 5;
-  if (status.human) return task.unread ? 0 : 2;
-  if (task.status === "idle" || task.status === "stopped") return task.unread ? 1 : 4;
-  if (task.status === "running") return 3;
-  return 5;
+  if (!status) return 3;
+  if (status.human) return 0;
+  if (task.status === "running") return 1;
+  if (task.status === "idle" || task.status === "stopped") return 2;
+  return 3;
+}
+// 「跳到下一个需要处理的」用的紧急程度（不影响看板顺序）：0 没看过的提问 / 中断，1 没看过的新回复，2 看过但还在等你的，3 其余。
+export function urgencyOf(task) {
+  const status = STATUS[task.status];
+  if (status?.human) return task.unread ? 0 : 2;
+  if ((task.status === "idle" || task.status === "stopped") && task.unread) return 1;
+  return 3;
+}
+// 看板的显示顺序：按 rankOf 分档，同档保持后台给的顺序（Codex / Antigravity 是加入顺序，Paseo 是置顶 + 加入先后）。
+export function boardDisplayOrder(tasks) {
+  return tasks.map((task, index) => ({ task, index }))
+    .sort((a, b) => rankOf(a.task) - rankOf(b.task) || a.index - b.index).map(({ task }) => task);
+}
+// 「跳到下一个需要处理的」候选：按紧急程度分组（没看过的提问 / 中断 → 没看过的新回复 → 看过但还在等你的），组内按看板顺序。
+export function waitingOrder(ordered) {
+  return [0, 1, 2].flatMap((level) => ordered.filter((task) => urgencyOf(task) === level));
 }
 function statusLabel(task, locale = "zh-CN") {
   if (task.status === "idle" && task.unread) return locale === "en" ? "New unread reply" : "有新回复，还没看";
@@ -701,9 +719,8 @@ ${TRACE_STYLE}
     void mutate("seen", { threadId: task.threadId, at: task.turnAt }).finally(() => seeing.delete(task.threadId));
   }
 
-  // 看板的显示顺序：需要处理的在前，同档按加入顺序。
-  const displayOrder = () => board.tasks.map((task, index) => ({ task, index }))
-    .sort((a, b) => rankOf(a.task) - rankOf(b.task) || a.index - b.index).map(({ task }) => task);
+  // 看板的显示顺序：需要处理的在前，同档按加入顺序；与 unread 无关，点任务、看过结果都不改变位置。
+  const displayOrder = () => boardDisplayOrder(board.tasks);
 
   // 记一次最近打开；侧栏切换、点看板和快捷键切过去都会走到这里。顺序有变化才告诉后台存盘。
   function noteVisit() {
@@ -1078,8 +1095,8 @@ ${TRACE_STYLE}
     if (!board) return null;
     const current = threads?.current();
     const here = current ? taskFor(current.id) : null;
-    const waiting = displayOrder().filter((task) => rankOf(task) <= 2);
-    const fresh = waiting.find((task) => task !== here && rankOf(task) < 2);
+    const waiting = waitingOrder(displayOrder());
+    const fresh = waiting.find((task) => task !== here && urgencyOf(task) < 2);
     if (fresh) return fresh;
     const at = waiting.indexOf(here);
     return [...waiting.slice(at + 1), ...waiting.slice(0, Math.max(at, 0))][0] ?? null;

@@ -44,3 +44,26 @@ export function drawerLocale(locale) {
 export function webFocusSignals() {
   return undefined;
 }
+export function sidebarRowKey(hostId, workspaceId) {
+  return `${hostId}:${workspaceId}`;
+}
+/** 侧栏任务色竖条替身：记下每行键当前的颜色，dispose 记一笔；入口测试检查「网页端建、原生端不建、停止时撤掉」。 */
+export function startSidebarTaskBars() {
+  const record = { rows: new Map(), calls: [], disposed: false };
+  (globalThis.__SIDEBAR_BARS__ ??= []).push(record);
+  return {
+    set(key, colors) {
+      record.calls.push([key, colors]);
+      if (colors?.length) record.rows.set(key, [...colors]);
+      else record.rows.delete(key);
+    },
+    flush() {},
+    get size() {
+      return record.rows.size;
+    },
+    dispose() {
+      record.disposed = true;
+      record.rows.clear();
+    },
+  };
+}

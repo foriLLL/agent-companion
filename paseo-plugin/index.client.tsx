@@ -13,7 +13,7 @@ import { JUMP_SCREEN_ID, JumpScreen } from "./client/jump-screen.tsx";
 import { SettingsScreen } from "./client/settings-screen.tsx";
 import { TasksView } from "./client/tasks-view.tsx";
 import { createTaskBoardStore } from "./client/task-board-store.ts";
-import { drawerLocale, startCompanionDrawer, webFocusSignals } from "./client/web.ts";
+import { drawerLocale, startCompanionDrawer, startSidebarTaskBars, webFocusSignals } from "./client/web.ts";
 
 const MEDIA = [
   { card: "hongguo", icon: "Popcorn", title: "plugin.hongguo" },
@@ -37,7 +37,7 @@ export default function contribute(client: PluginClientContext): PluginCleanup {
   const toggleDrawer = () => {
     bridge.toggle();
   };
-  // 本 host 的任务看板数据源：抽屉里的看板卡片与侧栏工作区行的任务色条共用一份（同样的筛选、排序与颜色），
+  // 本 host 的任务看板数据源：抽屉里的看板卡片与侧栏工作区行的任务色竖条共用一份（同样的筛选、排序与颜色），
   // 两边都不用时才结束订阅；插件停止时最后结束（下面的清理按登记的逆序执行）。
   const taskStore = createTaskBoardStore(client, {
     localeOf: () => drawerLocale((client as { i18n?: { locale?: string } }).i18n?.locale),
@@ -47,6 +47,9 @@ export default function contribute(client: PluginClientContext): PluginCleanup {
     onError: (error) => console.warn("[agent-companion] tasks:", error instanceof Error ? error.message : error),
   });
   cleanups.push(() => taskStore.dispose());
+  // 桌面 / 网页端：侧栏工作区行左侧的任务色竖条（与 Codex / Antigravity 侧栏同款）；颜色由各行的徽标组件按看板算好交过来。
+  const sidebarBars = web ? startSidebarTaskBars() : null;
+  if (sidebarBars) cleanups.push(() => sidebarBars.dispose());
 
   if (web) {
     const stopDrawer = startCompanionDrawer(client, { bridge, jumpScreenId: JUMP_SCREEN_ID, taskStore });
@@ -108,7 +111,7 @@ export default function contribute(client: PluginClientContext): PluginCleanup {
       id: "status",
       title: messages.message("badge.title"),
       icon: "BellRing",
-      Component: (props) => <WorkspaceBadge {...props} taskStore={taskStore} />,
+      Component: (props) => <WorkspaceBadge {...props} taskStore={taskStore} rowBars={sidebarBars ?? undefined} />,
     }),
     client.addScreen({ id: JUMP_SCREEN_ID, title: messages.message("tasks.nextPending"), Component: JumpScreen }),
     client.addCommandCenterItem({

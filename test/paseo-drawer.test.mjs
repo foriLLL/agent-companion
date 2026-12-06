@@ -1,7 +1,8 @@
 // Paseo 全局伴侣抽屉控制器（packages/companion-core/src/drawer）的单元测试：手写的最小假 DOM + 注入替身外壳、
 // 提醒层与卡片，验证让位 / probeRoom 降级、窄屏浮层与 Esc、#overlay-root 层级、拖拽调宽钳位与偏好宽度、
 // 媒体会话生命周期（换代不清空新播放器、释放全部被 dispose 等到）、设置到达前不挂卡片、换 host、单一提醒来源、
-// 主题兜底与卸载零残留。真实 Chromium 里的同一套场景见 scripts/smoke-paseo-drawer.mjs。
+// 主题兜底与卸载零残留；侧栏工作区行左侧任务色竖条的挂载、改色、移出、虚拟列表补画与卸载零残留。
+// 真实 Chromium 里的同一套场景见 scripts/smoke-paseo-drawer.mjs。
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { createCompanionDrawer, TASKS_CARD_SETTINGS } from "../packages/companion-core/src/drawer/drawer.mjs";
@@ -21,6 +22,19 @@ import {
 import { fallbackThemeColors, isDarkColor, parseColor } from "../packages/companion-core/src/theme.mjs";
 import { createOverlayLayer } from "../src/renderer/shell/overlay-layer.mjs";
 import { DRAWER_CARDS } from "../packages/companion-core/src/web.mjs";
+import {
+  BAR_COLOR_ATTR,
+  BAR_MARK_ATTR,
+  BAR_STYLE_ID_PREFIX,
+  MAX_BAR_SEGMENTS,
+  SIDEBAR_ROW_PREFIX,
+  barBackground,
+  barColorToken,
+  createSidebarTaskBars,
+  normalizeBarColors,
+  sidebarBarsCss,
+  sidebarRowKey
+} from "../packages/companion-core/src/drawer/sidebar-bars.mjs";
 
 // ---------- 假 DOM ----------
 class FakeStyle {
@@ -913,4 +927,180 @@ test("Trace 浮层层级：声明了 overlay 的任务卡片拿到原版浮层�
   assert.ok(env.doc.getElementById("agent-companion-overlay-tasks"));
   await drawer.dispose();
   assert.equal(env.doc.getElementById("agent-companion-overlay-tasks"), null, "卸载零残留");
+});
+
+// ---------- 侧栏工作区行左侧的任务色竖条（drawer/sidebar-bars.mjs） ----------
+// 假 DOM 只认 sidebar-bars 用到的简单选择器：[attr]、[attr="v"]、[attr^="v"]，可带标签前缀（如 style[id^="..."]）。
+function matchesSimple(node, selector) {
+  const match = /^([a-z]*)((?:\[[^\]]+\])*)$/i.exec(selector.trim());
+  if (!match) throw new Error(`假 DOM 不支持的选择器：${selector}`);
+  if (match[1] && node.tagName !== match[1].toUpperCase()) return false;
+  for (const [, name, op, value] of match[2].matchAll(/\[([\w-]+)(?:(\^?=)"([^"]*)")?\]/g)) {
+    const actual = name === "id" ? (node.id || null) : node.getAttribute(name);
+    if (actual === null) return false;
+    if (op === "=" && actual !== value) return false;
+    if (op === "^=" && !actual.startsWith(value)) return false;
+  }
+  return true;
+}
+function descendants(node) {
+  const all = [];
+  const walk = (parent) => { for (const child of parent.children) { all.push(child); walk(child); } };
+  walk(node);
+  return all;
+}
+function sidebarEnv() {
+  const env = createEnv();
+  const select = (scope, selector) => descendants(scope).filter((node) => selector.split(",").some((part) => matchesSimple(node, part)));
+  env.doc.querySelectorAll = (selector) => select(env.doc.documentElement, selector);
+  const nav = env.doc.createElement("nav");
+  env.root.append(nav);
+  const row = (key) => {
+    const node = env.doc.createElement("div");
+    node.nodeType = 1;
+    node.setAttribute("data-testid", `${SIDEBAR_ROW_PREFIX}${key}`);
+    node.setAttribute("style", "padding-left:8px");
+    node.className = "css-view-g5y9jx r-position-bse0yd";
+    node.matches = (selector) => matchesSimple(node, selector);
+    node.querySelector = (selector) => select(node, selector)[0] ?? null;
+    nav.append(node);
+    return node;
+  };
+  const companionAttrs = () => descendants(env.doc.documentElement)
+    .flatMap((node) => [...node.attributes.keys()].filter((name) => name.startsWith("data-companion")));
+  const barStyles = () => env.doc.querySelectorAll(`style[id^="${BAR_STYLE_ID_PREFIX}"]`);
+  return { env, nav, row, companionAttrs, barStyles };
+}
+
+test("侧栏竖条：键与 Paseo 行 testID 一致（serverId:workspaceId），颜色校验、限段、样式为 3px 宽的 ::before 竖条", () => {
+  assert.equal(sidebarRowKey("srv-1", "ws-9"), "srv-1:ws-9");
+  assert.deepEqual(normalizeBarColors(["#3FB37F", "red", 7, "#abc", "#3b8ff0", "#f08a36", "#ee6b8f"]), ["#3fb37f", "#abc", "#3b8ff0", "#f08a36"]);
+  assert.equal(MAX_BAR_SEGMENTS, 4);
+  assert.equal(barColorToken([]), null);
+  assert.equal(barColorToken(["#3fb37f", "#3b8ff0"]), "3fb37f-3b8ff0");
+  assert.equal(barBackground(["#3fb37f"]), "#3fb37f");
+  assert.equal(barBackground(["#3fb37f", "#3b8ff0"]), "linear-gradient(to bottom,#3fb37f 0% 50%,#3b8ff0 50% 100%)");
+  const css = sidebarBarsCss(["3fb37f", "3fb37f-3b8ff0", "3fb37f"]);
+  assert.match(css, /\[data-companion-mark="task-bar"\]::before\{content:"";position:absolute;left:2px;top:50%;width:3px;/);
+  assert.match(css, /border-radius:999px/);
+  assert.match(css, /pointer-events:none/);
+  assert.equal(css.match(/\[data-companion-color="3fb37f"\]/g).length, 1, "同一种颜色组合只出一条规则");
+  assert.match(css, /\[data-companion-color="3fb37f-3b8ff0"\]\{--agent-companion-bar:linear-gradient\(to bottom,#3fb37f 0% 50%,#3b8ff0 50% 100%\);--agent-companion-bar-h:20px\}/);
+});
+
+test("侧栏竖条：只给命中的行加 data-companion-mark / data-companion-color，改色同步、移出清除，不碰 style / class", () => {
+  const { env, row, barStyles } = sidebarEnv();
+  const a = row("h1:ws-a");
+  const b = row("h1:ws-b");
+  const other = row("h2:ws-a");
+  const errors = [];
+  const bars = createSidebarTaskBars({ document: env.doc, window: env.win, onError: (error) => errors.push(error) });
+  assert.equal(barStyles().length, 0, "没有任务时不建样式表");
+  assert.equal(env.observers.length, 0, "没有任务时不观察 DOM");
+
+  bars.set("h1:ws-a", ["#3fb37f"]);
+  bars.set("h1:ws-b", ["#3B8FF0", "#f08a36"]);
+  assert.equal(a.hasAttribute(BAR_MARK_ATTR), false, "下一帧才落到 DOM（合并多次 set）");
+  assert.equal(env.frames.size, 1, "两次 set 只排一帧");
+  env.flushFrames();
+  assert.equal(a.getAttribute(BAR_MARK_ATTR), "task-bar");
+  assert.equal(a.getAttribute(BAR_COLOR_ATTR), "3fb37f");
+  assert.equal(b.getAttribute(BAR_COLOR_ATTR), "3b8ff0-f08a36", "多个任务：分段竖条");
+  assert.equal(other.hasAttribute(BAR_MARK_ATTR), false, "别的 host 上同 id 的工作区不画");
+  for (const node of [a, b]) {
+    assert.equal(node.getAttribute("style"), "padding-left:8px", "不改原生内联 style");
+    assert.equal(node.className, "css-view-g5y9jx r-position-bse0yd", "不改 class");
+  }
+  assert.equal(barStyles().length, 1);
+  assert.match(barStyles()[0].textContent, /\[data-companion-color="3fb37f"\]\{--agent-companion-bar:#3fb37f\}/);
+  assert.equal(bars.size, 2);
+
+  // 改色：属性与样式表同步换掉，旧颜色的规则撤掉。
+  bars.set("h1:ws-a", ["#ee6b8f"]);
+  bars.flush();
+  assert.equal(a.getAttribute(BAR_COLOR_ATTR), "ee6b8f");
+  assert.doesNotMatch(barStyles()[0].textContent, /"3fb37f"/);
+  // 同样的颜色再 set 不排帧。
+  bars.set("h1:ws-a", ["#EE6B8F"]);
+  assert.equal(env.frames.size, 0, "颜色没变不重画");
+
+  // 移出看板：撤掉这一行的属性；全部撤掉后样式表与观察器也撤掉。
+  bars.set("h1:ws-b", []);
+  bars.flush();
+  assert.equal(b.hasAttribute(BAR_MARK_ATTR), false);
+  assert.equal(b.hasAttribute(BAR_COLOR_ATTR), false);
+  assert.equal(a.getAttribute(BAR_COLOR_ATTR), "ee6b8f", "其它行不受影响");
+  bars.set("h1:ws-a", null);
+  bars.flush();
+  assert.equal(a.hasAttribute(BAR_MARK_ATTR), false);
+  assert.equal(barStyles().length, 0, "没有竖条时撤掉样式表");
+  assert.ok(env.observers.every((observer) => !observer.active), "没有竖条时断开观察器");
+  assert.deepEqual(errors, []);
+  bars.dispose();
+});
+
+test("侧栏竖条：虚拟列表回收 / React 重绘换掉行节点时由 MutationObserver 补画；无关变化不排帧", () => {
+  const { env, nav, row } = sidebarEnv();
+  const bars = createSidebarTaskBars({ document: env.doc, window: env.win });
+  row("h1:ws-a");
+  bars.set("h1:ws-a", ["#3fb37f"]);
+  bars.flush();
+  const observer = env.observers.find((item) => item.active);
+  assert.ok(observer, "有竖条时观察侧栏");
+  assert.equal(observer.target, env.doc.body);
+
+  // 对话区流式输出之类：新增的节点里没有侧栏行，不排帧。
+  const text = env.doc.createElement("p");
+  text.nodeType = 1;
+  observer.callback([{ type: "childList", addedNodes: [text] }]);
+  assert.equal(env.frames.size, 0, "无关变化忽略");
+
+  // 行被卸载后重新挂上一个新节点（滚出视口再滚回来）。
+  nav.replaceChildren();
+  const fresh = row("h1:ws-a");
+  assert.equal(fresh.hasAttribute(BAR_MARK_ATTR), false);
+  observer.callback([{ type: "childList", addedNodes: [fresh] }]);
+  assert.equal(env.frames.size, 1);
+  env.flushFrames();
+  assert.equal(fresh.getAttribute(BAR_COLOR_ATTR), "3fb37f", "新节点补上竖条");
+  bars.dispose();
+});
+
+test("侧栏竖条卸载零残留：撤掉全部 data-companion-* 属性、样式表、观察器与待处理的帧；多实例只撤自己的，最后一个扫干净（含旧版本残留）", () => {
+  const { env, row, companionAttrs, barStyles } = sidebarEnv();
+  const a = row("h1:ws-a");
+  const b = row("h2:ws-b");
+  // 上一版插件（热重载、异常退出）留下的标记与样式：第一个实例启动时扫掉。
+  const stale = row("h9:ws-old");
+  stale.setAttribute(BAR_MARK_ATTR, "task-bar");
+  stale.setAttribute(BAR_COLOR_ATTR, "123456");
+  const staleStyle = env.doc.createElement("style");
+  staleStyle.id = `${BAR_STYLE_ID_PREFIX}-old`;
+  env.doc.head.append(staleStyle);
+
+  const first = createSidebarTaskBars({ document: env.doc, window: env.win });
+  assert.equal(stale.hasAttribute(BAR_MARK_ATTR), false, "启动时扫掉旧版本留下的标记");
+  assert.equal(staleStyle.isConnected, false, "启动时扫掉旧版本留下的样式表");
+  const second = createSidebarTaskBars({ document: env.doc, window: env.win });
+  first.set("h1:ws-a", ["#3fb37f"]);
+  second.set("h2:ws-b", ["#3b8ff0"]);
+  env.flushFrames();
+  assert.equal(barStyles().length, 2, "每个实例一张自己的样式表");
+
+  first.set("h1:ws-a", ["#a07ae8"]);
+  assert.equal(env.frames.size, 1, "有一帧待处理");
+  first.dispose();
+  assert.equal(env.frames.size, 0, "卸载时取消待处理的帧");
+  assert.equal(a.hasAttribute(BAR_MARK_ATTR), false, "撤掉自己画的行");
+  assert.equal(b.getAttribute(BAR_COLOR_ATTR), "3b8ff0", "别的实例（另一个 host）画的行不动");
+  assert.equal(barStyles().length, 1);
+  first.set("h1:ws-a", ["#3fb37f"]);
+  assert.equal(env.frames.size, 0, "卸载后 set 不再生效");
+
+  second.dispose();
+  assert.deepEqual(companionAttrs(), [], "页面上不留任何 data-companion-* 属性");
+  assert.equal(barStyles().length, 0, "不留样式表");
+  assert.ok(env.observers.every((observer) => !observer.active), "观察器全部断开");
+  assert.equal(env.win.__agentCompanionSidebarBars, undefined, "全局登记表随最后一个实例删除");
+  second.dispose();
 });

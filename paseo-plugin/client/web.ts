@@ -125,6 +125,34 @@ export function webFocusSignals(): ((listener: () => void) => () => void) | unde
   return (listener) => pageFocusSignals(win, doc, listener);
 }
 
+/** 侧栏工作区行左侧任务色竖条的绘制器（共享核心 drawer/sidebar-bars.mjs）里 badges.tsx 用到的部分。 */
+export interface SidebarRowBars {
+  /** key = sidebarRowKey(hostId, workspaceId)；colors 为看板顺序的任务颜色，空数组 / null 撤掉。 */
+  set(key: string, colors: readonly string[] | null): void;
+}
+
+/** 与 Paseo 侧栏行 data-testid（sidebar-workspace-row-<serverId>:<workspaceId>）后缀一致的键；host.id 即 serverId。 */
+export function sidebarRowKey(hostId: string, workspaceId: string): string {
+  return `${hostId}:${workspaceId}`;
+}
+
+/**
+ * 桌面 / 网页端：建本 host 的侧栏任务色竖条绘制器（与 Codex / Antigravity 侧栏同款的左侧 3px 圆角竖条），
+ * 返回值的 dispose 撤掉全部属性、样式与观察器。原生端或没有 document 时返回 null。
+ */
+export function startSidebarTaskBars(options: { loadCore?: () => Pick<CompanionCoreWeb, "createSidebarTaskBars"> } = {}): ReturnType<CompanionCoreWeb["createSidebarTaskBars"]> | null {
+  if (Platform.OS !== "web") return null;
+  const doc = (globalThis as { document?: { body?: unknown } }).document;
+  if (!doc?.body) return null;
+  try {
+    const core = options.loadCore ? options.loadCore() : (require("@agent-companion/companion-core/web") as CompanionCoreWeb);
+    return core.createSidebarTaskBars({ document: doc, window: globalThis, onError: (error) => warn("sidebar", error) });
+  } catch (error) {
+    warn("sidebar", error);
+    return null;
+  }
+}
+
 function warn(scope: string, error: unknown): void {
   console.warn(`[agent-companion] ${scope}:`, error instanceof Error ? error.message : error);
 }

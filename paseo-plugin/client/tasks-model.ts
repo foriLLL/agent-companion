@@ -15,6 +15,8 @@ export interface TaskAgentLike {
   readonly attentionReason: "finished" | "error" | "permission" | null;
   readonly background: boolean;
   readonly lastActivityAt: string;
+  /** 创建时间：分组内的稳定顺序（lastActivityAt 就是 updatedAt，点开 Agent 清掉「需要关注」也会刷新它）。 */
+  readonly createdAt?: string;
   readonly metadata: Readonly<Record<string, unknown>>;
 }
 
@@ -58,14 +60,19 @@ export function groupRank(key: TaskGroupKey): number {
   return TASK_GROUP_ORDER.indexOf(key);
 }
 
-/** 排序：分组顺序 → 置顶 → 最近活动在前。useAgents 按这个顺序首次出现的分组排列分组。 */
+/**
+ * 排序：分组顺序 → 置顶 → 新建的在前。useAgents 按这个顺序首次出现的分组排列分组。
+ * 组内不按 lastActivityAt：插件快照里它等于 updatedAt，用户点开一个刚完成的 Agent（Paseo 清掉 requiresAttention /
+ * attentionTimestamp）、写 metadata 都会刷新它，任务会在眼前跳到最上面。「完成」分组也不看 requiresAttention /
+ * attentionReason: finished，点开一个刚完成的任务不换组、不换位置。
+ */
 export function compareTasks(left: TaskAgentLike, right: TaskAgentLike): number {
   const rank = groupRank(taskGroup(left)) - groupRank(taskGroup(right));
   if (rank !== 0) return rank;
   const pinned = Number(isPinned(right)) - Number(isPinned(left));
   if (pinned !== 0) return pinned;
-  const activity = (timeOf(right.lastActivityAt) || 0) - (timeOf(left.lastActivityAt) || 0);
-  if (activity !== 0) return activity;
+  const created = (timeOf(right.createdAt) || 0) - (timeOf(left.createdAt) || 0);
+  if (created !== 0) return created;
   return left.id < right.id ? -1 : left.id > right.id ? 1 : 0;
 }
 

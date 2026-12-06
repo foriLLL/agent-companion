@@ -61,8 +61,6 @@ export const messages = defineTranslations({
         needsInput: "Input",
         failed: "Failed",
         running: "Running",
-        boardOne: "On the task board: {{name}}",
-        boardMany: "{{count}} on the task board: {{names}}",
       },
       drawer: {
         toggle: "Show or hide the Companion drawer",
@@ -159,8 +157,6 @@ export const messages = defineTranslations({
         needsInput: "等待输入",
         failed: "出错",
         running: "运行中",
-        boardOne: "在任务看板上：{{name}}",
-        boardMany: "任务看板上有 {{count}} 个：{{names}}",
       },
       drawer: {
         toggle: "切换伴侣抽屉",

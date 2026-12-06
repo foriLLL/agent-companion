@@ -19,8 +19,11 @@ import { CARD_CHANNELS } from "./card-channels.mjs";
 import { createCardStorage, mountCardInRoot } from "./card-host.mjs";
 import { themeVariables, drawerThemeVariables, isDarkColor, fallbackThemeColors } from "./theme.mjs";
 import { createCompanionDrawer as createDrawer } from "./drawer/drawer.mjs";
+import { createSidebarTaskBars, sidebarRowKey, MAX_BAR_SEGMENTS } from "./drawer/sidebar-bars.mjs";
 
 export { bareOperation };
+// 侧栏工作区行左侧的任务色竖条（与 Codex / Antigravity 侧栏同款），见 drawer/sidebar-bars.mjs。
+export { createSidebarTaskBars, sidebarRowKey, MAX_BAR_SEGMENTS };
 
 // 卡片描述与原 manifest 一致；只有这两张卡片有界面在 Paseo 里复用。
 // binary：返回字节的方法，走插件的二进制 RPC（顶层 Uint8Array），不再 base64。

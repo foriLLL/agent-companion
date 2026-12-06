@@ -308,10 +308,11 @@ try {
     { threadId: ids.a24, title: '发布 v0.2 检查清单', projectId: '/Users/me/projects/agent-companion' }
   ]); handle.visibilityChanged({ visible: true })`);
   await waitFor(`card.querySelectorAll('.task').length === 5`, "刷新出 5 个任务");
-  // 当前会话 a3 的新回复视为已读；需要人处理且没看过的排最前并触发同速脉冲，其次是没看过的回复。
+  // 当前会话 a3 的新回复视为已读；需要人处理的排最前（没看过的触发同速脉冲），其次进行中，再是已回复；
+  // 未读只改图标，不改位置：看过之后条目不移动。
   await evaluate(`unsee(ids.a3); handle.visibilityChanged({ visible: true })`);
   await waitFor(`rpcCalls.includes('seen') && ${task("a3")}?.querySelector('.state').dataset.icon === 'reply'`, "停在当前会话即已读");
-  assert.deepEqual(await evaluate(`[...card.querySelectorAll('.task')].map((item) => item.querySelector('.state').dataset.icon)`), ["ask", "unread", "alert", "spin", "reply"], "按需要处理的程度排序");
+  assert.deepEqual(await evaluate(`[...card.querySelectorAll('.task')].map((item) => item.querySelector('.state').dataset.icon)`), ["ask", "alert", "spin", "unread", "reply"], "按状态分档排序，与未读无关");
   assert.equal(await evaluate(`${task("bHidden")}.hasAttribute('data-urgent')`), true, "没看过的提问触发提醒脉冲");
   assert.equal(await evaluate(`${task("s1")}.hasAttribute('data-urgent')`), false, "看过的中断不再闪烁");
   assert.equal(await evaluate(`${task("a10")}.hasAttribute('data-unread')`), true, "没看过的新回复标记未读");
