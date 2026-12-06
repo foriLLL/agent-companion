@@ -1,7 +1,7 @@
 {
   "name": "agent-companion-paseo-plugin",
   "private": true,
-  "version": "0.6.0",
+  "version": "0.7.0",
   "type": "module",
   "description": "Agent Companion 的 Paseo 插件：任务看板、提醒与媒体暂停联动、红果短剧、Emby",
   "license": "MIT",

@@ -3,7 +3,8 @@
 // 只有名字的空 provider 不显示，同名多账号才带截短的账号，余额数字加千分位。
 import type { UsageResult } from "../shared/contracts.ts";
 import {
-  compactWindowLabel,
+  orderWindows,
+  windowDisplayLabel,
   duplicateNames,
   formatBalanceText,
   isDisplayableProvider,
@@ -24,6 +25,10 @@ export interface UsageCardItem {
 
 export interface UsageCardProvider {
   title: string;
+  /** 套餐 / 级别（如 Max 5x、Pro），卡片里显示成标题旁的灰色小标签；没有时为空串。 */
+  plan: string;
+  /** 额度来源 id（Paseo usage source id，如 codex-proxied、claude、antigravity）；卡片按它在标题前画品牌图标。 */
+  id: string;
   items: UsageCardItem[];
 }
 
@@ -64,16 +69,15 @@ export function usageCardData(result: UsageResult, locale: string): UsageCardDat
   for (const provider of shown) {
     const { name, account } = splitAccountName(provider.name);
     const label = account && duplicates.has(name.toLowerCase()) ? `${name} · ${shortenAccount(account)}` : name;
-    const items = provider.windows
-      .filter((quota) => quota.usedPct !== null)
+    const items = orderWindows(provider.windows.filter((quota) => quota.usedPct !== null))
       .map((quota) => ({
-        label: compactWindowLabel(quota.label, locale),
+        label: windowDisplayLabel(quota, locale),
         hint: quota.label,
         remaining: remainingPct(quota),
         resetsAt: seconds(quota.resetsAt),
         disabled: false,
       }));
-    if (items.length > 0) providers.push({ title: provider.plan ? `${label} · ${provider.plan}` : label, items });
+    if (items.length > 0) providers.push({ title: label, plan: provider.plan ?? "", id: provider.id, items });
     for (const balance of provider.balances) {
       const amount = formatBalanceText(balance.text);
       // 「57,004 credits」已经带了单位时不再重复「Credits」标签。

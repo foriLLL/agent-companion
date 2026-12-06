@@ -5,7 +5,7 @@ import { EventEmitter } from "node:events";
 import { PassThrough } from "node:stream";
 import { codexCliCandidates, normalizeCodexRateLimits, readCodexRateLimits, resolveCodexCli } from "../cards/usage/codex-usage.mjs";
 import { createService, resolveProxyPort } from "../cards/usage/service.mjs";
-import { antigravityGroupLabel, antigravityWindowLabel, failedUsageData, remainingTone, resetText, shortResetText, shouldUseCompactGrid, shouldUseRings, usageSections, windowLabel } from "../cards/usage/renderer.mjs";
+import { antigravityGroupLabel, antigravityWindowLabel, failedUsageData, remainingColor, remainingTone, resetText, shortResetText, shouldUseCompactGrid, shouldUseRings, usageSections, windowLabel } from "../cards/usage/renderer.mjs";
 import { createAntigravityHostApi } from "../src/renderer/adapters/antigravity-host-api.mjs";
 
 // 假的 `codex app-server`：按行读 JSON-RPC 请求，按脚本回包，记录收到的方法。
@@ -327,4 +327,52 @@ test("额度分组：Codex / Antigravity 原有数据形状不变；可选的 pr
   ], "剩余百分比钳到 0..100，非数字重置时间置空");
   assert.deepEqual(multi[1].items[0], { label: "5h", hint: "", remaining: 34, resetsAt: null, disabled: true });
   assert.equal(shouldUseCompactGrid(multi), true, "多分组用紧凑两列");
+});
+
+test("remainingColor 从绿经橙到红连续过渡，端点就是宿主的语义色", () => {
+  assert.equal(remainingColor(100), "color-mix(in oklch, var(--bar-good) 100%, var(--bar-mid))");
+  assert.equal(remainingColor(75), "color-mix(in oklch, var(--bar-good) 50%, var(--bar-mid))");
+  assert.equal(remainingColor(50), "color-mix(in oklch, var(--bar-good) 0%, var(--bar-mid))");
+  assert.equal(remainingColor(25), "color-mix(in oklch, var(--bar-mid) 50%, var(--bar-low))");
+  assert.equal(remainingColor(0), "color-mix(in oklch, var(--bar-mid) 0%, var(--bar-low))");
+  assert.equal(remainingColor(33.33), "color-mix(in oklch, var(--bar-mid) 66.7%, var(--bar-low))");
+  assert.equal(remainingColor(150), remainingColor(100));
+  assert.equal(remainingColor(-5), remainingColor(0));
+  assert.equal(remainingColor(null), null);
+  assert.equal(remainingColor(Number.NaN), null);
+});
+
+test("多 provider 分组带套餐：plan 单独成字段（显示为灰色标签），不拼进标题", () => {
+  const [section] = usageSections({ providers: [{ title: "Claude (claude_b)", plan: " Pro ", items: [{ label: "周", remaining: 80 }] }] });
+  assert.equal(section.title, "Claude (claude_b)");
+  assert.equal(section.plan, "Pro");
+  const [bare] = usageSections({ providers: [{ title: "Codex", items: [{ label: "30天", remaining: 100 }] }] });
+  assert.equal(bare.plan, "");
+});
+
+test("分组标题的品牌图标：显式 icon 优先，否则按来源 id 推断；AGY 分组固定 antigravity", () => {
+  const sections = usageSections({ providers: [
+    { id: "codex-proxied", title: "Codex", items: [{ label: "30天", remaining: 100 }] },
+    { id: "claude-proxied", title: "Claude (claude_b)", items: [{ label: "周", remaining: 80 }] },
+    { id: "antigravity", title: "Antigravity", items: [{ label: "周", remaining: 99 }] },
+    { id: "kimi", title: "Kimi", items: [{ label: "周", remaining: 50 }] },
+    { id: "kimi", icon: "claude", title: "X", items: [{ label: "周", remaining: 50 }] },
+    { id: "codex", icon: "<svg onload=alert(1)>", title: "Y", items: [{ label: "周", remaining: 50 }] },
+  ], groups: [{ name: "Gemini Models", buckets: [{ id: "w", name: "Weekly", window: "weekly", remaining: 0.5, resetsAt: null }] }] });
+  assert.deepEqual(sections.map((s) => s.icon), ["openai", "claude", "antigravity", "", "claude", "openai", "antigravity"]);
+});
+
+test("宿主原生数据也是左 5h 右 周：Antigravity 桶、Codex limits 按窗口长度排", async () => {
+  const { antigravityWindowSeconds } = await import("../cards/usage/renderer.mjs");
+  assert.deepEqual(["5h", "weekly", "daily", "30m", "junk"].map(antigravityWindowSeconds), [18000, 604800, 86400, 1800, null]);
+  const [agy] = usageSections({ groups: [{ name: "Gemini Models", buckets: [
+    { id: "gemini-w", name: "Weekly", window: "weekly", remaining: 0.99, resetsAt: null },
+    { id: "gemini-5", name: "5h", window: "5h", remaining: 0.98, resetsAt: null },
+  ] }] });
+  assert.deepEqual(agy.items.map((item) => item.remaining), [98, 99]);
+  const [codex] = usageSections({ limits: [
+    { id: "s", scope: null, windowMinutes: 10080, usedPercent: 40, resetsAt: null },
+    { id: "p", scope: null, windowMinutes: 300, usedPercent: 3, resetsAt: null },
+  ] });
+  assert.deepEqual(codex.items.map((item) => item.remaining), [97, 60]);
 });

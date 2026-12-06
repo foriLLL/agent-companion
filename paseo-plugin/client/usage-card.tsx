@@ -5,7 +5,8 @@ import { type UsageProvider, type UsageResult, type UsageWindow, usageRpc } from
 import { CompanionSection, SectionIconButton, type Theme } from "./companion-section.tsx";
 import { messages } from "./i18n.ts";
 import {
-  compactWindowLabel,
+  orderWindows,
+  windowDisplayLabel,
   duplicateNames,
   formatBalanceText,
   formatShortDuration,
@@ -169,7 +170,7 @@ function ProviderBlock({ provider, showAccount, theme, now, locale }: { provider
   const colors = theme.colors;
   const muted = colors.foregroundMuted;
   const { name, account } = splitAccountName(provider.name);
-  const windows = provider.windows;
+  const windows = orderWindows(provider.windows);
   const grid = windows.length >= 2;
   return (
     <View testID={`usage-provider-${provider.key}`} style={{ borderRadius: 10, padding: 10, gap: 8, backgroundColor: colors.surface0 }}>
@@ -232,7 +233,7 @@ function WindowCell({ quota, grid, theme, now, locale }: { quota: UsageWindow; g
     <View style={{ flexBasis: grid ? "48%" : "100%", flexGrow: 1, minWidth: grid ? 112 : 0, gap: 4 }}>
       <View style={{ flexDirection: "row", alignItems: "baseline", gap: 6 }}>
         <Text numberOfLines={1} style={{ flex: 1, minWidth: 0, color: muted, fontSize: 11 }}>
-          {compactWindowLabel(quota.label, locale)}
+          {windowDisplayLabel(quota, locale)}
         </Text>
         <Text
           accessibilityLabel={remaining === null ? t("usage.unknown") : t("usage.remaining", { pct: remaining })}

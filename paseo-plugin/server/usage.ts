@@ -14,6 +14,7 @@ export interface PaseoUsageWindowLike {
   readonly id: string;
   readonly label: string;
   readonly shortLabel?: string;
+  readonly durationSeconds?: number;
   readonly usedPct?: number | null;
   readonly remainingPct?: number | null;
   readonly resetsAt?: string | null;
@@ -95,6 +96,12 @@ function finite(value: unknown): number | null {
   return typeof value === "number" && Number.isFinite(value) ? value : null;
 }
 
+/** 窗口长度（秒）：只有正数才带上，没有时不出现这个字段（保持旧数据形状）。 */
+function withDuration(value: unknown): { durationSeconds?: number } {
+  const number = finite(value);
+  return number !== null && number > 0 ? { durationSeconds: number } : {};
+}
+
 function clampPct(value: unknown): number | null {
   const number = finite(value);
   return number === null ? null : Math.min(100, Math.max(0, number));
@@ -160,6 +167,7 @@ export function fromPaseoProvider(provider: PaseoUsageProviderLike, ordinal = 0)
       usedPct: used ?? (remaining === null ? null : 100 - remaining),
       resetsAt: isoOrNull(quota.resetsAt),
       tone: quota.tone ?? null,
+      ...withDuration(quota.durationSeconds),
     };
   });
   const balances = (provider.balances ?? []).flatMap((balance) => {
@@ -228,6 +236,7 @@ export function fromCodexSnapshot(snapshot: CodexSnapshotLike): UsageProvider | 
       usedPct: clampPct(limit.usedPercent),
       resetsAt: isoFromMs(resets === null ? null : resets * 1000),
       tone: null,
+      ...withDuration(limit.windowMinutes === null ? null : limit.windowMinutes * 60),
     };
   });
   const credits = finite(snapshot.credits);

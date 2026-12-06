@@ -145,6 +145,48 @@ const ZH_WINDOW_WORDS: readonly [RegExp, string][] = [
   [/\b1d\b/g, "日"],
 ];
 
+const FIVE_HOURS = 5 * 3600;
+
+/**
+ * 卡片上的窗口名：5 小时窗口一律叫「5h」（Claude 把它叫 Session，Codex 叫 5-hour，统一口径），
+ * 其余走 compactWindowLabel。只换窗口名本身，「Gemini · Weekly」这类带分组前缀的保留前缀。
+ */
+export function windowDisplayLabel(window: { label: string; id?: string; durationSeconds?: number | null }, locale: string): string {
+  const fiveHour = window.durationSeconds === FIVE_HOURS || window.id === "five_hour";
+  const label = fiveHour ? window.label.replace(/\b(session|5[\s-]*hours?)\b/gi, "5h") : window.label;
+  return compactWindowLabel(label, locale);
+}
+
+// 「Weekly · Fable」这类标签里，「 · 」前面是窗口名本身（后面是模型范围），不是分组名。
+const WINDOW_WORD = /^(weekly|daily|monthly|session|\d+\s*[-]?\s*(h|hours?|d|days?|m|min|minutes?)|周|日|月|每周|每天)$/i;
+
+/**
+ * 窗口排序：同一组里短窗口在前（5h → 日 → 周 → 月），不知道长度的排在该组最后，同长度保持原顺序。
+ * 分组按标签里「 · 」前的部分（如 Antigravity 的「Gemini · …」「Claude & GPT · …」；前缀本身是窗口名时不算分组），
+ * 组的先后保持首次出现的顺序，所以两列网格里每行都是同一组的「5h | 周」。
+ * 知道长度的窗口不到两个时没法比较，原样返回。
+ */
+export function orderWindows<T extends { label: string; durationSeconds?: number | null }>(windows: readonly T[]): T[] {
+  const known = (window: T) => typeof window.durationSeconds === "number" && window.durationSeconds > 0;
+  if (windows.filter(known).length < 2) return [...windows];
+  const groupOf = (label: string) => {
+    const at = label.indexOf(" · ");
+    if (at < 0) return "";
+    const prefix = label.slice(0, at).trim();
+    return WINDOW_WORD.test(prefix) ? "" : prefix;
+  };
+  const groups: string[] = [];
+  for (const window of windows) if (!groups.includes(groupOf(window.label))) groups.push(groupOf(window.label));
+  const length = (window: T) => (known(window) ? (window.durationSeconds as number) : Number.POSITIVE_INFINITY);
+  return windows
+    .map((window, index) => ({ window, index }))
+    .sort((a, b) =>
+      groups.indexOf(groupOf(a.window.label)) - groups.indexOf(groupOf(b.window.label))
+      || length(a.window) - length(b.window)
+      || a.index - b.index)
+    .map(({ window }) => window);
+}
+
 /**
  * 窗口名精简：中文界面把 Weekly / Daily / 5-hour / 7d 之类换成「周」「日」「5h」；
  * 两种语言都把「Claude and GPT」这类并列写成「Claude & GPT」（Antigravity 的 4 个窗口在窄抽屉里不折行）。完整名称留在 hint。

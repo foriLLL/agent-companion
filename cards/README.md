@@ -117,6 +117,7 @@ npm 依赖一起打成一个 IIFE；平台注入时用自己的函数接住 `__c
 | `--cc-section-title-size` / `--cc-section-title-weight` / `--cc-section-title-color` | 节标题字号、字重与颜色（按宿主风格自动切换） |
 | `--cc-bar-track` / `--cc-bar-fill` | 细进度条轨道 / 单色填充 |
 | `--cc-ok` / `--cc-warn` / `--cc-danger` | 正常 / 警告 / 错误语义色（已按亮暗主题适配对比度） |
+| `--cc-bar-good` / `--cc-bar-mid` / `--cc-bar-low` | 额度进度条按剩余比例渐变的三个端点（绿 / 琥珀 / 红，比语义色浅；缺省按亮暗主题各一套） |
 
 ### 后台服务
 

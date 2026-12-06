@@ -2,6 +2,7 @@
 // 在 Codex 里显示 Codex 账号的额度（后台经官方 app-server 读）；在 Antigravity 里显示 Antigravity 自己的
 // 模型额度（ctx.host.quota()，即 Hub「模型额度」面板的数据，按 Gemini / Claude·GPT 分组）。
 import { createTranslator } from "../../sdk/renderer.mjs";
+import { brandIconMarkup, normalizeBrand, providerBrand } from "./brand-icons.mjs";
 
 export const titles = Object.freeze({ en: "Usage" });
 
@@ -49,6 +50,17 @@ export function remainingTone(remaining) {
   return "bad";
 }
 
+// 进度条填充色随剩余比例连续过渡：100% 绿 → 50% 琥珀 → 0% 红，在 oklch 里混合，中间色不发灰。
+// 端点是进度条专用的浅色调（--bar-good / --bar-mid / --bar-low），不用文字语义色——那些为了文字对比度调得很深。
+export function remainingColor(remaining) {
+  if (remaining === null || !Number.isFinite(remaining)) return null;
+  const value = Math.max(0, Math.min(100, remaining));
+  const weight = (n) => `${Math.round(n * 10) / 10}%`;
+  return value >= 50
+    ? `color-mix(in oklch, var(--bar-good) ${weight((value - 50) * 2)}, var(--bar-mid))`
+    : `color-mix(in oklch, var(--bar-mid) ${weight(value * 2)}, var(--bar-low))`;
+}
+
 // Antigravity 的窗口写法：5h / weekly / daily，或 <数字><s|m|h|d>。
 export function antigravityWindowLabel(window, fallback = "额度", locale = "zh-CN") {
   const en = locale === "en";
@@ -58,6 +70,27 @@ export function antigravityWindowLabel(window, fallback = "额度", locale = "zh
   const match = /^(\d+)([smhd])$/.exec(value);
   if (match) return en ? `${match[1]}${match[2]}` : `${match[1]} ${{ s: "秒", m: "分钟", h: "小时", d: "天" }[match[2]]}`;
   return fallback || (en ? "Quota" : "额度");
+}
+
+// Antigravity 窗口写法 → 秒（5h / daily / weekly / <数字><s|m|h|d>）；认不出时为 null。
+export function antigravityWindowSeconds(window) {
+  const value = String(window ?? "").trim().toLowerCase();
+  if (value === "weekly") return 7 * 86400;
+  if (value === "daily") return 86400;
+  if (value === "monthly") return 30 * 86400;
+  const match = /^(\d+)([smhd])$/.exec(value);
+  return match ? Number(match[1]) * { s: 1, m: 60, h: 3600, d: 86400 }[match[2]] : null;
+}
+
+// 同一组里短窗口在前（5h → 日 → 周 → 月），不知道长度的排最后，同长度保持原顺序。三个宿主统一「左 5h、右 周」。
+export function byWindowLength(items, lengthOf) {
+  const length = (item) => {
+    const value = lengthOf(item);
+    return Number.isFinite(value) && value > 0 ? value : Number.POSITIVE_INFINITY;
+  };
+  return items.map((item, index) => ({ item, index }))
+    .sort((a, b) => length(a.item) - length(b.item) || a.index - b.index)
+    .map(({ item }) => item);
 }
 
 // 分组名：按桶 id 前缀认出 Gemini 与第三方模型，其余用 Antigravity 给的名字。
@@ -97,6 +130,8 @@ function providerSection(provider) {
   if (!provider || !Array.isArray(provider.items) || !provider.items.length) return null;
   return {
     title: typeof provider.title === "string" ? provider.title : "",
+    plan: typeof provider.plan === "string" ? provider.plan.trim() : "",
+    icon: normalizeBrand(provider.icon) || providerBrand(provider.id),
     items: provider.items.map((item) => ({
       label: String(item?.label ?? ""),
       hint: typeof item?.hint === "string" ? item.hint : "",
@@ -121,13 +156,13 @@ function sectionsOf(data, locale = "zh-CN") {
   }
   for (const group of data.groups ?? []) {
     if (!group.buckets?.length) continue;
-    sections.push({ title: antigravityGroupLabel(group, locale), items: group.buckets.map((bucket) => ({
+    sections.push({ title: antigravityGroupLabel(group, locale), icon: "antigravity", items: byWindowLength(group.buckets, (bucket) => antigravityWindowSeconds(bucket.window)).map((bucket) => ({
       label: antigravityWindowLabel(bucket.window, bucket.name, locale), hint: bucket.description || bucket.name,
       remaining: bucket.remaining === null ? null : Math.round(bucket.remaining * 100), resetsAt: bucket.resetsAt, disabled: bucket.disabled
     })) });
   }
   if (data.limits?.length) {
-    sections.push({ title: "", items: data.limits.map((limit) => ({
+    sections.push({ title: "", items: byWindowLength(data.limits, (limit) => limit.windowMinutes).map((limit) => ({
       label: windowLabel(limit.windowMinutes, locale), hint: limit.scope ?? "",
       remaining: limit.usedPercent === null ? null : Math.round(100 - limit.usedPercent), resetsAt: limit.resetsAt, disabled: false
     })) });
@@ -168,6 +203,8 @@ export function mount({ root, rpc, effects, signal, host, setHeader, isVisible, 
       --bar-track:var(--cc-bar-track,color-mix(in srgb,currentColor 9%,transparent));
       --bar-fill:var(--cc-bar-fill,color-mix(in srgb,currentColor 78%,transparent));
       --warn:var(--cc-warn,#9f4f0c);--danger:var(--cc-danger,#c42b25);
+      --bar-good:var(--cc-bar-good,light-dark(#36ad74,#3aa572));--bar-mid:var(--cc-bar-mid,light-dark(#e09a2a,#cf9238));
+      --bar-low:var(--cc-bar-low,light-dark(#e0514c,#d05550));
       font-family:var(--cc-card-font,var(--hg-font-family,inherit));letter-spacing:-.006em;-webkit-font-smoothing:antialiased}
     *{box-sizing:border-box}
     .wrap{padding:12px var(--cc-card-pad-x,13px) 14px;display:flex;flex-direction:column;gap:8px;font-size:12px;line-height:1.35}
@@ -176,7 +213,8 @@ export function mount({ root, rpc, effects, signal, host, setHeader, isVisible, 
     .head{display:flex;align-items:center;gap:6px;min-height:22px}
     .head strong{font-size:var(--cc-section-title-size,13px);font-weight:var(--cc-section-title-weight,600);
       color:var(--cc-section-title-color,inherit)}
-    .plan{font-size:10.5px;padding:0 6px;border-radius:999px;color:var(--text);box-shadow:inset 0 0 0 1px var(--line)}
+    .plan,.tag{flex:none;font-size:10px;font-weight:500;line-height:15px;padding:0 5px;border-radius:4px;
+      color:var(--text);background:color-mix(in srgb,currentColor 7%,transparent);white-space:nowrap}
     .plan:empty{display:none}
     .ago{margin-left:auto;font-size:10.5px;color:var(--text);font-variant-numeric:tabular-nums}
     .refresh{flex:none;display:grid;place-items:center;width:22px;height:22px;padding:0;border:0;border-radius:6px;
@@ -189,7 +227,10 @@ export function mount({ root, rpc, effects, signal, host, setHeader, isVisible, 
     @keyframes spin{to{transform:rotate(360deg)}}
     .sections{display:flex;flex-direction:column;gap:9px}
     .section{display:flex;flex-direction:column;gap:5px;min-width:0}
-    .title{font-size:11px;font-weight:500;color:var(--text);white-space:nowrap}
+    .title{display:flex;align-items:center;gap:5px;min-width:0;font-size:11px;font-weight:500;color:var(--text);white-space:nowrap}
+    .title-text{min-width:0;overflow:hidden;text-overflow:ellipsis}
+    .logo{flex:none;display:grid;place-items:center;width:14px;height:14px;color:var(--cc-card-fg,currentColor)}
+    .logo svg,.logo img{display:block;width:14px;height:14px}
     .title:empty{display:none}
     .grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px 12px}
     .bar{--tone:var(--bar-fill);--pct-color:inherit;display:flex;flex-direction:column;gap:4px;min-width:0}
@@ -201,7 +242,7 @@ export function mount({ root, rpc, effects, signal, host, setHeader, isVisible, 
     .bar-reset{flex:0 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:10.5px;color:var(--text);font-variant-numeric:tabular-nums}
     .bar-pct{flex:none;margin-left:auto;font-size:11.5px;font-weight:500;font-variant-numeric:tabular-nums;color:var(--pct-color)}
     .bar-track{height:3px;border-radius:999px;background:var(--bar-track);overflow:hidden}
-    .bar-fill{height:100%;border-radius:inherit;background:var(--tone);transition:width .26s ease}
+    .bar-fill{height:100%;border-radius:inherit;background:var(--fill,var(--tone));transition:width .26s ease,background-color .26s ease}
     .note{font-size:11.5px;line-height:1.45;color:var(--text);overflow-wrap:anywhere}
     .note[data-tone=warn],.note[data-tone=bad]{display:flex;align-items:flex-start;gap:7px;padding:7px 9px;border-radius:9px;
       color:var(--cc-card-fg,currentColor);background:color-mix(in srgb,currentColor 3.2%,transparent);border:1px solid var(--line)}
@@ -244,6 +285,8 @@ export function mount({ root, rpc, effects, signal, host, setHeader, isVisible, 
     const track = el("div", "bar-track");
     const fill = el("div", "bar-fill");
     fill.style.width = `${Math.max(0, Math.min(100, remaining ?? 0))}%`;
+    const color = item.disabled ? null : remainingColor(remaining);
+    if (color) fill.style.setProperty("--fill", color);
     track.append(fill);
     node.append(head, track);
     const full = item.disabled ? t("不可用", "Unavailable") : remaining === null ? t("未知", "Unknown") : t("剩余 {n}%", "{n}% remaining", { n: remaining });
@@ -264,7 +307,16 @@ export function mount({ root, rpc, effects, signal, host, setHeader, isVisible, 
         const node = el("div", "section");
         const grid = el("div", "grid");
         grid.append(...section.items.map((item) => bar(item, now, true)));
-        node.append(el("div", "title", section.title), grid);
+        const title = el("div", "title");
+        const markup = brandIconMarkup(section.icon);
+        if (markup) {
+          const logo = el("span", "logo");
+          logo.innerHTML = markup; // 只来自 brand-icons.mjs 的内置常量
+          title.append(logo);
+        }
+        title.append(el("span", "title-text", section.title));
+        if (section.plan) title.append(el("span", "tag", section.plan));
+        node.append(title, grid);
         return node;
       }));
     } else {

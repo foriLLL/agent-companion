@@ -745,3 +745,15 @@ test("usage-cli：真实子进程——找不到命令、非零退出、超时�
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+test("窗口长度透传给卡片：Paseo 的 durationSeconds、本机 Codex 的 windowMinutes", () => {
+  const paseo = fromPaseoProvider({ providerId: "claude", displayName: "Claude", status: "available", planLabel: null, windows: [
+    { id: "five_hour", label: "Session", usedPct: 10, durationSeconds: 18000 },
+    { id: "weird", label: "Weird", usedPct: 10, durationSeconds: -5 },
+    { id: "none", label: "None", usedPct: 10 },
+  ] });
+  assert.deepEqual(paseo.windows.map((window) => window.durationSeconds), [18000, undefined, undefined]);
+  assert.equal("durationSeconds" in paseo.windows[2], false, "没有长度时不带这个字段");
+  const local = fromCodexSnapshot({ ok: true, fetchedAt: Date.now(), limits: [{ id: "p", scope: null, windowMinutes: 300, usedPercent: 3, resetsAt: null }] });
+  assert.equal(local.windows[0].durationSeconds, 18000);
+});

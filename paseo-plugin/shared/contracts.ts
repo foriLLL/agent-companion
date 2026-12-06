@@ -192,6 +192,8 @@ export const usageWindowSchema = z.object({
   /** ISO 时间；没有重置时间时为 null。 */
   resetsAt: z.string().nullable(),
   tone: usageToneSchema,
+  /** 窗口长度（秒），如 5h = 18000、周 = 604800；来源没给时为 null。用于统一命名与排序。旧版本服务端没有这个字段。 */
+  durationSeconds: z.number().nullable().optional(),
 });
 export type UsageWindow = z.infer<typeof usageWindowSchema>;
 

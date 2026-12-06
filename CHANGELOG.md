@@ -9,6 +9,9 @@
 - Paseo 插件桌面端与网页端改为页面级全局右侧「伴侣」抽屉：原版外壳与额度、任务看板、红果、Emby 四张卡片，切换工作区不收起、不断播；宽屏与对话并排让位（实测失败时降级为浮层），窄屏浮层 + Esc；可拖动调宽、拖动排序，偏好按设备保存；额度卡片支持多个 provider；任务看板用 Paseo Agent 数据，点任务切到左边对话；提醒只由插件后台一路推送。去掉左下角的红果 / Emby 入口，旧标签页改为打开抽屉的占位；手机端保持额度 + 任务面板。多个 host 共用一个抽屉，按触发入口的 host 展示数据，卸载某个 host 不影响其它 host；抽屉排在 Paseo `#overlay-root` 之下，菜单、Popover 与 Modal 都盖在它上面，一次 Esc 只关最上层；任务行可置顶，读取失败自动重试；会话换代、快速收起再展开都不会清掉新播放器，卸载等全部媒体释放完成。
 - Paseo 插件任务色与悬停 Trace：侧栏工作区行的徽标旁显示这个工作区在任务看板上的任务色条（与抽屉看板同一份数据，改色 / 移出 / 加入 / 「自动显示活跃会话」实时同步，超过 5 个显示「+N」），任务视图每行最左边加 3px 圆角色带；任务看板恢复原版的悬停 Trace 泳道浮层与 TPS，数据来自 Paseo 的 `timeline.refetch` + `timeline.subscribe`（按需订阅、关掉后退订，收起卡片 / 收起抽屉 / 换 host / 卸载都会清理），浮层留在抽屉的层级里，Paseo 的 Modal、Cmd+K 与菜单仍然盖在它上面。
 - 红果 / Emby 后台服务支持 `binaryResponse`：HLS 分片、封面与资源可直接返回字节，不再 base64。
+- 额度卡片（ChatGPT / Antigravity / Paseo）：进度条颜色随剩余比例从绿经琥珀到红连续过渡（进度条专用的浅色调，亮 / 暗主题各一套，宿主可用 `--cc-bar-good` / `--cc-bar-mid` / `--cc-bar-low` 覆盖）；套餐级别（Max 5x、Pro、free）不再用「·」拼进标题，改为标题旁的灰色小标签；分组标题前显示 provider 图标（OpenAI、Claude、Antigravity 官方图标）。
+- 额度卡片窗口统一：5 小时窗口一律叫「5h」（Claude 的 Session 也是），同一组里按窗口长度排成左 5h、右周（Antigravity 的 Gemini / Claude & GPT 各自成对）；Paseo 插件把窗口长度传给卡片，没有长度信息时保持原顺序。
+- 任务看板悬停 Trace：第四格固定为 token 速度（= 本回合输出 token ÷ 模型用时，不含工具与等你）；鼠标停在统计格上立即在下方显示该格的口径；provider 没有上报输出 token（如 Paseo 里经 ACP 接入的 Antigravity）时输出 token 与速度显示「—」并说明原因，不再显示成 0 或换成工具用时。
 
 ## 0.6.0 - 2026-12-01
 
