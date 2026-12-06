@@ -10,8 +10,12 @@
 // - 置顶（PIN_KEY）排在同档最前；改名、换颜色也写在 agent metadata 上，多端同步；
 // - threads.current()：插件 API 只给 composers({ focused: true })（不带 agentId），按同一时刻 composers({ agentId }) 返回的
 //   是同一个对象认出当前会话；路由 / 焦点信号（web.ts 提供）与低频轮询触发重新识别，变化时通知卡片；
-// - 点任务优先 composers({ agentId }).focus() 切换左边对话（不收起抽屉、不中断播放、不清空侧栏筛选），兜底才打开跳转页。
+// - 点任务优先 composers({ agentId }).focus() 切换左边对话（不收起抽屉、不中断播放、不清空侧栏筛选），兜底才打开跳转页；
+// - 悬停任务的 Trace（rpc("trace")）：按需订阅那一个 Agent 的 timeline（client/trace-feed.ts），浮层关了稍后退订，dispose 全部退订；
+// - subscribeBoard：看板内容（签名）变化时通知，侧栏工作区行的任务色条与抽屉看板读同一份 board()。
 import { HANDLED_KEY, PIN_KEY } from "./tasks-model.ts";
+import type { TraceAgentLike } from "./timeline-trace.ts";
+import { createTraceFeeds, type TimelineHandleLike, type TraceFeeds } from "./trace-feed.ts";
 
 export const TASK_NAME_KEY = "agent-companion.taskName";
 export const TASK_COLOR_KEY = "agent-companion.taskColor";
@@ -51,6 +55,11 @@ export interface RawAgent {
   readonly cwd?: string | null;
   readonly pendingPermissions?: readonly PermissionLike[] | null;
   readonly lastError?: string | null;
+  readonly workspaceId?: string | null;
+  readonly model?: string | null;
+  readonly activeTurn?: TraceAgentLike["activeTurn"];
+  readonly lastUsage?: TraceAgentLike["lastUsage"];
+  readonly runtimeInfo?: TraceAgentLike["runtimeInfo"];
 }
 
 export type BoardStatus = "asking" | "interrupted" | "running" | "idle" | "stopped";
@@ -71,6 +80,8 @@ export interface BoardTask {
   readonly plan: null;
   readonly activity: string | null;
   readonly pinned: boolean;
+  /** Agent 所在的工作区（侧栏工作区行的任务色条按它归组；原版卡片不读）。 */
+  readonly workspaceId: string | null;
 }
 
 export interface Board {
@@ -133,7 +144,8 @@ export function taskStatus(agent: RawAgent): { status: BoardStatus; unread: bool
   return { status: "idle", unread: finished };
 }
 
-function colorIndex(agent: RawAgent): number {
+/** 任务颜色（TASK_COLORS 的下标）：metadata 里存的颜色，没存过按 id 哈希。看板、侧栏色条、任务视图共用。 */
+export function taskColorIndex(agent: { readonly id: string; readonly metadata?: Readonly<Record<string, unknown>> | null }): number {
   const stored = agent.metadata?.[TASK_COLOR_KEY];
   if (typeof stored === "number" && Number.isInteger(stored) && stored >= 0 && stored < TASK_COLORS.length) return stored;
   let hash = 0;
@@ -177,10 +189,11 @@ export function boardTasks(agents: Iterable<RawAgent>, locale = "zh-CN", autoAdd
       customName: typeof customName === "string" && customName.trim() ? customName.trim() : null,
       summary: summaryOf(agent, status, locale),
       projectId: typeof agent.cwd === "string" && agent.cwd ? agent.cwd : null,
-      color: colorIndex(agent),
+      color: taskColorIndex(agent),
       plan: null,
       activity: null,
       pinned: Number.isFinite(pinnedAt),
+      workspaceId: typeof agent.workspaceId === "string" && agent.workspaceId ? agent.workspaceId : null,
       activity_: activity,
       pinnedAt: Number.isFinite(pinnedAt) ? pinnedAt : 0,
       added: isAddedAgent(agent),
@@ -201,7 +214,7 @@ export function boardTasks(agents: Iterable<RawAgent>, locale = "zh-CN", autoAdd
 }
 
 export function boardSignature(tasks: readonly BoardTask[]): string {
-  return JSON.stringify(tasks.map((task) => [task.threadId, task.status, task.unread, task.turnAt, task.name, task.customName, task.summary, task.color, task.pinned]));
+  return JSON.stringify(tasks.map((task) => [task.threadId, task.status, task.unread, task.turnAt, task.name, task.customName, task.summary, task.color, task.pinned, task.workspaceId]));
 }
 
 /** createPaseoTaskSource 用到的那部分插件客户端（测试里用假的）。 */
@@ -212,7 +225,8 @@ export interface TaskSourceClient {
         subscription?: { release(): unknown; subscribe?(observer: { snapshot(page: AgentPageLike): void; update(message: unknown): void }): () => void } | null;
       }>;
       subscribe(handler: (update: AgentUpdateLike) => void): () => void;
-      ref(agentId: string): { setMetadata(patch: Record<string, string | number | null>): Promise<Outcome> };
+      /** timeline：Trace 用（refetch + subscribe）；没有时悬停 Trace 报不可用。 */
+      ref(agentId: string): { setMetadata(patch: Record<string, string | number | null>): Promise<Outcome>; readonly timeline?: TimelineHandleLike["timeline"] };
     };
   };
   /** { focused: true } 是当前聚焦的会话（Paseo 0.18.2+；返回的 composer 不带 agentId）。 */
@@ -245,6 +259,10 @@ export interface TaskSourceOptions {
   focusSignals?(listener: () => void): () => void;
   /** 当前会话的兜底轮询间隔；0 关闭轮询（只供测试）。 */
   currentPollMs?: number;
+  /** 只供测试：Trace 订阅的退订宽限、唤醒节流与时钟。 */
+  traceLingerMs?: number;
+  traceThrottleMs?: number;
+  now?(): number;
 }
 
 /** 定时器句柄类型（写成别名：client/ 的 DOM 审计会把小写泛型参数当成 HTML 标签）。 */
@@ -257,8 +275,8 @@ export interface TaskThreads {
   /** 任务行提供置顶 / 取消置顶（原版任务卡片的可选能力，经 rpc("pin") 写 PIN_KEY）。 */
   readonly pinnable: true;
   readonly titleFallback: false;
-  /** 没有会话 Trace：任务行不弹悬停浮层。 */
-  readonly trace: false;
+  /** 有会话 Trace：任务行悬停弹出 Trace 浮层（rpc("trace") 按需订阅 Agent timeline）。 */
+  readonly trace: true;
   /** 当前在左边打开的会话（前台、未归档的 Agent）；没有时为 null。原版卡片据此显示「+ 加入看板」。 */
   current(): CurrentThread | null;
   title(id: string): string | null;
@@ -286,6 +304,10 @@ export interface PaseoTaskSource {
   setAutoAdd(autoAdd: boolean): void;
   /** 重新识别当前会话；变了就通知卡片。 */
   refreshCurrent(): void;
+  /** 看板内容（签名）变化时通知；返回取消函数。不触发当前会话轮询。 */
+  subscribeBoard(listener: () => void): () => void;
+  /** 当前挂着的 timeline 订阅数（诊断与测试）。 */
+  traceSubscriptions(): number;
   dispose(): void;
 }
 
@@ -354,7 +376,21 @@ export function createPaseoTaskSource(client: TaskSourceClient, options: TaskSou
   let stopped = false;
   const waiters = new Set<() => void>();
   const listeners = new Set<() => void>();
+  const boardListeners = new Set<() => void>();
   const readyWaiters = new Set<() => void>();
+  const traces: TraceFeeds = createTraceFeeds({
+    ref: (agentId) => {
+      const timeline = client.paseo.agents.ref(agentId).timeline;
+      if (!timeline) throw rpcError("TRACE_UNAVAILABLE", locale.toLowerCase().startsWith("en") ? "This Paseo version has no agent timeline." : "当前 Paseo 不支持读取会话记录");
+      return { timeline };
+    },
+    agent: (agentId) => agents.get(agentId) ?? null,
+    locale: locale.toLowerCase().startsWith("en") ? "en" : "zh-CN",
+    onError: report,
+    lingerMs: options.traceLingerMs,
+    throttleMs: options.traceThrottleMs,
+    now: options.now,
+  });
 
   // 当前会话：插件 API 的 composers({ focused: true }) 不带 agentId；同一时刻 composers({ agentId }) 对同一个会话
   // 返回同一个对象（Paseo 按会话状态缓存），据此认出是哪个 Agent。先比上一次认出的，变了才逐个比。
@@ -422,6 +458,13 @@ export function createPaseoTaskSource(client: TaskSourceClient, options: TaskSou
     board = { tasks, revision: board.revision + 1, sig };
     for (const wake of [...waiters]) wake();
     notify();
+    for (const listener of [...boardListeners]) {
+      try {
+        listener();
+      } catch (error) {
+        report(error);
+      }
+    }
   };
   const refreshCurrent = () => {
     if (!stopped && updateCurrent()) notify();
@@ -482,6 +525,7 @@ export function createPaseoTaskSource(client: TaskSourceClient, options: TaskSou
     if (stopped) return;
     journal?.push(update);
     applyUpdate(agents, update);
+    if (update.kind === "upsert" && "agent" in update && update.agent?.id) traces.agentChanged(update.agent.id);
     recompute();
   });
   let generation = 0;
@@ -531,7 +575,10 @@ export function createPaseoTaskSource(client: TaskSourceClient, options: TaskSou
     journal = null;
     for (const update of updates) applyUpdate(next, update);
     agents.clear();
-    for (const [id, agent] of next) agents.set(id, agent);
+    for (const [id, agent] of next) {
+      agents.set(id, agent);
+      traces.agentChanged(id);
+    }
     failure = null;
     attempt = 0;
     recompute();
@@ -729,8 +776,14 @@ export function createPaseoTaskSource(client: TaskSourceClient, options: TaskSou
         const id = threadId(input);
         return { ok: await focusAgent(id) };
       }
+      case "trace": {
+        const id = threadId(input);
+        if (input.since !== undefined && input.since !== null && typeof input.since !== "string") throw rpcError("BAD_REQUEST", "since 无效");
+        const waitMs = typeof input.waitMs === "number" && Number.isFinite(input.waitMs) ? input.waitMs : 0;
+        return traces.request(id, input.since ?? null, waitMs, rpcOptions.signal);
+      }
       default:
-        throw rpcError(method === "trace" ? "CARD_DISABLED" : "RPC_UNKNOWN_METHOD", `任务看板不支持 ${method}`);
+        throw rpcError("RPC_UNKNOWN_METHOD", `任务看板不支持 ${method}`);
     }
   }
 
@@ -738,7 +791,7 @@ export function createPaseoTaskSource(client: TaskSourceClient, options: TaskSou
     colors: TASK_COLORS,
     pinnable: true,
     titleFallback: false,
-    trace: false,
+    trace: true,
     current: () => {
       const agent = currentId ? agents.get(currentId) : undefined;
       if (!agent || !isBoardAgent(agent)) return null;
@@ -776,9 +829,17 @@ export function createPaseoTaskSource(client: TaskSourceClient, options: TaskSou
       recompute();
     },
     refreshCurrent,
+    subscribeBoard(listener) {
+      boardListeners.add(listener);
+      return () => {
+        boardListeners.delete(listener);
+      };
+    },
+    traceSubscriptions: () => traces.size,
     dispose() {
       if (stopped) return;
       stopped = true;
+      traces.dispose();
       unwatchCurrent();
       if (retryTimer) clearTimeout(retryTimer);
       retryTimer = null;
@@ -787,6 +848,7 @@ export function createPaseoTaskSource(client: TaskSourceClient, options: TaskSou
       for (const wake of [...waiters]) wake();
       for (const wake of [...readyWaiters]) wake();
       listeners.clear();
+      boardListeners.clear();
     },
   };
 }

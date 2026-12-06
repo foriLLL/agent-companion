@@ -132,20 +132,52 @@ try {
     globalThis.mediaHandlers = {};
     const agents = [
       { id: "a-perm", title: "部署到生产环境", status: "idle", requiresAttention: true, attentionReason: "permission", attentionTimestamp: iso(-2), createdAt: iso(-60), updatedAt: iso(-2), cwd: "/Users/x/projects/shop", metadata: {}, pendingPermissions: [{ kind: "tool", name: "Bash", title: "rm -rf dist && deploy" }] },
-      { id: "a-run", title: "重构支付模块", status: "running", createdAt: iso(-30), updatedAt: iso(-1), lastUserMessageAt: iso(-5), cwd: "/Users/x/projects/pay", metadata: {} },
+      { id: "a-run", title: "重构支付模块", status: "running", createdAt: iso(-30), updatedAt: iso(-1), lastUserMessageAt: iso(-5), cwd: "/Users/x/projects/pay", metadata: {},
+        model: "claude-opus-5-5", activeTurn: { turnId: "t2", startedAt: iso(-5) },
+        lastUsage: { inputTokens: 4000, cachedInputTokens: 20000, outputTokens: 900, contextWindowMaxTokens: 200000 } },
       { id: "a-done", title: "补单测", status: "idle", requiresAttention: true, attentionReason: "finished", attentionTimestamp: iso(-10), createdAt: iso(-40), updatedAt: iso(-10), cwd: "/Users/x/projects/shop", metadata: {} },
       { id: "a-bg", title: "后台子 Agent", status: "running", background: true, createdAt: iso(-3), cwd: "/tmp", metadata: {} },
     ];
+    // 悬停 Trace：a-run 的 timeline 历史（形状照 Paseo 0.19.2 的 refetch 投影条目）与实时订阅，记下订阅 / 退订次数。
+    const traceStart = Date.now() - 10 * 60_000;
+    const at = (seconds) => new Date(traceStart + seconds * 1000).toISOString();
+    const shellCall = (callId, command, status = "completed") => ({ type: "tool_call", callId, name: "Bash", status, error: null, detail: { type: "shell", command } });
+    const histories = {
+      "a-run": [
+        { item: { type: "user_message", text: "重构支付模块" }, turnId: "t1", timestamp: at(0), seqStart: 1, seqEnd: 1 },
+        { item: { type: "reasoning", text: "先看现有实现" }, turnId: "t1", timestamp: at(6), seqStart: 2, seqEnd: 2 },
+        { item: shellCall("c1", "npm test"), turnId: "t1", timestamp: at(20), seqStart: 3, seqEnd: 4 },
+        { item: { type: "tool_call", callId: "c2", name: "Read", status: "completed", error: null, detail: { type: "read", filePath: "/x/pay/index.ts" } }, turnId: "t1", timestamp: at(24), seqStart: 5, seqEnd: 6 },
+        { item: { type: "assistant_message", text: "测试通过，开始拆分模块。" }, turnId: "t1", timestamp: at(40), seqStart: 7, seqEnd: 7 },
+        { item: { type: "user_message", text: "继续" }, turnId: "t2", timestamp: at(300), seqStart: 8, seqEnd: 8 },
+        { item: { type: "reasoning", text: "拆分 gateway" }, turnId: "t2", timestamp: at(310), seqStart: 9, seqEnd: 9 },
+      ],
+    };
+    globalThis.timeline = { subscribes: 0, active: 0, refetches: 0, handlers: {} };
+    const timelineOf = (id) => ({
+      async refetch() {
+        timeline.refetches += 1;
+        const entries = histories[id] ?? [];
+        return { entries, window: { maxSeq: entries.at(-1)?.seqEnd ?? 0 } };
+      },
+      subscribe(handler) {
+        timeline.subscribes += 1;
+        timeline.active += 1;
+        timeline.handlers[id] = handler;
+        let live = true;
+        return Object.assign(() => { if (!live) return; live = false; timeline.active -= 1; delete timeline.handlers[id]; }, { ready: Promise.resolve(), subscriptionId: "s-" + id });
+      },
+    });
     const client = {
       paseo: { agents: {
         subscribe: () => () => {},
         list: async () => ({ entries: agents.map((agent) => ({ agent })), pageInfo: { nextCursor: null }, subscription: { release() {} } }),
-        ref: (id) => ({ setMetadata: async (patch) => { log.metadata.push([id, patch]); } }),
+        ref: (id) => ({ setMetadata: async (patch) => { log.metadata.push([id, patch]); }, timeline: timelineOf(id) }),
       } },
       composers: ({ agentId }) => agentId === "a-perm" || agentId === "a-done" || agentId === "a-run" ? [{ focus: async () => { log.focus.push(agentId); } }] : [],
       openScreen: (input) => log.screens.push(input),
     };
-    globalThis.tasks = createPaseoTaskSource(client, { locale: "zh-CN", jumpScreenId: "jump" });
+    globalThis.tasks = createPaseoTaskSource(client, { locale: "zh-CN", jumpScreenId: "jump", traceLingerMs: 300, traceThrottleMs: 100 });
     const usageResult = {
       fetchedAt: iso(0), dataAt: iso(-3), paseo: "ok", codex: "skipped",
       providers: [
@@ -253,6 +285,66 @@ try {
   await waitFor(`log.metadata.some(([id, patch]) => id === "a-done" && typeof patch["agent-companion.handledAt"] === "string")`, "完成写 metadata");
   await waitFor(`!${cardRoot("tasks")}.querySelector('li[data-id="a-done"]')`, "完成后移出看板");
   await screenshot("drawer-inset-dark.png");
+
+  // ---------- 3b. 悬停 Trace：按需订阅 timeline、浮层在看板左边且不出视口、TPS、宿主菜单盖在浮层上、实时更新、各种关闭都退订 ----------
+  const peek = `${cardRoot("tasks")}.querySelector(".peek")`;
+  const hoverTask = async (id) => {
+    const point = await evaluate(`(() => { const r = ${cardRoot("tasks")}.querySelector('li[data-id="${id}"]').getBoundingClientRect(); return { x: r.left + r.width / 2, y: r.top + r.height / 2 }; })()`);
+    await mouse("mouseMoved", point.x - 1, point.y);
+    await mouse("mouseMoved", point.x, point.y);
+  };
+  assert.equal(await evaluate(`timeline.subscribes`), 0, "没悬停时不订阅 timeline");
+  assert.equal(await evaluate(`${peek}.hasAttribute("popover")`), false, "Paseo 里不用顶层 popover（会盖住宿主 Modal / 菜单）");
+  await hoverTask("a-run");
+  await waitFor(`${peek}.hasAttribute("data-open")`, "悬停弹出 Trace 浮层");
+  await waitFor(`${peek}.innerHTML.includes("npm test") && ${peek}.innerHTML.includes("拆分 gateway")`, "Trace 画出两个回合的模型段与工具");
+  assert.equal(await evaluate(`timeline.subscribes`), 1, "悬停才订阅这个 Agent 的 timeline");
+  const peekHtml = await evaluate(`${peek}.innerHTML`);
+  for (const lane of ["模型", "命令", "读取"]) assert.ok(peekHtml.includes(lane), `泳道：${lane}`);
+  assert.match(peekHtml, /claude-opus-5-5/, "显示模型");
+  diag = await evaluate(`drawer.diagnostics()`);
+  const peekRect = await evaluate(`(() => { const r = ${peek}.getBoundingClientRect(); return { left: r.left, top: r.top, right: r.right, bottom: r.bottom, width: r.width, height: r.height }; })()`);
+  assert.ok(peekRect.width >= 300 && peekRect.height > 60, `浮层有尺寸：${JSON.stringify(peekRect)}`);
+  assert.ok(peekRect.left >= 0 && peekRect.top >= 0 && peekRect.bottom <= 900, `浮层在视口内：${JSON.stringify(peekRect)}`);
+  const boardLeft = await evaluate(`${slot("tasks")}.querySelector(".content").getBoundingClientRect().left`);
+  assert.ok(peekRect.right <= boardLeft && peekRect.right >= boardLeft - 12, `浮层贴在看板左边、不盖住看板：${JSON.stringify(peekRect)} / 看板 ${boardLeft}`);
+  assert.ok(peekRect.left < 1440 - diag.width, "浮层伸出抽屉、在对话区上方（没被抽屉裁掉）");
+  const peekCenter = { x: Math.round(peekRect.left + peekRect.width / 2), y: Math.round(peekRect.top + Math.min(peekRect.height / 2, 40)) };
+  assert.equal(await evaluate(`${peek}.contains(${cardRoot("tasks")}.elementFromPoint(${peekCenter.x}, ${peekCenter.y}))`), true, "浮层真的显示出来（没被抽屉的 overflow 裁掉）");
+  // Paseo 的菜单（#overlay-root）与 Modal 盖在 Trace 浮层上。
+  await evaluate(`openMenu(${peekCenter.x - 130}, ${peekCenter.y - 20})`);
+  assert.equal(await evaluate(`document.elementFromPoint(${peekCenter.x}, ${peekCenter.y})?.className`), "menu", "宿主菜单盖在 Trace 浮层上");
+  await evaluate(`document.querySelector("#overlay-root .menu").remove()`);
+  await evaluate(`(() => { const modal = document.createElement("div"); modal.id = "host-modal"; modal.style.cssText = "position:fixed;inset:0;z-index:9999;background:rgba(0,0,0,.4)"; document.body.append(modal); })()`);
+  assert.equal(await evaluate(`document.elementFromPoint(${peekCenter.x}, ${peekCenter.y})?.id`), "host-modal", "宿主 Modal / Cmd+K 盖在 Trace 浮层上");
+  await evaluate(`document.getElementById("host-modal").remove()`);
+  // 实时：usage 与新工具经长轮询推到浮层上；输出 token ÷ 模型用时 = TPS（统计区「token 速度」与模型段提示里的 tok/s）。
+  await evaluate(`timeline.handlers["a-run"]({ agentId: "a-run", event: { type: "usage_updated", provider: "claude", turnId: "t2", usage: { inputTokens: 3000, outputTokens: 1500 } }, timestamp: new Date().toISOString(), seq: 10 })`);
+  await evaluate(`timeline.handlers["a-run"]({ agentId: "a-run", event: { type: "timeline", turnId: "t2", item: { type: "tool_call", callId: "live", name: "Bash", status: "running", error: null, detail: { type: "shell", command: "cargo build --release" } } }, timestamp: new Date().toISOString(), seq: 11 })`);
+  await waitFor(`${peek}.innerHTML.includes("cargo build")`, "实时事件更新 Trace 浮层");
+  await waitFor(`${peek}.textContent.includes("token 速度") && ${peek}.innerHTML.includes("tok/s")`, "TPS：统计区与模型段都显示 token 速度");
+  assert.match(await evaluate(`${peek}.textContent`), /1\.5k|1,500|1500/, "输出 token 数");
+  await screenshot("drawer-trace-peek.png");
+  // 移开鼠标：浮层关闭，稍后退订。
+  await mouse("mouseMoved", 200, 450);
+  await waitFor(`!${peek}.hasAttribute("data-open")`, "移开后浮层关闭");
+  await waitFor(`timeline.active === 0`, "浮层关了退订 timeline");
+  // 收起看板卡片：浮层与订阅一起清理。
+  await hoverTask("a-run");
+  await waitFor(`${peek}.hasAttribute("data-open") && timeline.active === 1`, "再次悬停重新订阅");
+  await evaluate(`${slot("tasks")}.querySelector(".slot-bar").click()`);
+  await waitFor(`timeline.active === 0`, "收起看板卡片退订 timeline");
+  assert.equal(await evaluate(`${slot("tasks")}.querySelector(".content")?.shadowRoot?.querySelector(".peek[data-open]") ?? null`), null, "收起后没有残留浮层");
+  await evaluate(`${slot("tasks")}.querySelector(".slot-bar").click()`);
+  await waitFor(`${cardRoot("tasks")}.querySelectorAll("li.task").length === 2`, "展开后看板重新渲染");
+  // 关闭抽屉：同样清理。
+  await hoverTask("a-run");
+  await waitFor(`${peek}.hasAttribute("data-open") && timeline.active === 1`, "再次悬停重新订阅");
+  await evaluate(`drawer.close()`);
+  await waitFor(`timeline.active === 0`, "关闭抽屉退订 timeline");
+  assert.equal(await evaluate(`${peek}.hasAttribute("data-open")`), false, "关闭抽屉后浮层不留");
+  await evaluate(`drawer.open()`);
+  await waitFor(`drawer.diagnostics().mode === "inset"`, "重新打开抽屉");
 
   // ---------- 4. 红果默认展开：连上播放会话即挂原版卡片；折叠 → media.release；展开 → 新 targetId ----------
   await waitFor(`log.connect.some(([card]) => card === "hongguo")`, "红果连播放会话");
@@ -404,6 +496,7 @@ try {
   assert.equal(await evaluate(`[...document.getElementById("root").attributes].map((a) => a.name).filter((n) => n.startsWith("data-companion")).length`), 0, "#root 不留 data-companion-*");
   assert.ok(await evaluate(`log.release.length`) > releasedBefore, "卸载时 media.release 正在播放的会话");
   assert.equal(await evaluate(`log.taskLeases`), 0, "卸载时还回任务数据源");
+  assert.equal(await evaluate(`timeline.active`), 0, "没有遗留的 timeline 订阅");
   assert.equal(await evaluate(`Math.round(document.getElementById("root").getBoundingClientRect().right)`), 1440, "#root 恢复全宽");
   const errors = await evaluate(`log.errors.filter((message) => !/冒烟环境没有媒体后台/.test(message))`);
   assert.deepEqual(errors, []);

@@ -1,5 +1,5 @@
 // 全局抽屉里原版任务看板的数据源（client/drawer-tasks.ts）：Paseo Agent → 原版看板任务；置顶 / 完成写 Agent metadata；
-// 点任务优先 composers().focus() 切到左边对话，切不过去才打开跳转页；没有 Trace 浮层。
+// 点任务优先 composers().focus() 切到左边对话，切不过去才打开跳转页；悬停 Trace 按需订阅 timeline（见 trace.spec.mjs）。
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
@@ -133,7 +133,8 @@ test("rpc：list 等首份快照；remove 写 HANDLED_KEY 并返回撤销信息�
   assert.deepEqual(client.log.metadata[4], ["a", { [TASK_COLOR_KEY]: 2 }]);
   await assert.rejects(source.rpc("recolor", { threadId: "a", color: 42 }), (error) => error.code === "BAD_REQUEST");
   await assert.rejects(source.rpc("remove", {}), (error) => error.code === "BAD_REQUEST");
-  await assert.rejects(source.rpc("trace", { threadId: "a" }), (error) => error.code === "CARD_DISABLED");
+  await assert.rejects(source.rpc("trace", { threadId: "a" }), (error) => error.code === "TRACE_UNAVAILABLE", "宿主没有 timeline 时 Trace 报不可用");
+  await assert.rejects(source.rpc("trace", { threadId: "a", since: 3 }), (error) => error.code === "BAD_REQUEST");
   await assert.rejects(source.rpc("bogus"), (error) => error.code === "RPC_UNKNOWN_METHOD");
   assert.deepEqual(await source.rpc("recent"), { recent: [] });
   source.dispose();
@@ -171,7 +172,7 @@ test("点任务 / 去处理：优先 composers({agentId}).focus() 切到左边�
   assert.equal(await source.focusAgent("a"), true);
   assert.deepEqual(client.log.focus, ["a", "a", "a"]);
   assert.deepEqual(client.log.screens, []);
-  assert.equal(source.threads.trace, false, "没有会话 Trace 浮层");
+  assert.equal(source.threads.trace, true, "任务行悬停弹出会话 Trace");
   assert.equal(source.threads.current(), null);
   assert.equal(source.threads.projectLabel("/Users/x/projects/shop"), "shop");
   source.dispose();
