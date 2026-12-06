@@ -66,6 +66,50 @@ type Registry = Record<string, unknown>;
 /** 额度刷新回 pending 时最多再续查几轮（每轮服务端最多等 15 秒）。 */
 export const USAGE_REFRESH_FOLLOW_UPS = 2;
 
+/** 页面事件目标里用到的部分（测试里用假的）。 */
+interface EventTargetLike {
+  addEventListener(type: string, listener: () => void, options?: { capture?: boolean; passive?: boolean }): void;
+  removeEventListener(type: string, listener: () => void, options?: { capture?: boolean }): void;
+}
+
+/** 当前会话可能变了之后，等 Paseo 切完标签 / 路由再识别。 */
+export const FOCUS_SIGNAL_DELAY_MS = 120;
+
+/**
+ * 「当前会话可能变了」的页面信号：前进 / 后退（popstate / hashchange）、点击与按键（切标签、侧栏点会话、快捷键——
+ * Paseo 的 pushState 跳转都由它们触发）、窗口重新获得焦点或回到前台。都推迟一拍合并成一次通知。返回取消函数。
+ * 不改写 history.pushState：其他代码（含 Paseo 自己）触发的切换由任务数据源的低频轮询兜底。
+ */
+export function pageFocusSignals(win: EventTargetLike | null | undefined, doc: EventTargetLike | null | undefined, listener: () => void): () => void {
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  let stopped = false;
+  const fire = () => {
+    if (stopped || timer) return;
+    timer = setTimeout(() => {
+      timer = null;
+      if (!stopped) listener();
+    }, FOCUS_SIGNAL_DELAY_MS);
+  };
+  const bindings: [EventTargetLike, string][] = [];
+  const on = (target: EventTargetLike | null | undefined, type: string) => {
+    if (!target || typeof target.addEventListener !== "function") return;
+    target.addEventListener(type, fire, { capture: true, passive: true });
+    bindings.push([target, type]);
+  };
+  on(win, "popstate");
+  on(win, "hashchange");
+  on(win, "focus");
+  on(doc, "visibilitychange");
+  on(doc, "pointerup");
+  on(doc, "keyup");
+  return () => {
+    stopped = true;
+    if (timer) clearTimeout(timer);
+    timer = null;
+    for (const [target, type] of bindings.splice(0)) target.removeEventListener(type, fire, { capture: true });
+  };
+}
+
 function warn(scope: string, error: unknown): void {
   console.warn(`[agent-companion] ${scope}:`, error instanceof Error ? error.message : error);
 }
@@ -112,6 +156,9 @@ export function startCompanionDrawer(client: DrawerClient, options: StartDrawerO
   // 任务数据源只在任务卡片挂着时存在：卡片挂载 acquire（开始分页读取与订阅），卸载 / 设置里关掉 release。
   let taskSource: PaseoTaskSource | null = null;
   let taskUsers = 0;
+  // 插件设置 tasksAutoAdd：自动显示活跃会话（默认）/ 手动精选。
+  let tasksAutoAdd = true;
+  const win = globalThis as unknown as EventTargetLike;
   const sources: CompanionDrawerSources = {
     usage: async ({ force }) => {
       let result = await client.rpc(usageRpc, force ? { force: true } : {});
@@ -122,7 +169,13 @@ export function startCompanionDrawer(client: DrawerClient, options: StartDrawerO
     tasks: {
       acquire() {
         taskUsers += 1;
-        taskSource ??= createPaseoTaskSource(client, { locale: currentLocale(), jumpScreenId: options.jumpScreenId, onError: (error) => warn("tasks", error) });
+        taskSource ??= createPaseoTaskSource(client, {
+          locale: currentLocale(),
+          jumpScreenId: options.jumpScreenId,
+          autoAdd: tasksAutoAdd,
+          focusSignals: (listener) => pageFocusSignals(win, doc as unknown as EventTargetLike, listener),
+          onError: (error) => warn("tasks", error),
+        });
         return taskSource;
       },
       release() {
@@ -189,7 +242,11 @@ export function startCompanionDrawer(client: DrawerClient, options: StartDrawerO
     openSettings: typeof client.openSettings === "function" ? () => client.openSettings("companion") : undefined,
   });
   options.bridge.attach(installation);
-  const settings = client.subscribe(settingsSubscription, {}, (values) => installation.setSettings(values));
+  const settings = client.subscribe(settingsSubscription, {}, (values) => {
+    tasksAutoAdd = (values as { tasksAutoAdd?: unknown } | null)?.tasksAutoAdd !== false;
+    taskSource?.setAutoAdd(tasksAutoAdd);
+    installation.setSettings(values);
+  });
   const attention = client.subscribe(attentionSubscription, {}, (event) => installation.notify(event));
 
   let stopping: Promise<void> | null = null;

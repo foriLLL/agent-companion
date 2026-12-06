@@ -72,6 +72,16 @@ export function SettingsScreen({ theme, layout }: PluginSurfaceProps) {
         <SettingsCard>
           <SettingsSwitch label={t("settings.usage")} value={values.usage} disabled={disabled} onValueChange={(usage) => save({ usage })} />
           <SettingsSwitch label={t("settings.tasks")} value={values.tasks} disabled={disabled} onValueChange={(tasks) => save({ tasks })} />
+          {/* 只作用于桌面 / 网页端全局抽屉里的任务看板。 */}
+          {isWeb ? (
+            <SettingsSwitch
+              label={t("settings.tasksAutoAdd")}
+              hint={t("settings.tasksAutoAddHint")}
+              value={values.tasksAutoAdd}
+              disabled={disabled || !values.tasks}
+              onValueChange={(tasksAutoAdd) => save({ tasksAutoAdd })}
+            />
+          ) : null}
           {/* 红果 / Emby 只在桌面端和网页端可用；手机上不显示，也不能改所有客户端共用的媒体开关。 */}
           {isWeb ? (
             <SettingsSwitch label={t("settings.hongguo")} value={values.hongguo} disabled={disabled} onValueChange={(hongguo) => save({ hongguo })} />

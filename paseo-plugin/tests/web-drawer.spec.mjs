@@ -6,7 +6,7 @@ import { test } from "node:test";
 
 register("./helpers/tsx-hooks.mjs", import.meta.url);
 
-const { DRAWER_SINGLETON_KEY, drawerLocale, startCompanionDrawer, unwrapReply } = await import("../client/web.ts");
+const { DRAWER_SINGLETON_KEY, FOCUS_SIGNAL_DELAY_MS, drawerLocale, pageFocusSignals, startCompanionDrawer, unwrapReply } = await import("../client/web.ts");
 const { DrawerBridge } = await import("../client/drawer-bridge.ts");
 
 function fakeCore(log) {
@@ -292,6 +292,63 @@ test("unwrapReply：成功取结果；失败抛带 code / retryable 的 Error；
 });
 
 // ── 实机问题回归 ──────────────────────────────────────────────────────────
+
+function fakeTarget() {
+  const listeners = new Map();
+  return {
+    listeners,
+    addEventListener: (type, listener, options) => listeners.set(type, { listener, options }),
+    removeEventListener: (type, listener) => {
+      if (listeners.get(type)?.listener === listener) listeners.delete(type);
+    },
+    fire: (type) => listeners.get(type)?.listener(),
+  };
+}
+
+test("实机回归 #2：当前会话的页面信号——路由变化、点击、按键、窗口焦点都推迟一拍合并成一次通知；取消后全部解绑", async () => {
+  const win = fakeTarget();
+  const doc = fakeTarget();
+  let calls = 0;
+  const stop = pageFocusSignals(win, doc, () => (calls += 1));
+  assert.deepEqual([...win.listeners.keys()].sort(), ["focus", "hashchange", "popstate"]);
+  assert.deepEqual([...doc.listeners.keys()].sort(), ["keyup", "pointerup", "visibilitychange"]);
+  assert.equal(doc.listeners.get("pointerup").options.capture, true, "捕获阶段：Paseo 自己阻止冒泡也收得到");
+  win.fire("popstate");
+  doc.fire("pointerup");
+  doc.fire("keyup");
+  assert.equal(calls, 0, "推迟一拍，等 Paseo 切完标签");
+  await new Promise((resolve) => setTimeout(resolve, FOCUS_SIGNAL_DELAY_MS + 30));
+  assert.equal(calls, 1, "合并成一次");
+  doc.fire("pointerup");
+  stop();
+  await new Promise((resolve) => setTimeout(resolve, FOCUS_SIGNAL_DELAY_MS + 30));
+  assert.equal(calls, 1, "取消后排队中的通知也不再触发");
+  assert.equal(win.listeners.size + doc.listeners.size, 0);
+  assert.doesNotThrow(() => pageFocusSignals(null, {}, () => {})(), "没有事件目标时是空操作");
+});
+
+test("实机回归 #2：插件设置 tasksAutoAdd 推给任务数据源——关掉后只列手动加入的，打开后恢复自动显示", async () => {
+  const log = env();
+  const { client, subscriptions } = fakeClient(log);
+  client.paseo.agents.list = async () => ({
+    entries: [{ agent: { id: "a1", title: "t", status: "running", createdAt: new Date().toISOString(), metadata: {} }, project: {} }],
+    pageInfo: { nextCursor: null },
+    subscription: { release: () => undefined },
+  });
+  const stop = startCompanionDrawer(client, { bridge: new DrawerBridge(), jumpScreenId: "jump", loadCore: () => fakeCore(log) });
+  const drawer = realDrawer(log);
+  const settings = subscriptions.find((item) => item.name === "companion.settings");
+  settings.onEvent({ tasksAutoAdd: false });
+  const source = drawer.sources.tasks.acquire();
+  assert.deepEqual((await source.rpc("list")).tasks, [], "数据源创建时就按当前设置（手动精选）");
+  settings.onEvent({ tasksAutoAdd: true });
+  assert.deepEqual(source.board().tasks.map((task) => task.threadId), ["a1"]);
+  settings.onEvent({ tasks: true });
+  assert.deepEqual(source.board().tasks.map((task) => task.threadId), ["a1"], "缺省即自动显示");
+  assert.deepEqual(drawer.settings.at(-1), { tasks: true }, "设置照常交给抽屉");
+  drawer.sources.tasks.release();
+  await stop();
+});
 
 test("实机回归 #3：额度 RPC 回 refresh: pending 时接着续查同一次刷新（最多两轮），卡片拿到完整的 Antigravity + Codex", async () => {
   const log = env();

@@ -3,12 +3,15 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
+  ADDED_KEY,
   BOARD_LIMIT,
   TASK_COLOR_KEY,
   TASK_NAME_KEY,
   boardTasks,
   createPaseoTaskSource,
+  isAddedAgent,
   isHandledAgent,
+  isOnBoard,
   lastActivity,
   taskStatus,
 } from "../client/drawer-tasks.ts";
@@ -298,4 +301,239 @@ test("R[07] 置顶：threads.pinnable 告诉原版任务行显示置顶按钮；
   await assert.rejects(source.rpc("pin", { threadId: "", pinned: true }));
   await assert.rejects(source.rpc("pin", { threadId: "a", pinned: "yes" }));
   source.dispose();
+});
+
+// ── 实机问题回归（Paseo 0.19.2）─────────────────────────────────────────────
+
+/**
+ * 按 Paseo 0.19.2 web 端 OwnedSubscription（@getpaseo/client connection/owned.js 的 observe）写的假订阅：
+ * ready 解析为 fetch_agents_response 的 payload；subscribe() 同步把同一份快照对象重放给后来的观察者，再补发缓冲的增量；
+ * 插件 API 的 agents.list({ subscribe }) 返回 { ...await ready, subscription }（浅拷贝，entries 是同一个数组）。
+ */
+function ownedSubscription(payload, { replay = true } = {}) {
+  const observers = new Set();
+  let snapshot = payload;
+  return {
+    subscriptionId: payload.subscriptionId,
+    ready: Promise.resolve(payload),
+    released: 0,
+    subscribe(observer) {
+      observers.add(observer);
+      if (replay && snapshot) observer.snapshot(snapshot);
+      return () => observers.delete(observer);
+    },
+    release() {
+      this.released += 1;
+      return Promise.resolve();
+    },
+    /** 断线重连后的新快照：新的 requestId、新的 entries 数组。 */
+    reconnect(next) {
+      snapshot = next;
+      for (const observer of observers) observer.snapshot(next);
+    },
+  };
+}
+
+function realProtocolClient(agents, options = {}) {
+  const log = { metadata: [], lists: [] };
+  let updates = null;
+  const payload = {
+    requestId: "req-1",
+    subscriptionId: "sub-1",
+    // 真实条目是 { agent, project }。
+    entries: agents.map((agent) => ({ agent, project: { projectKey: "p", projectName: "shop", checkout: { cwd: agent.cwd } } })),
+    pageInfo: { nextCursor: null, prevCursor: null, hasMore: false },
+  };
+  const subscription = ownedSubscription(payload, options);
+  const client = {
+    log,
+    subscription,
+    push: (update) => updates?.(update),
+    paseo: {
+      agents: {
+        subscribe(handler) {
+          updates = handler;
+          return () => {};
+        },
+        list: async (input) => {
+          log.lists.push(input);
+          const ready = await subscription.ready;
+          return { ...ready, subscription };
+        },
+        ref: (id) => ({
+          setMetadata: async (patch) => {
+            log.metadata.push([id, patch]);
+          },
+        }),
+      },
+    },
+    composers: () => [],
+    openScreen: () => {},
+  };
+  return client;
+}
+
+test("实机回归 #1：0.19.2 真实协议（{agent, project} 条目、订阅同步重放同一份快照）首屏即列出全部前台 Agent，重放不重复对账", async () => {
+  const agents = ["a", "b", "c", "d", "e", "f", "g"].map((id, index) => raw(id, { status: index % 2 ? "running" : "idle", lastUserMessageAt: iso(-index) }));
+  const client = realProtocolClient(agents);
+  const source = createPaseoTaskSource(client, { listReadyWaitMs: 1_000 });
+  const board = await source.rpc("list");
+  assert.equal(board.tasks.length, 7, "首份快照就是全部 7 个，不等 agent_update");
+  assert.equal(board.revision, 1, "订阅重放的是同一份快照：只对账一次");
+  // list 返回之后、订阅重放之前到的增量不丢（重放被认出来跳过，不会用旧快照覆盖新状态）。
+  client.push({ kind: "upsert", agent: raw("h", { status: "running" }) });
+  assert.equal(source.board().tasks.length, 8);
+  // 断线重连：新的快照照常全量对账。
+  client.subscription.reconnect({ requestId: "req-2", subscriptionId: "sub-2", entries: [{ agent: raw("a") }], pageInfo: { nextCursor: null } });
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual(source.board().tasks.map((task) => task.threadId), ["a"]);
+  source.dispose();
+  assert.equal(client.subscription.released, 1);
+});
+
+test("实机回归 #1：订阅对象不重放快照（其他宿主版本）时，首屏仍用 list 的返回值列出全部 Agent", async () => {
+  const client = realProtocolClient([raw("a"), raw("b"), raw("c")], { replay: false });
+  const source = createPaseoTaskSource(client, { listReadyWaitMs: 1_000 });
+  const board = await source.rpc("list");
+  assert.deepEqual(board.tasks.map((task) => task.threadId).sort(), ["a", "b", "c"]);
+  source.dispose();
+});
+
+test("实机回归 #1：首屏为空的真实原因——7 个 Agent 都带 08:11 的 handledAt（点过 ✓）；只有之后又有动静的回到看板", () => {
+  const handled = (minutes) => ({ [HANDLED_KEY]: iso(minutes) });
+  // 与实机 metadata 同构：handledAt 在 08:11（这里 -20 分钟），其中一个在之后（-5 分钟）收到新消息。
+  const agents = [
+    raw("router", { status: "running", createdAt: iso(-3000), lastUserMessageAt: iso(-25), metadata: handled(-20) }),
+    raw("handoff1", { createdAt: iso(-2000), lastUserMessageAt: iso(-300), metadata: handled(-20) }),
+    raw("handoff2", { createdAt: iso(-2000), lastUserMessageAt: iso(-60), metadata: handled(-20) }),
+    raw("closed", { status: "closed", createdAt: iso(-4000), lastUserMessageAt: iso(-1000), metadata: handled(-20) }),
+    raw("agy", { createdAt: iso(-1500), lastUserMessageAt: iso(-200), metadata: handled(-20) }),
+  ];
+  assert.equal(boardTasks(agents).length, 0, "全部移出过、之后没动静：看板为空（不是协议问题）");
+  agents[0] = { ...agents[0], lastUserMessageAt: iso(-5) };
+  assert.deepEqual(boardTasks(agents).map((task) => task.threadId), ["router"], "发消息后只有这一个回来");
+});
+
+/** composers 的假实现：与 0.19.2 一样，同一时刻 { focused: true } 与 { agentId } 对同一个会话返回同一个对象。 */
+function withComposers(client, initial) {
+  const composers = new Map();
+  const composerFor = (id) => {
+    if (!composers.has(id)) composers.set(id, { focus: async () => (state.focused = id) });
+    return composers.get(id);
+  };
+  const state = { focused: initial, calls: 0 };
+  client.composers = (selector) => {
+    state.calls += 1;
+    const id = "agentId" in selector ? selector.agentId : state.focused;
+    return id ? [composerFor(id)] : [];
+  };
+  return state;
+}
+
+test("实机回归 #2：threads.current() 认出当前打开的会话（composers 同一对象），切换时通知卡片；焦点信号与轮询都会重新识别", async () => {
+  const client = realProtocolClient([raw("a", { title: "修复看板" }), raw("b"), raw("bg", { background: true })]);
+  const focus = withComposers(client, "a");
+  let signal = null;
+  const source = createPaseoTaskSource(client, {
+    listReadyWaitMs: 1_000,
+    currentPollMs: 0,
+    focusSignals: (listener) => {
+      signal = listener;
+      return () => (signal = null);
+    },
+  });
+  await source.rpc("list");
+  let renders = 0;
+  const stop = source.threads.subscribe(() => (renders += 1));
+  assert.deepEqual(source.threads.current(), { id: "a", title: "修复看板", projectId: "/Users/x/projects/shop" });
+  assert.equal(typeof signal, "function", "卡片挂着时监听焦点信号");
+  focus.focused = "b";
+  signal();
+  assert.equal(source.threads.current().id, "b");
+  assert.equal(renders, 1, "当前会话变了才通知");
+  signal();
+  assert.equal(renders, 1, "没变不通知");
+  focus.focused = "bg";
+  signal();
+  assert.equal(source.threads.current(), null, "后台 Agent 不算可加入的当前会话");
+  focus.focused = null;
+  signal();
+  assert.equal(source.threads.current(), null);
+  // 点看板里的任务切过去后立即重新识别。
+  await source.rpc("open", { threadId: "a" });
+  assert.equal(source.threads.current().id, "a");
+  stop();
+  assert.equal(signal, null, "卡片卸载后不再监听");
+  source.dispose();
+});
+
+test("实机回归 #2：卡片挂着时按 currentPollMs 轮询当前会话（键盘切标签等没有页面信号的情况）", async () => {
+  const client = realProtocolClient([raw("a"), raw("b")]);
+  const focus = withComposers(client, "a");
+  const source = createPaseoTaskSource(client, { listReadyWaitMs: 1_000, currentPollMs: 5 });
+  await source.rpc("list");
+  let renders = 0;
+  const stop = source.threads.subscribe(() => (renders += 1));
+  assert.equal(source.threads.current().id, "a");
+  focus.focused = "b";
+  await new Promise((resolve) => setTimeout(resolve, 40));
+  assert.equal(source.threads.current().id, "b");
+  assert.ok(renders >= 1);
+  stop();
+  const calls = focus.calls;
+  await new Promise((resolve) => setTimeout(resolve, 30));
+  assert.equal(focus.calls, calls, "卡片卸载后停止轮询");
+  source.dispose();
+});
+
+test("实机回归 #2：「+ 加入看板」——移出过的当前会话不在看板时 current() 不在 board 里；add 清 HANDLED_KEY、写 ADDED_KEY，立即回到看板", async () => {
+  const client = realProtocolClient([raw("a", { metadata: { [HANDLED_KEY]: iso(10) } }), raw("b")]);
+  withComposers(client, "a");
+  const source = createPaseoTaskSource(client, { listReadyWaitMs: 1_000, currentPollMs: 0 });
+  const before = await source.rpc("list");
+  const stop = source.threads.subscribe(() => {});
+  assert.equal(source.threads.current().id, "a");
+  assert.equal(before.tasks.some((task) => task.threadId === "a"), false, "原版卡片据此显示「+ 加入当前会话」");
+  const after = await source.rpc("add", { threadId: "a", title: "x", projectId: null });
+  assert.equal(after.tasks.some((task) => task.threadId === "a"), true);
+  const [id, patch] = client.log.metadata.at(-1);
+  assert.equal(id, "a");
+  assert.equal(patch[HANDLED_KEY], null);
+  assert.ok(Number.isFinite(Date.parse(patch[ADDED_KEY])));
+  await assert.rejects(source.rpc("add", { threadId: "nope" }), (error) => error.code === "NOT_FOUND");
+  await assert.rejects(source.rpc("add", {}), (error) => error.code === "BAD_REQUEST");
+  stop();
+  source.dispose();
+});
+
+test("实机回归 #2：tasksAutoAdd 关（手动精选）只列加入过的；✓ 移出即消失、撤销放回；setAutoAdd 立即切换", async () => {
+  const client = realProtocolClient([raw("auto", { status: "running" }), raw("picked")]);
+  withComposers(client, "picked");
+  const source = createPaseoTaskSource(client, { listReadyWaitMs: 1_000, autoAdd: false, currentPollMs: 0 });
+  assert.deepEqual((await source.rpc("list")).tasks, [], "手动精选：没加入过的（哪怕在运行）都不列");
+  await source.rpc("add", { threadId: "picked" });
+  assert.deepEqual(source.board().tasks.map((task) => task.threadId), ["picked"]);
+  const removed = await source.rpc("remove", { threadId: "picked" });
+  assert.deepEqual(removed.tasks, []);
+  await source.rpc("restore", { task: removed.removed.task, index: 0 });
+  assert.deepEqual(source.board().tasks.map((task) => task.threadId), ["picked"], "撤销：加入标记还在，放回看板");
+  source.setAutoAdd(true);
+  assert.deepEqual(source.board().tasks.map((task) => task.threadId).sort(), ["auto", "picked"]);
+  source.setAutoAdd(false);
+  assert.deepEqual(source.board().tasks.map((task) => task.threadId), ["picked"]);
+  source.dispose();
+});
+
+test("isOnBoard：自动模式看移出后有没有新动静，加入后再移出以移出为准；手动模式只看加入是否晚于移出", () => {
+  const agent = (metadata, extra = {}) => raw("x", { lastUserMessageAt: iso(0), metadata, ...extra });
+  assert.equal(isOnBoard(agent({})), true);
+  assert.equal(isOnBoard(agent({}), false), false);
+  assert.equal(isOnBoard(agent({ [HANDLED_KEY]: iso(1) })), false);
+  assert.equal(isOnBoard(agent({ [HANDLED_KEY]: iso(-1) })), true, "移出后又有新动静");
+  assert.equal(isOnBoard(agent({ [HANDLED_KEY]: iso(-1) }), false), false, "手动模式不因新动静自动回来");
+  assert.equal(isAddedAgent(agent({ [ADDED_KEY]: iso(2), [HANDLED_KEY]: iso(1) })), true);
+  assert.equal(isAddedAgent(agent({ [ADDED_KEY]: iso(1), [HANDLED_KEY]: iso(2) })), false);
+  assert.equal(isOnBoard(agent({ [ADDED_KEY]: iso(1), [HANDLED_KEY]: iso(2) }), false), false);
+  assert.equal(isOnBoard(agent({ [ADDED_KEY]: iso(2) }, { background: true })), false, "后台 Agent 永不上看板");
+  assert.equal(isOnBoard(agent({ [ADDED_KEY]: iso(2) }, { archivedAt: iso(3) }), false), false);
 });

@@ -33,8 +33,17 @@ import {
 const COLLAPSE_KEY = "agent-companion.shell.collapsed";
 /** 默认收起 Emby：避免一打开抽屉就同时起两个重媒体会话。 */
 const DEFAULT_COLLAPSED = ["emby"];
-/** 任务看板卡片自身的提醒全部关闭：审批与完成提醒只由插件后台 companion.attention 一路推送，避免重复。 */
-export const TASKS_CARD_SETTINGS = Object.freeze({ alertAttention: "off", alertDone: "off", switcher: false, switcherAll: false, autoAdd: false });
+/**
+ * 任务看板卡片自身的提醒全部关闭：审批与完成提醒只由插件后台 companion.attention 一路推送，避免重复。
+ * autoAdd 跟随插件设置 tasksAutoAdd（默认开：自动显示活跃会话），只影响卡片空态文案；看板内容由数据源按同一设置筛选。
+ */
+export const TASKS_CARD_SETTINGS = Object.freeze({ alertAttention: "off", alertDone: "off", switcher: false, switcherAll: false, autoAdd: true });
+
+/** 插件设置 → 任务卡片设置。 */
+export function tasksCardSettings(values) {
+  const autoAdd = values?.tasksAutoAdd !== false;
+  return autoAdd === TASKS_CARD_SETTINGS.autoAdd ? TASKS_CARD_SETTINGS : Object.freeze({ ...TASKS_CARD_SETTINGS, autoAdd });
+}
 const THEME_POLL_MS = 3000;
 /** Paseo 0.19 把所有锚定菜单、Popover、Modal、Command Center portal 到这里（position:fixed; z-index:1）。 */
 const OVERLAY_ROOT_ID = "overlay-root";
@@ -307,7 +316,7 @@ export function createCompanionDrawer(options = {}) {
         onHeader: (header) => entry.setHeader(header),
         onError: report,
         ...(state.id === "tasks"
-          ? { settings: TASKS_CARD_SETTINGS, threads: lease?.source?.threads, attention: (effects) => layer.forCard("tasks", effects) }
+          ? { settings: tasksCardSettings(settings), threads: lease?.source?.threads, attention: (effects) => layer.forCard("tasks", effects) }
           : {})
       });
       state.lease = lease?.release ?? null;
@@ -731,6 +740,7 @@ export function createCompanionDrawer(options = {}) {
   listen(edge, "click", () => api.open());
 
   function applySettings(values) {
+    const before = tasksCardSettings(settings);
     if (values === null || values === undefined) {
       settingsReady = false;
     } else {
@@ -738,6 +748,12 @@ export function createCompanionDrawer(options = {}) {
       settings = { usage: true, tasks: true, hongguo: true, emby: true, ...values };
     }
     for (const state of states.values()) state.enabled = settings[state.id] !== false;
+    // 已挂着的任务卡片就地换设置（「自动显示活跃会话」开关），不重挂。
+    const after = tasksCardSettings(settings);
+    const tasks = states.get("tasks");
+    if (after !== before && tasks?.handle) {
+      try { tasks.handle.updateSettings?.(after); } catch (error) { report(error); }
+    }
   }
 
   function persist() {

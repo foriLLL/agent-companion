@@ -16,6 +16,8 @@ export const companionSettings = defineSettings({
     usage: z.boolean().default(true),
     /** 任务视图、工作区徽标、「跳到下一个待处理」与提醒。 */
     tasks: z.boolean().default(true),
+    /** 全局抽屉任务看板：true 自动显示所有活跃前台会话（点 ✓ 移出）；false 只显示用「+ 加入看板」加入的会话。 */
+    tasksAutoAdd: z.boolean().default(true),
     /** 红果短剧（只在桌面 / 网页端出现）。 */
     hongguo: z.boolean().default(true),
     /** Emby（只在桌面 / 网页端出现）。 */

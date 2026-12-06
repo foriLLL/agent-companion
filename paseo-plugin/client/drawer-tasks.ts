@@ -4,19 +4,27 @@
 //
 // - 只列前台 Agent：后台 helper、内部 Agent、已归档的不显示；
 // - 状态：待审批 / 提问 → asking，进行中 → running，失败 → interrupted，完成 → idle（有未读结果时 unread），关闭 → stopped；
-// - 「完成，移出看板」写 HANDLED_KEY，之后有新动静（新消息、新的审批或结果）又回到看板；置顶（PIN_KEY）排在同档最前；
-//   改名、换颜色也写在 agent metadata 上，多端同步；
+// - 两种习惯（插件设置 tasksAutoAdd）：默认「自动显示活跃会话」——所有前台 Agent 自动上看板，点 ✓ 写 HANDLED_KEY 移出，
+//   之后有新动静（新消息、新的审批或结果）又回到看板；关掉后是「手动精选」——只列点「+ 加入看板」加入（ADDED_KEY）的会话，
+//   直到点 ✓ 移出。两种模式下，当前打开的会话不在看板里时，原版卡片顶栏都会出现「+ 加入看板」；
+// - 置顶（PIN_KEY）排在同档最前；改名、换颜色也写在 agent metadata 上，多端同步；
+// - threads.current()：插件 API 只给 composers({ focused: true })（不带 agentId），按同一时刻 composers({ agentId }) 返回的
+//   是同一个对象认出当前会话；路由 / 焦点信号（web.ts 提供）与低频轮询触发重新识别，变化时通知卡片；
 // - 点任务优先 composers({ agentId }).focus() 切换左边对话（不收起抽屉、不中断播放、不清空侧栏筛选），兜底才打开跳转页。
 import { HANDLED_KEY, PIN_KEY } from "./tasks-model.ts";
 
 export const TASK_NAME_KEY = "agent-companion.taskName";
 export const TASK_COLOR_KEY = "agent-companion.taskColor";
+/** 「+ 加入看板」显式加入的时间（手动精选模式只列这些；自动模式下加入同时清掉 HANDLED_KEY）。 */
+export const ADDED_KEY = "agent-companion.boardAddedAt";
 /** 与 Codex / Antigravity 适配器的看板颜色一致（下标即 metadata 里存的颜色）。 */
 export const TASK_COLORS: readonly string[] = ["#3fb37f", "#3b8ff0", "#f08a36", "#ee6b8f", "#a07ae8", "#1fb0bc", "#e6b422", "#3f3ca8"];
 /** 看板最多列这么多个；需要你处理的、进行中的、有未读结果的总是列出，其余按最近活动截断。 */
 export const BOARD_LIMIT = 40;
 const PAGE_SIZE = 200;
 const LIST_READY_WAIT_MS = 3_000;
+/** 当前会话的兜底轮询间隔（路由 / 焦点信号之外，例如键盘切标签）。 */
+export const CURRENT_POLL_MS = 1_500;
 
 export interface PermissionLike {
   readonly kind?: string;
@@ -98,6 +106,23 @@ export function isHandledAgent(agent: RawAgent): boolean {
   return Number.isFinite(handled) && handled >= lastActivity(agent);
 }
 
+/** 点过「+ 加入看板」，且之后没有再点 ✓ 移出。 */
+export function isAddedAgent(agent: RawAgent): boolean {
+  const added = time(agent.metadata?.[ADDED_KEY]);
+  if (!Number.isFinite(added)) return false;
+  const handled = time(agent.metadata?.[HANDLED_KEY]);
+  return !Number.isFinite(handled) || handled < added;
+}
+
+/**
+ * 是否列在看板上。autoAdd（默认）：未移出（或移出后又有新动静）的前台 Agent；
+ * 手动精选：只有点「+ 加入看板」加入、还没移出的。
+ */
+export function isOnBoard(agent: RawAgent, autoAdd = true): boolean {
+  if (!isBoardAgent(agent)) return false;
+  return autoAdd ? !isHandledAgent(agent) || isAddedAgent(agent) : isAddedAgent(agent);
+}
+
 export function taskStatus(agent: RawAgent): { status: BoardStatus; unread: boolean } {
   const permission = (agent.requiresAttention && agent.attentionReason === "permission") || (agent.pendingPermissions?.length ?? 0) > 0;
   if (permission) return { status: "asking", unread: true };
@@ -130,10 +155,10 @@ function summaryOf(agent: RawAgent, status: BoardStatus, locale: string): string
 }
 
 /** 看板任务：过滤、映射、排序（置顶在前，然后最近活动在前）并截断。卡片自己再按「需要处理 → 未读 → 进行中」分档。 */
-export function boardTasks(agents: Iterable<RawAgent>, locale = "zh-CN"): BoardTask[] {
-  const tasks: (BoardTask & { activity_: number; pinnedAt: number })[] = [];
+export function boardTasks(agents: Iterable<RawAgent>, locale = "zh-CN", autoAdd = true): BoardTask[] {
+  const tasks: (BoardTask & { activity_: number; pinnedAt: number; added: boolean })[] = [];
   for (const agent of agents) {
-    if (!isBoardAgent(agent) || isHandledAgent(agent)) continue;
+    if (!isOnBoard(agent, autoAdd)) continue;
     const { status, unread } = taskStatus(agent);
     const title = typeof agent.title === "string" && agent.title.trim() ? agent.title.trim() : null;
     const customName = agent.metadata?.[TASK_NAME_KEY];
@@ -158,6 +183,7 @@ export function boardTasks(agents: Iterable<RawAgent>, locale = "zh-CN"): BoardT
       pinned: Number.isFinite(pinnedAt),
       activity_: activity,
       pinnedAt: Number.isFinite(pinnedAt) ? pinnedAt : 0,
+      added: isAddedAgent(agent),
     });
   }
   tasks.sort((left, right) =>
@@ -165,11 +191,13 @@ export function boardTasks(agents: Iterable<RawAgent>, locale = "zh-CN"): BoardT
     || right.pinnedAt - left.pinnedAt
     || right.activity_ - left.activity_
     || (left.threadId < right.threadId ? -1 : 1));
-  const important = (task: BoardTask) => task.status === "asking" || task.status === "interrupted" || task.status === "running" || task.unread || task.pinned;
+  // 你亲手加入的也总是列出，不被「最近活动」截断。
+  const important = (task: (typeof tasks)[number]) =>
+    task.status === "asking" || task.status === "interrupted" || task.status === "running" || task.unread || task.pinned || task.added;
   let rest = Math.max(0, BOARD_LIMIT - tasks.filter(important).length);
   return tasks
     .filter((task) => important(task) || rest-- > 0)
-    .map(({ activity_: _activity, pinnedAt: _pinnedAt, ...task }) => task);
+    .map(({ activity_: _activity, pinnedAt: _pinnedAt, added: _added, ...task }) => task);
 }
 
 export function boardSignature(tasks: readonly BoardTask[]): string {
@@ -187,7 +215,8 @@ export interface TaskSourceClient {
       ref(agentId: string): { setMetadata(patch: Record<string, string | number | null>): Promise<Outcome> };
     };
   };
-  composers(selector: { agentId: string }): readonly { focus(): Promise<Outcome> }[];
+  /** { focused: true } 是当前聚焦的会话（Paseo 0.18.2+；返回的 composer 不带 agentId）。 */
+  composers(selector: { agentId: string } | { focused: true }): readonly { focus(): Promise<Outcome> }[];
   openScreen(input: { screenId: string; params?: Record<string, string> }): void;
 }
 
@@ -207,6 +236,15 @@ export interface TaskSourceOptions {
   listReadyWaitMs?: number;
   /** 读取失败后的重试退避基数（毫秒，指数增长，上限 RETRY_MAX_MS）；只供测试缩短。 */
   retryBaseMs?: number;
+  /** 插件设置 tasksAutoAdd：true（默认）自动列出活跃会话；false 只列手动加入的。之后用 setAutoAdd 更新。 */
+  autoAdd?: boolean;
+  /**
+   * 「当前会话可能变了」的信号（web.ts 用路由变化、点击、按键、窗口获得焦点实现）；返回取消函数。
+   * 没给时只靠轮询与看板自身的变化。
+   */
+  focusSignals?(listener: () => void): () => void;
+  /** 当前会话的兜底轮询间隔；0 关闭轮询（只供测试）。 */
+  currentPollMs?: number;
 }
 
 /** 定时器句柄类型（写成别名：client/ 的 DOM 审计会把小写泛型参数当成 HTML 标签）。 */
@@ -221,7 +259,8 @@ export interface TaskThreads {
   readonly titleFallback: false;
   /** 没有会话 Trace：任务行不弹悬停浮层。 */
   readonly trace: false;
-  current(): null;
+  /** 当前在左边打开的会话（前台、未归档的 Agent）；没有时为 null。原版卡片据此显示「+ 加入看板」。 */
+  current(): CurrentThread | null;
   title(id: string): string | null;
   has(id: string): boolean;
   projectLabel(projectId: string): string | null;
@@ -231,12 +270,22 @@ export interface TaskThreads {
   subscribe(listener: () => void): () => void;
 }
 
+export interface CurrentThread {
+  readonly id: string;
+  readonly title: string | null;
+  readonly projectId: string | null;
+}
+
 export interface PaseoTaskSource {
   rpc(method: string, params?: unknown, options?: { signal?: AbortSignal }): Promise<Outcome>;
   readonly threads: TaskThreads;
   /** 「去处理」：先切到这个 Agent 的对话，切不过去时打开跳转页。返回是否已处理。 */
   focusAgent(agentId: string): Promise<Done>;
   board(): Board;
+  /** 插件设置 tasksAutoAdd 变化：立即按新模式重算看板。 */
+  setAutoAdd(autoAdd: boolean): void;
+  /** 重新识别当前会话；变了就通知卡片。 */
+  refreshCurrent(): void;
   dispose(): void;
 }
 
@@ -299,6 +348,7 @@ export function createPaseoTaskSource(client: TaskSourceClient, options: TaskSou
     }
   };
   const agents = new Map<string, RawAgent>();
+  let autoAdd = options.autoAdd !== false;
   let board: Board = { tasks: [], revision: 0, sig: boardSignature([]) };
   let ready = false;
   let stopped = false;
@@ -306,21 +356,109 @@ export function createPaseoTaskSource(client: TaskSourceClient, options: TaskSou
   const listeners = new Set<() => void>();
   const readyWaiters = new Set<() => void>();
 
-  const recompute = () => {
-    const tasks = boardTasks(agents.values(), locale);
-    const sig = boardSignature(tasks);
-    if (sig === board.sig) {
-      board = { ...board, tasks };
-      return;
+  // 当前会话：插件 API 的 composers({ focused: true }) 不带 agentId；同一时刻 composers({ agentId }) 对同一个会话
+  // 返回同一个对象（Paseo 按会话状态缓存），据此认出是哪个 Agent。先比上一次认出的，变了才逐个比。
+  let currentId: string | null = null;
+  const composerOf = (selector: { agentId: string } | { focused: true }) => {
+    try {
+      return client.composers(selector)[0] ?? null;
+    } catch {
+      return null;
     }
-    board = { tasks, revision: board.revision + 1, sig };
-    for (const wake of [...waiters]) wake();
+  };
+  // 轮询时聚焦的还是同一个 composer、Agent 列表也没变，就沿用上次的结果，不再逐个比对。
+  let agentsVersion = 0;
+  let memo: { focused: object; version: number; id: string | null } | null = null;
+  const resolveCurrent = (): string | null => {
+    const focused = composerOf({ focused: true });
+    if (!focused) return null;
+    if (memo && memo.focused === focused && memo.version === agentsVersion) return memo.id;
+    // 以后的宿主若直接带上 agentId，就不必逐个比对。
+    const direct = (focused as { agentId?: unknown }).agentId;
+    let id: string | null = null;
+    if (typeof direct === "string" && direct) id = agents.has(direct) ? direct : null;
+    else {
+      const same = (candidate: string) => composerOf({ agentId: candidate }) === focused;
+      if (currentId && agents.has(currentId) && same(currentId)) id = currentId;
+      else {
+        for (const [candidate, agent] of agents) {
+          if (candidate !== currentId && isBoardAgent(agent) && same(candidate)) {
+            id = candidate;
+            break;
+          }
+        }
+      }
+    }
+    memo = { focused, version: agentsVersion, id };
+    return id;
+  };
+  /** 重新识别当前会话，返回是否变了。 */
+  const updateCurrent = (): boolean => {
+    const next = stopped ? null : resolveCurrent();
+    if (next === currentId) return false;
+    currentId = next;
+    return true;
+  };
+  const notify = () => {
     for (const listener of [...listeners]) {
       try {
         listener();
       } catch (error) {
         report(error);
       }
+    }
+  };
+
+  const recompute = () => {
+    agentsVersion += 1;
+    const tasks = boardTasks(agents.values(), locale, autoAdd);
+    const sig = boardSignature(tasks);
+    const moved = listeners.size > 0 && updateCurrent();
+    if (sig === board.sig) {
+      board = { ...board, tasks };
+      if (moved) notify();
+      return;
+    }
+    board = { tasks, revision: board.revision + 1, sig };
+    for (const wake of [...waiters]) wake();
+    notify();
+  };
+  const refreshCurrent = () => {
+    if (!stopped && updateCurrent()) notify();
+  };
+
+  // 当前会话变化的触发：宿主给的路由 / 焦点信号（推迟一拍，等 Paseo 切完标签），加上卡片挂着时的低频轮询兜底。
+  let stopSignals: (() => void) | null = null;
+  let pollTimer: ReturnType<SetTimeoutFn> | null = null;
+  const pollMs = options.currentPollMs ?? CURRENT_POLL_MS;
+  const schedulePoll = () => {
+    if (pollTimer || stopped || pollMs <= 0 || listeners.size === 0) return;
+    pollTimer = setTimeout(() => {
+      pollTimer = null;
+      refreshCurrent();
+      schedulePoll();
+    }, pollMs);
+  };
+  const watchCurrent = () => {
+    if (stopped) return;
+    if (!stopSignals && options.focusSignals) {
+      try {
+        stopSignals = options.focusSignals(refreshCurrent);
+      } catch (error) {
+        report(error);
+      }
+    }
+    schedulePoll();
+  };
+  const unwatchCurrent = () => {
+    if (pollTimer) clearTimeout(pollTimer);
+    pollTimer = null;
+    const stop = stopSignals;
+    stopSignals = null;
+    try {
+      stop?.();
+    } catch (error) {
+      report(error);
     }
   };
   const markReady = () => {
@@ -417,10 +555,21 @@ export function createPaseoTaskSource(client: TaskSourceClient, options: TaskSou
           return;
         }
         release = result.subscription ?? null;
+        // 首份快照就是 list 的返回值：直接对账，不依赖订阅对象把快照重放给后来的观察者。
+        // （Paseo 0.19.2 的 OwnedSubscription.subscribe 会同步重放同一份快照，靠 entries / requestId 认出来跳过；
+        // 之后的快照是断线重连后的新快照，照常全量对账。）
+        const firstEntries = result.entries;
+        const firstRequest = (result as { requestId?: unknown }).requestId;
+        const replayed = (page: AgentPageLike) =>
+          page === result || page.entries === firstEntries || (typeof firstRequest === "string" && (page as { requestId?: unknown }).requestId === firstRequest);
+        onSnapshot(result);
         if (typeof result.subscription?.subscribe === "function") {
-          stopSnapshots = result.subscription.subscribe({ snapshot: onSnapshot, update: () => undefined });
-        } else {
-          onSnapshot(result);
+          stopSnapshots = result.subscription.subscribe({
+            snapshot: (page) => {
+              if (!replayed(page)) onSnapshot(page);
+            },
+            update: () => undefined,
+          });
         }
       })
       .catch(failed);
@@ -499,13 +648,18 @@ export function createPaseoTaskSource(client: TaskSourceClient, options: TaskSou
       const composer = client.composers({ agentId })[0];
       if (!composer) return false;
       await composer.focus();
+      refreshCurrent();
       return true;
     } catch (error) {
       report(error);
       return false;
     }
   };
-  const focusAgent = (agentId: string) => focusPaseoAgent(client, agentId, { jumpScreenId: options.jumpScreenId, onError: report });
+  const focusAgent = async (agentId: string) => {
+    const done = await focusPaseoAgent(client, agentId, { jumpScreenId: options.jumpScreenId, onError: report });
+    refreshCurrent();
+    return done;
+  };
 
   const threadId = (params: Record<string, unknown>): string => {
     const id = params.threadId;
@@ -556,9 +710,16 @@ export function createPaseoTaskSource(client: TaskSourceClient, options: TaskSou
         await setMetadata(threadId(input), { [TASK_COLOR_KEY]: color });
         return board;
       }
+      case "add": {
+        // 「+ 加入看板」：清掉移出标记并记下加入时间（手动精选模式只列这些）。
+        const id = threadId(input);
+        const agent = agents.get(id);
+        if (!agent || !isBoardAgent(agent)) throw rpcError("NOT_FOUND", locale.toLowerCase().startsWith("en") ? "This agent can't be added." : "这个会话不能加入看板");
+        await setMetadata(id, { [HANDLED_KEY]: null, [ADDED_KEY]: new Date().toISOString() });
+        return board;
+      }
       case "seen":
-      case "add":
-        // Paseo 自己在用户打开 Agent 时清掉「需要关注」；看板里的 Agent 本来就是全部前台 Agent。
+        // Paseo 自己在用户打开 Agent 时清掉「需要关注」。
         return board;
       case "visit":
         return { ok: true };
@@ -578,7 +739,12 @@ export function createPaseoTaskSource(client: TaskSourceClient, options: TaskSou
     pinnable: true,
     titleFallback: false,
     trace: false,
-    current: () => null,
+    current: () => {
+      const agent = currentId ? agents.get(currentId) : undefined;
+      if (!agent || !isBoardAgent(agent)) return null;
+      const title = typeof agent.title === "string" && agent.title.trim() ? agent.title.trim() : null;
+      return { id: agent.id, title, projectId: typeof agent.cwd === "string" && agent.cwd ? agent.cwd : null };
+    },
     title: (id) => {
       const title = agents.get(id)?.title;
       return typeof title === "string" && title.trim() ? title.trim() : null;
@@ -590,8 +756,11 @@ export function createPaseoTaskSource(client: TaskSourceClient, options: TaskSou
     setRowAction: () => undefined,
     subscribe(listener) {
       listeners.add(listener);
+      updateCurrent();
+      watchCurrent();
       return () => {
         listeners.delete(listener);
+        if (listeners.size === 0) unwatchCurrent();
       };
     },
   };
@@ -601,9 +770,16 @@ export function createPaseoTaskSource(client: TaskSourceClient, options: TaskSou
     threads,
     focusAgent,
     board: () => board,
+    setAutoAdd(next) {
+      if (stopped || next === autoAdd) return;
+      autoAdd = next;
+      recompute();
+    },
+    refreshCurrent,
     dispose() {
       if (stopped) return;
       stopped = true;
+      unwatchCurrent();
       if (retryTimer) clearTimeout(retryTimer);
       retryTimer = null;
       stopUpdates();

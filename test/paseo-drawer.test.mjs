@@ -845,3 +845,18 @@ test("卸载零残留：移除宿主节点、让位样式与 #root 属性、监�
   assert.equal(drawer.notify({ id: "x", kind: "done" }), false);
   await drawer.dispose();
 });
+
+test("实机回归：任务卡片的 autoAdd 跟随插件设置 tasksAutoAdd（默认开），切换时就地 updateSettings、不重挂卡片", async () => {
+  const { drawer, log } = setup({ settings: { ...ALL_ON, tasksAutoAdd: false } });
+  drawer.open();
+  const tasks = mountsOf(log, "tasks")[0];
+  assert.equal(tasks.ctx.settings.autoAdd, false, "手动精选：空态提示「打开一个会话，就能把它加入看板」");
+  assert.equal(tasks.ctx.settings.alertAttention, "off", "其余卡片设置不变");
+  drawer.setSettings({ ...ALL_ON, tasksAutoAdd: true });
+  assert.equal(mountsOf(log, "tasks").length, 1, "不重挂");
+  assert.equal(tasks.ctx.settings.autoAdd, true);
+  drawer.setSettings({ ...ALL_ON });
+  assert.equal(tasks.ctx.settings.autoAdd, true, "缺省即自动显示活跃会话");
+  assert.equal(TASKS_CARD_SETTINGS.autoAdd, true);
+  drawer.dispose();
+});
