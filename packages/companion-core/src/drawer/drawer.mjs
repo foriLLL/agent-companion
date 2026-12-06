@@ -8,7 +8,9 @@
 //   - 让位只在 #root 上增删 data-companion-room 属性 + 自有 <style>，写入后同步读回位置（probeRoom），
 //     没生效就撤销并降级为浮层；不改写原生 style / class；
 //   - 层级在宿主 #overlay-root（Paseo 0.19 的菜单 / Popover / Modal / Command Center 全部 portal 到这里，fixed + z-index 1）
-//     之下：抽屉 z-index 1 且在 DOM 里排在 #overlay-root 之前，任何宿主浮层都盖在抽屉上面。
+//     之下：抽屉 z-index 1 且在 DOM 里排在 #overlay-root 之前，任何宿主浮层都盖在抽屉上面；
+//   - 卡片的 overlay 能力（createOverlayLayer）同样放在抽屉旁边、#overlay-root 之前（topLayer 为 false），
+//     任务看板的 Trace 悬停浮层因此不用 popover 顶层，fixed 定位在抽屉自己的层级里，不被抽屉裁切，也不盖住宿主弹窗。
 //
 // 依赖全部注入（cards / createShell / createAttentionLayer / createMediaRpc / sources），Node 里可以用替身测试。
 import { mountCardInRoot } from "../card-host.mjs";
@@ -110,6 +112,7 @@ function createTargetId(random = Math.random, now = Date.now) {
  * options:
  *   document, storage（localStorage）, locale（"zh-CN" | "en"，或返回它的函数：每次挂卡片时取当前语言）
  *   cards: [{ id, manifest, mount, media? }]；createShell / createAttentionLayer：原版外壳与提醒层；
+ *   createOverlayLayer（可选）：原版 overlay-layer，声明了 overlay 能力的卡片（任务看板）挂载时各开一层，卸载时由卡片 effects 回收；
  *   createMediaRpc({ cardId, transport, signal })：媒体卡片的 rpc（二进制 / 清理方法通道）
  *   sources（可用 setSources 换成另一个 host 的数据源）:
  *     usage({ force }) → Promise<额度卡片数据>
@@ -288,6 +291,26 @@ export function createCompanionDrawer(options = {}) {
     return null;
   }
 
+  /**
+   * 声明了 overlay 能力的卡片：给一层原版浮层，宿主节点放在抽屉之后、#overlay-root 之前（同为 z-index 1，
+   * DOM 顺序在后的在上面），所以盖在抽屉上、在宿主的弹窗 / 命令面板 / 下拉菜单之下。卡片卸载时随卡片 effects 移除。
+   */
+  function overlayFor(state) {
+    if (typeof options.createOverlayLayer !== "function") return null;
+    if (!state.card.manifest.capabilities?.includes?.("overlay")) return null;
+    return (effects) => options.createOverlayLayer({
+      document: doc,
+      cardId: state.id,
+      effects,
+      source: host,
+      zIndex: DRAWER_Z_INDEX,
+      place: (node) => {
+        if (host.parentNode) host.parentNode.insertBefore(node, host.nextSibling);
+        else doc.body?.append?.(node);
+      }
+    });
+  }
+
   /** 任务数据源按需取用：卡片挂载时 acquire（开始订阅），卸载时 release（结束订阅）。 */
   function acquireTasks() {
     const source = sources.tasks;
@@ -317,7 +340,8 @@ export function createCompanionDrawer(options = {}) {
         onError: report,
         ...(state.id === "tasks"
           ? { settings: tasksCardSettings(settings), threads: lease?.source?.threads, attention: (effects) => layer.forCard("tasks", effects) }
-          : {})
+          : {}),
+        ...(overlayFor(state) ? { overlay: overlayFor(state) } : {})
       });
       state.lease = lease?.release ?? null;
       state.unobserve = layer.observe(entry.root);

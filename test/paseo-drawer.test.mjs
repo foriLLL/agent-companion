@@ -19,6 +19,8 @@ import {
   roomApplied
 } from "../packages/companion-core/src/drawer/layout.mjs";
 import { fallbackThemeColors, isDarkColor, parseColor } from "../packages/companion-core/src/theme.mjs";
+import { createOverlayLayer } from "../src/renderer/shell/overlay-layer.mjs";
+import { DRAWER_CARDS } from "../packages/companion-core/src/web.mjs";
 
 // ---------- 假 DOM ----------
 class FakeStyle {
@@ -47,6 +49,11 @@ class FakeNode {
     this.rect = null;
   }
   get firstElementChild() { return this.children[0] ?? null; }
+  get isConnected() {
+    let node = this;
+    while (node.parentNode) node = node.parentNode;
+    return node === this.ownerDocument?.documentElement;
+  }
   get nextSibling() {
     if (!this.parentNode) return null;
     const siblings = this.parentNode.children;
@@ -261,11 +268,11 @@ function fakeLayer(log) {
 }
 
 /** 卡片替身：挂载时往自己的根节点里放一个标记节点；dispose 可以设成慢的（log.slowDispose 里取一个 deferred）。 */
-function fakeCard(id, log, { media = false } = {}) {
+function fakeCard(id, log, { media = false, capabilities = [] } = {}) {
   return {
     id,
     media,
-    manifest: { id, title: id, state: { scope: "target", version: 1 }, layout: { collapsible: true } },
+    manifest: { id, title: id, state: { scope: "target", version: 1 }, layout: { collapsible: true }, capabilities },
     mount(ctx) {
       const record = { id, ctx, disposed: false, visible: [], marker: ctx.root.ownerDocument.createElement("div") };
       record.marker.id = `${id}-${log.mounts.length}`;
@@ -309,7 +316,7 @@ function makeSources(log, handlers, { tag = "A", releaseGate = null } = {}) {
   };
 }
 
-function setup({ env: envOptions, storage = memoryStorage(), settings = ALL_ON, locale = "zh-CN", releaseGate = null } = {}) {
+function setup({ env: envOptions, storage = memoryStorage(), settings = ALL_ON, locale = "zh-CN", releaseGate = null, overlay = false } = {}) {
   const env = createEnv(envOptions);
   const log = { mounts: [], connects: [], releases: [], stops: [], focus: [], usage: [], taskLeases: [], errors: [], slowDispose: [] };
   const handlers = new Map();
@@ -319,7 +326,13 @@ function setup({ env: envOptions, storage = memoryStorage(), settings = ALL_ON, 
     storage,
     locale,
     settings: settings ?? undefined,
-    cards: [fakeCard("usage", log), fakeCard("tasks", log), fakeCard("hongguo", log, { media: true }), fakeCard("emby", log, { media: true })],
+    cards: [
+      fakeCard("usage", log),
+      fakeCard("tasks", log, { capabilities: ["rpc", "threads", "overlay", "attention"] }),
+      fakeCard("hongguo", log, { media: true }),
+      fakeCard("emby", log, { media: true })
+    ],
+    ...(overlay ? { createOverlayLayer } : {}),
     createShell: fakeShell(log),
     createAttentionLayer: fakeLayer(log),
     createMediaRpc: ({ transport }) => (operation, params) => transport({ operation, params }),
@@ -859,4 +872,45 @@ test("实机回归：任务卡片的 autoAdd 跟随插件设置 tasksAutoAdd（�
   assert.equal(tasks.ctx.settings.autoAdd, true, "缺省即自动显示活跃会话");
   assert.equal(TASKS_CARD_SETTINGS.autoAdd, true);
   drawer.dispose();
+});
+
+test("真实的抽屉卡片表：任务看板声明 overlay（悬停 Trace 才会挂浮层），其它卡片不要浮层", () => {
+  const capabilities = Object.fromEntries(DRAWER_CARDS.map((card) => [card.id, card.manifest.capabilities ?? []]));
+  assert.ok(capabilities.tasks.includes("overlay"), "漏了 overlay 时 Trace 会退回顶层 popover，盖住 Paseo 的 Modal / 菜单");
+  assert.ok(capabilities.tasks.includes("threads"));
+  for (const id of ["usage", "hongguo", "emby"]) assert.equal(capabilities[id].includes("overlay"), false, id);
+});
+
+test("Trace 浮层层级：声明了 overlay 的任务卡片拿到原版浮层（topLayer=false），宿主节点在抽屉之后、#overlay-root 之前、z-index 1；换 host / 卸载时移除", async () => {
+  const { drawer, log, env, host } = setup({ overlay: true, env: { overlayRoot: true } });
+  drawer.open();
+  const tasks = mountsOf(log, "tasks")[0];
+  const usage = mountsOf(log, "usage")[0];
+  assert.equal(usage.ctx.overlay, undefined, "没声明 overlay 的卡片没有浮层能力");
+  assert.equal(tasks.ctx.overlay.topLayer, false, "浮层不在页面顶层：卡片不用 popover");
+  const root = tasks.ctx.overlay.root;
+  assert.ok(root, "第一次取 root 时建宿主节点");
+  const overlayHost = env.doc.getElementById("agent-companion-overlay-tasks");
+  const children = env.doc.body.children;
+  const overlayRoot = env.doc.getElementById("overlay-root");
+  assert.ok(children.indexOf(host) < children.indexOf(overlayHost), "在抽屉之后（盖在抽屉上）");
+  assert.ok(children.indexOf(overlayHost) < children.indexOf(overlayRoot), "在 #overlay-root 之前（宿主弹窗、Cmd+K、下拉菜单盖在它上面）");
+  assert.match(overlayHost.style.cssText, /z-index:1 !important/);
+  assert.match(overlayHost.style.cssText, /pointer-events:none/);
+  assert.equal(tasks.ctx.overlay.root, root, "再取复用同一层");
+
+  // 关抽屉：任务卡片只标为不可见（卡片自己收起浮层），浮层宿主保留；换 host：卡片卸载，浮层随卡片 effects 移除。
+  drawer.close();
+  assert.ok(overlayHost.isConnected);
+  drawer.open();
+  await drawer.setSources(makeSources(log, new Map(), { tag: "B" }), ALL_ON);
+  await tick();
+  assert.equal(overlayHost.isConnected, false, "换 host 后旧卡片的浮层移除");
+  assert.throws(() => tasks.ctx.overlay.root, (error) => error.code === "STATE_DISPOSED");
+  const next = mountsOf(log, "tasks").at(-1);
+  assert.notEqual(next, tasks);
+  void next.ctx.overlay.root;
+  assert.ok(env.doc.getElementById("agent-companion-overlay-tasks"));
+  await drawer.dispose();
+  assert.equal(env.doc.getElementById("agent-companion-overlay-tasks"), null, "卸载零残留");
 });

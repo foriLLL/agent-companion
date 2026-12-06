@@ -177,7 +177,11 @@ const LANES = [
   { id: "plan", name: "计划", en: "Plan", icon: '<path d="M7 4.5h6M7 8h6M7 11.5h6"/><path d="M2.8 4.6l.9.9 1.6-1.8M2.8 8.1l.9.9 1.6-1.8"/><circle cx="3.9" cy="11.5" r=".8"/>' },
   { id: "model", name: "模型", en: "Model", icon: '<path d="M8 1.8c.35 3 1.7 4.35 4.7 4.7-3 .35-4.35 1.7-4.7 4.7-.35-3-1.7-4.35-4.7-4.7 3-.35 4.35-1.7 4.7-4.7z"/>' },
   { id: "shell", name: "命令", en: "Shell", icon: '<path d="M3 5l3 3-3 3M8 11h5"/>' },
+  // 读取 / 搜索 / 网络：Paseo 版按统一的工具类型分泳道时才会出现（Codex 版只用命令、文件、子代理、你、其它）。
+  { id: "read", name: "读取", en: "Read", icon: '<path d="M4 2.5h5.5L12 5v8.5H4z"/><path d="M9.5 2.5V5H12M6 8h4M6 10.5h4"/>' },
   { id: "edit", name: "文件", en: "Files", icon: '<path d="M10.6 3.2l2.2 2.2-7 7H3.6v-2.2z"/>' },
+  { id: "search", name: "搜索", en: "Search", icon: '<circle cx="7" cy="7" r="3.6"/><path d="M9.7 9.7l3.3 3.3"/>' },
+  { id: "web", name: "网络", en: "Web", icon: '<circle cx="8" cy="8" r="5.5"/><path d="M2.5 8h11M8 2.5c1.6 1.6 2.3 3.4 2.3 5.5S9.6 11.9 8 13.5C6.4 11.9 5.7 10.1 5.7 8S6.4 4.1 8 2.5z"/>' },
   { id: "agent", name: "子代理", en: "Agents", icon: '<circle cx="5.5" cy="6" r="2"/><circle cx="11" cy="6" r="2"/><path d="M2.5 13c.4-2 1.6-3 3-3s2.6 1 3 3M8 13c.4-2 1.6-3 3-3s2.6 1 3 3"/>' },
   { id: "you", name: "你", en: "You", icon: '<circle cx="8" cy="5.5" r="2.5"/><path d="M3.5 13.5c.6-2.5 2.3-3.8 4.5-3.8s3.9 1.3 4.5 3.8"/>' },
   { id: "other", name: "其它", en: "Other", icon: '<circle cx="3.8" cy="8" r="1.2" fill="currentColor" stroke="none"/><circle cx="8" cy="8" r="1.2" fill="currentColor" stroke="none"/><circle cx="12.2" cy="8" r="1.2" fill="currentColor" stroke="none"/>' }
@@ -252,6 +256,9 @@ export const TRACE_STYLE = `
   .tl-lane[data-lane=model] .tl-tile{--tile-tone:#6366f1}
   .tl-lane[data-lane=plan] .tl-tile{--tile-tone:#10b981}
   .tl-lane[data-lane=edit] .tl-tile{--tile-tone:#d97706}
+  .tl-lane[data-lane=read] .tl-tile{--tile-tone:#0891b2}
+  .tl-lane[data-lane=search] .tl-tile{--tile-tone:#0d9488}
+  .tl-lane[data-lane=web] .tl-tile{--tile-tone:#2563eb}
   .tl-lane[data-lane=agent] .tl-tile{--tile-tone:#8b5cf6}
   .tl-lane[data-lane=you] .tl-tile{--tile-tone:var(--attention)}
   .tl-lane[data-lane=shell] .tl-tile,.tl-lane[data-lane=other] .tl-tile{color:var(--text);background:color-mix(in srgb,currentColor 4.5%,transparent);box-shadow:inset 0 0 0 1px var(--line)}

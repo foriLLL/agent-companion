@@ -12,6 +12,7 @@ import { mount as mountUsage } from "../../../cards/usage/renderer.mjs";
 import { mount as mountTasks } from "../../../cards/tasks/renderer.mjs";
 import { createCardShell } from "../../../src/renderer/shell/card-shell.mjs";
 import { createAttentionLayer } from "../../../src/renderer/shell/attention-layer.mjs";
+import { createOverlayLayer } from "../../../src/renderer/shell/overlay-layer.mjs";
 
 import { bareOperation, createCardRpc as createScopedRpc } from "./card-rpc.mjs";
 import { CARD_CHANNELS } from "./card-channels.mjs";
@@ -137,6 +138,8 @@ export const DRAWER_CARDS = Object.freeze([
     id: "tasks", mount: mountTasks,
     manifest: Object.freeze({
       id: "tasks", title: "任务看板", titles: { en: "Task Board" }, version: 1, state: { scope: "global", version: 1 },
+      // overlay：悬停 Trace 浮层（抽屉给的是非顶层的浮层层级，见 drawer.mjs overlayFor）。
+      capabilities: ["rpc", "threads", "overlay", "attention"],
       layout: { height: "content", minHeight: 0, scroll: "outer", collapsible: true }
     })
   }),
@@ -159,6 +162,7 @@ export function createCompanionDrawer(options = {}) {
     cards: DRAWER_CARDS,
     createShell: createCardShell,
     createAttentionLayer,
+    createOverlayLayer,
     createMediaRpc: ({ cardId, transport, signal }) => createCardRpc({ cardId, transport, signal }),
     ...options
   });

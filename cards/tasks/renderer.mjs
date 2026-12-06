@@ -304,6 +304,11 @@ ${ROW_STYLE}
     :host([data-companion-os=windows]) .peek::-webkit-scrollbar-track{background:transparent}
     .peek:popover-open{opacity:1;transform:none}
     @starting-style{.peek:popover-open{opacity:0;transform:translateX(6px)}}
+    /* 宿主的浮层层级不能用顶层（overlay.topLayer === false，如 Paseo 抽屉）：浮层留在卡片所在的层级里，fixed 定位到看板左侧，
+       宿主的弹窗、命令面板、下拉菜单照常盖在它上面。 */
+    .peek[data-inline]{display:none;z-index:50;-webkit-app-region:no-drag}
+    .peek[data-inline][data-open]{display:block;opacity:1;transform:none}
+    @starting-style{.peek[data-inline][data-open]{opacity:0;transform:translateX(6px)}}
 ${TRACE_STYLE}
     @keyframes ray{0%{opacity:1}100%{opacity:.18}}
     @keyframes edge-urgent{0%,100%{opacity:.42;transform:scaleY(.8)}14%{opacity:1;transform:scaleY(1.22)}28%{opacity:.45;transform:scaleY(.84)}44%{opacity:1;transform:scaleY(1.22)}60%{opacity:.42;transform:scaleY(.8)}}
@@ -324,6 +329,15 @@ ${TRACE_STYLE}
   const addTitle = addButton.querySelector("b");
   const list = root.querySelector("ul");
   const peek = root.querySelector(".peek");
+  // 平台的浮层层级不在顶层时（Paseo：抽屉与浮层都在宿主弹窗之下），Trace 浮层不用 popover（顶层会盖住宿主弹窗）。
+  const peekInline = overlay?.topLayer === false;
+  if (peekInline) {
+    peek.removeAttribute("popover");
+    peek.setAttribute("data-inline", "");
+  }
+  const isPeekOpen = () => (peekInline ? peek.hasAttribute("data-open") : peek.matches(":popover-open"));
+  const showPeek = () => { if (peekInline) peek.setAttribute("data-open", ""); else peek.showPopover(); };
+  const hidePeek = () => { if (peekInline) peek.removeAttribute("data-open"); else peek.hidePopover(); };
   let trace = null;
   let peekTimer = null;
   let peekItem = null;
@@ -841,7 +855,7 @@ ${TRACE_STYLE}
     cancelPeek();
     peekItem?.removeAttribute("data-peek");
     peekItem = null;
-    if (peek.matches(":popover-open")) peek.hidePopover();
+    if (isPeekOpen()) hidePeek();
     trace?.setActive(false);
   }
   function schedulePeekClose() {
@@ -867,7 +881,7 @@ ${TRACE_STYLE}
     peekItem = item;
     item.setAttribute("data-peek", "");
     // 先定宽再画：Trace 按可视宽度挑时间比例。
-    if (!peek.matches(":popover-open")) peek.showPopover();
+    if (!isPeekOpen()) showPeek();
     placePeek(item);
     trace.show(task.threadId, displayName(task));
     trace.setActive(true);
@@ -983,7 +997,7 @@ ${TRACE_STYLE}
   }, true);
   effects.listen(doc, "keydown", (event) => {
     if (event.key !== "Escape") return;
-    if (peek.matches(":popover-open") && inCard(event)) event.preventDefault();
+    if (isPeekOpen() && inCard(event)) event.preventDefault();
     closePeek();
   }, true);
   effects.listen(peek, "pointerenter", () => cancelPeek());

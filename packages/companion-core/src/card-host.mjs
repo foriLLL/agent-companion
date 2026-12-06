@@ -38,7 +38,8 @@ export function createCardStorage({ manifest, signal, storage = globalThis.local
 
 /**
  * 在 root（ShadowRoot）里挂一张卡片：definition = { manifest, mount }；rpc 由调用方按卡片的通道建好。
- * 可选：settings、threads、attention(effects) → 交给卡片的提醒接口、host、onHeader、confirmAction、onError、storage。
+ * 可选：settings、threads、attention(effects) → 交给卡片的提醒接口、overlay(effects) → 卡片区之外的浮层、
+ * host、onHeader、confirmAction、onError、storage。
  * 返回 { api, setVisible, updateSettings, isPlaying, pauseMedia, dispose }。卸载时清空 root。
  */
 export function mountCardInRoot(root, options) {
@@ -69,6 +70,7 @@ export function mountCardInRoot(root, options) {
     setHeader: (header) => { if (!signal.aborted) { try { options.onHeader?.(header ?? {}); } catch {} } },
     ...(options.threads ? { threads: options.threads } : {}),
     ...(typeof options.attention === "function" ? { attention: options.attention(effects) } : {}),
+    ...(typeof options.overlay === "function" ? { overlay: options.overlay(effects) } : {}),
     ...(options.host ? { host: options.host } : {}),
     ...(typeof options.confirmAction === "function" ? { confirmAction: (request) => options.confirmAction(request) } : {})
   };
