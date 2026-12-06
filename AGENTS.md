@@ -185,8 +185,17 @@ Codex 每次升级都可能改掉类名、data 属性、DOM 层级和打包方�
     `TASKS_UNAVAILABLE`，按 1 秒起、最长 30 秒的指数退避重新带订阅 list。置顶 / 完成 / 改名 / 改色写 Agent metadata（任务行的置顶按钮是
     `cards/tasks/renderer.mjs` 的可选能力 `threads.pinnable`，经 `rpc("pin")` 写 `PIN_KEY`；Codex 注入版不传它，界面不变）；
     点任务先 `client.composers({ agentId })[0].focus()` 切到左边对话（不收起抽屉、不停播），切不过去才 `openScreen(JUMP_SCREEN_ID, { agentId })`。
-    卡片自身的提醒关闭（`TASKS_CARD_SETTINGS`），没有 Trace 浮层（`threads.trace === false`）；提醒只来自后台 `companion.attention`
+    卡片自身的提醒关闭（`TASKS_CARD_SETTINGS`）；提醒只来自后台 `companion.attention`
     订阅（`AttentionFeed`）→ `attention-layer`（播放中才打断，pause 级别先暂停，有 agentId 才带「去处理」）。
+  - 悬停 Trace（`threads.trace === true` + `rpc("trace")`）：`client/timeline-trace.ts` 把 Paseo 的 timeline 条目 / 实时事件转成
+    `cards/tasks/trace.mjs` 的数据（`turns` / `segments` / `plan` / `sig`，毫秒时间戳），`client/trace-feed.ts` 管按需订阅与长轮询
+    （先 `timeline.subscribe` 再 `refetch`，缓冲期内的事件按 `seq` 去重；`since` 相同就等到 `sig` 变化或超时；没人看了约 10 秒后退订，
+    空闲订阅最多留 `MAX_IDLE_FEEDS` 个；`subscription_restored` / `replacement` 重读历史，实时见过的精确起点保留）。
+    历史条目只有工具完成时刻，起点按 seq 相邻事件推算，工具自报的 `Duration:` / `durationMs` 优先；token 与 tok/s 来自回合 usage 或
+    `agent.lastUsage`。`sig` 不含 `updatedAt` / `now`，流式分片不触发重画。
+    浮层层级：抽屉给任务卡片一个非顶层的 `overlay`（`drawer.mjs` 的 `overlayFor`，卡片 manifest 要声明 `capabilities: ["overlay"]`，
+    层宿主排在抽屉之后、`#overlay-root` 之前、`z-index: 1`），`cards/tasks/renderer.mjs` 在 `overlay.topLayer === false` 时不走
+    `popover`（顶层会盖住 Paseo 的 Modal / Cmd+K / 菜单），改成卡片层内的 `position: fixed` 浮层。
   - 额度卡片的数据经 `client/usage-card-data.ts` 转成原版卡片的可选 `providers` / `notes` 形状（`cards/usage/renderer.mjs` 的
     `usageSections`，没有这两个字段时 Codex / Antigravity 行为不变）。
   - 红果 / Emby 只在抽屉开着、启用且展开时建 `media.session`；折叠、关抽屉、设置里关掉或卸载都先卸载卡片再 `media.release`。
