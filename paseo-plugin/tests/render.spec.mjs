@@ -1054,3 +1054,190 @@ test("任务卡片：7px 状态色点替代线框图标；待处理行有暖色�
   assert.equal(header.children[0].findAllByType("Icon").length, 0);
   act(() => renderer.unmount());
 });
+
+// ---------- 侧栏工作区色条 / 任务视图色带（与抽屉看板共用同一份数据源） ----------
+
+const { createTaskBoardStore } = await import("../client/task-board-store.ts");
+const { ADDED_KEY, TASK_COLORS, TASK_COLOR_KEY, taskColorIndex } = await import("../client/drawer-tasks.ts");
+const { COLOR_BAR, MAX_COLOR_BARS, TaskColorBars } = await import("../client/badges.tsx");
+const { TASK_STRIPE_WIDTH } = await import("../client/tasks-view.tsx");
+
+const boardIso = (minutes) => new Date(Date.UTC(2026, 11, 6, 9, 0) + minutes * 60_000).toISOString();
+function boardAgent(id, overrides = {}) {
+  return { id, title: `Task ${id}`, status: "idle", workspaceId: "w1", createdAt: boardIso(-60), updatedAt: boardIso(-30), cwd: "/x/shop", metadata: {}, ...overrides };
+}
+function boardClient(agents) {
+  const log = { lists: 0, stopped: 0, released: 0 };
+  let push = null;
+  return {
+    log,
+    push: (update) => push?.(update),
+    paseo: {
+      agents: {
+        subscribe(handler) {
+          push = handler;
+          return () => (log.stopped += 1);
+        },
+        list: async () => {
+          log.lists += 1;
+          return { entries: agents.map((item) => ({ agent: item })), pageInfo: { nextCursor: null }, subscription: { release: () => (log.released += 1) } };
+        },
+        ref: () => ({ setMetadata: async () => {} }),
+      },
+    },
+    composers: () => [],
+    openScreen: () => {},
+  };
+}
+const flush = async () => {
+  for (let index = 0; index < 5; index += 1) await act(async () => await new Promise((resolve) => setImmediate(resolve)));
+};
+const badgeElement = (store, workspaceId = "w1") => React.createElement(WorkspaceBadge, { theme, layout, host: { id: "h1", label: "A" }, workspaceId, taskStore: store });
+/** 色条图标渲染出来的每段颜色与宽度（宿主把 icon 组件原样渲染，传 size / color）。 */
+function bars(renderer) {
+  const badge = renderer.root.findAll((node) => node.type === "WorkspaceRowBadge" && typeof node.props.icon === "function")[0];
+  if (!badge) return null;
+  const icon = render(React.createElement(badge.props.icon, { size: 12, color: "#999" }));
+  const row = icon.root.find((node) => node.type === "View" && node.props.testID === "workspace-task-colors");
+  const segments = row.findAll((node) => node.type === "View" && node.props.testID === "workspace-task-color");
+  return { label: badge.props.label, a11y: badge.props.accessibilityLabel, segments: segments.map((node) => [node.props.style.backgroundColor, node.props.style.width, node.props.style.height]) };
+}
+
+test("侧栏色条：一个任务一段宽条、多个任务并排短条（与看板同色、同顺序）；别的工作区的任务不算；与审批徽标并排", async () => {
+  const { state } = setup();
+  const agents = [
+    boardAgent("a1", { metadata: { [TASK_COLOR_KEY]: 2 } }),
+    boardAgent("a2", { workspaceId: "w2", metadata: { [TASK_COLOR_KEY]: 5 } }),
+  ];
+  const client = boardClient(agents);
+  const store = createTaskBoardStore(client);
+  state.agents = [agent("h1", "p1", { requiresAttention: true, attentionReason: "permission" })];
+  const renderer = render(badgeElement(store));
+  await flush();
+  assert.deepEqual(bars(renderer), { label: undefined, a11y: 'badge.boardOne {"name":"Task a1"}', segments: [[TASK_COLORS[2], COLOR_BAR.singleWidth, COLOR_BAR.height]] });
+  const kinds = renderer.root.findAll((node) => node.type === "WorkspaceRowBadge").map((node) => (typeof node.props.icon === "function" ? "colors" : node.props.label));
+  assert.deepEqual(kinds, ["colors", "badge.permission"], "色条在审批 / 输入 / 出错徽标旁边");
+
+  // 第二个任务进到 w1：两段短条，按看板顺序（最近活动在前）。
+  act(() => client.push({ kind: "upsert", agent: boardAgent("a3", { lastUserMessageAt: boardIso(0), metadata: { [TASK_COLOR_KEY]: 7 } }) }));
+  await flush();
+  assert.deepEqual(bars(renderer).segments, [
+    [TASK_COLORS[7], COLOR_BAR.width, COLOR_BAR.height],
+    [TASK_COLORS[2], COLOR_BAR.width, COLOR_BAR.height],
+  ]);
+  assert.equal(bars(renderer).a11y, 'badge.boardMany {"count":2,"names":"Task a3、Task a1"}');
+
+  // 改色（TASK_COLOR_KEY）：立刻同步。
+  act(() => client.push({ kind: "upsert", agent: boardAgent("a1", { metadata: { [TASK_COLOR_KEY]: 0 } }) }));
+  await flush();
+  assert.deepEqual(bars(renderer).segments.map(([color]) => color), [TASK_COLORS[7], TASK_COLORS[0]]);
+
+  // 移出看板（HANDLED_KEY 晚于最后活动）、删除：色条随之消失。
+  act(() => client.push({ kind: "upsert", agent: boardAgent("a1", { metadata: { [TASK_COLOR_KEY]: 0, [HANDLED_KEY]: boardIso(5) } }) }));
+  await flush();
+  assert.deepEqual(bars(renderer).segments.map(([color]) => color), [TASK_COLORS[7]]);
+  act(() => client.push({ kind: "remove", agentId: "a3" }));
+  await flush();
+  assert.equal(bars(renderer), null, "工作区没有看板任务时不画色条");
+  assert.deepEqual(renderer.root.findAll((node) => node.type === "WorkspaceRowBadge").map((node) => node.props.label), ["badge.permission"]);
+
+  // 卸载：释放共用数据源（releaseDelayMs 0）。
+  act(() => renderer.unmount());
+  assert.equal(store.active, false);
+  assert.equal(client.log.stopped, 1);
+  store.dispose();
+});
+
+test("侧栏色条：关掉「自动显示活跃会话」只画手动加入（boardAddedAt）的任务；超过上限显示 +N；关掉「任务」不订阅", async () => {
+  const { state } = setup();
+  const agents = Array.from({ length: MAX_COLOR_BARS + 2 }, (_value, index) =>
+    boardAgent(`t${index}`, { updatedAt: boardIso(-index), metadata: { [TASK_COLOR_KEY]: index % TASK_COLORS.length } }),
+  );
+  agents[3].metadata[ADDED_KEY] = boardIso(1);
+  const client = boardClient(agents);
+  const store = createTaskBoardStore(client);
+  const renderer = render(badgeElement(store));
+  await flush();
+  const all = bars(renderer);
+  assert.equal(all.segments.length, MAX_COLOR_BARS);
+  assert.equal(all.label, "+2");
+
+  state.settings = { ...state.settings, values: { ...state.settings.values, tasksAutoAdd: false }, revision: 2 };
+  act(() => renderer.update(badgeElement(store)));
+  await flush();
+  assert.deepEqual(bars(renderer).segments.map(([color]) => color), [TASK_COLORS[3]], "与抽屉看板同一规则：只剩手动加入的");
+
+  state.settings = { ...state.settings, values: { ...state.settings.values, tasks: false }, revision: 3 };
+  act(() => renderer.update(badgeElement(store)));
+  await flush();
+  assert.equal(renderer.toJSON(), null);
+  assert.equal(store.active, false, "关掉任务后不再持有数据源");
+  act(() => renderer.unmount());
+  store.dispose();
+});
+
+test("看板数据源共用与引用计数：抽屉与多行色条同一份；最后一个使用者释放后按延迟结束；dispose 后不能再取", async () => {
+  const client = boardClient([boardAgent("a1")]);
+  const store = createTaskBoardStore(client, { releaseDelayMs: 20 });
+  const fromDrawer = store.acquire();
+  const stop = store.subscribe(() => {});
+  assert.equal(store.acquire(), fromDrawer, "同一个数据源");
+  store.release();
+  await fromDrawer.rpc("list");
+  assert.equal(client.log.lists, 1, "只读一次列表");
+  store.release();
+  stop();
+  assert.equal(store.active, true, "延迟期间仍持有，侧栏重绘不必重读");
+  const again = store.subscribe(() => {});
+  await new Promise((resolve) => setTimeout(resolve, 40));
+  assert.equal(store.active, true, "延迟内又有人用：不结束");
+  again();
+  await new Promise((resolve) => setTimeout(resolve, 40));
+  assert.equal(store.active, false);
+  assert.equal(client.log.stopped, 1);
+  // 没人用时记下的 tasksAutoAdd，下次建数据源时生效：没手动加入的任务不上看板。
+  store.setAutoAdd(false);
+  const next = store.acquire();
+  assert.notEqual(next, fromDrawer, "结束后重新建");
+  await next.rpc("list");
+  assert.deepEqual(store.board().tasks, []);
+  store.dispose();
+  assert.equal(store.active, false);
+  assert.throws(() => store.acquire(), (error) => error.code === "CARD_DISABLED");
+});
+
+test("任务视图：每行最左侧 3px 圆角色带，颜色与看板一致（存过的 TASK_COLOR_KEY，否则按 id 哈希）", () => {
+  const { state } = setup();
+  state.agents = [
+    agent("h1", "a1", { requiresAttention: true, attentionReason: "permission", title: "Colored", metadata: { [TASK_COLOR_KEY]: 4 } }),
+    agent("h1", "a2", { status: "error", title: "Hashed" }),
+  ];
+  const { props } = sidebarProps();
+  const renderer = render(React.createElement(TasksView, props));
+  const stripes = renderer.root.findAll((node) => node.props.testID === "task-color-stripe" && node.type === "View");
+  assert.equal(stripes.length, 2);
+  assert.deepEqual(
+    stripes.map((node) => node.props.style.backgroundColor),
+    [TASK_COLORS[4], TASK_COLORS[taskColorIndex({ id: "a2", metadata: {} })]],
+  );
+  for (const stripe of stripes) {
+    assert.equal(stripe.props.style.width, TASK_STRIPE_WIDTH);
+    assert.equal(stripe.props.style.width, 3);
+    assert.equal(stripe.props.style.alignSelf, "stretch");
+    assert.ok(stripe.props.style.borderRadius > 0);
+  }
+  // 色带在行内最左边（行按钮的第一个子元素）。
+  const row = renderer.root.find((node) => node.type === "Pressable" && node.props.accessibilityLabel === "Colored · Workspace 1");
+  const firstView = row.findAll((node) => node.type === "View")[0];
+  assert.equal(firstView.props.testID, "task-color-stripe");
+});
+
+test("色条图标：同样的颜色序列沿用同一个图标组件（宿主不必重新解析）", () => {
+  setup();
+  const renderer = render(React.createElement(TaskColorBars, { colors: ["#111", "#222"], names: ["a", "b"] }));
+  const first = renderer.root.find((node) => node.type === "WorkspaceRowBadge").props.icon;
+  act(() => renderer.update(React.createElement(TaskColorBars, { colors: ["#111", "#222"], names: ["a", "c"] })));
+  assert.equal(renderer.root.find((node) => node.type === "WorkspaceRowBadge").props.icon, first);
+  act(() => renderer.update(React.createElement(TaskColorBars, { colors: ["#111"], names: ["a"] })));
+  assert.notEqual(renderer.root.find((node) => node.type === "WorkspaceRowBadge").props.icon, first);
+});

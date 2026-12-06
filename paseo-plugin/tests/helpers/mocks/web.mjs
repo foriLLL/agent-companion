@@ -37,3 +37,10 @@ export function startCompanionDrawer(client, options) {
 export function isWebPlatform() {
   return true;
 }
+export function drawerLocale(locale) {
+  return /^zh/i.test(locale ?? "") ? "zh-CN" : "en";
+}
+/** 测试环境没有页面信号。 */
+export function webFocusSignals() {
+  return undefined;
+}

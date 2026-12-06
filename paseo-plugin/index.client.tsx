@@ -12,12 +12,16 @@ import { messages } from "./client/i18n.ts";
 import { JUMP_SCREEN_ID, JumpScreen } from "./client/jump-screen.tsx";
 import { SettingsScreen } from "./client/settings-screen.tsx";
 import { TasksView } from "./client/tasks-view.tsx";
-import { startCompanionDrawer } from "./client/web.ts";
+import { createTaskBoardStore } from "./client/task-board-store.ts";
+import { drawerLocale, startCompanionDrawer, webFocusSignals } from "./client/web.ts";
 
 const MEDIA = [
   { card: "hongguo", icon: "Popcorn", title: "plugin.hongguo" },
   { card: "emby", icon: "Tv", title: "plugin.emby" },
 ] as const;
+
+/** 侧栏重绘（折叠、切换筛选）时工作区行会整批卸载再挂载：最后一行卸载后稍等再结束任务订阅。 */
+const TASK_STORE_RELEASE_DELAY_MS = 5_000;
 
 /** 面板既能放在对话流右侧的 Explorer 栏，也能拖到主区域当标签页。 */
 const SIDE_LOCATIONS = ["explorer", "workspace"] as const;
@@ -33,9 +37,19 @@ export default function contribute(client: PluginClientContext): PluginCleanup {
   const toggleDrawer = () => {
     bridge.toggle();
   };
+  // 本 host 的任务看板数据源：抽屉里的看板卡片与侧栏工作区行的任务色条共用一份（同样的筛选、排序与颜色），
+  // 两边都不用时才结束订阅；插件停止时最后结束（下面的清理按登记的逆序执行）。
+  const taskStore = createTaskBoardStore(client, {
+    localeOf: () => drawerLocale((client as { i18n?: { locale?: string } }).i18n?.locale),
+    jumpScreenId: JUMP_SCREEN_ID,
+    focusSignals: webFocusSignals(),
+    releaseDelayMs: TASK_STORE_RELEASE_DELAY_MS,
+    onError: (error) => console.warn("[agent-companion] tasks:", error instanceof Error ? error.message : error),
+  });
+  cleanups.push(() => taskStore.dispose());
 
   if (web) {
-    const stopDrawer = startCompanionDrawer(client, { bridge, jumpScreenId: JUMP_SCREEN_ID });
+    const stopDrawer = startCompanionDrawer(client, { bridge, jumpScreenId: JUMP_SCREEN_ID, taskStore });
     if (stopDrawer) cleanups.push(stopDrawer);
   }
 
@@ -94,7 +108,7 @@ export default function contribute(client: PluginClientContext): PluginCleanup {
       id: "status",
       title: messages.message("badge.title"),
       icon: "BellRing",
-      Component: WorkspaceBadge,
+      Component: (props) => <WorkspaceBadge {...props} taskStore={taskStore} />,
     }),
     client.addScreen({ id: JUMP_SCREEN_ID, title: messages.message("tasks.nextPending"), Component: JumpScreen }),
     client.addCommandCenterItem({

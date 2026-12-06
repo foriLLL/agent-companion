@@ -55,7 +55,15 @@ export const messages = defineTranslations({
         less: "Show less",
         nextShort: "Next pending",
       },
-      badge: { title: "Agent status", permission: "Approval", needsInput: "Input", failed: "Failed", running: "Running" },
+      badge: {
+        title: "Agent status",
+        permission: "Approval",
+        needsInput: "Input",
+        failed: "Failed",
+        running: "Running",
+        boardOne: "On the task board: {{name}}",
+        boardMany: "{{count}} on the task board: {{names}}",
+      },
       drawer: {
         toggle: "Show or hide the Companion drawer",
         title: "Companion drawer",
@@ -145,7 +153,15 @@ export const messages = defineTranslations({
         less: "收起",
         nextShort: "下一个待处理",
       },
-      badge: { title: "Agent 状态", permission: "待审批", needsInput: "等待输入", failed: "出错", running: "运行中" },
+      badge: {
+        title: "Agent 状态",
+        permission: "待审批",
+        needsInput: "等待输入",
+        failed: "出错",
+        running: "运行中",
+        boardOne: "在任务看板上：{{name}}",
+        boardMany: "任务看板上有 {{count}} 个：{{names}}",
+      },
       drawer: {
         toggle: "切换伴侣抽屉",
         title: "伴侣抽屉",

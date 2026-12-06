@@ -13,6 +13,7 @@ import { useCallback, useMemo } from "react";
 import { Pressable, Text, View } from "react-native";
 import { companionSettings } from "../shared/contracts.ts";
 import { CountBadge } from "./companion-section.tsx";
+import { TASK_COLORS, taskColorIndex } from "./drawer-tasks.ts";
 import { messages } from "./i18n.ts";
 import { compareTasks, HANDLED_KEY, isPinned, isTaskAgent, PIN_KEY, type TaskGroupKey, taskGroup } from "./tasks-model.ts";
 
@@ -35,6 +36,19 @@ export function StatusDot({ theme, group }: { theme: Theme; group: TaskGroupKey 
     <View
       testID={`task-dot-${group}`}
       style={{ width: 7, height: 7, borderRadius: 4, flexShrink: 0, backgroundColor: groupColor(theme, group), opacity: DOT_OPACITY[group] }}
+    />
+  );
+}
+
+/** 任务色竖条的宽度：与 Codex / Antigravity 侧栏的任务色标记一致（3px、圆角）。 */
+export const TASK_STRIPE_WIDTH = 3;
+
+/** 任务行最左侧的彩色竖条：与抽屉看板同一种颜色（metadata 里的 TASK_COLOR_KEY，没设过按 id 哈希）。 */
+export function TaskStripe({ color }: { color: string }) {
+  return (
+    <View
+      testID="task-color-stripe"
+      style={{ width: TASK_STRIPE_WIDTH, alignSelf: "stretch", borderRadius: TASK_STRIPE_WIDTH / 2, backgroundColor: color, flexShrink: 0 }}
     />
   );
 }
@@ -160,9 +174,10 @@ export function TaskRowView({ agentRef, group, theme, selected, onOpen }: TaskRo
         accessibilityLabel={workspaceName ? `${title} · ${workspaceName}` : title}
         accessibilityState={{ selected, disabled: !onOpen }}
         disabled={!onOpen}
-        style={{ flex: 1, minWidth: 0, flexDirection: "row", alignItems: "center", gap: 8, paddingLeft: 8, paddingRight: 4, paddingVertical: 5 }}
+        style={{ flex: 1, minWidth: 0, flexDirection: "row", alignItems: "center", gap: 8, paddingLeft: 6, paddingRight: 4, paddingVertical: 5 }}
         onPress={onOpen}
       >
+        <TaskStripe color={TASK_COLORS[taskColorIndex(agent)] ?? TASK_COLORS[0]} />
         <StatusDot theme={theme} group={group} />
         <View style={{ flex: 1, minWidth: 0 }}>
           <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>

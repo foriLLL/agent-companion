@@ -17,7 +17,8 @@ import { isPendingEnvelope, resultFromEnvelope } from "../shared/envelope.ts";
 import { requestWithPolling } from "../shared/request-loop.ts";
 import type { DrawerBridge } from "./drawer-bridge.ts";
 import { DRAWER_HUB_KEY, DRAWER_HUB_PROTOCOL, DrawerHub, type HubDrawer } from "./drawer-hub.ts";
-import { createPaseoTaskSource, focusPaseoAgent, type PaseoTaskSource } from "./drawer-tasks.ts";
+import { focusPaseoAgent } from "./drawer-tasks.ts";
+import { createTaskBoardStore, type TaskBoardStore } from "./task-board-store.ts";
 import { usageCardData } from "./usage-card-data.ts";
 
 // 浏览器 / DOM 相关的代码只在这里：桌面 / 网页端的全局伴侣抽屉（共享核心 dist/web.mjs 里的原版外壳与四张卡片）。
@@ -59,6 +60,11 @@ export interface StartDrawerOptions {
   jumpScreenId: string;
   /** 只供测试替换共享核心（Node ESM 里没有 require）。 */
   loadCore?: () => Pick<CompanionCoreWeb, "createCompanionDrawer">;
+  /**
+   * 本 host 的任务看板数据源（与侧栏工作区行的任务色条共用，见 client/task-board-store.ts）。
+   * 不传时抽屉自己建一份，只在任务卡片挂着时存在。
+   */
+  taskStore?: TaskBoardStore;
 }
 
 type Registry = Record<string, unknown>;
@@ -110,6 +116,15 @@ export function pageFocusSignals(win: EventTargetLike | null | undefined, doc: E
   };
 }
 
+/** 网页端「当前会话可能变了」的页面信号（给任务数据源）；原生端或没有 document 时为 undefined。 */
+export function webFocusSignals(): ((listener: () => void) => () => void) | undefined {
+  if (Platform.OS !== "web") return undefined;
+  const doc = (globalThis as { document?: unknown }).document as EventTargetLike | undefined;
+  if (!doc) return undefined;
+  const win = globalThis as unknown as EventTargetLike;
+  return (listener) => pageFocusSignals(win, doc, listener);
+}
+
 function warn(scope: string, error: unknown): void {
   console.warn(`[agent-companion] ${scope}:`, error instanceof Error ? error.message : error);
 }
@@ -153,12 +168,18 @@ export function startCompanionDrawer(client: DrawerClient, options: StartDrawerO
   const currentLocale = () => drawerLocale(client.i18n?.locale);
   const hub = acquireHub(registry, core, doc, currentLocale);
 
-  // 任务数据源只在任务卡片挂着时存在：卡片挂载 acquire（开始分页读取与订阅），卸载 / 设置里关掉 release。
-  let taskSource: PaseoTaskSource | null = null;
-  let taskUsers = 0;
-  // 插件设置 tasksAutoAdd：自动显示活跃会话（默认）/ 手动精选。
-  let tasksAutoAdd = true;
+  // 任务数据源按引用计数取用：卡片挂载 acquire（开始分页读取与订阅），卸载 / 设置里关掉 release；
+  // 与侧栏任务色条共用同一份时（options.taskStore），两边都不用了才结束订阅。
   const win = globalThis as unknown as EventTargetLike;
+  const ownStore = !options.taskStore;
+  const taskStore =
+    options.taskStore ??
+    createTaskBoardStore(client, {
+      localeOf: currentLocale,
+      jumpScreenId: options.jumpScreenId,
+      focusSignals: (listener) => pageFocusSignals(win, doc as unknown as EventTargetLike, listener),
+      onError: (error) => warn("tasks", error),
+    });
   const sources: CompanionDrawerSources = {
     usage: async ({ force }) => {
       let result = await client.rpc(usageRpc, force ? { force: true } : {});
@@ -167,24 +188,8 @@ export function startCompanionDrawer(client: DrawerClient, options: StartDrawerO
       return usageCardData(result, currentLocale());
     },
     tasks: {
-      acquire() {
-        taskUsers += 1;
-        taskSource ??= createPaseoTaskSource(client, {
-          locale: currentLocale(),
-          jumpScreenId: options.jumpScreenId,
-          autoAdd: tasksAutoAdd,
-          focusSignals: (listener) => pageFocusSignals(win, doc as unknown as EventTargetLike, listener),
-          onError: (error) => warn("tasks", error),
-        });
-        return taskSource;
-      },
-      release() {
-        taskUsers = Math.max(0, taskUsers - 1);
-        if (taskUsers === 0 && taskSource) {
-          taskSource.dispose();
-          taskSource = null;
-        }
-      },
+      acquire: () => taskStore.acquire(),
+      release: () => taskStore.release(),
     },
     focusAgent: (agentId) => focusPaseoAgent(client, agentId, { jumpScreenId: options.jumpScreenId, onError: (error) => warn("tasks", error) }),
     media: {
@@ -243,8 +248,8 @@ export function startCompanionDrawer(client: DrawerClient, options: StartDrawerO
   });
   options.bridge.attach(installation);
   const settings = client.subscribe(settingsSubscription, {}, (values) => {
-    tasksAutoAdd = (values as { tasksAutoAdd?: unknown } | null)?.tasksAutoAdd !== false;
-    taskSource?.setAutoAdd(tasksAutoAdd);
+    // 插件设置 tasksAutoAdd：自动显示活跃会话（默认）/ 手动精选。
+    taskStore.setAutoAdd((values as { tasksAutoAdd?: unknown } | null)?.tasksAutoAdd !== false);
     installation.setSettings(values);
   });
   const attention = client.subscribe(attentionSubscription, {}, (event) => installation.notify(event));
@@ -256,9 +261,8 @@ export function startCompanionDrawer(client: DrawerClient, options: StartDrawerO
       void settings.release().catch(() => undefined);
       void attention.release().catch(() => undefined);
       await installation.unregister();
-      // 抽屉已切到别的 host 或被销毁后，本 host 的任务订阅一定已经还回来了；这里兜底。
-      taskSource?.dispose();
-      taskSource = null;
+      // 抽屉已切到别的 host 或被销毁后，本 host 的任务订阅一定已经还回来了；自己建的这里兜底（共用的由插件停止时统一结束）。
+      if (ownStore) taskStore.dispose();
     })();
     return stopping;
   };
