@@ -58,9 +58,28 @@ export interface RawAgent {
   readonly lastError?: string | null;
   readonly workspaceId?: string | null;
   readonly model?: string | null;
+  readonly parentAgentId?: string | null;
+  readonly labels?: Readonly<Record<string, string>> | null;
+  readonly backgroundWork?: { readonly count?: number } | null;
   readonly activeTurn?: TraceAgentLike["activeTurn"];
   readonly lastUsage?: TraceAgentLike["lastUsage"];
   readonly runtimeInfo?: TraceAgentLike["runtimeInfo"];
+}
+
+/** Paseo 派发子 Agent 时写在 labels 上的父 Agent id 键。 */
+export const PARENT_AGENT_LABEL = "paseo.parent-agent-id";
+const MAX_ANCESTOR_DEPTH = 16;
+
+/** 取父 Agent id：优先读顶层 parentAgentId，再读 labels["paseo.parent-agent-id"]。 */
+export function parentAgentIdOf(agent: Pick<RawAgent, "parentAgentId" | "labels">): string | null {
+  if (typeof agent.parentAgentId === "string" && agent.parentAgentId) return agent.parentAgentId;
+  const labeled = agent.labels?.[PARENT_AGENT_LABEL];
+  return typeof labeled === "string" && labeled ? labeled : null;
+}
+
+function backgroundWorkCount(agent: Pick<RawAgent, "backgroundWork">): number {
+  const count = agent.backgroundWork?.count;
+  return typeof count === "number" && Number.isFinite(count) && count > 0 ? Math.floor(count) : 0;
 }
 
 export type BoardStatus = "asking" | "interrupted" | "running" | "idle" | "stopped";
@@ -94,6 +113,7 @@ export interface Board {
 /** 写成别名，避免小写泛型参数被客户端 DOM 审计当成标签。 */
 type Outcome = unknown;
 type Done = boolean;
+type AgentId = string;
 
 function time(value: unknown): number {
   return typeof value === "string" ? Date.parse(value) : Number.NaN;
@@ -157,6 +177,36 @@ export function taskStatus(agent: RawAgent): { status: BoardStatus; unread: bool
   return { status: "idle", unread: finished };
 }
 
+/** 任务显示名称：优先读 metadata 里的自定义重命名（TASK_NAME_KEY），没有再回退到原始 agent.title。 */
+export function taskDisplayName(agent: { readonly title?: string | null; readonly metadata?: Readonly<Record<string, unknown>> | null }): string | null {
+  const custom = agent.metadata?.[TASK_NAME_KEY];
+  if (typeof custom === "string" && custom.trim()) return custom.trim();
+  if (typeof agent.title === "string" && agent.title.trim()) return agent.title.trim();
+  return null;
+}
+
+/** 工作区路径 → 末尾目录名，作副标题兜底。 */
+export function projectBasename(projectId: string | null | undefined): string | null {
+  if (typeof projectId !== "string" || !projectId) return null;
+  return projectId.split(/[\\/]/).filter(Boolean).at(-1) ?? null;
+}
+
+/** 看板显示档位：与 cards/tasks/renderer.mjs 的 rankOf 完全一致（需要处理 → 进行中 → 已回复/已停止，不看 unread）。 */
+export function boardTaskRank(task: Pick<BoardTask, "status">): number {
+  if (task.status === "asking" || task.status === "interrupted") return 0;
+  if (task.status === "running") return 1;
+  if (task.status === "idle" || task.status === "stopped") return 2;
+  return 3;
+}
+
+/** 按看板显示档位稳定排序（与桌面端抽屉看板一致），同档保持 boardTasks 的置顶 / 加入顺序。 */
+export function boardDisplayTasks(tasks: readonly BoardTask[]): BoardTask[] {
+  return tasks
+    .map((task, index) => ({ task, index }))
+    .sort((left, right) => boardTaskRank(left.task) - boardTaskRank(right.task) || left.index - right.index)
+    .map(({ task }) => task);
+}
+
 /** 任务颜色（TASK_COLORS 的下标）：metadata 里存的颜色，没存过按 id 哈希。看板、侧栏色条、任务视图共用。 */
 export function taskColorIndex(agent: { readonly id: string; readonly metadata?: Readonly<Record<string, unknown>> | null }): number {
   const stored = agent.metadata?.[TASK_COLOR_KEY];
@@ -179,18 +229,100 @@ function summaryOf(agent: RawAgent, status: BoardStatus, locale: string): string
   return "";
 }
 
+function subagentAskingSummary(children: readonly RawAgent[], locale: string): string {
+  const en = locale.toLowerCase().startsWith("en");
+  if (children.length > 1) return en ? `${children.length} subagents need you` : `${children.length} 个子任务等你处理`;
+  const child = children[0];
+  const request = child.pendingPermissions?.[0];
+  const subject = (request?.title || request?.description || request?.name || "").trim();
+  if (subject) {
+    if (request?.kind === "question") return en ? `Subagent question: ${subject}` : `子任务等你回答：${subject}`;
+    return en ? `Subagent approval: ${subject}` : `子任务等你审批：${subject}`;
+  }
+  const name = taskDisplayName(child);
+  if (name) return en ? `Subagent needs you: ${name}` : `子任务等你处理：${name}`;
+  return en ? "Subagent needs your attention" : "子任务等你处理";
+}
+
+function subagentRunningActivity(children: readonly RawAgent[], locale: string): string {
+  const en = locale.toLowerCase().startsWith("en");
+  if (children.length > 1) return en ? `${children.length} subagents running` : `${children.length} 个子任务运行中`;
+  const name = taskDisplayName(children[0]);
+  if (name) return en ? `Subagent running · ${name}` : `子任务运行中 · ${name}`;
+  return en ? "1 subagent running" : "1 个子任务运行中";
+}
+
+function backgroundWorkActivity(count: number, locale: string): string {
+  const en = locale.toLowerCase().startsWith("en");
+  return en ? `${count} background task${count > 1 ? "s" : ""} running` : `${count} 个后台任务运行中`;
+}
+
+/** 按 parentAgentId / labels["paseo.parent-agent-id"] 把所有未归档的后代子 Agent 归到每个祖先节点下（支持多层嵌套与防环）。 */
+function groupDescendantsByAncestor(all: readonly RawAgent[]): Map<AgentId, RawAgent[]> {
+  const byId = new Map<AgentId, RawAgent>();
+  for (const agent of all) byId.set(agent.id, agent);
+  const grouped = new Map<AgentId, RawAgent[]>();
+  for (const agent of all) {
+    if (agent.archivedAt) continue;
+    let parentId = parentAgentIdOf(agent);
+    if (!parentId) continue;
+    const seen = new Set<AgentId>([agent.id]);
+    for (let depth = 0; parentId && depth < MAX_ANCESTOR_DEPTH && !seen.has(parentId); depth += 1) {
+      seen.add(parentId);
+      let list = grouped.get(parentId);
+      if (!list) {
+        list = [];
+        grouped.set(parentId, list);
+      }
+      list.push(agent);
+      const parent = byId.get(parentId);
+      parentId = parent ? parentAgentIdOf(parent) : null;
+    }
+  }
+  return grouped;
+}
+
 /**
  * 看板任务：过滤、映射、排序并截断。顺序只取决于置顶与加入看板的先后（新加入的在前，见 boardOrderKey），
  * 不取决于未读、需要关注这类点开就会变的状态。卡片自己再按状态分档（需要处理 → 进行中 → 已回复），同档保持这里的顺序。
+ * 子 Agent 聚合：父任务本身 idle 但派发了运行中 / 待审批的子 Agent（或后台命令）时，看板保持进行中 / 待确认，
+ * 并在第二行显示子任务状态。
  */
 export function boardTasks(agents: Iterable<RawAgent>, locale = "zh-CN", autoAdd = true): BoardTask[] {
+  const all = [...agents];
+  const descendantsByAncestor = groupDescendantsByAncestor(all);
   const tasks: (BoardTask & { order: number; pinnedAt: number; added: boolean })[] = [];
-  for (const agent of agents) {
+  for (const agent of all) {
     if (!isOnBoard(agent, autoAdd)) continue;
-    const { status, unread } = taskStatus(agent);
+    const own = taskStatus(agent);
+    let status = own.status;
+    let unread = own.unread;
+    let summary = summaryOf(agent, own.status, locale);
+    let activity: string | null = null;
+    const descendants = descendantsByAncestor.get(agent.id) ?? [];
+    if (own.status !== "asking" && own.status !== "interrupted") {
+      const askingChildren = descendants.filter((child) => taskStatus(child).status === "asking");
+      if (askingChildren.length > 0) {
+        status = "asking";
+        unread = true;
+        summary = subagentAskingSummary(askingChildren, locale);
+      } else {
+        const runningChildren = descendants.filter((child) => taskStatus(child).status === "running");
+        const bgCount = backgroundWorkCount(agent) + descendants.reduce((sum, child) => sum + backgroundWorkCount(child), 0);
+        if (runningChildren.length > 0) {
+          status = "running";
+          unread = false;
+          activity = subagentRunningActivity(runningChildren, locale);
+        } else if (own.status !== "running" && bgCount > 0) {
+          status = "running";
+          unread = false;
+          activity = backgroundWorkActivity(bgCount, locale);
+        }
+      }
+    }
     const title = typeof agent.title === "string" && agent.title.trim() ? agent.title.trim() : null;
     const customName = agent.metadata?.[TASK_NAME_KEY];
-    const activity = lastActivity(agent);
+    const turnActivity = lastActivity(agent);
     const updated = time(agent.updatedAt);
     const pinnedAt = time(agent.metadata?.[PIN_KEY]);
     tasks.push({
@@ -198,16 +330,16 @@ export function boardTasks(agents: Iterable<RawAgent>, locale = "zh-CN", autoAdd
       aliases: [],
       status,
       unread,
-      turnAt: activity || null,
-      updatedAt: Number.isFinite(updated) ? updated : activity || null,
+      turnAt: turnActivity || null,
+      updatedAt: Number.isFinite(updated) ? updated : turnActivity || null,
       name: title ?? `Agent ${agent.id.slice(0, 8)}`,
       suggestedName: title,
       customName: typeof customName === "string" && customName.trim() ? customName.trim() : null,
-      summary: summaryOf(agent, status, locale),
+      summary,
       projectId: typeof agent.cwd === "string" && agent.cwd ? agent.cwd : null,
       color: taskColorIndex(agent),
       plan: null,
-      activity: null,
+      activity,
       pinned: Number.isFinite(pinnedAt),
       workspaceId: typeof agent.workspaceId === "string" && agent.workspaceId ? agent.workspaceId : null,
       order: boardOrderKey(agent),
@@ -230,7 +362,7 @@ export function boardTasks(agents: Iterable<RawAgent>, locale = "zh-CN", autoAdd
 }
 
 export function boardSignature(tasks: readonly BoardTask[]): string {
-  return JSON.stringify(tasks.map((task) => [task.threadId, task.status, task.unread, task.turnAt, task.name, task.customName, task.summary, task.color, task.pinned, task.workspaceId]));
+  return JSON.stringify(tasks.map((task) => [task.threadId, task.status, task.unread, task.turnAt, task.name, task.customName, task.summary, task.activity, task.color, task.pinned, task.workspaceId]));
 }
 
 /** createPaseoTaskSource 用到的那部分插件客户端（测试里用假的）。 */
@@ -245,9 +377,9 @@ export interface TaskSourceClient {
       ref(agentId: string): { setMetadata(patch: Record<string, string | number | null>): Promise<Outcome>; readonly timeline?: TimelineHandleLike["timeline"] };
     };
   };
-  /** { focused: true } 是当前聚焦的会话（Paseo 0.18.2+；返回的 composer 不带 agentId）。 */
-  composers(selector: { agentId: string } | { focused: true }): readonly { focus(): Promise<Outcome> }[];
-  openScreen(input: { screenId: string; params?: Record<string, string> }): void;
+  /** { focused: true } 是当前聚焦的会话（Paseo 0.18.2+；返回的 composer 不带 agentId）；移动端纯展示时可省略。 */
+  composers?(selector: { agentId: string } | { focused: true }): readonly { focus(): Promise<Outcome> }[];
+  openScreen?(input: { screenId: string; params?: Record<string, string> }): void;
 }
 
 interface AgentPageLike {
@@ -358,7 +490,7 @@ export async function focusPaseoAgent(
     }
   };
   try {
-    const composer = client.composers({ agentId })[0];
+    const composer = client.composers?.({ agentId })[0];
     if (composer) {
       await composer.focus();
       return true;
@@ -366,7 +498,7 @@ export async function focusPaseoAgent(
   } catch (error) {
     report(error);
   }
-  if (!options.jumpScreenId) return false;
+  if (!options.jumpScreenId || !client.openScreen) return false;
   try {
     client.openScreen({ screenId: options.jumpScreenId, params: { agentId, nonce: String(Date.now()) } });
     return true;
@@ -413,7 +545,7 @@ export function createPaseoTaskSource(client: TaskSourceClient, options: TaskSou
   let currentId: string | null = null;
   const composerOf = (selector: { agentId: string } | { focused: true }) => {
     try {
-      return client.composers(selector)[0] ?? null;
+      return client.composers?.(selector)[0] ?? null;
     } catch {
       return null;
     }
@@ -461,6 +593,16 @@ export function createPaseoTaskSource(client: TaskSourceClient, options: TaskSou
     }
   };
 
+  const notifyBoard = () => {
+    for (const listener of [...boardListeners]) {
+      try {
+        listener();
+      } catch (error) {
+        report(error);
+      }
+    }
+  };
+
   const recompute = () => {
     agentsVersion += 1;
     const tasks = boardTasks(agents.values(), locale, autoAdd);
@@ -474,13 +616,7 @@ export function createPaseoTaskSource(client: TaskSourceClient, options: TaskSou
     board = { tasks, revision: board.revision + 1, sig };
     for (const wake of [...waiters]) wake();
     notify();
-    for (const listener of [...boardListeners]) {
-      try {
-        listener();
-      } catch (error) {
-        report(error);
-      }
-    }
+    notifyBoard();
   };
   const refreshCurrent = () => {
     if (!stopped && updateCurrent()) notify();
@@ -597,8 +733,12 @@ export function createPaseoTaskSource(client: TaskSourceClient, options: TaskSou
     }
     failure = null;
     attempt = 0;
+    const hadReady = ready;
+    const prevSig = board.sig;
     recompute();
     markReady();
+    // 首次快照（或失败恢复）恰好 0 条时，recompute 不会因 sig 变化触发通知，补发一次让订阅方结束加载/错误态。
+    if (!hadReady && board.sig === prevSig) notifyBoard();
   };
   function startList() {
     journal = [];
@@ -708,7 +848,7 @@ export function createPaseoTaskSource(client: TaskSourceClient, options: TaskSou
 
   const focusComposer = async (agentId: string): Promise<Done> => {
     try {
-      const composer = client.composers({ agentId })[0];
+      const composer = client.composers?.({ agentId })[0];
       if (!composer) return false;
       await composer.focus();
       refreshCurrent();
@@ -819,7 +959,7 @@ export function createPaseoTaskSource(client: TaskSourceClient, options: TaskSou
       return typeof title === "string" && title.trim() ? title.trim() : null;
     },
     has: (id) => agents.has(id),
-    projectLabel: (projectId) => projectId.split(/[\\/]/).filter(Boolean).at(-1) ?? null,
+    projectLabel: (projectId) => projectBasename(projectId),
     reveal: async (id) => ({ ok: await focusComposer(id) }),
     setMarks: () => undefined,
     setRowAction: () => undefined,

@@ -13,7 +13,7 @@ import { useCallback, useMemo } from "react";
 import { Pressable, Text, View } from "react-native";
 import { companionSettings } from "../shared/contracts.ts";
 import { CountBadge } from "./companion-section.tsx";
-import { TASK_COLORS, taskColorIndex } from "./drawer-tasks.ts";
+import { TASK_COLORS, taskColorIndex, taskDisplayName } from "./drawer-tasks.ts";
 import { messages } from "./i18n.ts";
 import { compareTasks, HANDLED_KEY, isPinned, isTaskAgent, PIN_KEY, type TaskGroupKey, taskGroup } from "./tasks-model.ts";
 
@@ -153,7 +153,7 @@ export function TaskRowView({ agentRef, group, theme, selected, onOpen }: TaskRo
 
   if (!agent) return null;
   const pinned = isPinned(agent);
-  const title = agent.title?.trim() || t("tasks.untitled");
+  const title = taskDisplayName(agent) || t("tasks.untitled");
   const canMarkHandled = group === "failed" || group === "done";
   const pending = group === "pending";
   const colors = theme.colors;

@@ -572,3 +572,84 @@ test("isOnBoard：自动模式看移出后有没有新动静，加入后再移�
   assert.equal(isOnBoard(agent({ [ADDED_KEY]: iso(2) }, { background: true })), false, "后台 Agent 永不上看板");
   assert.equal(isOnBoard(agent({ [ADDED_KEY]: iso(2) }, { archivedAt: iso(3) }), false), false);
 });
+
+test("子 Agent 状态聚合：父任务 idle 但派发了运行中 / 待审批子 Agent（或后台命令）时，看板保持进行中 / 待确认并显示子任务状态", () => {
+  const parent = raw("parent-1", {
+    title: "新链路上线->优化知识采集->评测",
+    status: "idle",
+    metadata: { [ADDED_KEY]: iso(1) },
+  });
+  const childRunning = raw("child-1", {
+    title: "[BOE发版] ecam-agent Web 部署 MR !60",
+    status: "running",
+    labels: { "paseo.parent-agent-id": "parent-1" },
+  });
+  const childRunning2 = raw("child-2", {
+    title: "单元测试",
+    status: "running",
+    parentAgentId: "parent-1",
+  });
+  const grandchildRunning = raw("grandchild-1", {
+    title: "深层子任务",
+    status: "running",
+    labels: { "paseo.parent-agent-id": "child-idle" },
+  });
+  const childIdle = raw("child-idle", {
+    title: "中间协调者",
+    status: "idle",
+    labels: { "paseo.parent-agent-id": "parent-1" },
+  });
+  const childArchived = raw("child-arch", {
+    title: "已归档子任务",
+    status: "running",
+    archivedAt: iso(2),
+    labels: { "paseo.parent-agent-id": "parent-1" },
+  });
+
+  // 单个运行中子 Agent：手动精选模式只显示父任务，父任务保持 running，activity 带子任务标题。
+  let board = boardTasks([parent, childRunning], "zh-CN", false);
+  assert.equal(board.length, 1);
+  assert.equal(board[0].status, "running");
+  assert.equal(board[0].activity, "子任务运行中 · [BOE发版] ecam-agent Web 部署 MR !60");
+
+  // 多个运行中子 Agent：显示计数。
+  board = boardTasks([parent, childRunning, childRunning2], "zh-CN", false);
+  assert.equal(board[0].status, "running");
+  assert.equal(board[0].activity, "2 个子任务运行中");
+
+  // 多层嵌套（孙子 Agent 在跑）：一样归到父任务。
+  board = boardTasks([parent, childIdle, grandchildRunning], "zh-CN", false);
+  assert.equal(board[0].status, "running");
+  assert.equal(board[0].activity, "子任务运行中 · 深层子任务");
+
+  // 已归档子 Agent 不计入。
+  board = boardTasks([parent, childArchived], "zh-CN", false);
+  assert.equal(board[0].status, "idle");
+  assert.equal(board[0].activity, null);
+
+  // 子 Agent 卡在审批：父任务直接提升为 asking + 未读，摘要带审批内容，防止漏审。
+  const childAsking = raw("child-ask", {
+    title: "部署脚本",
+    status: "idle",
+    requiresAttention: true,
+    attentionReason: "permission",
+    pendingPermissions: [{ title: "执行 rm -rf" }],
+    labels: { "paseo.parent-agent-id": "parent-1" },
+  });
+  board = boardTasks([parent, childRunning, childAsking], "zh-CN", false);
+  assert.equal(board[0].status, "asking");
+  assert.equal(board[0].unread, true);
+  assert.equal(board[0].summary, "子任务等你审批：执行 rm -rf");
+
+  // 后台命令（backgroundWork.count > 0）：父任务 idle 时同样保持 running。
+  const parentWithBg = { ...parent, backgroundWork: { count: 2 } };
+  board = boardTasks([parentWithBg], "zh-CN", false);
+  assert.equal(board[0].status, "running");
+  assert.equal(board[0].activity, "2 个后台任务运行中");
+
+  // 循环父指针保护：不死循环。
+  const loopA = raw("loop-a", { status: "idle", parentAgentId: "loop-b", metadata: { [ADDED_KEY]: iso(1) } });
+  const loopB = raw("loop-b", { status: "running", parentAgentId: "loop-a" });
+  board = boardTasks([loopA, loopB], "zh-CN", false);
+  assert.equal(board[0].status, "running");
+});

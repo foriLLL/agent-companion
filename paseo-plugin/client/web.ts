@@ -17,7 +17,7 @@ import { isPendingEnvelope, resultFromEnvelope } from "../shared/envelope.ts";
 import { requestWithPolling } from "../shared/request-loop.ts";
 import type { DrawerBridge } from "./drawer-bridge.ts";
 import { DRAWER_HUB_KEY, DRAWER_HUB_PROTOCOL, DrawerHub, type HubDrawer } from "./drawer-hub.ts";
-import { focusPaseoAgent } from "./drawer-tasks.ts";
+import { focusPaseoAgent, TASK_COLORS } from "./drawer-tasks.ts";
 import { createTaskBoardStore, type TaskBoardStore } from "./task-board-store.ts";
 import { usageCardData } from "./usage-card-data.ts";
 
@@ -65,6 +65,8 @@ export interface StartDrawerOptions {
    * 不传时抽屉自己建一份，只在任务卡片挂着时存在。
    */
   taskStore?: TaskBoardStore;
+  /** 侧栏竖条与顶部 Agent Tab 色条绘制器；传入时自动把本 host 的看板颜色同步到顶部 Agent Tab。 */
+  sidebarBars?: Pick<ReturnType<CompanionCoreWeb["createSidebarTaskBars"]>, "setTabs"> | null;
 }
 
 type Registry = Record<string, unknown>;
@@ -275,9 +277,29 @@ export function startCompanionDrawer(client: DrawerClient, options: StartDrawerO
     openSettings: typeof client.openSettings === "function" ? () => client.openSettings("companion") : undefined,
   });
   options.bridge.attach(installation);
+  const tabBars = options.sidebarBars ?? null;
+  let stopTabSync: (() => void) | null = null;
+  const syncTabs = () => {
+    if (!tabBars) return;
+    const board = taskStore.board();
+    tabBars.setTabs(board ? board.tasks.map((task) => [task.threadId, TASK_COLORS[task.color] ?? TASK_COLORS[0]] as const) : []);
+  };
+  const setTabSyncActive = (active: boolean) => {
+    if (!tabBars) return;
+    if (active && !stopTabSync) {
+      stopTabSync = taskStore.subscribe(syncTabs);
+      syncTabs();
+    } else if (!active && stopTabSync) {
+      stopTabSync();
+      stopTabSync = null;
+      tabBars.setTabs([]);
+    }
+  };
   const settings = client.subscribe(settingsSubscription, {}, (values) => {
+    const parsed = values as { tasks?: unknown; tasksAutoAdd?: unknown } | null;
     // 插件设置 tasksAutoAdd：自动显示活跃会话（默认）/ 手动精选。
-    taskStore.setAutoAdd((values as { tasksAutoAdd?: unknown } | null)?.tasksAutoAdd !== false);
+    taskStore.setAutoAdd(parsed?.tasksAutoAdd !== false);
+    setTabSyncActive(parsed?.tasks !== false);
     installation.setSettings(values);
   });
   const attention = client.subscribe(attentionSubscription, {}, (event) => installation.notify(event));
@@ -285,6 +307,7 @@ export function startCompanionDrawer(client: DrawerClient, options: StartDrawerO
   let stopping: Promise<void> | null = null;
   return () => {
     stopping ??= (async () => {
+      setTabSyncActive(false);
       options.bridge.detach(installation);
       void settings.release().catch(() => undefined);
       void attention.release().catch(() => undefined);

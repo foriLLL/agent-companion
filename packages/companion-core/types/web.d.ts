@@ -177,13 +177,16 @@ export interface CreateSidebarTaskBarsOptions {
   readonly onError?: (error: unknown) => void;
 }
 
-/** Paseo 侧栏工作区行左侧的任务色竖条（只增删 data-companion-mark / data-companion-color，样式在插件自有 <style> 里）。 */
+/** Paseo 侧栏工作区行左侧的任务色竖条 + 顶部 Agent Tab 底部色条（只增删 data-companion-mark / data-companion-color，样式在插件自有 <style> 里）。 */
 export interface SidebarTaskBars {
   /** key = sidebarRowKey(hostId, workspaceId)；colors 为看板顺序的任务颜色（#rrggbb），空数组 / null 撤掉。 */
   set(key: string, colors: readonly string[] | null): void;
+  /** 整批同步本 host 的顶部 Agent Tab 颜色：entries 为 [agentId, "#rrggbb"]；不在表里的 Tab 自动撤掉。 */
+  setTabs(entries: Iterable<readonly [string, string]>): void;
   /** 立即同步一次（平时下一帧合并处理）。 */
   flush(): void;
   readonly size: number;
+  readonly tabSize: number;
   /** 撤掉本实例画的全部属性、样式与观察器；页面上最后一个实例停止时扫掉全部残留。 */
   dispose(): void;
 }

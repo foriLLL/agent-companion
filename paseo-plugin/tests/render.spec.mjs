@@ -15,6 +15,7 @@ const { JUMP_SCREEN_ID, JumpScreen } = await import("../client/jump-screen.tsx")
 const { SettingsScreen } = await import("../client/settings-screen.tsx");
 const { HeaderButtonRegistry, syncHeaderButtons } = await import("../client/header-buttons.ts");
 const { PIN_KEY, HANDLED_KEY } = await import("../client/tasks-model.ts");
+const { ADDED_KEY, TASK_COLOR_KEY, TASK_NAME_KEY, TASK_COLORS, taskColorIndex } = await import("../client/drawer-tasks.ts");
 const { DEFAULT_SETTINGS } = await import("../shared/contracts.ts");
 const { CompanionPanel, DEFAULT_TAB_STATE } = await import("../client/companion-panel.tsx");
 const { DrawerPlaceholder } = await import("../client/drawer-placeholder.tsx");
@@ -156,6 +157,18 @@ test("P0-01 回归：任务视图有 Agent 时正常渲染（不使用要求侧�
   assert.equal(typeof metadata[1][1][HANDLED_KEY], "string");
   const activeRow = renderer.root.find((node) => node.type === "Pressable" && node.props.accessibilityState?.selected === true);
   assert.equal(activeRow.props.accessibilityLabel, "Broken build · Workspace 1");
+});
+
+test("侧栏任务视图：优先显示 metadata 里的自定义重命名（TASK_NAME_KEY）", () => {
+  const { state } = setup();
+  state.agents = [
+    agent("h1", "a1", { title: "原始很长很长的首条消息", metadata: { [TASK_NAME_KEY]: "paseo额度" } }),
+  ];
+  const { props } = sidebarProps();
+  const renderer = render(React.createElement(TasksView, props));
+  const shown = texts(renderer);
+  assert.ok(shown.includes("paseo额度"), "显示桌面端重命名后的名称");
+  assert.equal(shown.includes("原始很长很长的首条消息"), false, "不再被原标题覆盖");
 });
 
 test("渲染替身与宿主一致：SidebarRow 在侧栏条目之外抛错", async () => {
@@ -347,7 +360,7 @@ test("P2-02 回归：手机端设置页不显示媒体开关，也不请求会�
   const renderer = render(element);
   await act(async () => {});
   const switches = renderer.root.findAll((node) => node.type === "SettingsSwitch").map((node) => node.props.label);
-  assert.deepEqual(switches, ["settings.usage", "settings.tasks", "settings.planHint"], "手机上有额度与任务开关，没有媒体开关");
+  assert.deepEqual(switches, ["settings.usage", "settings.tasks", "settings.tasksAutoAdd", "settings.planHint"], "手机上有额度与任务开关（含自动加入），没有媒体开关");
   assert.equal(rpcCalls.filter(([name]) => name === "companion.status").length, 0);
   act(() => renderer.unmount());
 
@@ -631,13 +644,13 @@ test("伴侣面板：齿轮打开插件设置；宿主不支持 openSettings 时
   act(() => bare.unmount());
 });
 
-test("伴侣面板任务卡片（手机原生端）：待处理角标、一键跳下一个待处理（只切左边对话，带 serverId）；已完成过多时折叠「更多」", async () => {
+test("伴侣面板任务卡片（手机原生端，兜底路径）：待处理角标、一键跳下一个待处理（只切左边对话，带 serverId），与桌面端一致直接平铺看板任务", async () => {
   const { state } = setup();
   state.agents = [
     agent("h1", "p1", { requiresAttention: true, attentionReason: "permission", title: "Approve deploy", lastActivityAt: "2026-12-02T00:00:00.000Z" }),
     agent("h1", "p2", { requiresAttention: true, attentionReason: "permission", title: "Answer question" }),
     agent("h2", "other-host", { requiresAttention: true, attentionReason: "permission" }),
-    ...Array.from({ length: 5 }, (_, index) => agent("h1", `d${index}`, { title: `Done ${index}`, lastActivityAt: `2026-11-2${index}T00:00:00.000Z` })),
+    ...Array.from({ length: 5 }, (_, index) => agent("h1", `d${index}`, { title: `Done ${index}`, createdAt: `2026-11-2${index}T00:00:00.000Z`, lastActivityAt: `2026-11-2${index}T00:00:00.000Z` })),
   ];
   const panel = companionPanel();
   const renderer = render(panel.element());
@@ -656,12 +669,142 @@ test("伴侣面板任务卡片（手机原生端）：待处理角标、一键�
   pressByLabel(renderer, "Answer question · Workspace 1");
   assert.deepEqual(panel.opened.at(-1), { agentId: "p2", serverId: "h1" });
 
-  // 已完成 5 个：默认显示 3 个 +「再显示 2 个」。
-  assert.equal(texts(renderer).filter((text) => text.startsWith("Done ")).length, 3);
-  pressByLabel(renderer, `tasks.more ${JSON.stringify({ count: 2 })}`);
+  // 与桌面抽屉一致：不再拆分组 / 折成 3 条，全部看板任务平铺显示。
   assert.equal(texts(renderer).filter((text) => text.startsWith("Done ")).length, 5);
-  pressByLabel(renderer, "tasks.less");
-  assert.equal(texts(renderer).filter((text) => text.startsWith("Done ")).length, 3);
+  act(() => renderer.unmount());
+});
+
+test("伴侣面板任务卡片（手机原生端，正式 live 路径）：复用桌面端 drawer-tasks，同步重命名 / 颜色 / tasksAutoAdd / 移出与实时更新", async () => {
+  const listeners = new Set();
+  const patches = [];
+  const rawAgents = [
+    {
+      id: "a-run",
+      title: "我想搞个有意思的事情",
+      status: "running",
+      requiresAttention: false,
+      attentionReason: null,
+      background: false,
+      createdAt: "2026-12-07T01:00:00.000Z",
+      updatedAt: "2026-12-07T05:00:00.000Z",
+      lastUserMessageAt: "2026-12-07T04:00:00.000Z",
+      workspaceId: "w1",
+      cwd: "/tmp/ecam-agent",
+      metadata: { [TASK_NAME_KEY]: "炼化家辉->版本重放", [TASK_COLOR_KEY]: 3, [ADDED_KEY]: "2026-12-07T02:00:00.000Z" },
+    },
+    {
+      id: "a-renamed",
+      title: "paseo 的源码有这个获取额度的逻辑",
+      status: "idle",
+      requiresAttention: true,
+      attentionReason: "finished",
+      attentionTimestamp: "2026-12-07T03:00:00.000Z",
+      background: false,
+      createdAt: "2026-12-07T01:00:00.000Z",
+      updatedAt: "2026-12-07T05:00:00.000Z",
+      lastUserMessageAt: "2026-12-07T02:00:00.000Z",
+      workspaceId: "w1",
+      cwd: "/tmp/projects",
+      metadata: { [TASK_NAME_KEY]: "paseo额度", [TASK_COLOR_KEY]: 4, [ADDED_KEY]: "2026-12-07T03:00:00.000Z" },
+    },
+    {
+      id: "a-handled",
+      title: "已被移出的旧任务",
+      status: "idle",
+      requiresAttention: false,
+      attentionReason: null,
+      background: false,
+      createdAt: "2026-12-07T01:00:00.000Z",
+      // 写 metadata 刷新了 updatedAt，但真正活动时间 lastUserMessageAt 早于 handledAt：绝不能复活。
+      updatedAt: "2026-12-07T06:00:00.000Z",
+      lastUserMessageAt: "2026-12-07T02:00:00.000Z",
+      workspaceId: "w1",
+      metadata: { [HANDLED_KEY]: "2026-12-07T04:00:00.000Z" },
+    },
+    {
+      id: "a-auto-only",
+      title: "未手动加入的活跃会话",
+      status: "idle",
+      requiresAttention: false,
+      attentionReason: null,
+      background: false,
+      createdAt: "2026-12-07T01:30:00.000Z",
+      updatedAt: "2026-12-07T02:00:00.000Z",
+      lastUserMessageAt: "2026-12-07T01:30:00.000Z",
+      workspaceId: "w1",
+      metadata: {},
+    },
+  ];
+  const { state } = setup({
+    paseo: {
+      agents: {
+        list: async () => ({
+          entries: rawAgents.map((item) => ({ agent: item })),
+          pageInfo: { nextCursor: null },
+          subscription: { release: async () => {} },
+        }),
+        subscribe: (handler) => {
+          listeners.add(handler);
+          return () => listeners.delete(handler);
+        },
+        ref: (id) => ({
+          setMetadata: async (patch) => {
+            patches.push([id, patch]);
+          },
+        }),
+      },
+    },
+  });
+  state.settings = { ...state.settings, values: { ...DEFAULT_SETTINGS, usage: false, tasksAutoAdd: false } };
+  const panel = companionPanel();
+  const renderer = render(panel.element());
+  await act(async () => {});
+
+  // 手动精选模式（tasksAutoAdd: false）：只显示桌面端加入的 2 条，且显示自定义重命名与相同色条。
+  let shown = texts(renderer);
+  assert.ok(shown.includes("炼化家辉->版本重放"), "显示自定义重命名 #1");
+  assert.ok(shown.includes("paseo额度"), "显示自定义重命名 #2");
+  assert.equal(shown.includes("paseo 的源码有这个获取额度的逻辑"), false, "不显示原始原标题");
+  assert.equal(shown.includes("已被移出的旧任务"), false, "已移出的任务不复活");
+  assert.equal(shown.includes("未手动加入的活跃会话"), false, "手动精选模式不列出未手动加入的会话");
+  const stripes = renderer.root.findAll((node) => node.type === "View" && node.props.testID === "task-color-stripe").map((node) => node.props.style.backgroundColor);
+  assert.deepEqual(stripes, [TASK_COLORS[3], TASK_COLORS[4]], "顺序与颜色与桌面抽屉一致（进行中在前，已回复在后）");
+
+  // 桌面端实时改名推送到 iPhone：立刻刷新。
+  act(() => {
+    for (const notify of listeners) {
+      notify({
+        kind: "upsert",
+        agent: { ...rawAgents[1], metadata: { ...rawAgents[1].metadata, [TASK_NAME_KEY]: "paseo额度v2" } },
+      });
+    }
+  });
+  shown = texts(renderer);
+  assert.ok(shown.includes("paseo额度v2"));
+  assert.equal(shown.includes("paseo额度"), false);
+
+  // 切到自动显示活跃会话：未手动加入的活跃会话出现，但已移出的仍隐藏。
+  state.settings = { ...state.settings, values: { ...DEFAULT_SETTINGS, usage: false, tasksAutoAdd: true } };
+  act(() => renderer.update(panel.element()));
+  shown = texts(renderer);
+  assert.ok(shown.includes("未手动加入的活跃会话"));
+  assert.equal(shown.includes("已被移出的旧任务"), false);
+
+  // 在手机上点 ✓ 移出 & 点 📌 置顶：写回与桌面端一致的 metadata 键。
+  const checks = renderer.root.findAll((node) => node.type === "Pressable" && node.props.accessibilityLabel === "tasks.handled");
+  await act(async () => {
+    checks[1].props.onPress();
+  });
+  assert.equal(patches[0][0], "a-renamed");
+  assert.equal(typeof patches[0][1][HANDLED_KEY], "string");
+  assert.equal(texts(renderer).includes("paseo额度v2"), false, "移出后立刻从手机看板消失");
+
+  const pins = renderer.root.findAll((node) => node.type === "Pressable" && node.props.accessibilityLabel === "tasks.pin");
+  await act(async () => {
+    pins[0].props.onPress();
+  });
+  assert.equal(patches[1][0], "a-run");
+  assert.equal(typeof patches[1][1][PIN_KEY], "string");
   act(() => renderer.unmount());
 });
 
@@ -1047,7 +1190,7 @@ test("额度卡片：空 provider 不渲染；单账号隐藏邮箱、同名多�
   act(() => empty.unmount());
 });
 
-test("任务卡片：7px 状态色点替代线框图标；待处理行有暖色底与「待审批」标签；未置顶的图钉弱化", async () => {
+test("任务卡片（与桌面抽屉一致）：待处理行有暖色底与「待审批」标签，进行中 / 新回复行内展示状态点，未置顶的图钉弱化；侧栏任务视图保留 7px 分组色点", async () => {
   const { state } = setup();
   state.agents = [
     agent("h1", "p1", { requiresAttention: true, attentionReason: "permission", title: "Approve deploy" }),
@@ -1056,9 +1199,8 @@ test("任务卡片：7px 状态色点替代线框图标；待处理行有暖色�
   ];
   const renderer = render(companionPanel({ tab: fakeTab({ open: { usage: false, tasks: true, hongguo: false, emby: false } }) }).element());
   await act(async () => {});
-  const dots = renderer.root.findAll((node) => node.type === "View" && typeof node.props.testID === "string" && node.props.testID.startsWith("task-dot-"));
-  assert.deepEqual(dots.map((node) => node.props.testID), ["task-dot-pending", "task-dot-running", "task-dot-done"]);
-  assert.ok(dots.every((node) => node.props.style.width === 7 && node.props.style.height === 7));
+  const statusDots = renderer.root.findAll((node) => node.type === "View" && typeof node.props.testID === "string" && node.props.testID.startsWith("task-status-"));
+  assert.deepEqual(statusDots.map((node) => node.props.testID), ["task-status-asking", "task-status-running"]);
   assert.equal(renderer.root.findAll((node) => node.props.testID === "task-pending-tint" && node.type === "View").length, 1, "只有待处理行有暖色底");
   assert.ok(texts(renderer).includes("badge.permission"));
   const pins = renderer.root.findAll((node) => node.type === "Pressable" && (node.props.accessibilityLabel === "tasks.pin" || node.props.accessibilityLabel === "tasks.unpin"));
@@ -1066,16 +1208,20 @@ test("任务卡片：7px 状态色点替代线框图标；待处理行有暖色�
   const pinIcons = pins.map((node) => node.findByType("Icon").props);
   assert.equal(pinIcons[2].color, "#accent", "只有已置顶的图钉用强调色");
   assert.ok(pinIcons.every((icon) => icon.size <= 13));
-  // 分组标题不再带图标。
-  const header = renderer.root.findAll((node) => node.type === "View" && node.props.testID === "tasks-group-pending")[0];
-  assert.equal(header.children[0].findAllByType("Icon").length, 0);
   act(() => renderer.unmount());
+
+  // 侧栏任务视图保留 7px 分组色点，分组标题不带图标。
+  const { props } = sidebarProps();
+  const sidebar = render(React.createElement(TasksView, props));
+  const dots = sidebar.root.findAll((node) => node.type === "View" && typeof node.props.testID === "string" && node.props.testID.startsWith("task-dot-"));
+  assert.deepEqual(dots.map((node) => node.props.testID), ["task-dot-pending", "task-dot-running", "task-dot-done"]);
+  assert.ok(dots.every((node) => node.props.style.width === 7 && node.props.style.height === 7));
+  act(() => sidebar.unmount());
 });
 
 // ---------- 侧栏工作区行左侧任务色竖条 / 任务视图色带（与抽屉看板共用同一份数据源） ----------
 
 const { createTaskBoardStore } = await import("../client/task-board-store.ts");
-const { ADDED_KEY, TASK_COLORS, TASK_COLOR_KEY, taskColorIndex } = await import("../client/drawer-tasks.ts");
 const { TASK_STRIPE_WIDTH } = await import("../client/tasks-view.tsx");
 
 const boardIso = (minutes) => new Date(Date.UTC(2026, 11, 6, 9, 0) + minutes * 60_000).toISOString();

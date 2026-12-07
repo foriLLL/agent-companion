@@ -52,7 +52,7 @@ export default function contribute(client: PluginClientContext): PluginCleanup {
   if (sidebarBars) cleanups.push(() => sidebarBars.dispose());
 
   if (web) {
-    const stopDrawer = startCompanionDrawer(client, { bridge, jumpScreenId: JUMP_SCREEN_ID, taskStore });
+    const stopDrawer = startCompanionDrawer(client, { bridge, jumpScreenId: JUMP_SCREEN_ID, taskStore, sidebarBars });
     if (stopDrawer) cleanups.push(stopDrawer);
   }
 

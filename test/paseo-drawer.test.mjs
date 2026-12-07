@@ -28,12 +28,15 @@ import {
   BAR_STYLE_ID_PREFIX,
   MAX_BAR_SEGMENTS,
   SIDEBAR_ROW_PREFIX,
+  TAB_MARK,
+  TAB_PREFIX,
   barBackground,
   barColorToken,
   createSidebarTaskBars,
   normalizeBarColors,
   sidebarBarsCss,
-  sidebarRowKey
+  sidebarRowKey,
+  tabColorToken
 } from "../packages/companion-core/src/drawer/sidebar-bars.mjs";
 
 // ---------- 假 DOM ----------
@@ -966,10 +969,19 @@ function sidebarEnv() {
     nav.append(node);
     return node;
   };
+  const tab = (agentId) => {
+    const node = env.doc.createElement("div");
+    node.nodeType = 1;
+    node.setAttribute("data-testid", `${TAB_PREFIX}${agentId}`);
+    node.matches = (selector) => matchesSimple(node, selector);
+    node.querySelector = (selector) => select(node, selector)[0] ?? null;
+    nav.append(node);
+    return node;
+  };
   const companionAttrs = () => descendants(env.doc.documentElement)
     .flatMap((node) => [...node.attributes.keys()].filter((name) => name.startsWith("data-companion")));
   const barStyles = () => env.doc.querySelectorAll(`style[id^="${BAR_STYLE_ID_PREFIX}"]`);
-  return { env, nav, row, companionAttrs, barStyles };
+  return { env, nav, row, tab, companionAttrs, barStyles };
 }
 
 test("侧栏竖条：键与 Paseo 行 testID 一致（serverId:workspaceId），颜色校验、限段、样式为 3px 宽的 ::before 竖条", () => {
@@ -1103,4 +1115,50 @@ test("侧栏竖条卸载零残留：撤掉全部 data-companion-* 属性、样�
   assert.ok(env.observers.every((observer) => !observer.active), "观察器全部断开");
   assert.equal(env.win.__agentCompanionSidebarBars, undefined, "全局登记表随最后一个实例删除");
   second.dispose();
+});
+
+test("顶部 Agent Tab 上色（方案 A）：命中 workspace-tab-agent_<id> 贴底部 2px 细条 + 淡色微光，改色 / 移出 / 重绘补画 / 卸载零残留", () => {
+  assert.equal(tabColorToken("#EE6B8F"), "ee6b8f");
+  assert.equal(tabColorToken("not-a-color"), null);
+  const css = sidebarBarsCss([], ["ee6b8f", "3fb37f"]);
+  assert.match(css, /\[data-companion-mark="task-tab"\]\{position:relative;background-image:linear-gradient/);
+  assert.match(css, /\[data-companion-mark="task-tab"\]::after\{content:"";position:absolute;left:7px;right:7px;bottom:1px;height:2px;/);
+  assert.match(css, /\[data-companion-mark="task-tab"\]\[data-companion-color="ee6b8f"\]\{--agent-companion-tab:#ee6b8f\}/);
+
+  const { env, nav, tab, companionAttrs, barStyles } = sidebarEnv();
+  const t1 = tab("agent-1");
+  const t2 = tab("agent-2");
+  const bars = createSidebarTaskBars({ document: env.doc, window: env.win });
+
+  bars.setTabs([["agent-1", "#ee6b8f"], ["agent-2", "#3fb37f"]]);
+  assert.equal(bars.tabSize, 2);
+  env.flushFrames();
+  assert.equal(t1.getAttribute(BAR_MARK_ATTR), TAB_MARK);
+  assert.equal(t1.getAttribute(BAR_COLOR_ATTR), "ee6b8f");
+  assert.equal(t2.getAttribute(BAR_COLOR_ATTR), "3fb37f");
+  assert.equal(barStyles().length, 1);
+
+  // 相同映射再 setTabs 不排帧。
+  bars.setTabs([["agent-1", "#EE6B8F"], ["agent-2", "#3fb37f"]]);
+  assert.equal(env.frames.size, 0, "Tab 颜色未变不重画");
+
+  // 改色与移出。
+  bars.setTabs([["agent-1", "#a07ae8"]]);
+  bars.flush();
+  assert.equal(t1.getAttribute(BAR_COLOR_ATTR), "a07ae8");
+  assert.equal(t2.hasAttribute(BAR_MARK_ATTR), false, "移出看板的 Tab 撤掉颜色");
+
+  // 切换工作区后 Tab 节点重挂：MutationObserver 自动补画。
+  const observer = env.observers.find((item) => item.active);
+  assert.ok(observer);
+  nav.replaceChildren();
+  const t1Fresh = tab("agent-1");
+  observer.callback([{ type: "childList", addedNodes: [t1Fresh] }]);
+  assert.equal(env.frames.size, 1);
+  env.flushFrames();
+  assert.equal(t1Fresh.getAttribute(BAR_COLOR_ATTR), "a07ae8");
+
+  bars.dispose();
+  assert.deepEqual(companionAttrs(), [], "卸载后 Tab 不留任何属性");
+  assert.equal(barStyles().length, 0);
 });

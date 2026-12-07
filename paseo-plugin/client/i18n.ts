@@ -54,6 +54,8 @@ export const messages = defineTranslations({
         more: "Show {{count}} more",
         less: "Show less",
         nextShort: "Next pending",
+        unread: "New reply",
+        loadFailed: "Couldn't load tasks. Retrying…",
       },
       badge: {
         title: "Agent status",
@@ -150,6 +152,8 @@ export const messages = defineTranslations({
         more: "再显示 {{count}} 个",
         less: "收起",
         nextShort: "下一个待处理",
+        unread: "新回复",
+        loadFailed: "读取任务失败，正在重试…",
       },
       badge: {
         title: "Agent 状态",

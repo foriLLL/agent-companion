@@ -49,7 +49,7 @@ export function sidebarRowKey(hostId, workspaceId) {
 }
 /** 侧栏任务色竖条替身：记下每行键当前的颜色，dispose 记一笔；入口测试检查「网页端建、原生端不建、停止时撤掉」。 */
 export function startSidebarTaskBars() {
-  const record = { rows: new Map(), calls: [], disposed: false };
+  const record = { rows: new Map(), tabs: new Map(), calls: [], tabCalls: [], disposed: false };
   (globalThis.__SIDEBAR_BARS__ ??= []).push(record);
   return {
     set(key, colors) {
@@ -57,13 +57,23 @@ export function startSidebarTaskBars() {
       if (colors?.length) record.rows.set(key, [...colors]);
       else record.rows.delete(key);
     },
+    setTabs(entries) {
+      const list = [...(entries ?? [])];
+      record.tabCalls.push(list);
+      record.tabs.clear();
+      for (const [id, color] of list) if (color) record.tabs.set(id, color);
+    },
     flush() {},
     get size() {
       return record.rows.size;
     },
+    get tabSize() {
+      return record.tabs.size;
+    },
     dispose() {
       record.disposed = true;
       record.rows.clear();
+      record.tabs.clear();
     },
   };
 }
