@@ -5,7 +5,7 @@ import { EventEmitter } from "node:events";
 import { PassThrough } from "node:stream";
 import { codexCliCandidates, normalizeCodexRateLimits, readCodexRateLimits, resolveCodexCli } from "../cards/usage/codex-usage.mjs";
 import { createService, resolveProxyPort } from "../cards/usage/service.mjs";
-import { antigravityGroupLabel, antigravityWindowLabel, failedUsageData, remainingColor, remainingTone, resetText, shortResetText, shouldUseCompactGrid, shouldUseRings, usageSections, windowLabel } from "../cards/usage/renderer.mjs";
+import { antigravityGroupLabel, antigravityWindowLabel, barResetText, failedUsageData, remainingColor, remainingTone, resetText, shortResetText, shouldUseCompactGrid, shouldUseRings, usageSections, windowLabel } from "../cards/usage/renderer.mjs";
 import { createAntigravityHostApi } from "../src/renderer/adapters/antigravity-host-api.mjs";
 
 // 假的 `codex app-server`：按行读 JSON-RPC 请求，按脚本回包，记录收到的方法。
@@ -289,6 +289,18 @@ test("圆环下的重置时间用短写法", () => {
   assert.equal(shortResetText(at(120), now), "2h 后");
   assert.equal(shortResetText(new Date(2026, 11, 1, 4, 8).getTime() / 1000, now), "12/1 04:08");
   assert.equal(shortResetText(undefined, now), "");
+});
+
+test("0% 用完时仍优先显示重置时间，缺少重置时间才兜底「已用完」", () => {
+  const now = new Date(2026, 10, 24, 10, 0).getTime();
+  const resetsAt = (now + 110 * 60_000) / 1000;
+  assert.equal(barResetText({ remaining: 0, resetsAt }, now, { compact: true }), "1h50m 后");
+  assert.equal(barResetText({ remaining: 0, resetsAt }, now, { compact: false }), "1 小时 50 分后重置");
+  assert.equal(barResetText({ remaining: 0, resetsAt }, now, { compact: true, locale: "en" }), "in 1h50m");
+  assert.equal(barResetText({ remaining: 0, resetsAt: null }, now, { compact: true }), "已用完");
+  assert.equal(barResetText({ remaining: 0, resetsAt: null }, now, { compact: true, locale: "en" }), "Depleted");
+  assert.equal(barResetText({ remaining: 100, resetsAt }, now, { compact: true }), "未使用");
+  assert.equal(barResetText({ remaining: 0, resetsAt, disabled: true }, now, { compact: true }), "不可用");
 });
 
 test("额度展示方式：无分组且不超过两个窗口用全宽细条，多分组或多窗口用紧凑两列", () => {

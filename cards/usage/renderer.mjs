@@ -117,6 +117,17 @@ export function shortResetText(resetsAt, now = Date.now(), locale = "zh-CN") {
   return `${at.getMonth() + 1}/${at.getDate()} ${String(at.getHours()).padStart(2, "0")}:${String(at.getMinutes()).padStart(2, "0")}`;
 }
 
+// 单条进度条的副文案：不可用 / 100% 未使用；其余（含 0% 已用完）优先展示重置时间，只有在拿不到重置时间时才对 0% 兜底显示「已用完」。
+export function barResetText(item, now = Date.now(), { compact = false, locale = "zh-CN" } = {}) {
+  const t = createTranslator(locale);
+  const remaining = item?.disabled ? null : item?.remaining;
+  if (item?.disabled) return t("不可用", "Unavailable");
+  if (remaining === 100) return t("未使用", "Unused");
+  const reset = compact ? shortResetText(item?.resetsAt, now, locale) : resetText(item?.resetsAt, now, locale);
+  if (reset) return reset;
+  return remaining === 0 ? t("已用完", "Depleted") : "";
+}
+
 function agoText(fetchedAt, now = Date.now(), locale = "zh-CN") {
   const en = locale === "en";
   const minutes = Math.floor((now - fetchedAt) / 60_000);
@@ -277,8 +288,7 @@ export function mount({ root, rpc, effects, signal, host, setHeader, isVisible, 
     const node = el("div", "bar");
     const remaining = item.disabled ? null : item.remaining;
     node.dataset.tone = item.disabled ? "off" : remainingTone(remaining);
-    const reset = item.disabled ? t("不可用", "Unavailable") : remaining === 100 ? t("未使用", "Unused") : remaining === 0 ? t("已用完", "Depleted")
-      : (compact ? shortResetText(item.resetsAt, now, locale) : resetText(item.resetsAt, now, locale));
+    const reset = barResetText(item, now, { compact, locale });
     const head = el("div", "bar-head");
     head.append(el("span", "bar-name", item.label), el("span", "bar-reset", reset),
       el("span", "bar-pct", item.disabled || remaining === null ? "—" : `${remaining}%`));
