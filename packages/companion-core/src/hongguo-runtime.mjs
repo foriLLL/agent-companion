@@ -46,16 +46,18 @@ function safeRelative(path) {
   return normalized;
 }
 
+// 每项是 [内嵌清单里的键（POSIX 路径）, 本机文件系统路径, 内容]。
 function decodedFiles(value) {
   return Object.entries(value.files)
     .sort(([a], [b]) => a.localeCompare(b))
-    .map(([relative, encoded]) => [safeRelative(relative), brotliDecompressSync(Buffer.from(encoded, "base64"))]);
+    .map(([key, encoded]) => [key, safeRelative(key), brotliDecompressSync(Buffer.from(encoded, "base64"))]);
 }
 
-// 与解压时同一种摘要：相对路径 + NUL + 内容，按路径排序。
+// 与构建时同一种摘要：清单键 + NUL + 内容，按键排序。键用构建时的 POSIX 写法（dist/wasm_exec.js），
+// 不能用 normalize 后的本机路径：Windows 上会变成 dist\wasm_exec.js，摘要就永远对不上。
 function digestOf(entries) {
   const digest = createHash("sha256");
-  for (const [relative, bytes] of entries) digest.update(relative).update("\0").update(bytes);
+  for (const [key, , bytes] of entries) digest.update(key).update("\0").update(bytes);
   return digest.digest("hex").slice(0, 16);
 }
 
@@ -65,9 +67,9 @@ async function isComplete(dir, value) {
   try {
     if ((await readFile(join(dir, COMPLETE_MARKER), "utf8")).trim() !== value.hash) return false;
     const entries = [];
-    for (const relative of Object.keys(value.files).sort((a, b) => a.localeCompare(b))) {
-      const path = safeRelative(relative);
-      entries.push([path, await readFile(join(dir, path))]);
+    for (const key of Object.keys(value.files).sort((a, b) => a.localeCompare(b))) {
+      const path = safeRelative(key);
+      entries.push([key, path, await readFile(join(dir, path))]);
     }
     return digestOf(entries) === value.hash;
   } catch {
@@ -95,8 +97,8 @@ export async function ensureHongguoRuntime({ baseDir = defaultHongguoRuntimeBase
     try {
       const entries = decodedFiles(value);
       if (digestOf(entries) !== value.hash) throw new Error("红果运行时内容校验失败");
-      for (const [relative, bytes] of entries) {
-        const target = join(temporary, relative);
+      for (const [, path, bytes] of entries) {
+        const target = join(temporary, path);
         await mkdir(dirname(target), { recursive: true });
         await writeFile(target, bytes, { mode: 0o644 });
       }

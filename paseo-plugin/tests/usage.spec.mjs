@@ -6,7 +6,7 @@ import { createCodexUsageService } from "@agent-companion/companion-core/server"
 import contribute from "../index.server.ts";
 import { createCoreLoader } from "../server/core-loader.ts";
 import { AUTO_REFRESH_COOLDOWN_MS, fromCodexSnapshot, fromPaseoProvider, fromPaseoProviders, LOCAL_CODEX_KEY, mergeUsage, UsageHub, windowLabel } from "../server/usage.ts";
-import { countNotFetched, createCliUsageRefresher, paseoCliCommand, UsageCliError } from "../server/usage-cli.ts";
+import { countNotFetched, createCliUsageRefresher, execTarget, paseoCliCommand, UsageCliError } from "../server/usage-cli.ts";
 import { usageCardData } from "../client/usage-card-data.ts";
 import { DEFAULT_SETTINGS, usageRpc } from "../shared/contracts.ts";
 import {
@@ -716,30 +716,43 @@ test("usage-cli：命令固定为 PASEO_CLI usage [--refresh] --json，继承 da
   assert.equal(paseoCliCommand({ PASEO_CLI: "relative/paseo" }, () => true), "paseo", "只接受绝对路径");
 });
 
+test("usage-cli：Windows 上 .cmd / .bat 与 PATH 上的裸命令经 cmd.exe 执行，带空格的路径加引号", () => {
+  assert.deepEqual(execTarget("/usr/local/bin/paseo", "darwin"), { file: "/usr/local/bin/paseo", shell: false });
+  assert.deepEqual(execTarget("paseo", "linux"), { file: "paseo", shell: false });
+  assert.deepEqual(execTarget("paseo", "win32"), { file: "paseo", shell: true }, "按 PATHEXT 找到 paseo.cmd");
+  assert.deepEqual(execTarget("C:\\Paseo\\paseo.exe", "win32"), { file: "C:\\Paseo\\paseo.exe", shell: false });
+  assert.deepEqual(execTarget("C:\\Paseo\\paseo.CMD", "win32"), { file: "C:\\Paseo\\paseo.CMD", shell: true });
+  assert.deepEqual(execTarget("C:\\Users\\Jane Doe\\paseo.cmd", "win32"), { file: '"C:\\Users\\Jane Doe\\paseo.cmd"', shell: true });
+});
+
 test("usage-cli：真实子进程——找不到命令、非零退出、超时、取消都报固定文案，不带原始输出", async () => {
   const { mkdtemp, writeFile, chmod, rm } = await import("node:fs/promises");
   const { tmpdir } = await import("node:os");
   const { join } = await import("node:path");
   const dir = await mkdtemp(join(tmpdir(), "agent-companion-usage-cli-"));
   try {
-    const script = async (name, body) => {
-      const path = join(dir, name);
-      await writeFile(path, `#!/bin/sh\n${body}\n`);
-      await chmod(path, 0o755);
+    // Windows 不能直接执行 sh 脚本：同样的行为写成 .cmd（经 cmd.exe 执行，与生产里 paseo.cmd 走同一条路径）。
+    const windows = process.platform === "win32";
+    const script = async (name, sh, cmd) => {
+      const path = join(dir, windows ? name.replace(/\.sh$/, ".cmd") : name);
+      await writeFile(path, windows ? `@echo off\r\n${cmd}\r\n` : `#!/bin/sh\n${sh}\n`);
+      if (!windows) await chmod(path, 0o755);
       return path;
     };
+    // 子进程环境是空的（env: {}），Windows 上用绝对路径调 ping 当 sleep。
+    const ping = `"${join(process.env.SystemRoot ?? "C:\\Windows", "System32", "ping.exe")}" -n 3 127.0.0.1 >nul 2>nul`;
     const missing = createCliUsageRefresher({ command: join(dir, "nope"), env: {} });
     await assert.rejects(missing.probe(new AbortController().signal), (error) => error.code === "CLI_NOT_FOUND" && !error.message.includes(dir));
-    const failing = createCliUsageRefresher({ command: await script("fail.sh", `echo "${SECRET}" >&2; exit 3`), env: {} });
+    const failing = createCliUsageRefresher({ command: await script("fail.sh", `echo "${SECRET}" >&2; exit 3`, `echo ${SECRET} 1>&2\r\nexit /b 3`), env: {} });
     await assert.rejects(failing.refresh(new AbortController().signal), (error) => error.code === "CLI_FAILED" && !error.message.includes("SYNTHETIC"));
-    const hanging = await script("hang.sh", "sleep 5");
+    const hanging = await script("hang.sh", "sleep 5", ping);
     const slow = createCliUsageRefresher({ command: hanging, env: {}, timeoutMs: 100 });
     await assert.rejects(slow.probe(new AbortController().signal), (error) => error.code === "CLI_TIMEOUT");
     const controller = new AbortController();
     const cancelled = createCliUsageRefresher({ command: hanging, env: {}, timeoutMs: 10_000 }).refresh(controller.signal);
     setTimeout(() => controller.abort(), 50);
     await assert.rejects(cancelled, (error) => error.code === "CLI_ABORTED");
-    const ok = createCliUsageRefresher({ command: await script("ok.sh", `[ "$1 $2" = "usage --json" ] && echo '[{"report":{"status":"not_fetched"}}]'`), env: {} });
+    const ok = createCliUsageRefresher({ command: await script("ok.sh", `[ "$1 $2" = "usage --json" ] && echo '[{"report":{"status":"not_fetched"}}]'`, `if "%1 %2"=="usage --json" echo [{"report":{"status":"not_fetched"}}]`), env: {} });
     assert.equal(await ok.probe(new AbortController().signal), 1);
   } finally {
     await rm(dir, { recursive: true, force: true });
