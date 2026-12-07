@@ -4,6 +4,8 @@
 
 ## Unreleased
 
+## 0.7.1 - 2026-12-07
+
 - 任务看板悬停 Trace：看板刷新时只替换真正变化的任务行，没变的行留在原地；同一任务再次触发 pointerenter（条目被重建或重新插入）时接着原来的倒计时。修复 Agent 流式运行、看板每几百毫秒刷新一次时浮层一直打不开的问题。
 - Paseo 插件「伴侣」面板（手机 / React Native）的额度卡片与抽屉 HTML 卡片对齐：进度条按剩余比例从绿经琥珀到红渐变（与 HTML 卡片的 `color-mix(in oklch)` 结果逐值一致，亮 / 暗主题各一套），分组标题前显示 provider 图标（OpenAI、Claude 用宿主 Icon 的内联 SVG，Antigravity 用官方 PNG）。
 
