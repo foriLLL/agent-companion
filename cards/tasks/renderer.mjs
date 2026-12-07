@@ -84,6 +84,18 @@ export function boardDisplayOrder(tasks) {
   return tasks.map((task, index) => ({ task, index }))
     .sort((a, b) => rankOf(a.task) - rankOf(b.task) || a.index - b.index).map(({ task }) => task);
 }
+// 把列表的子节点排成 nodes 的顺序，只动不在位的节点：没变的条目留在原地。
+// 不能整体 replaceChildren：被移出再插回的条目会让浏览器对鼠标下的条目重新派发 pointerenter，
+// 看板一刷新悬停计时就从头开始（流式更新频繁时浮层永远等不到）。
+export function placeChildren(parent, nodes) {
+  // 先摘掉不再需要的旧节点，免得它们挡在中间，把后面没变的条目也挤得挪一次。
+  const keep = new Set(nodes);
+  for (const child of [...parent.children]) if (!keep.has(child)) child.remove();
+  nodes.forEach((node, index) => {
+    const at = parent.children[index];
+    if (at !== node) parent.insertBefore(node, at ?? null);
+  });
+}
 // 「跳到下一个需要处理的」候选：按紧急程度分组（没看过的提问 / 中断 → 没看过的新回复 → 看过但还在等你的），组内按看板顺序。
 export function waitingOrder(ordered) {
   return [0, 1, 2].flatMap((level) => ordered.filter((task) => urgencyOf(task) === level));
@@ -767,7 +779,7 @@ ${TRACE_STYLE}
       node.dataset.key = key;
       return node;
     });
-    if (nodes.length !== list.children.length || nodes.some((node, index) => list.children[index] !== node)) list.replaceChildren(...nodes);
+    placeChildren(list, nodes);
     // 条目重建后把浮层的锚点换到新节点上；任务已移出就关掉浮层。
     if (peekItem && !peekItem.isConnected) {
       const next = nodes.find((node) => node.dataset.id === peekItem.dataset.id);
@@ -867,7 +879,9 @@ ${TRACE_STYLE}
   }
 
   // 悬停在任务上一会儿，在看板左侧弹出这个会话的 Trace；鼠标移进浮层不关，离开后稍等再关。
-  function cancelPeek() { peekTimer?.(); peekTimer = null; }
+  // peekTimer 同时用于「等着打开」和「等着关闭」；peekPending 记着正在等着打开的是哪个任务。
+  let peekPending = null;
+  function cancelPeek() { peekTimer?.(); peekTimer = null; peekPending = null; }
   function closePeek() {
     cancelPeek();
     peekItem?.removeAttribute("data-peek");
@@ -906,12 +920,22 @@ ${TRACE_STYLE}
   // 宿主没有会话 Trace（threads.trace === false，如 Paseo）时不弹悬停浮层。
   const peekEnabled = threads?.trace !== false;
   function hoverPeek(task, item) {
-    cancelPeek();
     if (!peekEnabled) return;
+    const id = item.dataset.id;
+    // 同一个任务又收到 pointerenter（条目被刷新重建、重新插入后浏览器会再派发一次）：接着原来的倒计时，不从头等。
+    if (peekPending === id) return;
+    cancelPeek();
     // 浮层已经开着时，在条目间移动直接切换，不再等待。
     if (peekItem && peekItem !== item) { openPeek(task, item); return; }
     if (peekItem === item) return;
-    peekTimer = effects.timeout(() => { peekTimer = null; openPeek(task, item); }, PEEK_OPEN_MS);
+    peekPending = id;
+    peekTimer = effects.timeout(() => {
+      peekTimer = null;
+      peekPending = null;
+      // 等待期间条目可能被重建：按 id 找现在的节点，并且鼠标还停在它上面才打开。
+      const node = [...list.children].find((child) => child.dataset.id === id);
+      if (node?.matches(":hover")) openPeek(taskFor(id) ?? task, node);
+    }, PEEK_OPEN_MS);
   }
 
   // item 是看板里被点的条目，液流从它的图标流向侧栏；键盘切换没有起点，只保留侧栏落点高亮。
