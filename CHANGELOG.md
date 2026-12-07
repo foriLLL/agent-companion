@@ -4,6 +4,8 @@
 
 ## Unreleased
 
+## 0.7.3 - 2026-12-07
+
 - Paseo 插件（iPhone / 移动端与桌面端任务看板统一）：移动端「伴侣」面板的任务卡片直接复用桌面端抽屉的 `drawer-tasks` 看板引擎（同一套 `tasksAutoAdd`、自定义重命名 `taskName`、颜色、置顶、移出与平铺稳定排序），侧栏「任务」视图也优先显示自定义重命名，并开放移动端设置里的「自动显示活跃会话」开关，两端任务看板完全同步。
 - Paseo 插件（顶部 Agent Tab 同步看板颜色）：桌面 / 网页端在已上看板的 Agent Tab（`workspace-tab-agent_<id>`）底部贴上与任务看板一致的 2px 圆角彩色细条与柔和同色微光，改色 / 加入 / 移出 / 切换工作区实时同步，卸载零残留。
 - Paseo 插件（子 Agent 与后台任务状态聚合）：当父任务自身 `idle` 但派发了运行中或待审批的子 Agent（沿 `parentAgentId` / `labels["paseo.parent-agent-id"]` 支持多层嵌套）或后台任务（`backgroundWork.count > 0`）时，看板保持「进行中」或提升为「待确认」并在第二行展示子任务名称 / 数量，Mac 与 iPhone 同步生效。
