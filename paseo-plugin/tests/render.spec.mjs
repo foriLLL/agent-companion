@@ -24,6 +24,7 @@ const { COMPANION_PANEL_ID } = await import("../client/header-buttons.ts");
 const { default: contributeClient } = await import("../index.client.tsx");
 const { COMPANION_ICON } = await import("../shared/brand-icon.ts");
 const { findSvgIconProblem } = await import("@getpaseo/plugin");
+const { remainingBarColor } = await import("../client/usage-format.ts");
 
 const theme = { colors: new Proxy({}, { get: (_target, key) => `#${String(key)}` }) };
 const layout = { compact: false, platform: "web" };
@@ -589,7 +590,11 @@ test("伴侣面板（手机原生端）：额度 → 任务上下堆叠，零媒
   assert.ok(shown.some((text) => text.startsWith("usage.resetsIn")));
   const fill = renderer.root.find((node) => node.type === "View" && node.props.testID === "usage-bar-fill");
   assert.equal(fill.props.style.width, "25%");
-  assert.equal(fill.props.style.backgroundColor, "#statusWarning", "剩余 25% 用警告色");
+  assert.equal(fill.props.style.backgroundColor, remainingBarColor(25, false), "进度条按剩余量从绿到红渐变（25% 偏橙红）");
+  assert.equal(fill.props.style.backgroundColor, "#e6752c");
+  // 数字仍按档位着色：剩余 25% 用警告色。
+  const pct = renderer.root.find((node) => node.type === "Text" && node.props.accessibilityLabel === `usage.remaining ${JSON.stringify({ pct: 25 })}`);
+  assert.equal(pct.props.style.color, "#statusWarning");
   act(() => renderer.unmount());
   globalThis.__RN_OS__ = "web";
 });
@@ -1009,7 +1014,13 @@ test("额度卡片：空 provider 不渲染；单账号隐藏邮箱、同名多�
   assert.deepEqual(cells, ["100%", "48%", "48%", "48%", "48%"]);
   const fills = renderer.root.findAll((node) => node.type === "View" && node.props.testID === "usage-bar-fill");
   assert.ok(fills.every((node) => node.props.style.height === 3), "3px 细进度条");
-  assert.equal(fills.at(-1).props.style.backgroundColor, "#statusDanger", "剩余 5% 用危险色");
+  assert.equal(fills.at(-1).props.style.backgroundColor, remainingBarColor(5, false), "剩余 5% 接近红色");
+  // provider 图标：Codex 是 OpenAI 的内联 SVG（经宿主 Icon，校验通过），认不出的 provider（gemini）不画。
+  const logos = renderer.root.findAll((node) => typeof node.type === "string" && typeof node.props.testID === "string" && node.props.testID.startsWith("usage-brand-")).map((node) => node.props.testID);
+  assert.deepEqual(logos, ["usage-brand-openai"]);
+  const brandIcon = renderer.root.find((node) => node.type === "Icon" && node.props.icon?.svg);
+  assert.equal(findSvgIconProblem(brandIcon.props.icon.svg), null);
+  assert.equal(brandIcon.props.color, "#foreground");
   act(() => renderer.unmount());
 
   // 同名两个账号：各自显示截短的邮箱副标题。

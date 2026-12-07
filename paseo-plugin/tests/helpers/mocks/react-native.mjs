@@ -10,6 +10,7 @@ const host = (name) => {
 export const View = host("View");
 export const Text = host("Text");
 export const Pressable = host("Pressable");
+export const Image = host("Image");
 export const Platform = {
   get OS() {
     return globalThis.__RN_OS__ ?? "web";

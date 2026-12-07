@@ -1,7 +1,9 @@
 import { useRpc, useTranslation } from "@getpaseo/plugin/client";
 import { useCallback, useEffect, useRef, useState } from "react";
-import { Text, View } from "react-native";
+import { Icon } from "@getpaseo/plugin/client/ui";
+import { Image, Text, View } from "react-native";
 import { type UsageProvider, type UsageResult, type UsageWindow, usageRpc } from "../shared/contracts.ts";
+import { ANTIGRAVITY_PNG, BRAND_SVG, providerBrand } from "./brand-icons.ts";
 import { CompanionSection, SectionIconButton, type Theme } from "./companion-section.tsx";
 import { messages } from "./i18n.ts";
 import {
@@ -10,8 +12,10 @@ import {
   duplicateNames,
   formatBalanceText,
   formatShortDuration,
+  isDarkSurface,
   isDisplayableProvider,
   minutesSince,
+  remainingBarColor,
   remainingPct,
   resetInMs,
   shortenAccount,
@@ -165,6 +169,22 @@ function Chip({ text, theme, danger }: { text: string; theme: Theme; danger?: bo
   );
 }
 
+/** provider 图标（14px）：OpenAI / Claude 用宿主 Icon 画内联 SVG，Antigravity 用官方 PNG；认不出的不画。 */
+function BrandLogo({ id, color }: { id: string; color: string }) {
+  const brand = providerBrand(id);
+  if (brand === "antigravity") {
+    return <Image testID="usage-brand-antigravity" accessibilityIgnoresInvertColors source={{ uri: ANTIGRAVITY_PNG }} style={{ width: 14, height: 14, borderRadius: 3, flexShrink: 0 }} />;
+  }
+  if (brand === "openai" || brand === "claude") {
+    return (
+      <View testID={`usage-brand-${brand}`} style={{ width: 14, height: 14, flexShrink: 0 }}>
+        <Icon icon={{ svg: BRAND_SVG[brand] }} size={14} color={color} />
+      </View>
+    );
+  }
+  return null;
+}
+
 function ProviderBlock({ provider, showAccount, theme, now, locale }: { provider: UsageProvider; showAccount: boolean; theme: Theme; now: number; locale: string }) {
   const { t } = useTranslation(messages);
   const colors = theme.colors;
@@ -175,6 +195,7 @@ function ProviderBlock({ provider, showAccount, theme, now, locale }: { provider
   return (
     <View testID={`usage-provider-${provider.key}`} style={{ borderRadius: 10, padding: 10, gap: 8, backgroundColor: colors.surface0 }}>
       <View style={{ flexDirection: "row", alignItems: "center", gap: 5 }}>
+        <BrandLogo id={provider.id} color={colors.foreground} />
         <Text numberOfLines={1} style={{ flexShrink: 1, color: colors.foreground, fontSize: 12.5, fontWeight: "600" }}>
           {name}
         </Text>
@@ -227,6 +248,8 @@ function WindowCell({ quota, grid, theme, now, locale }: { quota: UsageWindow; g
   const remaining = remainingPct(quota);
   const level = usageLevel(quota);
   const color = levelColor(theme, level);
+  // 进度条按剩余量从绿到红渐变（与抽屉 HTML 卡片一致）；数字仍按档位只在偏低时着色。
+  const barColor = remainingBarColor(remaining, isDarkSurface(theme.colors.surface0)) ?? color;
   const resetIn = resetInMs(quota, now);
   const muted = theme.colors.foregroundMuted;
   return (
@@ -249,7 +272,7 @@ function WindowCell({ quota, grid, theme, now, locale }: { quota: UsageWindow; g
       >
         <View
           testID="usage-bar-fill"
-          style={{ height: 3, width: `${remaining ?? 0}%`, borderRadius: 999, backgroundColor: color, opacity: level === "ok" ? 0.7 : 1 }}
+          style={{ height: 3, width: `${remaining ?? 0}%`, borderRadius: 999, backgroundColor: barColor }}
         />
       </View>
       {resetIn !== null ? (

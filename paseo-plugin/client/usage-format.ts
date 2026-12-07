@@ -197,3 +197,86 @@ export function compactWindowLabel(label: string, locale: string): string {
   for (const [pattern, replacement] of ZH_WINDOW_WORDS) text = text.replace(pattern, replacement);
   return text.replace(/\s+/g, " ").trim();
 }
+
+// ---------- 进度条颜色：剩余越多越绿，越少越红（与抽屉 HTML 卡片 cards/usage/renderer.mjs 的 remainingColor 同一套） ----------
+
+/** 与 HTML 卡片的 --bar-good / --bar-mid / --bar-low 一致（light-dark 两套）。 */
+export const BAR_PALETTE = {
+  light: { good: "#36ad74", mid: "#e09a2a", low: "#e0514c" },
+  dark: { good: "#3aa572", mid: "#cf9238", low: "#d05550" },
+} as const;
+
+type Rgb = readonly [number, number, number];
+
+function parseColor(color: string): Rgb | null {
+  const value = color.trim().toLowerCase();
+  const hex = /^#([0-9a-f]{3}|[0-9a-f]{6})(?:[0-9a-f]{2})?$/.exec(value);
+  if (hex) {
+    const digits = hex[1]!.length === 3 ? [...hex[1]!].map((c) => c + c).join("") : hex[1]!;
+    return [0, 2, 4].map((at) => Number.parseInt(digits.slice(at, at + 2), 16)) as unknown as Rgb;
+  }
+  const rgb = /^rgba?\(\s*([\d.]+)[\s,]+([\d.]+)[\s,]+([\d.]+)/.exec(value);
+  return rgb ? [Number(rgb[1]), Number(rgb[2]), Number(rgb[3])] : null;
+}
+
+/** 背景色是不是暗色（相对亮度 < 0.4）；读不出时按亮色。 */
+export function isDarkSurface(color: string): boolean {
+  const rgb = parseColor(color);
+  if (!rgb) return false;
+  const [r, g, b] = rgb.map((c) => toLinear(c / 255));
+  return 0.2126 * r! + 0.7152 * g! + 0.0722 * b! < 0.4;
+}
+
+const toLinear = (c: number) => (c <= 0.04045 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4);
+const fromLinear = (c: number) => (c <= 0.0031308 ? c * 12.92 : 1.055 * c ** (1 / 2.4) - 0.055);
+
+/** sRGB → OKLCH（L, C, H°）。 */
+function toOklch(rgb: Rgb): [number, number, number] {
+  const [r, g, b] = rgb.map((c) => toLinear(c / 255)) as [number, number, number];
+  const l = Math.cbrt(0.4122214708 * r + 0.5363325363 * g + 0.0514459929 * b);
+  const m = Math.cbrt(0.2119034982 * r + 0.6806995451 * g + 0.1073969566 * b);
+  const s = Math.cbrt(0.0883024619 * r + 0.2817188376 * g + 0.6299787005 * b);
+  const L = 0.2104542553 * l + 0.793617785 * m - 0.0040720468 * s;
+  const A = 1.9779984951 * l - 2.428592205 * m + 0.4505937099 * s;
+  const B = 0.0259040371 * l + 0.7827717662 * m - 0.808675766 * s;
+  return [L, Math.hypot(A, B), ((Math.atan2(B, A) * 180) / Math.PI + 360) % 360];
+}
+
+/** OKLCH → sRGB（超出色域的分量直接截断）。 */
+function fromOklch([L, C, H]: [number, number, number]): Rgb {
+  const A = C * Math.cos((H * Math.PI) / 180);
+  const B = C * Math.sin((H * Math.PI) / 180);
+  const l = (L + 0.3963377774 * A + 0.2158037573 * B) ** 3;
+  const m = (L - 0.1055613458 * A - 0.0638541728 * B) ** 3;
+  const s = (L - 0.0894841775 * A - 1.291485548 * B) ** 3;
+  const linear = [
+    4.0767416621 * l - 3.3077115913 * m + 0.2309699292 * s,
+    -1.2684380046 * l + 2.6097574011 * m - 0.3413193965 * s,
+    -0.0041960863 * l - 0.7034186147 * m + 1.707614701 * s,
+  ];
+  return linear.map((c) => Math.round(Math.min(1, Math.max(0, fromLinear(c))) * 255)) as unknown as Rgb;
+}
+
+/** CSS color-mix(in oklch, a weight, b) 的等价计算：色相走较短的弧。 */
+export function mixOklch(a: string, b: string, weight: number): string {
+  const ca = parseColor(a);
+  const cb = parseColor(b);
+  if (!ca || !cb) return a;
+  const w = Math.min(1, Math.max(0, weight));
+  const [la, chA, ha] = toOklch(ca);
+  const [lb, chB, hb] = toOklch(cb);
+  let delta = ha - hb;
+  if (delta > 180) delta -= 360;
+  if (delta < -180) delta += 360;
+  const hue = (hb + delta * w + 360) % 360;
+  const [r, g, bl] = fromOklch([lb + (la - lb) * w, chB + (chA - chB) * w, hue]);
+  return `#${[r, g, bl].map((c) => c.toString(16).padStart(2, "0")).join("")}`;
+}
+
+/** 剩余百分比 → 进度条颜色：100% 绿、50% 橙、0% 红，中间按 OKLCH 平滑过渡；不知道剩余时为 null。 */
+export function remainingBarColor(remaining: number | null, dark: boolean): string | null {
+  if (remaining === null || !Number.isFinite(remaining)) return null;
+  const value = Math.max(0, Math.min(100, remaining));
+  const palette = dark ? BAR_PALETTE.dark : BAR_PALETTE.light;
+  return value >= 50 ? mixOklch(palette.good, palette.mid, (value - 50) / 50) : mixOklch(palette.mid, palette.low, value / 50);
+}
