@@ -4,6 +4,8 @@
 
 ## Unreleased
 
+## 0.7.2 - 2026-12-07
+
 - 额度卡片（ChatGPT / Antigravity / Paseo）：某个窗口剩余 `0%` 时仍优先显示重置倒计时 / 时间，只有拿不到重置时间时才兜底显示「已用完」。
 - Paseo 插件（Windows）：红果运行时摘要校验改用 POSIX 键（修复 Windows 路径分隔符导致校验失败），`usage-cli` 经 `cmd.exe` 调用 `.cmd` / 裸命令并给带空格路径加引号。
 
