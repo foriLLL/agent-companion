@@ -59,10 +59,25 @@ export function countNotFetched(stdout: string): number {
   return reports.filter((entry) => (entry as { report?: { status?: unknown } } | null)?.report?.status === "not_fetched").length;
 }
 
+/**
+ * Windows 上怎么启动命令：.cmd / .bat 只能经 cmd.exe 执行；PATH 上的裸命令（paseo → paseo.cmd）也要靠 shell 按 PATHEXT 查找。
+ * 走 shell 时 Node 把命令和参数直接拼成一行，路径带空格要自己加引号；参数都是固定常量（usage / --refresh / --json），没有注入面。
+ */
+export function execTarget(command: string, platform: NodeJS.Platform = process.platform): { file: string; shell: boolean } {
+  if (platform !== "win32") return { file: command, shell: false };
+  const shell = /\.(cmd|bat)$/i.test(command) || !/[\\/]/.test(command);
+  if (!shell) return { file: command, shell: false };
+  return { file: /\s/.test(command) && !command.startsWith('"') ? `"${command}"` : command, shell: true };
+}
+
+/** cmd.exe 找不到命令时的退出码。 */
+const WINDOWS_COMMAND_NOT_FOUND = 9009;
+
 const runWithExecFile: RunCommand = (command, args, options) =>
   new Promise((resolve, reject) => {
+    const target = execTarget(command);
     execFile(
-      command,
+      target.file,
       [...args],
       {
         env: options.env,
@@ -70,15 +85,15 @@ const runWithExecFile: RunCommand = (command, args, options) =>
         timeout: options.timeoutMs,
         maxBuffer: MAX_OUTPUT_BYTES,
         windowsHide: true,
-        shell: process.platform === "win32" && /\.(cmd|bat)$/i.test(command),
+        shell: target.shell,
       },
       (error, stdout) => {
         if (!error) {
           resolve(String(stdout));
           return;
         }
-        const failure = error as NodeJS.ErrnoException & { killed?: boolean; signal?: string | null };
-        if (failure.code === "ENOENT") reject(new UsageCliError("CLI_NOT_FOUND"));
+        const failure = error as Omit<NodeJS.ErrnoException, "code"> & { code?: string | number; killed?: boolean; signal?: string | null };
+        if (failure.code === "ENOENT" || (target.shell && failure.code === WINDOWS_COMMAND_NOT_FOUND)) reject(new UsageCliError("CLI_NOT_FOUND"));
         else if (options.signal.aborted || failure.name === "AbortError") reject(new UsageCliError("CLI_ABORTED"));
         else if (failure.killed || failure.signal === "SIGTERM") reject(new UsageCliError("CLI_TIMEOUT"));
         else reject(new UsageCliError("CLI_FAILED"));
