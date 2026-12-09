@@ -1,36 +1,29 @@
 #!/usr/bin/env node
-// 构建 packages/companion-core（源码与类型声明）的产物，并把它「实体化」进插件包：
-//   paseo-plugin/node_modules/@agent-companion/companion-core/   真实目录（不是 symlink / junction）
-//     package.json、types/、dist/server.mjs（红果 / Emby 后台服务，target=node）、
-//     dist/web.mjs（红果 / Emby 卡片界面 + 媒体库 + hls.js，target=browser）
-//   openhongguo 运行时（index.js + wasm）brotli 压缩后内嵌进 server.mjs，运行时按内容哈希解到数据目录。
+// 构建 npm 包 @agent-companion/core（packages/companion-core）：
+//   dist/server.mjs   Emby 后台服务、本机 Codex 额度、计划提示文案等（target=node）
+//   dist/web.mjs      原版卡片外壳 + 额度 / 任务看板 / Emby 卡片界面 + 媒体库 + hls.js（target=browser）
+// 这个包只给 Paseo 插件（独立仓库 foriLLL/paseo-agent-companion）用；Codex 注入版直接引用源码，不消费产物。
 //
-// 为什么不用 file: 依赖：npm 把 file: 目录依赖装成链接，Windows 上是指向绝对路径的 junction。Paseo 托管安装
-// 先在临时目录 build、再把整个目录 rename 到插件目录，链接会指向已经搬走的临时目录。实体化之后插件目录自包含，
-// 产物里也不含任何构建机路径，整个 paseo-plugin/ 搬到哪里都能编译、运行。
+// 用法：
+//   node scripts/build-paseo-core.mjs                       构建到 packages/companion-core/dist（npm pack / publish 前自动执行）
+//   node scripts/build-paseo-core.mjs --materialize <dir>   把完整的包（package.json、dist、types、README、LICENSE）
+//                                                           写到 <dir>，供插件仓库本地联调（<插件>/node_modules/@agent-companion/core）
 //
-// 为什么要打包：Paseo 编译插件时只放行插件目录内的文件和「依赖包」（解析到的真实路径不在插件
-// 目录内、也不包含插件目录、且带同名 package.json），相对路径跨出插件目录一律报错。仓库根目录
-// 包含 paseo-plugin/，不能整体当依赖；所以把要复用的源码打进这个独立的包里，源码仍只有一份。
+// 为什么要打包：Paseo 编译插件时只放行插件目录内的文件和依赖包，卡片源码散在本仓库各处，
+// 所以把要复用的源码打成一个自包含的包；产物不压缩，保留模块路径注释，方便插件审核时阅读。
+// 产物里不能有构建机路径：Paseo 以 eval 执行插件后台，路径也毫无意义。
 import { execFile } from "node:child_process";
-import { chmod, cp, lstat, mkdir, mkdtemp, readFile, rename, rm, unlink, writeFile } from "node:fs/promises";
-import { createHash } from "node:crypto";
-import { brotliCompressSync, constants as zlibConstants } from "node:zlib";
-import { existsSync } from "node:fs";
-import { dirname, join, relative, resolve, sep } from "node:path";
+import { chmod, cp, lstat, mkdir, mkdtemp, readdir, readFile, rename, rm, unlink, writeFile } from "node:fs/promises";
+import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { findBunExecutable } from "../src/platform/cards/build.mjs";
 
 const execFileAsync = promisify(execFile);
 const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..");
-const packageDir = join(repoRoot, "packages", "companion-core");
-const legacyDistDir = join(packageDir, "dist");
-export const PLUGIN_DIR = join(repoRoot, "paseo-plugin");
-export const MATERIALIZED_DIR = join(PLUGIN_DIR, "node_modules", "@agent-companion", "companion-core");
+export const PACKAGE_DIR = join(repoRoot, "packages", "companion-core");
+export const DIST_DIR = join(PACKAGE_DIR, "dist");
 const BUILD_PLACEHOLDER = "\"__COMPANION_CORE_BUILD_JSON__\"";
-const RUNTIME_PLACEHOLDER = "\"__OPENHONGGUO_RUNTIME_PAYLOAD__\"";
-const RUNTIME_FILES = ["index.js", "package.json", "dist/wasm_exec.js", "dist/openhongguo.wasm", "LICENSE", "GO_LICENSE"];
 // Bun 给打包进来的 CommonJS 依赖（undici 等）生成的 require 垫片。Paseo 把插件后台再打成 CommonJS、
 // 用 eval 执行，import.meta.url 为空，createRequire(undefined) 会在加载时直接抛错；改成优先用
 // Paseo 传进来的 require（node: 内置模块由它解析），直接在 Node 里 import 产物时仍走 createRequire。
@@ -39,30 +32,8 @@ const PASEO_REQUIRE_SHIM = "var __require = typeof require === \"function\" ? re
 
 async function bundle(bun, entry, outfile, target) {
   await execFileAsync(bun, ["build", entry, `--target=${target}`, "--format=esm", "--outfile", outfile], {
-    cwd: packageDir, maxBuffer: 64 * 1024 * 1024, windowsHide: true
+    cwd: PACKAGE_DIR, maxBuffer: 64 * 1024 * 1024, windowsHide: true
   });
-}
-
-async function openhongguoPayload() {
-  const source = join(repoRoot, "node_modules", "openhongguo");
-  if (!existsSync(join(source, "index.js"))) {
-    console.warn("[build-paseo-core] 仓库依赖里没有 openhongguo，红果卡片在插件里会提示运行时未配置（先在仓库根目录 npm install）");
-    return null;
-  }
-  const { version } = JSON.parse(await readFile(join(source, "package.json"), "utf8"));
-  const digest = createHash("sha256");
-  const files = {};
-  for (const relative of [...RUNTIME_FILES].sort((a, b) => a.localeCompare(b))) {
-    const path = join(source, relative);
-    if (!existsSync(path)) {
-      if (relative.endsWith(".js") || relative.endsWith(".wasm")) throw new Error(`openhongguo 缺少 ${relative}`);
-      continue;
-    }
-    const bytes = await readFile(path);
-    digest.update(relative).update("\0").update(bytes);
-    files[relative] = brotliCompressSync(bytes, { params: { [zlibConstants.BROTLI_PARAM_QUALITY]: 9 } }).toString("base64");
-  }
-  return { version, hash: digest.digest("hex").slice(0, 16), files };
 }
 
 /** 删掉旧的链接或目录；链接只删链接本身，不跟随到目标（Windows junction 同理）。 */
@@ -73,66 +44,126 @@ async function removeEntry(path) {
   else await rm(path, { recursive: true, force: true });
 }
 
-export async function buildPaseoCore({ bunExecutable, targetDir = MATERIALIZED_DIR } = {}) {
-  const bun = bunExecutable ?? findBunExecutable();
-  if (!bun) throw new Error("找不到 Bun：先在仓库根目录 npm ci --include=dev（devDependencies 里有 bun），或设置 AGENT_COMPANION_BUN");
-  await mkdir(dirname(targetDir), { recursive: true });
-  // 在目标旁边的临时目录里组装，完成后整体换上，构建失败不会留下半个包。
-  const staging = await mkdtemp(join(dirname(targetDir), ".companion-core-"));
-  let info = null;
+/** 去掉产物里构建机的绝对路径（Bun 会把依赖的 __filename 写成绝对路径，undici 只用它补全错误堆栈）。 */
+function stripRepoRoot(text) {
+  let out = text;
+  for (const prefix of new Set([`${repoRoot}${sep}`, JSON.stringify(`${repoRoot}${sep}`).slice(1, -1)])) {
+    out = out.split(prefix).join("");
+  }
+  return out;
+}
+
+/**
+ * 打进产物的第三方包（按产物里残留的 node_modules/<包名> 路径认出，如 hls.js、undici）的许可证全文，
+ * 写成 dist/THIRD-PARTY-LICENSES.txt：Apache-2.0 / MIT 都要求随分发附上许可证，打包后原文件不在了。
+ */
+async function thirdPartyLicenses(bundles) {
+  const names = new Set();
+  for (const text of bundles) {
+    for (const match of text.matchAll(/node_modules\/((?:@[a-z0-9._-]+\/)?[a-z0-9._-]+)\//gi)) names.add(match[1]);
+  }
+  const sections = [];
+  for (const name of [...names].sort()) {
+    const dir = join(repoRoot, "node_modules", ...name.split("/"));
+    const pkg = JSON.parse(await readFile(join(dir, "package.json"), "utf8"));
+    const file = (await readdir(dir)).find((entry) => /^licen[cs]e(\.(md|txt))?$/i.test(entry));
+    if (!file) throw new Error(`${name} 打进了产物，但找不到它的许可证文件`);
+    const text = (await readFile(join(dir, file), "utf8")).trim();
+    sections.push(`${pkg.name} ${pkg.version} (${pkg.license ?? "see below"})\n${"=".repeat(72)}\n\n${text}\n`);
+  }
+  return `This package bundles the following third-party code.\n\n${sections.join("\n\n")}`;
+}
+
+/** 把 dist 构建到 outDir（先在旁边的临时目录里组装，完成后整体换上，构建失败不会留下半个目录）。 */
+async function buildDist(bun, outDir) {
+  await mkdir(dirname(outDir), { recursive: true });
+  const staging = await mkdtemp(join(dirname(outDir), ".companion-core-dist-"));
   try {
-    const stagedDist = join(staging, "dist");
-    await mkdir(stagedDist, { recursive: true });
-    const serverOut = join(stagedDist, "server.mjs");
-    const webOut = join(stagedDist, "web.mjs");
+    const serverOut = join(staging, "server.mjs");
+    const webOut = join(staging, "web.mjs");
     await bundle(bun, "./src/server.mjs", serverOut, "node");
     await bundle(bun, "./src/web.mjs", webOut, "browser");
-    const runtime = await openhongguoPayload();
-    const manifest = JSON.parse(await readFile(join(packageDir, "package.json"), "utf8"));
-    info = { version: manifest.version, builtAt: new Date().toISOString(), openhongguo: runtime ? { version: runtime.version, hash: runtime.hash } : null };
+    const manifest = JSON.parse(await readFile(join(PACKAGE_DIR, "package.json"), "utf8"));
+    const info = { version: manifest.version, builtAt: new Date().toISOString() };
     let server = await readFile(serverOut, "utf8");
     if (!server.includes(BUILD_PLACEHOLDER)) throw new Error("server.mjs 里没有构建信息占位串");
-    if (!server.includes(RUNTIME_PLACEHOLDER)) throw new Error("server.mjs 里没有红果运行时占位串");
     server = server.replace(BUILD_PLACEHOLDER, () => JSON.stringify(JSON.stringify(info)));
-    server = server.replace(RUNTIME_PLACEHOLDER, () => JSON.stringify(runtime ? JSON.stringify(runtime) : "null"));
     if (server.includes(BUN_REQUIRE_SHIM)) server = server.replace(BUN_REQUIRE_SHIM, PASEO_REQUIRE_SHIM);
     else if (/createRequire\(import\.meta\.url\)/.test(server)) throw new Error("server.mjs 的 require 垫片格式变了，需要更新 build-paseo-core.mjs");
-    // Bun 会把依赖的 __filename 写成构建机上的绝对路径（undici 只用它补全错误堆栈），换成仓库内相对路径。
-    for (const prefix of new Set([`${repoRoot}${sep}`, JSON.stringify(`${repoRoot}${sep}`).slice(1, -1)])) {
-      server = server.split(prefix).join("");
-    }
+    server = stripRepoRoot(server);
     if (server.includes(repoRoot)) throw new Error("server.mjs 不能包含构建机的绝对路径");
+    if (/openhongguo|hongguo-sdk-client/.test(server)) throw new Error("server.mjs 不能包含红果代码（公开的 Paseo 插件不带红果）");
     await writeFile(serverOut, server);
     const web = await readFile(webOut, "utf8");
     if (/import\.meta|from "node:|createRequire/.test(web)) throw new Error("web.mjs 不能依赖 Node 或 import.meta（会被 Paseo 判为客户端引用 Node 模块）");
     if (web.includes(repoRoot)) throw new Error("web.mjs 不能包含构建机的绝对路径");
-    await cp(join(packageDir, "types"), join(staging, "types"), { recursive: true });
-    const { scripts: _scripts, ...published } = manifest;
+    if (/cards\/hongguo\//.test(web)) throw new Error("web.mjs 不能包含红果卡片");
+    await writeFile(join(staging, "THIRD-PARTY-LICENSES.txt"), await thirdPartyLicenses([server, web]));
+    await removeEntry(outDir);
+    await rename(staging, outDir);
+    // mkdtemp 建的是 0700；换成普通目录的权限。
+    await chmod(outDir, 0o755);
+    return info;
+  } catch (error) {
+    await rm(staging, { recursive: true, force: true });
+    throw error;
+  }
+}
+
+/** 构建到 packages/companion-core/dist。 */
+export async function buildPaseoCore({ bunExecutable } = {}) {
+  const bun = bunExecutable ?? findBunExecutable();
+  if (!bun) throw new Error("找不到 Bun：先在仓库根目录 npm ci --include=dev（devDependencies 里有 bun），或设置 AGENT_COMPANION_BUN");
+  const info = await buildDist(bun, DIST_DIR);
+  return {
+    packageDir: PACKAGE_DIR,
+    serverOut: join(DIST_DIR, "server.mjs"),
+    webOut: join(DIST_DIR, "web.mjs"),
+    version: info.version,
+  };
+}
+
+/**
+ * 构建并把完整的包实体化到 targetDir（真实目录，不是 symlink / junction）：插件仓库本地联调用，
+ * 内容与 npm pack 出来的包一致（package.json 去掉 scripts）。
+ */
+export async function materializePaseoCore(targetDir, options = {}) {
+  const result = await buildPaseoCore(options);
+  await mkdir(dirname(targetDir), { recursive: true });
+  const staging = await mkdtemp(join(dirname(targetDir), ".companion-core-"));
+  try {
+    await cp(DIST_DIR, join(staging, "dist"), { recursive: true });
+    await cp(join(PACKAGE_DIR, "types"), join(staging, "types"), { recursive: true });
+    await cp(join(PACKAGE_DIR, "README.md"), join(staging, "README.md"));
+    await cp(join(repoRoot, "LICENSE"), join(staging, "LICENSE"));
+    const { scripts: _scripts, devDependencies: _dev, ...published } = JSON.parse(await readFile(join(PACKAGE_DIR, "package.json"), "utf8"));
     await writeFile(join(staging, "package.json"), `${JSON.stringify(published, null, 2)}\n`);
     await removeEntry(targetDir);
     await rename(staging, targetDir);
-    // mkdtemp 建的是 0700；换成普通包目录的权限。
     await chmod(targetDir, 0o755);
   } catch (error) {
     await rm(staging, { recursive: true, force: true });
     throw error;
   }
-  // 旧版本输出在 packages/companion-core/dist，经 file: 链接引用；不再使用。
-  await rm(legacyDistDir, { recursive: true, force: true });
-  return {
-    packageDir: targetDir,
-    serverOut: join(targetDir, "dist", "server.mjs"),
-    webOut: join(targetDir, "dist", "web.mjs"),
-    openhongguo: info.openhongguo,
-  };
+  return { ...result, packageDir: targetDir };
+}
+
+function parseArgs(argv) {
+  const index = argv.indexOf("--materialize");
+  if (index === -1) return { materialize: null };
+  const target = argv[index + 1];
+  if (!target) throw new Error("--materialize 需要目标目录");
+  return { materialize: isAbsolute(target) ? target : resolve(process.cwd(), target) };
 }
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
-  buildPaseoCore().then((result) => {
-    console.log(`[build-paseo-core] 已实体化到 ${relative(repoRoot, result.packageDir)}`);
-    if (result.openhongguo) console.log(`[build-paseo-core] openhongguo ${result.openhongguo.version} (${result.openhongguo.hash}) 已内嵌`);
-  }, (error) => {
-    console.error(`[build-paseo-core] ${error?.stderr || error?.message || error}`);
-    process.exitCode = 1;
-  });
+  Promise.resolve()
+    .then(() => parseArgs(process.argv.slice(2)))
+    .then(({ materialize }) => (materialize ? materializePaseoCore(materialize) : buildPaseoCore()))
+    .then((result) => {
+      console.error(`[build-paseo-core] @agent-companion/core ${result.version} → ${relative(process.cwd(), result.packageDir) || "."}`);
+    }, (error) => {
+      console.error(`[build-paseo-core] ${error?.stderr || error?.message || error}`);
+      process.exitCode = 1;
+    });
 }

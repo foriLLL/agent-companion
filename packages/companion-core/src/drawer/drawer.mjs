@@ -1,7 +1,7 @@
 // Paseo 桌面 / 网页端的页面级全局右侧抽屉：挂在 document.body 下自己的 Shadow DOM 里，不归属任何工作区，
-// 切换工作区、进入设置页都不卸载（红果 / Emby 不断播）。外壳与卡片全部复用原版 Codex Companion：
+// 切换工作区、进入设置页都不卸载（Emby 不断播）。外壳与卡片全部复用原版 Codex Companion：
 //   - card-shell（可折叠吸顶标题条、摘要、刷新动作、滚动接力）+ attention-layer（播放中提醒、暂停与「去处理」）；
-//   - 四张原版卡片 renderer（额度、任务看板、红果、Emby），数据经插件提供的数据源（sources）喂入。
+//   - 原版卡片 renderer（额度、任务看板、Emby），数据经插件提供的数据源（sources）喂入。
 //
 // 与宿主的边界（AGENTS.md「宿主适配」）：
 //   - 自有界面不依赖宿主：抽屉、呼出条都在自己的 ShadowRoot 里，宿主结构全变了也照样能开；
@@ -120,7 +120,7 @@ function createTargetId(random = Math.random, now = Date.now) {
  *     media: { connect(card, targetId, { ready(session), error(err) }) → stop,
  *              call({ card, targetId, operation, params, binary, signal }) → Promise, release(card, targetId) → Promise }
  *     focusAgent(agentId)：提醒里的「去处理」
- *   settings：插件设置（usage / tasks / hongguo / emby 开关）。不传时在首份设置到达（setSettings）之前只恢复抽屉外框，不挂任何卡片。
+ *   settings：插件设置（每张卡片一个开关，如 usage / tasks / emby）。不传时在首份设置到达（setSettings）之前只恢复抽屉外框，不挂任何卡片。
  *   theme：Paseo theme.colors；openSettings()：齿轮；onError(error)
  */
 export function createCompanionDrawer(options = {}) {
@@ -151,7 +151,7 @@ export function createCompanionDrawer(options = {}) {
   let explicitTheme = options.theme ?? null;
   let appliedTheme = null;
   let settingsReady = options.settings !== undefined && options.settings !== null;
-  let settings = { usage: true, tasks: true, hongguo: true, emby: true, ...(options.settings ?? {}) };
+  let settings = { usage: true, tasks: true, emby: true, ...(options.settings ?? {}) };
   let disposed = false;
   let disposing = null;
   let layoutFrame = null;
@@ -769,7 +769,7 @@ export function createCompanionDrawer(options = {}) {
       settingsReady = false;
     } else {
       settingsReady = true;
-      settings = { usage: true, tasks: true, hongguo: true, emby: true, ...values };
+      settings = { usage: true, tasks: true, emby: true, ...values };
     }
     for (const state of states.values()) state.enabled = settings[state.id] !== false;
     // 已挂着的任务卡片就地换设置（「自动显示活跃会话」开关），不重挂。

@@ -12,13 +12,8 @@ export interface CompanionCardEngine {
   dispose?(): unknown;
 }
 
-export interface HongguoServiceOptions {
-  /** null 关闭 127.0.0.1 HLS 代理：Paseo 客户端可能在另一台机器上，分片只走插件 RPC。 */
-  readonly hlsProxyFactory?: null;
-  readonly logger?: unknown;
-}
-
 export interface EmbyServiceOptions {
+  /** null 关闭 127.0.0.1 HLS 代理：Paseo 客户端可能在另一台机器上，分片只走插件 RPC。 */
   readonly hlsProxyFactory?: null;
   readonly logger?: unknown;
   /** 只供测试替换：默认把 AccessToken 存进系统凭证库。 */
@@ -36,13 +31,6 @@ export class EmbyStorage {
   });
 }
 
-export class HongguoService implements CompanionCardEngine {
-  constructor(options?: HongguoServiceOptions);
-  handleRpc(method: string, params?: unknown, context?: CompanionServiceContext): Promise<unknown>;
-  disposeTarget(targetId: string): void;
-  dispose(): Promise<void>;
-}
-
 export class EmbyService implements CompanionCardEngine {
   constructor(options?: EmbyServiceOptions);
   handleRpc(method: string, params?: unknown, context?: CompanionServiceContext): Promise<unknown>;
@@ -58,7 +46,6 @@ export interface CompanionCardService {
   dispose?(): unknown;
 }
 
-export function createHongguoCardService(options?: { hongguoService?: CompanionCardEngine }): CompanionCardService;
 export function createEmbyCardService(options?: { embyService?: CompanionCardEngine; logger?: unknown }): CompanionCardService;
 
 /** cards/usage/service.mjs：本机 Codex 额度（codex app-server），缓存 5 分钟、手动刷新至少间隔 1 分钟。 */
@@ -68,10 +55,7 @@ export function createCodexUsageService(options?: Record<string, unknown>): {
   dispose(): void;
 };
 
-export const HONGGUO_OPERATIONS: readonly string[];
 export const EMBY_OPERATIONS: readonly string[];
-export function hongguoRuntimeDir(): string | null;
-export function setHongguoRuntimeDir(dir: string | null): void;
 export function resolveFfmpegPath(options?: unknown): string | null;
 export function sanitizeRpcError(error: unknown): { code: string; message: string; retryable: boolean };
 export const PLAN_HINT_BODY: string;
@@ -79,12 +63,5 @@ export const PLAN_HINT_BODY: string;
 export interface CompanionCoreBuildInfo {
   readonly version: string;
   readonly builtAt: string;
-  /** 内嵌的 openhongguo 运行时；构建时没有该依赖则为 null。产物不含任何构建机路径。 */
-  readonly openhongguo: { readonly version: string; readonly hash: string } | null;
 }
 export const BUILD_INFO: CompanionCoreBuildInfo;
-
-/** 把内嵌的 openhongguo 运行时解到 <baseDir>/<version>-<hash>/（已完整存在时复用），返回该目录。 */
-export function ensureHongguoRuntime(options?: { baseDir?: string }): Promise<string>;
-export function embeddedHongguoRuntime(): { version: string; hash: string; files: string[] } | null;
-export function defaultHongguoRuntimeBase(): string;

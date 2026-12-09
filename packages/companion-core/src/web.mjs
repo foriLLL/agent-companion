@@ -4,9 +4,8 @@
 //
 // 这里扮演 Codex 注入版里「平台运行时」的角色：给卡片一个 ShadowRoot 和与原平台同形的 ctx
 // （rpc / storage / effects / signal / setHeader / confirmAction …），卡片代码原样复用。
-// - createCompanionDrawer：页面级全局右侧抽屉，原版外壳 + 额度 / 任务看板 / 红果 / Emby 四张卡片；
+// - createCompanionDrawer：页面级全局右侧抽屉，原版外壳 + 额度 / 任务看板 / Emby 三张卡片；
 // - mountCompanionCard：在给定节点里挂单张媒体卡片（保留给单卡场景与测试）。
-import { mount as mountHongguo } from "../../../cards/hongguo/renderer.mjs";
 import { mount as mountEmby } from "../../../cards/emby/renderer.mjs";
 import { mount as mountUsage } from "../../../cards/usage/renderer.mjs";
 import { mount as mountTasks } from "../../../cards/tasks/renderer.mjs";
@@ -22,21 +21,15 @@ import { createCompanionDrawer as createDrawer } from "./drawer/drawer.mjs";
 import { createSidebarTaskBars, sidebarRowKey, MAX_BAR_SEGMENTS } from "./drawer/sidebar-bars.mjs";
 
 export { bareOperation };
+// 插件测试用：插件后台的通道清单按它校验；伴侣面板（React Native）的 provider 图标与额度卡片同款，也按它校验。
+export { CARD_CHANNELS };
+export { brandIconMarkup, providerBrand } from "../../../cards/usage/brand-icons.mjs";
 // 侧栏工作区行左侧的任务色竖条（与 Codex / Antigravity 侧栏同款），见 drawer/sidebar-bars.mjs。
 export { createSidebarTaskBars, sidebarRowKey, MAX_BAR_SEGMENTS };
 
-// 卡片描述与原 manifest 一致；只有这两张卡片有界面在 Paseo 里复用。
+// 媒体卡片的描述与原 manifest 一致（公开的 Paseo 插件不带红果短剧，只有 Emby）。
 // binary：返回字节的方法，走插件的二进制 RPC（顶层 Uint8Array），不再 base64。
 export const CARD_DEFINITIONS = Object.freeze({
-  hongguo: Object.freeze({
-    mount: mountHongguo,
-    manifest: Object.freeze({
-      id: "hongguo", title: "红果短剧", titles: { en: "Hongguo" }, version: 1,
-      state: { scope: "target", version: 1 }, capabilities: ["rpc", "storage"]
-    }),
-    binary: new Set(CARD_CHANNELS.hongguo.binary),
-    cleanup: new Set(CARD_CHANNELS.hongguo.cleanup)
-  }),
   emby: Object.freeze({
     mount: mountEmby,
     manifest: Object.freeze({
@@ -72,7 +65,7 @@ const ROOT_STYLE = ":host{display:block;height:100%;background:var(--cc-card-bg)
  * 在 container（React Native Web 的 View 对应的 DOM 节点）里挂一张卡片。
  * 卡片画在自建子节点的 ShadowRoot 里，不改 View 自己的 style / class；卸载时整个子节点移除。
  * options:
- *   cardId: "hongguo" | "emby"
+ *   cardId: "emby"
  *   transport({ operation, params, binary, signal }) → Promise<result>   插件 RPC（二进制方法已在调用方解开信封；
  *     signal 在请求被取消 / 超时 / 卡片卸载时中止，transport 据此让后台中止这一个请求）
  *   theme: Paseo theme.colors；locale: "zh-CN" | "en"
@@ -127,8 +120,8 @@ export function mountCompanionCard(container, options = {}) {
   };
 }
 
-// 全局抽屉里的四张卡片：与各自 cards/<id>/manifest.json 的标题、布局一致（可折叠的吸顶标题条）。
-// media：红果 / Emby，走插件的媒体 RPC 与播放会话；其余两张由插件提供数据源。
+// 全局抽屉里的三张卡片：与各自 cards/<id>/manifest.json 的标题、布局一致（可折叠的吸顶标题条）。
+// media：Emby，走插件的媒体 RPC 与播放会话；其余两张由插件提供数据源。
 export const DRAWER_CARDS = Object.freeze([
   Object.freeze({
     id: "usage", mount: mountUsage,
@@ -147,17 +140,13 @@ export const DRAWER_CARDS = Object.freeze([
     })
   }),
   Object.freeze({
-    id: "hongguo", mount: mountHongguo, media: true,
-    manifest: Object.freeze({ ...CARD_DEFINITIONS.hongguo.manifest, layout: { height: "viewport", minHeight: 320, scroll: "inner", collapsible: true } })
-  }),
-  Object.freeze({
     id: "emby", mount: mountEmby, media: true,
     manifest: Object.freeze({ ...CARD_DEFINITIONS.emby.manifest, layout: { height: "viewport", minHeight: 320, scroll: "inner", collapsible: true } })
   })
 ]);
 
 /**
- * 页面级全局右侧抽屉（单例由调用方保证）：原版 card-shell 外壳 + attention-layer 提醒层 + 四张原版卡片。
+ * 页面级全局右侧抽屉（单例由调用方保证）：原版 card-shell 外壳 + attention-layer 提醒层 + 三张原版卡片。
  * 参数见 drawer/drawer.mjs；这里补上卡片定义、外壳与提醒层的实现和媒体卡片的 RPC 通道。
  */
 export function createCompanionDrawer(options = {}) {

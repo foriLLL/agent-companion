@@ -26,3 +26,7 @@ HANDOFF*.md
 
 # 卡片界面打包产物（npm run generate:renderer 生成；插件仓库里则需要提交）
 /cards/*/renderer.js
+
+# npm pack 产物
+*.tgz
+core-pack.json

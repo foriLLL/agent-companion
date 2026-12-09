@@ -12,17 +12,29 @@ import { listCdpTargets } from "../src/targets.mjs";
 import { resolveSmokeChrome } from "./smoke-chrome-path.mjs";
 
 // Paseo 全局伴侣抽屉冒烟：独立临时 Chrome profile，页面仿 Paseo 0.19 的 #root（expo-reset 样式 + 顶栏 + 对话区），
-// 加载实体化后的 companion-core/dist/web.mjs（原版 card-shell、attention-layer 与四张原版卡片），
-// 额度与任务看板的数据走插件里真实的 client/usage-card-data.ts 与 client/drawer-tasks.ts（现场用 TypeScript 转成 JS）。
+// 加载本仓库刚构建的 packages/companion-core/dist/web.mjs（@agent-companion/core：原版 card-shell、attention-layer 与额度 /
+// 任务看板 / Emby 卡片），额度与任务看板的数据走插件仓库（foriLLL/paseo-agent-companion）里真实的 client/usage-card-data.ts
+// 与 client/drawer-tasks.ts（现场用 TypeScript 转成 JS）。
 // 验证：宽屏让位 + probeRoom、probe 失败降级、窄屏浮层 + Esc、与 Paseo 0.19 真实 #overlay-root（fixed、z-index 1）的
 // 层级（菜单盖在抽屉上可点、一次 Esc 只关最上层）与 z-index 9999 Modal、拖拽调宽钳位、拖拽排序、额度多 provider 渲染与
 // 关闭时暂停轮询、任务看板点任务走 composers().focus() 与置顶、媒体卡片换代不清空新播放器、折叠 / 关闭即 media.release、
 // 提醒暂停、右边缘呼出条、卸载零残留。
-//   先在 paseo-plugin/ 里 npm run build；node scripts/smoke-paseo-drawer.mjs [--screenshot-dir <dir>]
-const shotIndex = process.argv.indexOf("--screenshot-dir");
-const shotDir = shotIndex > 0 ? process.argv[shotIndex + 1] : null;
+//   node scripts/build-paseo-core.mjs && node scripts/smoke-paseo-drawer.mjs [--plugin <插件仓库>] [--locale en] [--screenshot-dir <dir>]
+//   插件仓库缺省依次取 $AGENT_COMPANION_PASEO_PLUGIN、与本仓库同级的 paseo-agent-companion（需要先 npm ci，用它的 typescript）。
+//   --locale en：界面与示例数据用英文（给插件库截英文截图）；缺省中文。
+const argValue = (name) => {
+  const index = process.argv.indexOf(name);
+  return index > 0 ? process.argv[index + 1] : null;
+};
+const shotDir = argValue("--screenshot-dir");
+const LOCALE = argValue("--locale") === "en" ? "en" : "zh-CN";
+const EN = LOCALE === "en";
 const root = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
-const pluginDir = path.join(root, "paseo-plugin");
+const pluginDir = path.resolve(argValue("--plugin") ?? process.env.AGENT_COMPANION_PASEO_PLUGIN ?? path.join(root, "..", "paseo-agent-companion"));
+// 示例数据的文案（截图用）：中文 / 英文。
+const TEXT = EN
+  ? { deploy: "Deploy to production", refactor: "Refactor the payment module", tests: "Add unit tests", helper: "Background helper", look: "Look at the current implementation", passed: "Tests pass, splitting the module next.", go: "Continue", split: "Split the gateway", waiting: "Waiting for your approval", chat: "Conversation. When the companion drawer is open, this column moves left instead of being covered." }
+  : { deploy: "部署到生产环境", refactor: "重构支付模块", tests: "补单测", helper: "后台子 Agent", look: "先看现有实现", passed: "测试通过，开始拆分模块。", go: "继续", split: "拆分 gateway", waiting: "等你审批", chat: "对话流内容。全局伴侣抽屉打开时这一栏应当整体左移让位，不被盖住。" };
 const ts = createRequire(path.join(pluginDir, "package.json"))("typescript");
 
 const PAGE = `<!doctype html><html><head><meta charset="utf-8"><title>Paseo</title>
@@ -34,7 +46,7 @@ const PAGE = `<!doctype html><html><head><meta charset="utf-8"><title>Paseo</tit
 .head b{margin-right:auto}.chat{flex:1;padding:16px;overflow:auto}
 .chat p{max-width:640px;line-height:1.6;color:#bdbdbd}</style></head>
 <body><div id="root"><div class="app"><div class="head"><b>Workspace</b><span id="header-button">☰</span></div>
-<div class="chat"><p>对话流内容。全局伴侣抽屉打开时这一栏应当整体左移让位，不被盖住。</p></div></div></div></body></html>`;
+<div class="chat"><p>${TEXT.chat}</p></div></div></div></body></html>`;
 
 async function transpile(file) {
   const source = await readFile(file, "utf8");
@@ -54,7 +66,7 @@ const server = createServer(async (request, response) => {
     }
     if (url.pathname === "/core/web.mjs") {
       response.writeHead(200, { "content-type": "text/javascript; charset=utf-8" });
-      response.end(await readFile(path.join(pluginDir, "node_modules/@agent-companion/companion-core/dist/web.mjs")));
+      response.end(await readFile(path.join(root, "packages/companion-core/dist/web.mjs")));
       return;
     }
     const match = /^\/client\/([a-z-]+\.ts)$/.exec(url.pathname);
@@ -131,12 +143,12 @@ try {
     window.setInterval = (callback, ms, ...rest) => { if (ms === 60000) polls.push(callback); return realSetInterval(callback, ms, ...rest); };
     globalThis.mediaHandlers = {};
     const agents = [
-      { id: "a-perm", title: "部署到生产环境", status: "idle", requiresAttention: true, attentionReason: "permission", attentionTimestamp: iso(-2), createdAt: iso(-60), updatedAt: iso(-2), cwd: "/Users/x/projects/shop", metadata: {}, pendingPermissions: [{ kind: "tool", name: "Bash", title: "rm -rf dist && deploy" }] },
-      { id: "a-run", title: "重构支付模块", status: "running", createdAt: iso(-30), updatedAt: iso(-1), lastUserMessageAt: iso(-5), cwd: "/Users/x/projects/pay", metadata: {},
+      { id: "a-perm", title: ${JSON.stringify(TEXT.deploy)}, status: "idle", requiresAttention: true, attentionReason: "permission", attentionTimestamp: iso(-2), createdAt: iso(-60), updatedAt: iso(-2), cwd: "/Users/x/projects/shop", metadata: {}, pendingPermissions: [{ kind: "tool", name: "Bash", title: "rm -rf dist && deploy" }] },
+      { id: "a-run", title: ${JSON.stringify(TEXT.refactor)}, status: "running", createdAt: iso(-30), updatedAt: iso(-1), lastUserMessageAt: iso(-5), cwd: "/Users/x/projects/pay", metadata: {},
         model: "claude-opus-5-5", activeTurn: { turnId: "t2", startedAt: iso(-5) },
         lastUsage: { inputTokens: 4000, cachedInputTokens: 20000, outputTokens: 900, contextWindowMaxTokens: 200000 } },
-      { id: "a-done", title: "补单测", status: "idle", requiresAttention: true, attentionReason: "finished", attentionTimestamp: iso(-10), createdAt: iso(-40), updatedAt: iso(-10), cwd: "/Users/x/projects/shop", metadata: {} },
-      { id: "a-bg", title: "后台子 Agent", status: "running", background: true, createdAt: iso(-3), cwd: "/tmp", metadata: {} },
+      { id: "a-done", title: ${JSON.stringify(TEXT.tests)}, status: "idle", requiresAttention: true, attentionReason: "finished", attentionTimestamp: iso(-10), createdAt: iso(-40), updatedAt: iso(-10), cwd: "/Users/x/projects/shop", metadata: {} },
+      { id: "a-bg", title: ${JSON.stringify(TEXT.helper)}, status: "running", background: true, createdAt: iso(-3), cwd: "/tmp", metadata: {} },
     ];
     // 悬停 Trace：a-run 的 timeline 历史（形状照 Paseo 0.19.2 的 refetch 投影条目）与实时订阅，记下订阅 / 退订次数。
     const traceStart = Date.now() - 10 * 60_000;
@@ -144,13 +156,13 @@ try {
     const shellCall = (callId, command, status = "completed") => ({ type: "tool_call", callId, name: "Bash", status, error: null, detail: { type: "shell", command } });
     const histories = {
       "a-run": [
-        { item: { type: "user_message", text: "重构支付模块" }, turnId: "t1", timestamp: at(0), seqStart: 1, seqEnd: 1 },
-        { item: { type: "reasoning", text: "先看现有实现" }, turnId: "t1", timestamp: at(6), seqStart: 2, seqEnd: 2 },
+        { item: { type: "user_message", text: ${JSON.stringify(TEXT.refactor)} }, turnId: "t1", timestamp: at(0), seqStart: 1, seqEnd: 1 },
+        { item: { type: "reasoning", text: ${JSON.stringify(TEXT.look)} }, turnId: "t1", timestamp: at(6), seqStart: 2, seqEnd: 2 },
         { item: shellCall("c1", "npm test"), turnId: "t1", timestamp: at(20), seqStart: 3, seqEnd: 4 },
         { item: { type: "tool_call", callId: "c2", name: "Read", status: "completed", error: null, detail: { type: "read", filePath: "/x/pay/index.ts" } }, turnId: "t1", timestamp: at(24), seqStart: 5, seqEnd: 6 },
-        { item: { type: "assistant_message", text: "测试通过，开始拆分模块。" }, turnId: "t1", timestamp: at(40), seqStart: 7, seqEnd: 7 },
-        { item: { type: "user_message", text: "继续" }, turnId: "t2", timestamp: at(300), seqStart: 8, seqEnd: 8 },
-        { item: { type: "reasoning", text: "拆分 gateway" }, turnId: "t2", timestamp: at(310), seqStart: 9, seqEnd: 9 },
+        { item: { type: "assistant_message", text: ${JSON.stringify(TEXT.passed)} }, turnId: "t1", timestamp: at(40), seqStart: 7, seqEnd: 7 },
+        { item: { type: "user_message", text: ${JSON.stringify(TEXT.go)} }, turnId: "t2", timestamp: at(300), seqStart: 8, seqEnd: 8 },
+        { item: { type: "reasoning", text: ${JSON.stringify(TEXT.split)} }, turnId: "t2", timestamp: at(310), seqStart: 9, seqEnd: 9 },
       ],
     };
     globalThis.timeline = { subscribes: 0, active: 0, refetches: 0, handlers: {} };
@@ -177,11 +189,11 @@ try {
       composers: ({ agentId }) => agentId === "a-perm" || agentId === "a-done" || agentId === "a-run" ? [{ focus: async () => { log.focus.push(agentId); } }] : [],
       openScreen: (input) => log.screens.push(input),
     };
-    globalThis.tasks = createPaseoTaskSource(client, { locale: "zh-CN", jumpScreenId: "jump", traceLingerMs: 300, traceThrottleMs: 100 });
+    globalThis.tasks = createPaseoTaskSource(client, { locale: ${JSON.stringify(LOCALE)}, jumpScreenId: "jump", traceLingerMs: 300, traceThrottleMs: 100 });
     const usageResult = {
       fetchedAt: iso(0), dataAt: iso(-3), paseo: "ok", codex: "skipped",
       providers: [
-        { key: "p:codex:0", id: "codex", name: "Codex (someone.really.long@example.com)", plan: "Pro", source: "paseo", status: "available", error: null, stale: false, limitReached: false, fetchedAt: null,
+        { key: "p:codex:0", id: "codex", name: "Codex (someone@example.com)", plan: "Pro", source: "paseo", status: "available", error: null, stale: false, limitReached: false, fetchedAt: null,
           windows: [{ id: "5h", label: "5-hour", usedPct: 22, resetsAt: iso(95), tone: null }, { id: "w", label: "Weekly", usedPct: 64, resetsAt: iso(3 * 1440), tone: null }],
           balances: [{ id: "c", label: "Credits", text: "57004.36 credits", tone: null }] },
         { key: "p:claude:0", id: "claude", name: "Claude", plan: "Max", source: "paseo", status: "available", error: null, stale: false, limitReached: false, fetchedAt: null,
@@ -195,12 +207,12 @@ try {
       async release(card, targetId) { log.release.push([card, targetId]); return { released: true }; },
     };
     globalThis.drawer = core.createCompanionDrawer({
-      document, storage: localStorage, locale: "zh-CN",
-      settings: { usage: true, tasks: true, hongguo: true, emby: true },
+      document, storage: localStorage, locale: ${JSON.stringify(LOCALE)},
+      settings: { usage: true, tasks: true, emby: true },
       openSettings: () => log.screens.push({ settings: true }),
       onError: (error) => log.errors.push(String(error?.message ?? error)),
       sources: {
-        usage: async () => { log.usage += 1; return usageCardData(usageResult, "zh-CN"); },
+        usage: async () => { log.usage += 1; return usageCardData(usageResult, ${JSON.stringify(LOCALE)}); },
         tasks: { acquire: () => { log.taskLeases += 1; return tasks; }, release: () => { log.taskLeases -= 1; } },
         media, focusAgent: (id) => tasks.focusAgent(id),
       },
@@ -253,24 +265,27 @@ try {
   assert.equal(await evaluate(`document.elementFromPoint(1440 - 200, 200)?.id`), "agent-companion-drawer", "菜单关闭后指针回到抽屉");
   assert.equal(await evaluate(`getComputedStyle(${shadow}.querySelector(".bar")).webkitAppRegion ?? "drag"`), "drag", "让位模式顶部是窗口拖动带");
 
-  // ---------- 2. 四张原版卡片：顺序、Emby 默认收起、额度多 provider ----------
-  assert.deepEqual(await evaluate(`[...${shellRoot}.querySelectorAll(".slot")].map((node) => node.dataset.card)`), ["usage", "tasks", "hongguo", "emby"]);
+  // ---------- 2. 三张原版卡片：顺序、Emby 默认收起、额度多 provider ----------
+  assert.deepEqual(await evaluate(`[...${shellRoot}.querySelectorAll(".slot")].map((node) => node.dataset.card)`), ["usage", "tasks", "emby"]);
   assert.equal(await evaluate(`${slot("emby")}.dataset.collapsed`), "true", "Emby 默认收起");
   await waitFor(`${cardRoot("usage")}.querySelectorAll(".bar").length === 3`, "额度卡片渲染三个窗口");
   const usageText = await evaluate(`${cardRoot("usage")}.textContent`);
-  assert.match(usageText, /Codex · Pro/);
-  assert.match(usageText, /Claude · Max/);
+  // 套餐名是标题旁的独立标签（.plan），textContent 里与名称相连。
+  assert.match(usageText, /CodexPro/);
+  assert.match(usageText, /ClaudeMax/);
   assert.match(usageText, /57,004/, "Credits 千分位");
   assert.doesNotMatch(usageText, /Kimi/, "空 provider 不显示");
-  assert.doesNotMatch(usageText, /someone\\.really/, "单账号不显示邮箱");
-  assert.match(usageText, /周/, "中文界面窗口名精简");
+  assert.doesNotMatch(usageText, /someone@/, "单账号不显示邮箱");
+  if (!EN) assert.match(usageText, /周/, "中文界面窗口名精简");
   assert.equal(await evaluate(`${cardRoot("usage")}.querySelector(".sections").dataset.layout`), "grid", "多分组用原版两列细条");
 
   // ---------- 3. 任务看板：Paseo Agent 数据、排序、过滤后台 Agent、点任务走 composers().focus() ----------
   await waitFor(`${cardRoot("tasks")}.querySelectorAll("li.task").length === 3`, "任务看板三行（后台 Agent 被过滤）");
-  assert.deepEqual(await evaluate(`[...${cardRoot("tasks")}.querySelectorAll("li.task")].map((node) => node.dataset.id)`), ["a-perm", "a-done", "a-run"], "待审批 → 新结果 → 进行中");
-  assert.match(await evaluate(`${cardRoot("tasks")}.querySelector('li[data-id="a-perm"]').textContent`), /待确认/);
-  assert.match(await evaluate(`${slot("tasks")}.querySelector(".slot-summary").textContent`), /1 待处理/);
+  assert.deepEqual(await evaluate(`[...${cardRoot("tasks")}.querySelectorAll("li.task")].map((node) => node.dataset.id)`), ["a-perm", "a-run", "a-done"], "按最近动静排序（待审批 2 分钟前、进行中 5 分钟前发起、新结果 10 分钟前）");
+  if (!EN) {
+    assert.match(await evaluate(`${cardRoot("tasks")}.querySelector('li[data-id="a-perm"]').textContent`), /待确认/);
+    assert.match(await evaluate(`${slot("tasks")}.querySelector(".slot-summary").textContent`), /1 待处理/);
+  }
   await evaluate(`${cardRoot("tasks")}.querySelector('li[data-id="a-done"] .main').click()`);
   await waitFor(`log.focus.includes("a-done")`, "点任务切到左边对话");
   assert.equal(await evaluate(`drawer.isOpen()`), true, "点任务不收起抽屉");
@@ -297,10 +312,10 @@ try {
   assert.equal(await evaluate(`${peek}.hasAttribute("popover")`), false, "Paseo 里不用顶层 popover（会盖住宿主 Modal / 菜单）");
   await hoverTask("a-run");
   await waitFor(`${peek}.hasAttribute("data-open")`, "悬停弹出 Trace 浮层");
-  await waitFor(`${peek}.innerHTML.includes("npm test") && ${peek}.innerHTML.includes("拆分 gateway")`, "Trace 画出两个回合的模型段与工具");
+  await waitFor(`${peek}.innerHTML.includes("npm test") && ${peek}.innerHTML.includes(${JSON.stringify(TEXT.split)})`, "Trace 画出两个回合的模型段与工具");
   assert.equal(await evaluate(`timeline.subscribes`), 1, "悬停才订阅这个 Agent 的 timeline");
   const peekHtml = await evaluate(`${peek}.innerHTML`);
-  for (const lane of ["模型", "命令", "读取"]) assert.ok(peekHtml.includes(lane), `泳道：${lane}`);
+  for (const lane of EN ? ["Model", "Shell", "Read"] : ["模型", "命令", "读取"]) assert.ok(peekHtml.includes(lane), `泳道：${lane}`);
   assert.match(peekHtml, /claude-opus-5-5/, "显示模型");
   diag = await evaluate(`drawer.diagnostics()`);
   const peekRect = await evaluate(`(() => { const r = ${peek}.getBoundingClientRect(); return { left: r.left, top: r.top, right: r.right, bottom: r.bottom, width: r.width, height: r.height }; })()`);
@@ -322,7 +337,7 @@ try {
   await evaluate(`timeline.handlers["a-run"]({ agentId: "a-run", event: { type: "usage_updated", provider: "claude", turnId: "t2", usage: { inputTokens: 3000, outputTokens: 1500 } }, timestamp: new Date().toISOString(), seq: 10 })`);
   await evaluate(`timeline.handlers["a-run"]({ agentId: "a-run", event: { type: "timeline", turnId: "t2", item: { type: "tool_call", callId: "live", name: "Bash", status: "running", error: null, detail: { type: "shell", command: "cargo build --release" } } }, timestamp: new Date().toISOString(), seq: 11 })`);
   await waitFor(`${peek}.innerHTML.includes("cargo build")`, "实时事件更新 Trace 浮层");
-  await waitFor(`${peek}.textContent.includes("token 速度") && ${peek}.innerHTML.includes("tok/s")`, "TPS：统计区与模型段都显示 token 速度");
+  await waitFor(`${peek}.textContent.includes(${JSON.stringify(EN ? "Speed" : "token 速度")}) && ${peek}.innerHTML.includes("tok/s")`, "TPS：统计区与模型段都显示 token 速度");
   assert.match(await evaluate(`${peek}.textContent`), /1\.5k|1,500|1500/, "输出 token 数");
   await screenshot("drawer-trace-peek.png");
   // 移开鼠标：浮层关闭，稍后退订。
@@ -346,28 +361,30 @@ try {
   await evaluate(`drawer.open()`);
   await waitFor(`drawer.diagnostics().mode === "inset"`, "重新打开抽屉");
 
-  // ---------- 4. 红果默认展开：连上播放会话即挂原版卡片；折叠 → media.release；展开 → 新 targetId ----------
-  await waitFor(`log.connect.some(([card]) => card === "hongguo")`, "红果连播放会话");
-  await waitFor(`log.calls.some(([card]) => card === "hongguo")`, "红果卡片开始请求");
+  // ---------- 4. Emby 默认收起不建会话；展开即连播放会话并挂原版卡片；折叠 → media.release；展开 → 新 targetId ----------
   assert.equal(await evaluate(`log.connect.some(([card]) => card === "emby")`), false, "Emby 收起时不建会话");
-  const firstTarget = await evaluate(`drawer.diagnostics().cards.hongguo.targetId`);
-  await evaluate(`${slot("hongguo")}.querySelector(".slot-bar").click()`);
-  await waitFor(`log.release.some(([card, id]) => card === "hongguo" && id === ${JSON.stringify(firstTarget)})`, "折叠红果立即 media.release");
-  await evaluate(`${slot("hongguo")}.querySelector(".slot-bar").click()`);
-  await waitFor(`drawer.diagnostics().cards.hongguo.targetId && drawer.diagnostics().cards.hongguo.targetId !== ${JSON.stringify(firstTarget)}`, "重新展开换新 targetId");
+  await evaluate(`${slot("emby")}.querySelector(".slot-bar").click()`);
+  await waitFor(`log.connect.some(([card]) => card === "emby")`, "展开 Emby 连播放会话");
+  await waitFor(`log.calls.some(([card]) => card === "emby")`, "Emby 卡片开始请求");
+  const firstTarget = await evaluate(`drawer.diagnostics().cards.emby.targetId`);
+  await evaluate(`${slot("emby")}.querySelector(".slot-bar").click()`);
+  await waitFor(`log.release.some(([card, id]) => card === "emby" && id === ${JSON.stringify(firstTarget)})`, "折叠 Emby 立即 media.release");
+  await evaluate(`${slot("emby")}.querySelector(".slot-bar").click()`);
+  await waitFor(`drawer.diagnostics().cards.emby.targetId && drawer.diagnostics().cards.emby.targetId !== ${JSON.stringify(firstTarget)}`, "重新展开换新 targetId");
 
   // ---------- 4b. 会话换代：旧播放器卸载完才挂新的，新播放器不会被旧实例清空 ----------
-  await waitFor(`drawer.diagnostics().cards.hongguo.mounted && ${cardRoot("hongguo")}.querySelector(".hg-panel")`, "红果卡片挂载");
-  await evaluate(`mediaHandlers.hongguo.ready("s-hongguo-2")`);
+  await waitFor(`drawer.diagnostics().cards.emby.mounted && ${cardRoot("emby")}.querySelector(".emby-card")`, "Emby 卡片挂载");
+  await evaluate(`mediaHandlers.emby.ready("s-emby-2")`);
   await new Promise((resolve) => setTimeout(resolve, 400));
-  assert.equal(await evaluate(`drawer.diagnostics().cards.hongguo.mounted`), true, "换代后新播放器已挂载");
-  assert.ok(await evaluate(`Boolean(${cardRoot("hongguo")}.querySelector(".hg-panel"))`), "换代后新播放器的界面还在（没被旧实例清空）");
+  assert.equal(await evaluate(`drawer.diagnostics().cards.emby.mounted`), true, "换代后新播放器已挂载");
+  assert.ok(await evaluate(`Boolean(${cardRoot("emby")}.querySelector(".emby-card"))`), "换代后新播放器的界面还在（没被旧实例清空）");
 
   // ---------- 5. 提醒：companion.attention 事件只在媒体播放时显示，pause 级别先暂停 ----------
-  assert.equal(await evaluate(`drawer.notify({ id: "perm:x:1", kind: "permission", agentId: "a-perm", title: "部署到生产环境", body: "等你审批", pause: true })`), false, "没在播放时不打断");
-  await waitFor(`drawer.diagnostics().cards.hongguo.mounted && ${cardRoot("hongguo")}.querySelector(".hg-panel")`, "红果卡片重新挂载");
+  const alert = (id) => `drawer.notify({ id: "perm:x:${id}", kind: "permission", agentId: "a-perm", title: ${JSON.stringify(TEXT.deploy)}, body: ${JSON.stringify(TEXT.waiting)}, pause: true })`;
+  assert.equal(await evaluate(alert(1)), false, "没在播放时不打断");
+  await waitFor(`drawer.diagnostics().cards.emby.mounted && ${cardRoot("emby")}.querySelector(".emby-card")`, "Emby 卡片重新挂载");
   await evaluate(`(() => {
-    const root = ${cardRoot("hongguo")}.querySelector(".hg-panel");
+    const root = ${cardRoot("emby")}.querySelector(".emby-card");
     const video = document.createElement("video");
     video.muted = true; video.loop = true;
     const canvas = document.createElement("canvas"); canvas.width = 160; canvas.height = 90;
@@ -380,7 +397,7 @@ try {
   })()`);
   await waitFor(`!video.paused`, "视频开始播放");
   await new Promise((resolve) => setTimeout(resolve, 100));
-  assert.equal(await evaluate(`drawer.notify({ id: "perm:x:2", kind: "permission", agentId: "a-perm", title: "部署到生产环境", body: "等你审批", pause: true })`), true, "播放中提醒");
+  assert.equal(await evaluate(alert(2)), true, "播放中提醒");
   assert.equal(await evaluate(`video.paused`), true, "pause 级别先暂停视频");
   await waitFor(`document.getElementById("agent-companion-attention")?.shadowRoot.querySelector(".go")`, "提醒带「去处理」");
   await screenshot("drawer-attention.png");
@@ -411,18 +428,18 @@ try {
     target.dispatchEvent(new DragEvent("drop", { bubbles: true, cancelable: true, composed: true, dataTransfer: transfer, clientY: rect.top + 2 }));
     head.dispatchEvent(new DragEvent("dragend", { bubbles: true, composed: true, dataTransfer: transfer }));
   })()`);
-  assert.deepEqual(await evaluate(`drawer.diagnostics().order`), ["emby", "usage", "tasks", "hongguo"]);
-  assert.deepEqual(await evaluate(`JSON.parse(localStorage.getItem("paseo-companion.drawer")).order`), ["emby", "usage", "tasks", "hongguo"], "顺序按设备记忆");
+  assert.deepEqual(await evaluate(`drawer.diagnostics().order`), ["emby", "usage", "tasks"]);
+  assert.deepEqual(await evaluate(`JSON.parse(localStorage.getItem("paseo-companion.drawer")).order`), ["emby", "usage", "tasks"], "顺序按设备记忆");
   await evaluate(`(() => {
     const transfer = new DataTransfer();
     const head = ${slot("emby")}.querySelector(".slot-head");
-    const target = ${slot("hongguo")};
+    const target = ${slot("tasks")};
     const rect = target.getBoundingClientRect();
     head.dispatchEvent(new DragEvent("dragstart", { bubbles: true, composed: true, dataTransfer: transfer }));
     target.dispatchEvent(new DragEvent("dragover", { bubbles: true, cancelable: true, composed: true, dataTransfer: transfer, clientY: rect.bottom - 2 }));
     target.dispatchEvent(new DragEvent("drop", { bubbles: true, cancelable: true, composed: true, dataTransfer: transfer, clientY: rect.bottom - 2 }));
   })()`);
-  assert.deepEqual(await evaluate(`drawer.diagnostics().order`), ["usage", "tasks", "hongguo", "emby"], "拖回末尾");
+  assert.deepEqual(await evaluate(`drawer.diagnostics().order`), ["usage", "tasks", "emby"], "拖回末尾");
 
   // ---------- 8. probeRoom 失败（宿主样式不让收缩）→ 撤销属性并降级浮层 ----------
   await evaluate(`(() => { const style = document.createElement("style"); style.id = "block-room"; style.textContent = "#root{min-width:100vw !important}"; document.head.append(style); window.dispatchEvent(new Event("resize")); })()`);
@@ -459,8 +476,8 @@ try {
   await waitFor(`!drawer.diagnostics().hostOverlay`, "Modal 关闭后恢复");
   await key("Escape");
   await waitFor(`!drawer.isOpen()`, "Esc 收起浮层抽屉");
-  await waitFor(`log.release.filter(([card]) => card === "hongguo").length >= 2`, "关闭抽屉释放红果会话");
-  assert.equal(await evaluate(`drawer.diagnostics().cards.hongguo.mounted`), false);
+  await waitFor(`log.release.filter(([card]) => card === "emby").length >= 2`, "关闭抽屉释放 Emby 会话");
+  assert.equal(await evaluate(`drawer.diagnostics().cards.emby.mounted`), false);
 
   // 额度轮询：抽屉关着时 60 秒轮询不请求；重新打开立即刷新。
   assert.ok(await evaluate(`polls.length`) >= 1, "额度卡片登记了 60 秒轮询");

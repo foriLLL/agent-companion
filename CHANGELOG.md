@@ -4,6 +4,10 @@
 
 ## Unreleased
 
+- Paseo 插件拆到独立仓库 [foriLLL/paseo-agent-companion](https://github.com/foriLLL/paseo-agent-companion)（npm 包 `paseo-agent-companion`，按 Paseo 插件库规范：英文默认、中文翻译、图标与截图、`OVERVIEW.md`），本仓库不再包含 `paseo-plugin/`。公开版不带红果，红果仍只在 Codex 注入版里。
+- 共享核心改为 npm 包 `@agent-companion/core`（`packages/companion-core/`）：插件按精确版本依赖，不再在安装时用 Bun 构建、也不再内嵌 openhongguo 运行时；包里附带打进产物的第三方许可证（hls.js、undici）。CI 的 Paseo 插件 job 换成核对这个包的 `core-package` job。
+- `scripts/smoke-paseo-drawer.mjs` 支持 `--plugin <插件仓库>` 与 `--locale en`，并改为验证额度 / 任务 / Emby 三张卡片。
+
 ## 0.7.3 - 2026-12-07
 
 - Paseo 插件（iPhone / 移动端与桌面端任务看板统一）：移动端「伴侣」面板的任务卡片直接复用桌面端抽屉的 `drawer-tasks` 看板引擎（同一套 `tasksAutoAdd`、自定义重命名 `taskName`、颜色、置顶、移出与平铺稳定排序），侧栏「任务」视图也优先显示自定义重命名，并开放移动端设置里的「自动显示活跃会话」开关，两端任务看板完全同步。

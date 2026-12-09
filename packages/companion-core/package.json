@@ -1,10 +1,24 @@
 {
-  "name": "@agent-companion/companion-core",
-  "version": "0.6.0",
-  "private": true,
+  "name": "@agent-companion/core",
+  "version": "0.8.0",
   "type": "module",
-  "description": "Agent Companion 的共享核心：把仓库里的红果 / Emby 后台服务与卡片界面打成自包含产物，供 Paseo 插件以依赖包形式引用",
+  "description": "Shared card UIs and services of Agent Companion (task board, usage, Emby), bundled for the Agent Companion Paseo plugin",
   "license": "MIT",
+  "author": "foriLLL",
+  "homepage": "https://github.com/foriLLL/paseo-agent-companion",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/foriLLL/agent-companion.git",
+    "directory": "packages/companion-core"
+  },
+  "bugs": "https://github.com/foriLLL/paseo-agent-companion/issues",
+  "keywords": [
+    "paseo",
+    "agent-companion"
+  ],
+  "engines": {
+    "node": ">=22"
+  },
   "exports": {
     "./server": {
       "types": "./types/server.d.ts",
@@ -18,9 +32,17 @@
   },
   "files": [
     "dist/",
-    "types/"
+    "types/",
+    "README.md",
+    "LICENSE"
   ],
+  "publishConfig": {
+    "access": "public",
+    "registry": "https://registry.npmjs.org/"
+  },
   "scripts": {
-    "build": "node ../../scripts/build-paseo-core.mjs"
+    "build": "node ../../scripts/build-paseo-core.mjs",
+    "prepack": "node ../../scripts/build-paseo-core.mjs && node -e \"require('node:fs').copyFileSync('../../LICENSE','LICENSE')\"",
+    "postpack": "node -e \"require('node:fs').rmSync('LICENSE',{force:true})\""
   }
 }

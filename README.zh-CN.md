@@ -42,6 +42,8 @@
 | **ChatGPT 桌面端** | **已支持** — `launchd` 后台自动安全重开刚启动（30 秒内，含后台与更新重启）的实例 | **已支持** — 计划任务后台常驻 + `companion-native.exe` 安全重开刚启动（30 秒内）的商店版/桌面版实例 | **预览** — 覆盖 `chatgpt.desktop` 菜单入口 + `systemd --user` 常驻（不自动退出） |
 | **Antigravity** | **预览** — 同样支持刚启动（30 秒内，含后台与更新重启）自动重开，或 `agent-companion antigravity [--restart]` | **预览** — 同样支持刚启动（30 秒内）自动重开，或 `node src/cli.mjs antigravity [--restart]`（快捷键 `Ctrl+Alt+J`） | — |
 
+在用 [Paseo](https://paseo.sh)？任务看板、额度与 Emby 卡片另有独立维护的 Paseo 插件：[paseo-agent-companion](https://github.com/foriLLL/paseo-agent-companion)，经 npm 包 `@agent-companion/core`（`packages/companion-core/`）复用本仓库的卡片代码。
+
 ---
 
 ## 快速开始
