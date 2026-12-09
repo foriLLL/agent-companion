@@ -1,6 +1,6 @@
 {
   "name": "@agent-companion/core",
-  "version": "0.8.0",
+  "version": "0.8.1",
   "type": "module",
   "description": "Shared card UIs and services of Agent Companion (task board, usage, Emby), bundled for the Agent Companion Paseo plugin",
   "license": "MIT",

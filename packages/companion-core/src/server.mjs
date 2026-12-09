@@ -9,7 +9,8 @@ export { EmbyStorage } from "../../../cards/emby/emby-storage.mjs";
 // 插件按 { methods, disposeTarget, dispose } 这套平台契约调度。
 export { EMBY_OPERATIONS, createService as createEmbyCardService } from "../../../cards/emby/service.mjs";
 // 伴侣侧栏「额度」的本机 Codex 兜底：与 Codex 注入版的额度卡片同一份读取（codex app-server）与 5 分钟缓存。
-export { createService as createCodexUsageService } from "../../../cards/usage/service.mjs";
+// 只引入通用的读取与缓存层；「跟随 Codex 启动代理」只在 Codex 注入版的 cards/usage/service.mjs 里。
+export { createCodexUsageService } from "../../../cards/usage/codex-usage.mjs";
 export { resolveFfmpegPath } from "../../../sdk/media.mjs";
 export { sanitizeRpcError } from "../../../src/rpc-bridge.mjs";
 export { PLAN_HINT_BODY } from "../../../src/codex-plan-hint-text.mjs";

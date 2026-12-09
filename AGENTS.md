@@ -151,6 +151,10 @@ Paseo 插件在独立仓库 [foriLLL/paseo-agent-companion](https://github.com/f
 - 入口：`@agent-companion/core/server`（daemon，Node 22：Emby 服务、本机 `codex app-server` 额度、计划提示文案、错误脱敏、
   `BUILD_INFO`）与 `@agent-companion/core/web`（客户端：全局抽屉、卡片外壳、额度 / 任务 / Emby 卡片界面、`CARD_CHANNELS`、
   `createCardRpc`）。类型在 `types/*.d.ts`，改导出要同步。
+- **只放 Paseo 用得到的代码**：Codex 注入版专用的设置面板（`src/renderer/shell/settings-panel.mjs`，含「通过代理启动」）由
+  `card-runtime.mjs` 经 `shell.configureSettings({ createSettingsPanel, ... })` 传给外壳，`card-shell.mjs` 不直接 import 它；
+  额度服务分两层：`cards/usage/codex-usage.mjs` 的 `createCodexUsageService`（读取与缓存，核心只用这层）和
+  `cards/usage/service.mjs`（Codex 版卡片服务，让 app-server 跟随 Codex 的启动代理）。构建脚本发现这些模块打进产物就失败。
 - **公开版不带红果**：红果只在 Codex 注入版里。`scripts/build-paseo-core.mjs` 发现产物里有 openhongguo / 红果卡片就失败；
   `CARD_CHANNELS`（`src/card-channels.mjs`）只有 emby。不要往共享核心里加只对某个人环境有意义的逻辑（指定账号、强制代理等）。
 - 构建：`node scripts/build-paseo-core.mjs`（Bun，先根目录 `npm ci`）→ `packages/companion-core/dist`（`server.mjs`、`web.mjs`、

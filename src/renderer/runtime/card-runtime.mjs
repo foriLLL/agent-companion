@@ -2,6 +2,7 @@ import { createCardLifecycle } from "../platform/lifecycle.mjs";
 import { createStore, resolveScopeId } from "../platform/storage.mjs";
 import { createRpcClient } from "../platform/rpc-client.mjs";
 import { createCardShell } from "../shell/card-shell.mjs";
+import { createSettingsPanel } from "../shell/settings-panel.mjs";
 import { createCodexAdapter } from "../adapters/codex.mjs";
 import { createCodexThreads } from "../adapters/codex-threads.mjs";
 import { createAntigravityAdapter } from "../adapters/antigravity.mjs";
@@ -79,7 +80,7 @@ export function createCardRuntime({
     const call = rpcClient.scoped("companion", allocateGeneration(), platformController.signal);
     // 卡片 renderer 导出 settings(kit) 时，设置面板为它单独开一节。
     const cardSettings = manifests.map(settingsEntry).filter(Boolean);
-    shell.configureSettings({ call: (method, params) => call(method, params, { timeoutMs: 15_000 }), connection: rpcClient.connection, cardSettings, cardTitles, locale });
+    shell.configureSettings({ createSettingsPanel, call: (method, params) => call(method, params, { timeoutMs: 15_000 }), connection: rpcClient.connection, cardSettings, cardTitles, locale });
   }
   let disposed = false;
   let disposal;

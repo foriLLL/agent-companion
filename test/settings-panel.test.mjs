@@ -1048,7 +1048,7 @@ test("「卡片配置」红点：需要手动处理的新版本或未看过的�
   ]) {
     const document = makeDocument();
     const shell = createCardShell({ document });
-    shell.configureSettings({ call: async method => {
+    shell.configureSettings({ createSettingsPanel, call: async method => {
       assert.equal(method, "companion.update.status");
       return status;
     } });
@@ -1074,7 +1074,7 @@ test("「卡片配置」红点：每 5 分钟和 Codex 窗口回到前台时同�
   let status = updateStatus({ available: false, latest: null });
   let reads = 0;
   const shell = createCardShell({ document });
-  shell.configureSettings({ call: async () => { reads++; return status; } });
+  shell.configureSettings({ createSettingsPanel, call: async () => { reads++; return status; } });
   await turn();
   const gear = byLabel(shell.root, "Companion 设置");
   assert.equal(gear.dataset.update, undefined);

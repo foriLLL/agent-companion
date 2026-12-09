@@ -93,11 +93,16 @@ async function buildDist(bun, outDir) {
     server = stripRepoRoot(server);
     if (server.includes(repoRoot)) throw new Error("server.mjs 不能包含构建机的绝对路径");
     if (/openhongguo|hongguo-sdk-client/.test(server)) throw new Error("server.mjs 不能包含红果代码（公开的 Paseo 插件不带红果）");
+    // 「跟随 Codex 启动代理」等只属于 Codex 注入版的额度服务包装不能打进来（核心只用 cards/usage/codex-usage.mjs）。
+    if (/cards\/usage\/service\.mjs|launch\?\.proxy/.test(server)) throw new Error("server.mjs 不能包含 Codex 注入版的启动代理逻辑");
     await writeFile(serverOut, server);
     const web = await readFile(webOut, "utf8");
     if (/import\.meta|from "node:|createRequire/.test(web)) throw new Error("web.mjs 不能依赖 Node 或 import.meta（会被 Paseo 判为客户端引用 Node 模块）");
     if (web.includes(repoRoot)) throw new Error("web.mjs 不能包含构建机的绝对路径");
     if (/cards\/hongguo\//.test(web)) throw new Error("web.mjs 不能包含红果卡片");
+    // Codex / Antigravity 注入版专用的设置面板（含「通过代理启动」等）在 Paseo 抽屉里用不到，不能打进来。
+    const codexOnly = web.match(/src\/renderer\/shell\/settings-panel\.mjs|src\/platform\/config\/runtime-config\.mjs|src\/codex-plan-hint-text\.mjs/);
+    if (codexOnly) throw new Error(`web.mjs 不能包含只属于 Codex 注入版的模块：${codexOnly[0]}`);
     await writeFile(join(staging, "THIRD-PARTY-LICENSES.txt"), await thirdPartyLicenses([server, web]));
     await removeEntry(outDir);
     await rename(staging, outDir);
