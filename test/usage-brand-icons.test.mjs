@@ -4,8 +4,8 @@ import { BRAND_KEYS, brandIconMarkup, normalizeBrand, providerBrand } from "../c
 
 test("providerBrand 按额度来源 id 认品牌", () => {
   const cases = {
-    codex: "openai", "codex-proxied": "openai", "codex:local": "openai", openai: "openai",
-    claude: "claude", "claude-proxied": "claude", "claude-b": "claude",
+    codex: "openai", "codex-work": "openai", "codex:local": "openai", openai: "openai",
+    claude: "claude", "claude-work": "claude", "claude-2": "claude",
     antigravity: "antigravity", agy: "antigravity",
     kimi: "", cursor: "", "": "", codexy: "",
   };

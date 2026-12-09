@@ -355,8 +355,8 @@ test("remainingColor 从绿经橙到红连续过渡，端点就是宿主的语�
 });
 
 test("多 provider 分组带套餐：plan 单独成字段（显示为灰色标签），不拼进标题", () => {
-  const [section] = usageSections({ providers: [{ title: "Claude (claude_b)", plan: " Pro ", items: [{ label: "周", remaining: 80 }] }] });
-  assert.equal(section.title, "Claude (claude_b)");
+  const [section] = usageSections({ providers: [{ title: "Claude (work)", plan: " Pro ", items: [{ label: "周", remaining: 80 }] }] });
+  assert.equal(section.title, "Claude (work)");
   assert.equal(section.plan, "Pro");
   const [bare] = usageSections({ providers: [{ title: "Codex", items: [{ label: "30天", remaining: 100 }] }] });
   assert.equal(bare.plan, "");
@@ -364,8 +364,8 @@ test("多 provider 分组带套餐：plan 单独成字段（显示为灰色标�
 
 test("分组标题的品牌图标：显式 icon 优先，否则按来源 id 推断；AGY 分组固定 antigravity", () => {
   const sections = usageSections({ providers: [
-    { id: "codex-proxied", title: "Codex", items: [{ label: "30天", remaining: 100 }] },
-    { id: "claude-proxied", title: "Claude (claude_b)", items: [{ label: "周", remaining: 80 }] },
+    { id: "codex-work", title: "Codex", items: [{ label: "30天", remaining: 100 }] },
+    { id: "claude-work", title: "Claude (work)", items: [{ label: "周", remaining: 80 }] },
     { id: "antigravity", title: "Antigravity", items: [{ label: "周", remaining: 99 }] },
     { id: "kimi", title: "Kimi", items: [{ label: "周", remaining: 50 }] },
     { id: "kimi", icon: "claude", title: "X", items: [{ label: "周", remaining: 50 }] },

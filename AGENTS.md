@@ -41,6 +41,8 @@ Antigravity（预览，macOS / Windows）是第二个宿主：后台 agent 里�
 - `scripts/` — 构建 (`build-app.mjs`、`build-linux.mjs`、`build-native.mjs`、`package-cards.mjs`、`prepare-installer.mjs`)、生成 (`generate-renderer.mjs`)、
   探测 (`probe-emby.mjs`)、冒烟 (`smoke-*.mjs`)
 - `packaging/` — `install.sh`（macOS 与 Linux）与 macOS 启动器 (`mac-app/`)
+- `packages/companion-core/` — npm 包 `@agent-companion/core`（给独立仓库里的 Paseo 插件用的共享核心，见下文同名一节）；
+  构建脚本 `scripts/build-paseo-core.mjs`
 
 ## 常用命令
 - 以源码注册 agent：`npm start`（即 `agent install`；`prestart` 先生成渲染器，再由
@@ -141,106 +143,31 @@ Codex 每次升级都可能改掉类名、data 属性、DOM 层级和打包方�
   systemd 单元登记的程序判断 Homebrew 还是源码；源码仓库不在 main 或有改动（`*.generated.mjs` 除外）时拒绝。
   测试 `test/upgrade-script.test.mjs` 把 brew / npm 换成桩，**不要让它真的执行 `npm start` 或 `agent install`**。
 
-## Paseo 插件（`paseo-plugin/`、`packages/companion-core/`）
-- `paseo-plugin/` 是 Paseo 插件 `agent-companion`（Paseo >= 0.18.2）：根目录只放 `index.client.tsx` / `index.server.ts`，
-  其余在 `client/`、`server/`、`shared/`；任务视图、徽标、提醒用 Paseo 原生状态（`useAgents` 等）与 hooks，
-  不读 rollout / 数据库；「长任务先列计划」走 `agent.open.before` 的 `appendSystemPrompt`，不改 `~/.codex` 下任何文件。
-- Paseo 编译器不允许相对路径跨出插件目录，共享代码由 `packages/companion-core` 的源码构建后**实体化**进插件：
-  `scripts/build-paseo-core.mjs`（`npm run build` in `paseo-plugin/`）用 Bun 把 `src/server.mjs` / `src/web.mjs`
-  连同仓库里的卡片代码打包，先写到同级临时目录、处理完再整体改名为 `paseo-plugin/node_modules/@agent-companion/companion-core`
-  （真实目录，不是 symlink / junction）。插件 `package.json` 不能有 `file:` / `link:` 依赖：Windows 上 npm 用指向绝对路径的
-  junction 实现它们，Paseo 托管安装在临时目录 build 后整体 `rename` 搬走，junction 就悬空了（`tests/package.spec.mjs` 模拟搬移检查）。
-  插件里的 `npm ci` 会清空 `node_modules`，所以要先 `npm ci` 再 `npm run build`。
-  Paseo 以 eval 执行后台（没有 `import.meta.url`、拿不到插件目录），所以产物里**不能有任何构建机绝对路径**（构建脚本会检查）：
-  openhongguo 运行时 brotli 压缩后内嵌进 `server.mjs`，后台启动时 `ensureHongguoRuntime()` 按内容哈希解到数据目录
-  `paseo/openhongguo/`（复用前校验全部文件的摘要，损坏时按哈希加锁串行修复）。
-  改了卡片后台或界面要重新构建再 `paseo plugin reload agent-companion`。
-- `paseo-plugin.json` 的 `build` 是托管安装（Git / npm / registry）时的构建步骤：根目录 `npm ci --include=dev`（Bun 是根目录的
-  开发依赖，daemon 环境里 `NODE_ENV=production` / `omit=dev` 时不加这个就装不上）、`npm run build`；目录安装不跑它，需要先手动构建。
-  `scripts/run-paseo-plugin-build.mjs` 按 manifest 原样执行这些步骤；CI 的 `paseo-plugin` job（Ubuntu + Windows）在
-  `NODE_ENV=production` 下跑它，再 typecheck 与插件用例。
-- 桌面 / 网页端（`Platform.OS === "web"`）的主入口是**页面级全局右侧抽屉**：`client/web.ts` 的 `startCompanionDrawer` 在
-  `document.body` 下挂自己的 Shadow DOM（共享核心 `packages/companion-core/src/drawer/drawer.mjs`，经 `createCompanionDrawer` 打进
-  `dist/web.mjs`），不归属任何工作区，切工作区 / 进设置页不卸载、不断播。Paseo 每个连上的 host 各执行一次 `contribute`，
-  但页面上只有一个抽屉：`globalThis.__AGENT_COMPANION_PASEO_DRAWER__` 是 `client/drawer-hub.ts` 的 `DrawerHub`（`protocol` 不同或是上一版
-  只有 `stop()` 的单例时先整体销毁），每个 installation `register` 自己的数据源 / 设置 / 提醒并作为本 host `DrawerBridge` 的控制器；
-  从哪个 host 的入口打开就经 `setSources` 换成哪个 host 的数据（先释放原 host 的媒体会话与任务订阅），提醒的「去处理」走发出它的 host。
-  只有同一个 host 的新登记（顶栏图标 `host.id` 相同，即热重载）才撤旧登记；卸载某个 host 只撤它自己，最后一个撤掉才销毁抽屉。外壳与四张卡片 100% 复用原版：`card-shell.mjs`（可选 `onCollapse`）+
-  `attention-layer.mjs` + 额度 / 任务 / 红果 / Emby 的 `renderer.mjs`，`theme.colors` 映射成 `--cc-*`（`src/theme.mjs`）。
-  抽屉偏好（开关、宽度、顺序、外壳折叠态）只写 `localStorage` 的 `paseo-companion.*` 前缀；Emby 默认收起。
-  - 标题栏按钮 `icon` 是 `client/header-icon.tsx` 组件：外观是 `COMPANION_ICON`，挂载 / 更新时经 `client/drawer-bridge.ts` 把实时
-    `theme.colors`、`workspaceId`、所在 `host.id` 与「本页有顶栏按钮」推给抽屉（`createHeaderIcon(bridge)`，每个 installation 一个）；
-    没有顶栏（设置页）时抽屉关着就显示右边缘呼出条、主题依次采样 `--colors-surface0` / `--colors-background` 变量、`#root` 里应用自己的
-    不透明表面、`body`，最后才看 `prefers-color-scheme`。按钮与命令面板（工作区命令 `open-companion`、全局命令 `toggle-companion-drawer`）都只切换抽屉。
-  - 宽屏（`innerWidth >= 900` 且让位后剩余 `>= 560`）给 `#root` 加 `data-companion-room="inset"` + 自有 `<style>` 让位，写入后用
-    `getBoundingClientRect().right` 读回（`probeRoom`），没生效就撤销并降级浮层（`diagnostics().roomFallback`）；窄屏 / 降级是顶部留
-    36px 的浮层，Esc 收起。层级按 Paseo 0.19 的真实结构：菜单 / Popover 挂在 `body > #overlay-root`（`position: fixed; z-index: 1`，
-    第一次弹出时才建），所以抽屉宿主也是 `z-index: 1` 且在 DOM 里排在 `#overlay-root` 之前（顺序本来就对时不移动，移动会暂停播放），
-    z-index 9999 的 Modal / Cmd+K 自然在上。Esc 在 window 捕获阶段先记下「宿主浮层是否开着」（`#overlay-root` 里有可见、可交互的节点，或
-    body 下 z ≥ 1000 的可见层，或事件已 `preventDefault`），冒泡阶段据此判断，宿主同一事件里关掉菜单也不会连带收起抽屉。
-    左边缘拖拽调宽钳位 300 ~ `min(560, floor(innerWidth * 0.48))`；用户宽度（`prefWidth`，只在拖拽 / `setWidth` 时改）与按窗口钳位的
-    当前宽度分开，缩小窗口不改用户宽度。首份设置到达前（`settings` 为 `undefined` / `null`）只恢复外框，不挂任何卡片、不建媒体会话。
-  - 任务卡片的数据源是 `client/drawer-tasks.ts`（原始 `paseo.agents` 订阅，不在 React 里），由 `sources.tasks.acquire()` / `release()`
-    按任务卡片是否挂着引用计数创建 / 销毁（任务关闭时不读列表、不订阅）；首次或分页读取失败时清掉本轮增量日志、`list` / `watch` 报
-    `TASKS_UNAVAILABLE`，按 1 秒起、最长 30 秒的指数退避重新带订阅 list。置顶 / 完成 / 改名 / 改色写 Agent metadata（任务行的置顶按钮是
-    `cards/tasks/renderer.mjs` 的可选能力 `threads.pinnable`，经 `rpc("pin")` 写 `PIN_KEY`；Codex 注入版不传它，界面不变）；
-    点任务先 `client.composers({ agentId })[0].focus()` 切到左边对话（不收起抽屉、不停播），切不过去才 `openScreen(JUMP_SCREEN_ID, { agentId })`。
-    卡片自身的提醒关闭（`TASKS_CARD_SETTINGS`）；提醒只来自后台 `companion.attention`
-    订阅（`AttentionFeed`）→ `attention-layer`（播放中才打断，pause 级别先暂停，有 agentId 才带「去处理」）。
-  - 悬停 Trace（`threads.trace === true` + `rpc("trace")`）：`client/timeline-trace.ts` 把 Paseo 的 timeline 条目 / 实时事件转成
-    `cards/tasks/trace.mjs` 的数据（`turns` / `segments` / `plan` / `sig`，毫秒时间戳），`client/trace-feed.ts` 管按需订阅与长轮询
-    （先 `timeline.subscribe` 再 `refetch`，缓冲期内的事件按 `seq` 去重；`since` 相同就等到 `sig` 变化或超时；没人看了约 10 秒后退订，
-    空闲订阅最多留 `MAX_IDLE_FEEDS` 个；`subscription_restored` / `replacement` 重读历史，实时见过的精确起点保留）。
-    历史条目只有工具完成时刻，起点按 seq 相邻事件推算，工具自报的 `Duration:` / `durationMs` 优先；token 与 tok/s 来自回合 usage 或
-    `agent.lastUsage`。`sig` 不含 `updatedAt` / `now`，流式分片不触发重画。
-    浮层层级：抽屉给任务卡片一个非顶层的 `overlay`（`drawer.mjs` 的 `overlayFor`，卡片 manifest 要声明 `capabilities: ["overlay"]`，
-    层宿主排在抽屉之后、`#overlay-root` 之前、`z-index: 1`），`cards/tasks/renderer.mjs` 在 `overlay.topLayer === false` 时不走
-    `popover`（顶层会盖住 Paseo 的 Modal / Cmd+K / 菜单），改成卡片层内的 `position: fixed` 浮层。
-  - 额度卡片的数据经 `client/usage-card-data.ts` 转成原版卡片的可选 `providers` / `notes` 形状（`cards/usage/renderer.mjs` 的
-    `usageSections`，没有这两个字段时 Codex / Antigravity 行为不变）。
-  - 红果 / Emby 只在抽屉开着、启用且展开时建 `media.session`；折叠、关抽屉、设置里关掉或卸载都先卸载卡片再 `media.release`。
-    `ready` 的 session 不变不重挂，换新值才重挂。每张卡片的卸载串行化（`state.teardown`）：旧一代播放器的异步 `dispose()` 结束
-    （它最后会清空根节点）之后才按代次复核并挂新的，收起后立刻展开也等上一代卸载完再建会话；所有进行中的卸载 / `media.release`
-    记在 `inflight` 里，`dispose()` 等它们全部结束，重复调用返回同一个 Promise。卡片每次挂载时读当前界面语言（中文用中文，其余英文）；
-    额度卡片只在可见时轮询，重新展开立即刷新。
-  - `companion` / `hongguo` / `emby` 工作区面板与红果 / Emby 页面在桌面端保留注册，内容是打开抽屉的迁移占位
-    （`client/drawer-placeholder.tsx`），不再有左下角 `addSidebarFooterItem` 媒体入口。
-  - 真实 Chromium 冒烟：`node scripts/smoke-paseo-drawer.mjs [--screenshot-dir <dir>]`（先在 `paseo-plugin/` 里 `npm run build`；没有
-    Chrome 时用 `CHROME=<Chromium 内核浏览器路径>`，独立临时 profile）。
-- 手机原生端的主入口是「伴侣」面板（`client/companion-panel.tsx`，`locations: ["explorer", "workspace"]`）：标题栏按钮与命令面板都用
-  `openPanel("companion", { location: "explorer" })` 放进对话流右侧的 Explorer 栏，只有额度与任务（RN 组件），展开状态经 `useTabState`
-  存在面板 tab state。原生端不执行任何 DOM 代码、不注册任何媒体入口。
-  `companion.usage` 在后台合并 handler 上下文里的 `paseo.providers.listUsage()` 与共享核心导出的 `createCodexUsageService`
-  （`cards/usage/service.mjs`），Paseo 已有 Codex 额度时不启动 `codex app-server`；交给客户端的说明只用固定文案或脱敏短文本。
-- `client/` 里只有 `client/web.ts` 能碰 DOM（懒加载 `companion-core/web`，只在 `Platform.OS === "web"` 时 require）；
-  其它文件不出现 DOM 全局、HTML 标签、`className=`、`onClick=`，tsconfig 不加 DOM lib。审计命令（必须 0 命中）：
-  `rg -n "document\.|window\.|localStorage|navigator\.|<[a-z]+[ >]|className=|onClick=" paseo-plugin/client/ --glob '!web.ts'`
-  ——TypeScript 里的小写泛型（如 `Promise<unknown>`）也会命中，写成类型别名。
-  自定义侧栏视图（`addSidebarView`）里不能用宿主的 `SidebarRow`（它要求侧栏条目上下文，否则抛错），用 RN 原生组件；
-  `addSidebarItem` / `addSidebarFooterItem` 里可以用。
-- `useAgents` 默认汇集所有已连接 host：徽标、跳转按 `host.id` 限定（`hosts: [host.id]`），导航带 `serverId`。
-- 媒体字节（HLS 清单、分片、封面）走 `media.bytes`：输出是顶层 `Uint8Array`，元数据装在 `shared/envelope.ts` 的信封头里；
-  卡片服务据 `context.binaryResponse` 直接返回字节。每张展开的媒体卡片一个 targetId + `media.session` 订阅（`ready` 带 session 代次，
-  会话被回收后重建换新值，客户端据此重挂卡片），断开后宽限回收，关闭卡片或插件停止时全部回收；
-  抽屉里只有卡片折叠、关抽屉、设置关闭或卸载才 `media.release`。
-- Paseo 插件 RPC 在 daemon 侧 30 秒超时：客户端每个媒体请求带 `requestId`，后台最多等 `MEDIA_WAIT_MS`（20 秒）就回 pending，
-  客户端带同一个 requestId 续取（`shared/request-loop.ts`）；卡片取消 / 超时 / 卸载、传输本身失败时经 `media.cancel` 中止后台的这一个请求。
-  续取时参数摘要必须一致（否则 `REQUEST_CONFLICT`），方法必须走对通道（`MEDIA_BINARY_OPERATIONS` 与
-  `companion-core/src/card-channels.mjs` 一致，错了在执行前就回 `RPC_CHANNEL_MISMATCH`）。会产生资源的请求（`playback.open`）
-  在结果交给客户端之前被取消或放弃时，后台按结果里的 `playbackId` 调 `playback.stop` 回收；每个请求结束都解绑面板 signal 上的监听。
-- 切换界面语言不重挂卡片：卡片与播放器保留（被销毁的卡片发不出 `playback.stop`），卡片里的文案在下次挂载时换成新语言。
-- Emby `resource.load` 按签发授权：封面按账号登记（结果里交给界面的 `imageUrl` / `backdropUrl`），HLS 按播放会话登记主清单
-  及其引用的子资源，停止即失效；请求前、每一跳重定向和最终地址都经 `canonicalResourceUrl` 规范化后授权，没标类型的字节不当作媒体。
-  同一账号的凭证写入 / 删除与配置提交、失败回滚共用 `EmbyStorage.withLock`；401 与登出只删发起请求所用的那一代凭证；
-  「当前服务器」以本进程实际加载的连接为准，本地连接缺失或配置变化时重建。
-- Emby 在插件里用 `new EmbyStorage({ strictSecrets: true })`：AccessToken 只进系统凭证库，Linux 没有 Secret Service 时登录报
-  `CREDENTIAL_STORE_UNAVAILABLE`，不退回明文文件。插件设置里不存任何凭证。与注入版共用 `emby.json` 和红果片单，
-  写入走跨进程文件锁（`src/platform/file-lock.mjs`，经 `sdk/service.mjs` 导出给卡片）+ 重读合并。
-- 测试：`paseo-plugin/` 里 `npm test`（`node --test tests/*.spec.mjs`，Node 22 直接剥离 `.ts` 类型，import 带 `.ts` 后缀，
-  不用参数属性、enum 等需要转译的语法）与 `npm run typecheck`；根目录的 `npm test` 不包含这些用例。
-  组件渲染用例在 `tests/render.spec.mjs`：`tests/helpers/tsx-hooks.mjs` 用 TypeScript 转 `.tsx`，宿主模块换成
-  `tests/helpers/mocks/`（其中 `SidebarRow` 与宿主一样在侧栏条目之外抛错；`client/web.ts` 换成假的 `startCompanionDrawer`）。
-  抽屉控制器本身的假 DOM 用例在根目录 `test/paseo-drawer.test.mjs`；`web.ts` 的多 host hub 接线用 `loadCore` 注入假核心（`tests/web-drawer.spec.mjs`）。
+## 共享核心 `@agent-companion/core`（`packages/companion-core/`）
+Paseo 插件在独立仓库 [foriLLL/paseo-agent-companion](https://github.com/foriLLL/paseo-agent-companion)（npm 包
+`paseo-agent-companion`，插件 id `agent-companion`），它的实现细节与约定见那边的 AGENTS.md。本仓库只维护它依赖的 npm 包
+`@agent-companion/core`：把 `cards/`、`sdk/`、`src/renderer/shell/` 与 `packages/companion-core/src/` 的源码打成两个自包含、
+不压缩的 ES 模块，Codex 注入版直接用同一份源码。
+- 入口：`@agent-companion/core/server`（daemon，Node 22：Emby 服务、本机 `codex app-server` 额度、计划提示文案、错误脱敏、
+  `BUILD_INFO`）与 `@agent-companion/core/web`（客户端：全局抽屉、卡片外壳、额度 / 任务 / Emby 卡片界面、`CARD_CHANNELS`、
+  `createCardRpc`）。类型在 `types/*.d.ts`，改导出要同步。
+- **只放 Paseo 用得到的代码**：Codex 注入版专用的设置面板（`src/renderer/shell/settings-panel.mjs`，含「通过代理启动」）由
+  `card-runtime.mjs` 经 `shell.configureSettings({ createSettingsPanel, ... })` 传给外壳，`card-shell.mjs` 不直接 import 它；
+  额度服务分两层：`cards/usage/codex-usage.mjs` 的 `createCodexUsageService`（读取与缓存，核心只用这层）和
+  `cards/usage/service.mjs`（Codex 版卡片服务，让 app-server 跟随 Codex 的启动代理）。构建脚本发现这些模块打进产物就失败。
+- **公开版不带红果**：红果只在 Codex 注入版里。`scripts/build-paseo-core.mjs` 发现产物里有 openhongguo / 红果卡片就失败；
+  `CARD_CHANNELS`（`src/card-channels.mjs`）只有 emby。不要往共享核心里加只对某个人环境有意义的逻辑（指定账号、强制代理等）。
+- 构建：`node scripts/build-paseo-core.mjs`（Bun，先根目录 `npm ci`）→ `packages/companion-core/dist`（`server.mjs`、`web.mjs`、
+  `THIRD-PARTY-LICENSES.txt`：按产物里残留的 `node_modules/<包>` 路径收集打进去的第三方许可证）。产物里**不能有构建机绝对路径**
+  （Paseo 以 eval 执行后台，没有 `import.meta.url`；Bun 的 require 垫片换成 `PASEO_REQUIRE_SHIM`），web 产物不能引用 Node。
+  插件仓库联调：那边 `npm run core:link -- <本仓库>`，即 `node scripts/build-paseo-core.mjs --materialize <插件>/node_modules/@agent-companion/core`
+  （真实目录，内容与 npm 包一致）。
+- 冒烟：`node scripts/build-paseo-core.mjs && node scripts/smoke-paseo-drawer.mjs [--plugin <插件仓库>] [--locale en]
+  [--screenshot-dir <dir>]`（真实 Chromium + 假 Paseo 页面，缺省找同级 `paseo-agent-companion`；没有 Chrome 时
+  `CHROME=<Chromium 内核浏览器路径>`）。插件库截图用它出。抽屉控制器的假 DOM 用例在 `test/paseo-drawer.test.mjs`。
+- 发布：改 `packages/companion-core/package.json` 的版本 → `cd packages/companion-core && npm publish`（`prepack` 重新构建并带上
+  根目录 LICENSE；`publishConfig` 固定公共 npm 源，本机全局源可能是公司镜像）→ 插件仓库按精确版本升级依赖。
+  版本与主仓库的 Release 版本独立。CI 的 `core-package` job 用 `npm pack` 核对包内文件并 import 服务端入口。
 
 ## 代码约定
 - 无 lint/format 配置。风格：2 空格缩进、双引号、分号、ESM

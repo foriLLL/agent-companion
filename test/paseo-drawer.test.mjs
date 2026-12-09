@@ -895,7 +895,8 @@ test("真实的抽屉卡片表：任务看板声明 overlay（悬停 Trace 才�
   const capabilities = Object.fromEntries(DRAWER_CARDS.map((card) => [card.id, card.manifest.capabilities ?? []]));
   assert.ok(capabilities.tasks.includes("overlay"), "漏了 overlay 时 Trace 会退回顶层 popover，盖住 Paseo 的 Modal / 菜单");
   assert.ok(capabilities.tasks.includes("threads"));
-  for (const id of ["usage", "hongguo", "emby"]) assert.equal(capabilities[id].includes("overlay"), false, id);
+  assert.deepEqual(Object.keys(capabilities).sort(), ["emby", "tasks", "usage"], "公开的 Paseo 抽屉不带红果");
+  for (const id of ["usage", "emby"]) assert.equal(capabilities[id].includes("overlay"), false, id);
 });
 
 test("Trace 浮层层级：声明了 overlay 的任务卡片拿到原版浮层（topLayer=false），宿主节点在抽屉之后、#overlay-root 之前、z-index 1；换 host / 卸载时移除", async () => {

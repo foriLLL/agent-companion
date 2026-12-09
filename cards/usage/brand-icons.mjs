@@ -29,7 +29,7 @@ export function brandIconMarkup(key) {
 
 /**
  * 额度来源 id（Paseo 的 usage source id、本机兜底的 codex:local 等）→ 品牌 key。
- * codex / codex-proxied / codex:local → openai；含 claude 的（claude、claude-proxied、claude-b）→ claude；
+ * codex、codex:local 等以 codex / openai / chatgpt 开头的 → openai；含 claude 或以 anthropic 开头的 → claude；
  * antigravity / agy → antigravity。认不出的不显示图标。
  */
 export function providerBrand(id) {

@@ -630,6 +630,7 @@ try {
     // 统一面板外框（CardShell data-surface="unified"）：无 moveBefore 重排 + 隐藏 slot + 设置开关 + 空态无残留细线
     const unifiedCheck = await evaluate(`(async () => {
       const { createCardShell } = await import('/src/renderer/shell/card-shell.mjs');
+      const { createSettingsPanel } = await import('/src/renderer/shell/settings-panel.mjs');
       const shell = createCardShell({ document, hostId: 'unified-probe' });
       shell.host.dataset.surface = 'unified';
       shell.host.style.setProperty('--cc-card-border', 'rgb(200, 200, 200)');
@@ -651,7 +652,7 @@ try {
       const aTopBorder = getComputedStyle(a.outer).borderTopWidth;
       const aBottomBorder = getComputedStyle(a.outer).borderBottomWidth;
       // 打开顶栏后，每个可见区块由自身 border-top 分隔，无底边双线。
-      shell.configureSettings({ call: async () => ({}), connection: { subscribe: () => () => {} }, cardSettings: [] });
+      shell.configureSettings({ createSettingsPanel, call: async () => ({}), connection: { subscribe: () => () => {} }, cardSettings: [] });
       const bar = shell.root.querySelector('.platform-bar');
       const settingsEl = shell.root.getElementById('companion-settings');
       const barBottomBorder = getComputedStyle(bar).borderBottomWidth;

@@ -64,20 +64,13 @@ jobs:
       - name: Run tests
         run: npm test
 
-  # Paseo 插件有自己的依赖与用例（paseo-plugin/tests/*.spec.mjs），根目录的 npm test 不包含它们。
-  # 先装插件的测试依赖，再在 NODE_ENV=production 下按 paseo-plugin.json 的托管构建步骤构建
-  # （验证 --include=dev 能装上 Bun、共享核心实体化进插件包），最后 typecheck 与插件用例。
-  # Windows 一并跑：npm 在 Windows 上把 file: 依赖装成 junction，tests/package.spec.mjs 搬移整个插件目录后从新位置编译两个入口。
-  paseo-plugin:
-    name: Paseo plugin (${{ matrix.os }})
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 20
-    strategy:
-      fail-fast: false
-      matrix:
-        os:
-          - ubuntu-latest
-          - windows-latest
+  # npm 包 @agent-companion/core（packages/companion-core）：Paseo 插件仓库 foriLLL/paseo-agent-companion 依赖它。
+  # npm pack 先经 prepack 用 Bun 构建 dist/（构建脚本自带检查：无构建机绝对路径、不含红果、web 产物不引用 Node），
+  # 再核对包里只有入口、类型、README、LICENSE 与第三方许可证，两个入口都能被 Node 直接 import。
+  core-package:
+    name: Core package
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
 
     steps:
       - name: Check out repository
@@ -88,26 +81,33 @@ jobs:
         with:
           node-version: 22
           cache: npm
-          cache-dependency-path: |
-            package-lock.json
-            paseo-plugin/package-lock.json
 
-      - name: Install plugin test dependencies
-        working-directory: paseo-plugin
-        run: npm ci --no-audit --no-fund
+      - name: Install dependencies
+        run: npm ci --no-audit
 
-      - name: Managed build (paseo-plugin.json "build" steps, production npm env)
-        env:
-          NODE_ENV: production
-        run: node scripts/run-paseo-plugin-build.mjs
+      - name: Pack @agent-companion/core
+        working-directory: packages/companion-core
+        run: npm pack --json > ../../core-pack.json
 
-      - name: Typecheck
-        working-directory: paseo-plugin
-        run: npm run typecheck
-
-      - name: Run plugin tests
-        working-directory: paseo-plugin
-        run: npm test
+      - name: Check package contents and entries
+        run: |
+          node -e '
+            const [pack] = JSON.parse(require("fs").readFileSync("core-pack.json", "utf8"));
+            const files = pack.files.map((f) => f.path).sort();
+            const expected = ["LICENSE", "README.md", "dist/THIRD-PARTY-LICENSES.txt", "dist/server.mjs", "dist/web.mjs", "package.json", "types/server.d.ts", "types/web.d.ts"];
+            if (JSON.stringify(files) !== JSON.stringify(expected)) { console.error("unexpected files:", files); process.exit(1); }
+            console.log(pack.filename, pack.size, "bytes");
+          '
+          mkdir -p "$RUNNER_TEMP/core-check/node_modules/@agent-companion/core"
+          tar -xzf packages/companion-core/agent-companion-core-*.tgz -C "$RUNNER_TEMP/core-check/node_modules/@agent-companion/core" --strip-components=1
+          cd "$RUNNER_TEMP/core-check"
+          node --input-type=module -e '
+            const server = await import("@agent-companion/core/server");
+            if (!server.EMBY_OPERATIONS?.includes("resource.load") || typeof server.createCodexUsageService !== "function") throw new Error("server entry incomplete");
+            const pkg = (await import("@agent-companion/core/package.json", { with: { type: "json" } })).default;
+            if (server.BUILD_INFO.version !== pkg.version) throw new Error("BUILD_INFO.version mismatch");
+            console.log("server entry ok", server.BUILD_INFO.version);
+          '
 
   macos-app:
     name: Build app ${{ matrix.target }}

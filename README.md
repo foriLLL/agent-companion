@@ -44,6 +44,8 @@ When running multiple AI Agent sessions in parallel, two everyday moments stand 
 | **ChatGPT Desktop** | **Supported** — `launchd` agent auto-reopens fresh launches (≤ 30s, foreground or background) with a loopback CDP port | **Supported** — Task Scheduler background service + `companion-native.exe` safe auto-reopen for Store/desktop fresh launches (≤ 30s) | **Preview** — overrides `chatgpt.desktop` menu entry + `systemd --user` service (no auto-quit) |
 | **Antigravity** | **Preview** — same native auto-reopen on fresh launch & updates (≤ 30s, foreground or background), or `agent-companion antigravity [--restart]` | **Preview** — same native auto-reopen on fresh launch (≤ 30s), or `node src/cli.mjs antigravity [--restart]` (toggle with `Ctrl+Alt+J`) | — |
 
+Using [Paseo](https://paseo.sh)? The task board, usage and Emby cards are also available as a Paseo plugin, maintained separately: [paseo-agent-companion](https://github.com/foriLLL/paseo-agent-companion). It shares the card code of this repository through the npm package `@agent-companion/core` (`packages/companion-core/`).
+
 ---
 
 ## Quick Start

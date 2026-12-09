@@ -1,5 +1,5 @@
 // dist/web.mjs 的类型。插件 tsconfig 不带 DOM 库，这里只用不依赖 DOM 的结构类型。
-export type CompanionCardId = "hongguo" | "emby";
+export type CompanionCardId = "emby";
 
 export interface CompanionCardTransportRequest {
   /** 去掉卡片前缀的方法名，如 home、playback.hls.fetch。 */
@@ -62,12 +62,24 @@ export interface MountedCompanionCard {
 /** container 是 React Native Web 的 View 对应的 DOM 节点。 */
 export function mountCompanionCard(container: unknown, options: MountCompanionCardOptions): MountedCompanionCard;
 export function bareOperation(cardId: CompanionCardId, method: string): string;
+export const CARD_CHANNELS: Readonly<Record<CompanionCardId, { readonly binary: readonly string[]; readonly cleanup: readonly string[] }>>;
+/** 按卡片定义建 rpc：返回 call(method, params?, options?)，二进制方法与清理方法来自卡片定义。 */
+export function createCardRpc(options: {
+  cardId: CompanionCardId;
+  transport: (request: CompanionCardTransportRequest) => Promise<unknown>;
+  signal?: AbortSignal;
+  timeoutMs?: number;
+}): (method: string, params?: unknown, options?: { signal?: AbortSignal; timeoutMs?: number }) => Promise<unknown>;
+/** 额度来源 id → 品牌 key（openai / claude / antigravity），认不出时为空串。 */
+export function providerBrand(id: string | null | undefined): "openai" | "claude" | "antigravity" | "";
+/** 品牌图标的 HTML 片段（SVG 或 PNG 图片），认不出时为空串。 */
+export function brandIconMarkup(key: string): string;
 export function isBinaryOperation(cardId: CompanionCardId, method: string): boolean;
 export function themeVariables(colors?: CompanionThemeColors, options?: { font?: string }): Record<string, string>;
 export function drawerThemeVariables(colors?: CompanionThemeColors, options?: { font?: string }): Record<string, string>;
 export function isDarkColor(value: string): boolean;
 
-/** 插件后台 companion.attention 推来的提醒（与 paseo-plugin/shared/contracts.ts 的 AttentionEvent 同形）。 */
+/** 插件后台 companion.attention 推来的提醒（与 Paseo 插件仓库 shared/contracts.ts 的 AttentionEvent 同形）。 */
 export interface CompanionAttentionEvent {
   readonly id: string;
   readonly kind: "permission" | "question" | "done" | "failed";
@@ -116,7 +128,6 @@ export interface CompanionDrawerSources {
 export interface CompanionDrawerSettings {
   readonly usage?: boolean;
   readonly tasks?: boolean;
-  readonly hongguo?: boolean;
   readonly emby?: boolean;
 }
 

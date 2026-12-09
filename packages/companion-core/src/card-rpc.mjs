@@ -12,7 +12,7 @@ function rpcError(code, message, retryable = false) {
   return Object.assign(new Error(message), { code, retryable });
 }
 
-/** 渲染层的方法名：红果写成 hongguo.home，Emby 写成 home.get；统一去掉卡片前缀。 */
+/** 渲染层的方法名可能带卡片前缀（如 emby.home.get），也可能不带（home.get）；统一去掉卡片前缀。 */
 export function bareOperation(cardId, method) {
   const name = String(method ?? "");
   return name.startsWith(`${cardId}.`) ? name.slice(cardId.length + 1) : name;

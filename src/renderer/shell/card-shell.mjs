@@ -1,4 +1,5 @@
-import { createSettingsPanel } from "./settings-panel.mjs";
+// 设置面板（settings-panel.mjs）只属于 Codex / Antigravity 注入版，由 card-runtime 在 configureSettings 时传入；
+// 外壳不直接引入它，Paseo 插件的共享核心（@agent-companion/core）打包抽屉时就不会带上这些用不到的代码。
 import { createCardNav } from "./card-nav.mjs";
 import { createScrollHandoff, forwardOuterWheel } from "./scroll-handoff.mjs";
 import { createTranslator, localizeTitle } from "../platform/i18n.mjs";
@@ -630,8 +631,9 @@ export function createCardShell({ document: doc = document, hostId = "agent-comp
         if (entry.collapsible) entry.setCollapsed(collapsedIds.has(entry.id));
       }
     },
-    configureSettings({ call, connection, cardSettings, cardTitles, locale: settingsLocale = locale }) {
+    configureSettings({ createSettingsPanel, call, connection, cardSettings, cardTitles, locale: settingsLocale = locale }) {
       if (settings) return;
+      if (typeof createSettingsPanel !== "function") throw new TypeError("configureSettings 需要传入设置面板工厂 createSettingsPanel");
       settings = createSettingsPanel({ document: doc, call, connection, cardSettings, cardTitles, locale: settingsLocale, onUpdateStatus: markUpdate, onClose() {
         settingsButton.setAttribute("aria-expanded", "false");
         settingsButton.focus({ preventScroll: true });
