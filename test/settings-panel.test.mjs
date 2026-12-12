@@ -940,6 +940,7 @@ test("更新：源码安装主推 Homebrew 迁移并折叠源码命令；无 bre
   await macSource.panel.open();
   const macRoot = macSource.panel.element;
   assert.ok(macRoot.textContent.includes("改用 Homebrew 安装"));
+  assert.ok(macRoot.textContent.includes("源码安装不会自动更新"), "写明源码安装不会自动更新");
   assert.ok(macRoot.textContent.includes(brewCmd));
   assert.ok(macRoot.textContent.includes("仍从源码手动更新"));
   assert.ok(macRoot.textContent.includes(srcCmd));

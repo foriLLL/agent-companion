@@ -303,6 +303,25 @@ try {
   await waitFor(`titlebarAdapter.isOpen()`, "顶栏入口打开");
   await evaluate(`titlebarAdapter.dispose()`);
   assert.equal(await evaluate(`!!document.getElementById('agent-companion-root-toolbar')`), false, "dispose 移除顶栏入口");
+  // 新建会话页标题栏下方右侧有原生「获取 Plus」：抽屉下移让开，不叠字；按钮消失后回到原位，再出现时再让开。
+  // 会话正文（可滚动）里贴着顶端的按钮不算，否则滚动时抽屉会上下跳。
+  await evaluate(`(() => {
+    document.body.innerHTML='<header style="position:fixed;top:0;left:0;right:0;height:44px;display:flex"><div style="margin-left:auto;display:flex;align-items:center"><button id="new-tab" aria-label="New tab" style="width:28px;height:28px">+</button></div></header>'
+      + '<main style="position:fixed;top:44px;left:0;right:0;bottom:0"><div id="scroller" style="position:absolute;inset:0;overflow:auto"><div style="height:3000px;padding-top:6px"><button id="in-content" style="margin-left:1100px;width:120px;height:28px">Copy</button></div></div></main>';
+    globalThis.addGetPlus = () => { const plus = document.createElement('button'); plus.id = 'get-plus'; plus.textContent = 'Get Plus';
+      plus.style.cssText = 'position:fixed;top:56px;right:16px;width:96px;height:30px'; document.querySelector('main').append(plus); };
+    addGetPlus();
+    globalThis.upsellAdapter=createCodexAdapter({host,placement:'standalone-button',onError:error=>errors.push(error.message)});
+    upsellAdapter.setOpen(true);
+  })()`);
+  const upsellDrawerTop = `Math.round(document.getElementById('agent-companion-root-shell').shadowRoot.querySelector('.drawer').getBoundingClientRect().top)`;
+  await waitFor(`upsellAdapter.isOpen() && ${upsellDrawerTop} === 92`, "抽屉未让开「获取 Plus」");
+  assert.equal(await evaluate(`document.getElementById('get-plus').getBoundingClientRect().bottom + 6 <= ${upsellDrawerTop}`), true);
+  await evaluate(`document.getElementById('get-plus').remove()`);
+  await waitFor(`${upsellDrawerTop} === 48`, "「获取 Plus」消失后抽屉应回到原位（会话正文里的按钮不算）");
+  await evaluate(`addGetPlus()`);
+  await waitFor(`${upsellDrawerTop} === 92`, "「获取 Plus」再出现时抽屉应再次让开");
+  await evaluate(`upsellAdapter.dispose()`);
   // 宿主改版保障：标题栏不再是 header / toolbar，Summary 开关的文案也认不出，只剩自动化属性和位置。
   // 入口仍进顶栏、紧贴 Summary 开关左侧；整页的横向布局不是标题栏，不能把入口塞进去。
   await evaluate(`(() => {
