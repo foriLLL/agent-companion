@@ -1224,6 +1224,37 @@ export function createCodexAdapter({ host, placement = "standalone-button", onVi
     } else if (host.parentNode) moveFallbacks += 1;
     parent.append(host);
   };
+  // 抽屉顶端那一条里有原生可点控件时（如新建会话页标题栏下方右侧的「获取 Plus」），抽屉整体下移让开，
+  // 不压住、不叠字。只看抽屉横向范围内、顶端一条里不随会话滚动的小控件：会话正文滚到顶端时不能把抽屉顶下去。
+  // 控件出现或消失都会引起 DOM 变化，由 MutationObserver 重新放置，自动回到原位。
+  const NATIVE_TOP_CONTROL = 'button, a[href], [role="button"], [role="link"], input, select';
+  const TOP_CONTROL_BAND = 56;
+  const TOP_CONTROL_MAX_HEIGHT = 64;
+  const inScrollingContent = (node) => {
+    for (let parent = node.parentElement; parent && parent !== document.body; parent = parent.parentElement) {
+      const { overflowY } = getComputedStyle(parent);
+      // 不看当前是否真的溢出：内容变长后同一个按钮就会随滚动移动。
+      if (overflowY === "auto" || overflowY === "scroll" || overflowY === "overlay") return true;
+    }
+    return false;
+  };
+  const clearNativeTopControls = (top, right) => {
+    // 抽屉左右各有内边距（16 / 8），只按卡片实际占的范围算。
+    const width = Math.min(ROOM_WIDTH, window.innerWidth);
+    const spanRight = window.innerWidth - right - 8;
+    const spanLeft = window.innerWidth - right - width + 16;
+    let next = top;
+    for (const node of document.querySelectorAll(NATIVE_TOP_CONTROL)) {
+      if (node === toolbarHost || toolbarHost.contains(node) || host.contains(node)) continue;
+      const box = node.getBoundingClientRect();
+      if (box.width <= 0 || box.height <= 0 || box.height > TOP_CONTROL_MAX_HEIGHT) continue;
+      if (box.right <= spanLeft || box.left >= spanRight || box.bottom <= top || box.top >= top + TOP_CONTROL_BAND) continue;
+      const style = getComputedStyle(node);
+      if (style.visibility === "hidden" || Number.parseFloat(style.opacity) === 0 || inScrollingContent(node)) continue;
+      next = Math.max(next, Math.ceil(box.bottom) + 6);
+    }
+    return next;
+  };
   let inlineRail = null;
   const clearInlineRail = () => {
     inlineRail?.remove();
@@ -1245,11 +1276,7 @@ export function createCodexAdapter({ host, placement = "standalone-button", onVi
     companionButton.hidden = inToolbar || !appReady;
     companionButton.style.top = `${48 + ceiling}px`;
     const toolbarBottom = inToolbar ? Math.ceil(toolbarHost.getBoundingClientRect().bottom) : 0;
-    const drawerTop = inToolbar
-      ? `${toolbarBottom > 48 ? toolbarBottom + 6 : 48}px`
-      : `${88 + ceiling}px`;
-    ownedRail.style.top = drawerTop;
-    ownedRail.style.maxHeight = `calc(100% - ${drawerTop})`;
+    const baseTop = inToolbar ? (toolbarBottom > 48 ? toolbarBottom + 6 : 48) : 88 + ceiling;
     const nativeOpen = openSummaryTrigger();
     if (closingSummary && !nativeOpen) clearSummaryClose();
     if (wantsOpen() && nativeOpen && !closingSummary) setCompanionOpen(false, { everywhere: true });
@@ -1276,6 +1303,11 @@ export function createCodexAdapter({ host, placement = "standalone-button", onVi
       ? Math.min(Math.max(0, window.innerWidth - bounds.right - narrowedBy), Math.max(0, window.innerWidth - ROOM_WIDTH))
       : 0;
     ownedRail.style.right = `${drawerRight}px`;
+    const drawerTop = `${clearNativeTopControls(baseTop, drawerRight)}px`;
+    if (ownedRail.style.top !== drawerTop) {
+      ownedRail.style.top = drawerTop;
+      ownedRail.style.maxHeight = `calc(100% - ${drawerTop})`;
+    }
     toolbarButton.setAttribute("aria-expanded", String(open));
     setDrawerVisible(open);
     // 收起时会话与抽屉同时回位；关闭期间抽屉仍可见。

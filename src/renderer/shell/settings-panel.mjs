@@ -1110,8 +1110,10 @@ export function createSettingsPanel({ document: doc, call, connection, onClose =
     const checked = lastCheckAt ? t("上次检查 {time}", "Checked {time}", { time: new Date(lastCheckAt).toLocaleString([], { month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit" }) }) : "";
     const showApply = canApply && available && phase === "idle" && !pending;
     applyUpdateButton.hidden = !showApply;
+    // 源码安装按设计不会自动更新（不替用户 git pull），没有新版本时也写明，免得误以为会自己跟上。
     const channelHint = canApply ? t("通过 Homebrew 更新", "Managed by Homebrew")
-      : available ? (brewCommand ? t("当前 {version} · 源码安装", "Current {version} · Source install", { version: current }) : t("这种安装方式需要手动更新", "Manual update required")) : "";
+      : updateStatus.channel === "source" ? t("当前 {version} · 源码安装不会自动更新", "Current {version} · Source installs don't auto-update", { version: current })
+        : available ? t("这种安装方式需要手动更新", "Manual update required") : "";
     updateHint.textContent = [channelHint, checked].filter(Boolean).join(" · ");
     updateActions.hidden = !updateHint.textContent && !showApply;
     const showManual = !canApply && available;

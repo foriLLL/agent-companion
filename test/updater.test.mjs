@@ -19,8 +19,13 @@ async function until(predicate, message = "条件超时") {
   assert.fail(message);
 }
 
+const TAP_DIR = "/opt/homebrew/Library/Taps/forilll/homebrew-agent-companion";
+const formulaText = version => `class AgentCompanion < Formula\n  url "https://github.com/foriLLL/agent-companion/releases/download/v${version}/agent-companion-${version}.tar.gz"\nend\n`;
+// execFail：brew 子命令名（"update"）或 git 子命令名（"git fetch"）；tapState 模拟本机 tap 里的 Formula 版本，
+// git merge 快进后变成 remoteFormula。
 async function fixture(t, { install = brewInstall(), current = "0.2.0", latest = release("0.2.1"), installed = "0.2.1",
-  config = {}, playing = [], state, execFail, hostPlatform = "darwin" } = {}) {
+  config = {}, playing = [], state, execFail, hostPlatform = "darwin", formula, remoteFormula = installed,
+  receiptTap = "forilll/agent-companion" } = {}) {
   const home = await mkdtemp(join(tmpdir(), "companion-updater-test-"));
   const statePath = join(home, "update-state.json");
   if (state) await writeFile(statePath, JSON.stringify(state));
@@ -28,7 +33,7 @@ async function fixture(t, { install = brewInstall(), current = "0.2.0", latest =
   const execCalls = [];
   const restarts = [];
   const playingQueue = [...playing];
-  const holder = { latest, config };
+  const holder = { latest, config, formula: formula ?? remoteFormula };
   const updater = createUpdater({
     currentVersion: current, install, statePath, getConfig: () => holder.config, logger, now: timer.now,
     env: { HOME: home, PATH: "/usr/bin" }, hostPlatform,
@@ -39,11 +44,19 @@ async function fixture(t, { install = brewInstall(), current = "0.2.0", latest =
     },
     execFileImpl: async (file, args, options) => {
       execCalls.push({ file, args, env: options.env });
-      if (execFail && args[0] === execFail) throw Object.assign(new Error("exit 1"), { stderr: "Warning: something\nError: 网络不通\n" });
+      const name = file === "git" ? `git ${args[2]}` : args[0];
+      if (execFail && name === execFail) throw Object.assign(new Error("exit 1"), { stderr: "Warning: something\nError: 网络不通\n" });
+      if (name === "--repository") return { stdout: `${TAP_DIR}\n`, stderr: "" };
+      if (name === "git merge") holder.formula = remoteFormula;
       return { stdout: "", stderr: "" };
     },
     readFileImpl: async (path, encoding) => {
       if (path === statePath) return readFile(path, encoding);
+      if (path === "/opt/homebrew/opt/agent-companion/INSTALL_RECEIPT.json") {
+        if (!receiptTap) throw Object.assign(new Error("ENOENT"), { code: "ENOENT" });
+        return JSON.stringify({ source: { tap: receiptTap } });
+      }
+      if (path === `${TAP_DIR}/Formula/agent-companion.rb`) return formulaText(holder.formula);
       assert.equal(path, "/opt/homebrew/opt/agent-companion/libexec/package.json");
       return JSON.stringify({ version: installed });
     },
@@ -129,14 +142,24 @@ test("API 被限流（403/429）时改看 releases/latest 的跳转，说明取 
   await assert.rejects(fetchLatestRelease({ ...options, fetchImpl: site({ page: 403 }).fetchImpl }), /HTTP 403/);
 });
 
-test("Homebrew 自动更新：发现新版本后 brew update + upgrade，等视频播完再以重启换上新版本", async t => {
+const QUALIFIED = "forilll/agent-companion/agent-companion";
+const UPGRADE_CALLS = [
+  ["update", "--quiet"], ["--repository", "forilll/agent-companion"],
+  ["-C", TAP_DIR, "fetch", "--quiet", "origin"], ["-C", TAP_DIR, "merge", "--ff-only", "--quiet", "@{upstream}"],
+  ["upgrade", QUALIFIED]
+];
+
+test("Homebrew 自动更新：发现新版本后 brew update、快进 tap + upgrade，等视频播完再以重启换上新版本", async t => {
   const f = await fixture(t, { playing: [true, true], config: { launch: { proxy: { enabled: true, port: 7891 } } } });
   await f.updater.start();
   assert.deepEqual(f.timer.delays(), [120_000], "启动后 2 分钟再检查");
   await f.timer.advance(120_000);
   await until(() => f.updater.status().phase === "waiting-restart");
-  assert.deepEqual(f.execCalls.map(call => call.args), [["update", "--quiet"], ["upgrade", "agent-companion"]]);
-  const env = f.execCalls[1].env;
+  assert.deepEqual(f.execCalls.map(call => call.args), UPGRADE_CALLS);
+  assert.deepEqual(f.execCalls.map(call => call.file), ["/opt/homebrew/bin/brew", "/opt/homebrew/bin/brew", "git", "git", "/opt/homebrew/bin/brew"]);
+  assert.equal(f.execCalls[2].env.GIT_TERMINAL_PROMPT, "0", "git 不能卡在交互式登录上");
+  assert.equal(f.execCalls[2].env.HTTPS_PROXY, "http://127.0.0.1:7891", "拉 tap 也走代理");
+  const env = f.execCalls[4].env;
   assert.equal(env.HOMEBREW_NO_AUTO_UPDATE, "1");
   assert.equal(env.HOMEBREW_NO_INSTALL_CLEANUP, "1", "保留旧版本文件，正在运行的进程还要用");
   assert.equal(env.HTTPS_PROXY, "http://127.0.0.1:7891", "开了启动代理时 brew 也走代理");
@@ -193,8 +216,8 @@ test("清理旧版本：失败只记日志；没换上新版本或不是 Homebre
   }
 });
 
-test("Formula 还没同步新版本：记录错误、不重启，下个周期再试", async t => {
-  const f = await fixture(t, { installed: "0.2.0" });
+test("Formula 还没同步新版本：tap 快进后仍是旧版本就不升级，记录错误、不重启，下个周期再试", async t => {
+  const f = await fixture(t, { installed: "0.2.0", remoteFormula: "0.2.0" });
   await f.updater.start();
   await f.timer.advance(120_000);
   await until(() => f.updater.status().error);
@@ -202,23 +225,62 @@ test("Formula 还没同步新版本：记录错误、不重启，下个周期再
   const status = f.updater.status();
   assert.equal(status.phase, "idle");
   assert.equal(status.available, true);
-  assert.match(status.error.message, /Homebrew 里还是 0\.2\.0/);
+  assert.match(status.error.message, /tap forilll\/agent-companion 里的 Formula 还是 0\.2\.0，新版本可能还没同步到 Formula/);
+  assert.ok(!f.execCalls.some(call => call.args[0] === "upgrade"), "Formula 没有新版本时不跑 brew upgrade");
   assert.deepEqual(f.restarts, []);
   assert.deepEqual(f.timer.delays(), [6 * 3600_000]);
 });
 
+test("本机 tap 过期（旧 Formula）也先快进再升级；全局 brew update 失败不影响单独更新 tap", async t => {
+  // 复现：tap 停在指向 0.5.5 的提交，远端 Formula 已是 0.7.3，且全局 brew update 失败或被关掉。
+  const f = await fixture(t, { current: "0.5.5", latest: release("0.7.3"), installed: "0.7.3", formula: "0.5.5", remoteFormula: "0.7.3",
+    execFail: "update" });
+  await f.updater.start();
+  await f.timer.advance(120_000);
+  await until(() => f.updater.status().phase === "waiting-restart");
+  assert.deepEqual(f.execCalls.map(call => call.args), UPGRADE_CALLS);
+  assert.equal(f.updater.status().error, null);
+  assert.deepEqual(f.updater.status().pending, { version: "0.7.3" });
+});
+
+test("tap 拉不下来且 Formula 仍是旧版本：不跑 brew upgrade，错误里带上原因", async t => {
+  const f = await fixture(t, { current: "0.5.5", latest: release("0.7.3"), installed: "0.5.5", formula: "0.5.5", remoteFormula: "0.7.3",
+    execFail: "git fetch" });
+  await f.updater.start();
+  await f.timer.advance(120_000);
+  await until(() => f.updater.status().error);
+  assert.equal(f.updater.status().error.message,
+    "更新失败：tap forilll/agent-companion 里的 Formula 还是 0.5.5（拉取 tap forilll/agent-companion 失败：Error: 网络不通），稍后会自动重试");
+  assert.ok(!f.execCalls.some(call => call.args[0] === "upgrade"));
+  assert.equal(f.updater.status().phase, "idle");
+});
+
+test("tap 取自安装记录（改名前的 tap 也认）；读不到安装记录时按现在的 tap 名", async t => {
+  const legacy = await fixture(t, { receiptTap: "forilll/codex-companion" });
+  await legacy.updater.start();
+  await legacy.timer.advance(120_000);
+  await until(() => legacy.updater.status().phase === "waiting-restart");
+  assert.deepEqual(legacy.execCalls[1].args, ["--repository", "forilll/codex-companion"]);
+  assert.deepEqual(legacy.execCalls.at(-1).args, ["upgrade", "forilll/codex-companion/agent-companion"]);
+  const missing = await fixture(t, { receiptTap: null });
+  await missing.updater.start();
+  await missing.timer.advance(120_000);
+  await until(() => missing.updater.status().phase === "waiting-restart");
+  assert.deepEqual(missing.execCalls.at(-1).args, ["upgrade", "foriLLL/agent-companion/agent-companion"]);
+});
+
 test("brew 失败只记录最后一行错误；HEAD 安装用 --fetch-HEAD", async t => {
-  const failed = await fixture(t, { execFail: "update" });
+  const failed = await fixture(t, { execFail: "upgrade" });
   await failed.updater.start();
   await failed.timer.advance(120_000);
   await until(() => failed.updater.status().error);
-  assert.equal(failed.updater.status().error.message, "更新失败：brew update 失败：Error: 网络不通");
-  assert.equal(failed.execCalls.length, 1);
-  const head = await fixture(t, { install: brewInstall({ head: true }) });
+  assert.equal(failed.updater.status().error.message, "更新失败：brew upgrade 失败：Error: 网络不通");
+  assert.equal(failed.execCalls.length, UPGRADE_CALLS.length);
+  const head = await fixture(t, { install: brewInstall({ head: true }), formula: "0.2.0", remoteFormula: "0.2.0" });
   await head.updater.start();
   await head.timer.advance(120_000);
-  await until(() => head.execCalls.length === 2);
-  assert.deepEqual(head.execCalls[1].args, ["upgrade", "--fetch-HEAD", "agent-companion"]);
+  await until(() => head.updater.status().phase === "waiting-restart");
+  assert.deepEqual(head.execCalls.at(-1).args, ["upgrade", "--fetch-HEAD", QUALIFIED], "HEAD 安装不看 Formula 里的版本");
   assert.equal(head.updater.status().command, "brew upgrade --fetch-HEAD agent-companion");
 });
 
@@ -235,7 +297,7 @@ test("关闭自动更新只提醒；重新打开后立即安装已发现的新�
   f.updater.applyConfig();
   assert.equal(f.updater.status().phase, "updating");
   await until(() => f.updater.status().phase === "waiting-restart");
-  assert.equal(f.execCalls.length, 2);
+  assert.equal(f.execCalls.length, UPGRADE_CALLS.length);
 });
 
 test("源码安装只提醒并给出命令；不支持的安装方式拒绝 apply；检查失败保留上次结果", async t => {
@@ -275,4 +337,44 @@ test("损坏的状态文件不影响启动；预发布等无效记录被丢弃",
   const again = await fixture(t, { state: undefined });
   await writeFile(again.statePath, "{oops");
   assert.equal((await again.updater.start()).current, "0.2.0");
+});
+
+test("迁移命令：本机已有过期的 tap 时先快进到远端最新，再装 Formula 指向的新版本", async t => {
+  const { execFile } = await import("node:child_process");
+  const { mkdir, chmod } = await import("node:fs/promises");
+  const { promisify } = await import("node:util");
+  const run = promisify(execFile);
+  const root = await mkdtemp(join(tmpdir(), "companion-brew-command-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const gitEnv = { ...process.env, GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1", GIT_AUTHOR_NAME: "t", GIT_AUTHOR_EMAIL: "t@t",
+    GIT_COMMITTER_NAME: "t", GIT_COMMITTER_EMAIL: "t@t" };
+  const git = (cwd, ...args) => run("git", args, { cwd, env: gitEnv });
+  // 远端（仓库本身就是 tap）先发 0.5.5，本机 tap 克隆停在这里，之后远端改到 0.7.3。
+  const origin = join(root, "origin");
+  await mkdir(join(origin, "Formula"), { recursive: true });
+  await git(origin, "init", "-q", "-b", "main");
+  await writeFile(join(origin, "Formula", "agent-companion.rb"), formulaText("0.5.5"));
+  await git(origin, "add", ".");
+  await git(origin, "commit", "-qm", "0.5.5");
+  const tap = join(root, "tap");
+  await git(root, "clone", "-q", origin, tap);
+  await writeFile(join(origin, "Formula", "agent-companion.rb"), formulaText("0.7.3"));
+  await git(origin, "commit", "-qam", "0.7.3");
+  // brew 桩：tap 已存在时什么都不拉（与真实 brew 一致），install 记下 tap 里 Formula 的版本。
+  const bin = join(root, "bin");
+  await mkdir(bin);
+  const log = join(root, "log");
+  await writeFile(join(bin, "brew"), `#!/bin/bash
+case "$1" in
+  --repository) echo ${JSON.stringify(tap)} ;;
+  install) sed -n 's|.*/download/v\\([0-9.]*\\)/.*|install \\1|p' ${JSON.stringify(join(tap, "Formula", "agent-companion.rb"))} >> ${JSON.stringify(log)} ;;
+  *) echo "$1" >> ${JSON.stringify(log)} ;;
+esac
+`);
+  await writeFile(join(bin, "agent-companion"), `#!/bin/bash\necho "agent-companion $*" >> ${JSON.stringify(log)}\n`);
+  await chmod(join(bin, "brew"), 0o755);
+  await chmod(join(bin, "agent-companion"), 0o755);
+  await run("bash", ["-c", BREW_INSTALL_COMMAND], { cwd: root, env: { ...gitEnv, PATH: `${bin}:${process.env.PATH}` } });
+  assert.deepEqual((await readFile(log, "utf8")).trim().split("\n"),
+    ["tap", "trust", "uninstall", "install 0.7.3", "agent-companion agent install"]);
 });

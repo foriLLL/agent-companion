@@ -10,7 +10,7 @@ import { companionDataDir } from "./platform/paths.mjs";
 import { replaceFile } from "./platform/replace-file.mjs";
 
 // 自动更新：版本以 GitHub 上打了 vX.Y.Z tag 的正式 Release 为准。
-// - Homebrew（macOS）：发现新版本后在后台 brew update + brew upgrade，等卡片里没有媒体在播时
+// - Homebrew（macOS）：发现新版本后在后台 brew update、单独快进本 tap、确认 Formula 已是新版本再 brew upgrade，等卡片里没有媒体在播时
 //   以非零退出码结束 agent，由 launchd（KeepAlive.SuccessfulExit=false）拉起新版本；不重启 Codex。
 // - 源码安装：只提醒并给出更新命令，不替用户 git pull，避免冲掉本地改动。
 // - 其它（打包的 .app、Linux 单文件后端）：只提醒，指向 Release 页面。
@@ -19,10 +19,14 @@ export const REPOSITORY = "foriLLL/agent-companion";
 export const RELEASE_API = `https://api.github.com/repos/${REPOSITORY}/releases/latest`;
 export const RELEASES_PAGE = `https://github.com/${REPOSITORY}/releases`;
 export const FORMULA = "agent-companion";
-export const BREW_INSTALL_COMMAND = `brew tap ${REPOSITORY} https://github.com/${REPOSITORY}`
-  + ` && brew trust --formula ${REPOSITORY}/${FORMULA}`
+export const TAP = REPOSITORY;
+// 本机已经有这个 tap 时 brew tap 不会拉新，开着 HOMEBREW_NO_AUTO_UPDATE 时 brew install 也不会，
+// 会装回 tap 里过期的 Formula；所以 tap 之后先把它快进到远端最新。
+export const BREW_INSTALL_COMMAND = `brew tap ${TAP} https://github.com/${REPOSITORY}`
+  + ` && git -C "$(brew --repository ${TAP})" pull --ff-only --quiet`
+  + ` && brew trust --formula ${TAP}/${FORMULA}`
   + ` && (brew uninstall ${FORMULA} 2>/dev/null || true)`
-  + ` && brew install ${REPOSITORY}/${FORMULA}`
+  + ` && brew install ${TAP}/${FORMULA}`
   + ` && ${FORMULA} agent install`;
 // launchd 只在非零退出时重新拉起 agent；75 即 EX_TEMPFAIL，日志里能和崩溃区分开。
 export const RESTART_EXIT_CODE = 75;
@@ -31,6 +35,7 @@ export const CHECK_INTERVAL_MS = 6 * 60 * 60_000;
 export const RESTART_POLL_MS = 60_000;
 const FETCH_TIMEOUT_MS = 10_000;
 const BREW_UPDATE_TIMEOUT_MS = 5 * 60_000;
+const TAP_REFRESH_TIMEOUT_MS = 2 * 60_000;
 const BREW_UPGRADE_TIMEOUT_MS = 20 * 60_000;
 const BREW_CLEANUP_TIMEOUT_MS = 5 * 60_000;
 const NOTES_LIMIT = 8000;
@@ -250,13 +255,72 @@ export function createUpdater({
     };
   }
 
-  async function brew(args, timeout) {
+  async function run(file, args, timeout, label) {
     try {
-      await execFileImpl(install.brew, args, { env: brewEnv(), timeout, maxBuffer: 16 * 1024 * 1024, encoding: "utf8" });
+      const { stdout } = await execFileImpl(file, args, {
+        env: { ...brewEnv(), GIT_TERMINAL_PROMPT: "0" }, timeout, maxBuffer: 16 * 1024 * 1024, encoding: "utf8"
+      }) ?? {};
+      return String(stdout ?? "");
     } catch (error) {
       const detail = String(error.stderr ?? "").trim().split("\n").filter(Boolean).at(-1) ?? error.message;
-      throw new Error(`brew ${args[0]} 失败：${trimMessage(detail)}`);
+      throw new Error(`${label} 失败：${trimMessage(detail)}`);
     }
+  }
+  const brew = (args, timeout) => run(install.brew, args, timeout, `brew ${args[0]}`);
+
+  // 安装记录里写着 Formula 来自哪个 tap（0.4.0 改名前 tap 的是 foriLLL/codex-companion）；读不到时按现在的名字。
+  async function installedTap() {
+    try {
+      const receipt = JSON.parse(await readFileImpl(join(install.prefix, "opt", FORMULA, "INSTALL_RECEIPT.json"), "utf8"));
+      const tap = receipt?.source?.tap;
+      if (typeof tap === "string" && /^[\w.-]+\/[\w.-]+$/.test(tap) && !/^homebrew\//i.test(tap)) return tap;
+    } catch {}
+    return TAP;
+  }
+
+  async function tapDirectory(tap) {
+    const dir = (await brew(["--repository", tap], TAP_REFRESH_TIMEOUT_MS)).trim().split("\n").at(-1) ?? "";
+    if (!dir.startsWith("/")) throw new Error(`找不到 tap ${tap} 的目录`);
+    return dir;
+  }
+
+  // tap 是本仓库的 git 克隆：拉取并快进到远端默认分支，和 brew update 对单个 tap 做的事一样。
+  async function refreshTap(tap, dir) {
+    await run("git", ["-C", dir, "fetch", "--quiet", "origin"], TAP_REFRESH_TIMEOUT_MS, `拉取 tap ${tap}`);
+    await run("git", ["-C", dir, "merge", "--ff-only", "--quiet", "@{upstream}"], TAP_REFRESH_TIMEOUT_MS, `快进 tap ${tap}`);
+  }
+
+  // tap 里 Formula 指向的版本：url 是 .../releases/download/vX.Y.Z/...，CI 发版后改写。
+  async function formulaVersion(dir) {
+    const text = await readFileImpl(join(dir, "Formula", `${FORMULA}.rb`), "utf8");
+    const match = /^\s*url\s+"[^"]*\/v(\d+\.\d+\.\d+)\//m.exec(text) ?? /^\s*version\s+"([^"]+)"/m.exec(text);
+    return parseVersion(match?.[1]) ? match[1] : null;
+  }
+
+  /**
+   * 升级前确保本 Formula 所在的 tap 是最新的，返回要升级的完整 Formula 名。
+   * 不能只靠全局 brew update：别的 tap 或 homebrew-core 拉取失败时它整体报错，用户环境也可能关了自动更新；
+   * tap 过期时 brew upgrade 什么也不做（或装回旧版本）。所以全局更新失败只记下，再单独快进这个 tap，
+   * 最后读 tap 里 Formula 的版本，比当前新才升级。
+   */
+  async function prepareTap() {
+    const problems = [];
+    try { await brew(["update", "--quiet"], BREW_UPDATE_TIMEOUT_MS); }
+    catch (error) { problems.push(error.message); warn(`${error.message}，改为只更新本 tap`); }
+    const tap = await installedTap();
+    let dir = null;
+    try {
+      dir = await tapDirectory(tap);
+      await refreshTap(tap, dir);
+    } catch (error) { problems.push(error.message); }
+    // --HEAD 安装直接拉 main，不看 Formula 里的版本。
+    if (!install.head) {
+      const formula = dir ? await formulaVersion(dir).catch(() => null) : null;
+      const reason = problems.length ? `（${problems.join("；")}）` : "，新版本可能还没同步到 Formula";
+      if (formula && !isNewer(formula, currentVersion)) throw new Error(`tap ${tap} 里的 Formula 还是 ${formula}${reason}，稍后会自动重试`);
+      if (!formula && problems.length) throw new Error(problems.join("；"));
+    }
+    return `${tap}/${FORMULA}`;
   }
 
   async function installedVersion() {
@@ -329,8 +393,9 @@ export function createUpdater({
     applying = (async () => {
       try {
         info(`开始更新到 ${target.version}`);
-        await brew(["update", "--quiet"], BREW_UPDATE_TIMEOUT_MS);
-        await brew(install.head ? ["upgrade", "--fetch-HEAD", FORMULA] : ["upgrade", FORMULA], BREW_UPGRADE_TIMEOUT_MS);
+        const formula = await prepareTap();
+        // 用完整名升级：Homebrew 7 带完整名时会先自动信任再加载 Formula。
+        await brew(install.head ? ["upgrade", "--fetch-HEAD", formula] : ["upgrade", formula], BREW_UPGRADE_TIMEOUT_MS);
         const version = await installedVersion();
         if (!isNewer(version, currentVersion)) {
           throw new Error(`Homebrew 里还是 ${version}，新版本可能还没同步到 Formula，稍后会自动重试`);
