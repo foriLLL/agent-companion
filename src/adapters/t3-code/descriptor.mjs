@@ -10,14 +10,14 @@ export const T3_CODE_NOTIFICATIONS = Object.freeze({
 });
 
 const AUXILIARY_PATH_PATTERN = /^\/(?:pair|pip|preview-pip|snapshot)(?:\/|$)/i;
-const AUXILIARY_TITLE_PATTERN = /\b(?:preview\s*pip|picture-in-picture|snapshot)\b/i;
 const EMBEDDED_SERVER_PATTERN = /apps[\\/]server[\\/]dist[\\/]bin\.mjs/i;
 const HELPER_FLAG_PATTERN = /(?:^|\s)(?:--type(?:=|\s)|--bootstrap-fd(?:=|\s)|--import(?:=|\s))/;
 const COMPILE_CACHE_PATTERN = /compileCache\.cjs/i;
 
 /**
  * T3 Code 主窗口判断：仅接受 `t3code://app` 与 `t3code-dev://app` 的 page 目标，
- * 显式排除 `data:`、`t3code://pair` 以及 Preview PiP / Snapshot 辅助窗口。
+ * 显式排除 `data:`（如 Preview PiP）、`t3code://pair` 以及辅助路径/查询参数窗口。
+ * 不按 `target.title` 排除（T3 会将会话标题写入 `document.title`）。
  */
 export function isT3CodeAppTarget(target) {
   if (target?.type !== "page" || typeof target.webSocketDebuggerUrl !== "string") return false;
@@ -30,7 +30,6 @@ export function isT3CodeAppTarget(target) {
     if (url.searchParams.has("pip") || url.searchParams.has("previewPip") || url.searchParams.has("snapshot")) {
       return false;
     }
-    if (typeof target.title === "string" && AUXILIARY_TITLE_PATTERN.test(target.title)) return false;
     return true;
   } catch {
     return false;

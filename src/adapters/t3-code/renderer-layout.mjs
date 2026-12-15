@@ -3,7 +3,8 @@ import { createFloatingDrawerAdapter } from "../../renderer/shell/floating-drawe
 /**
  * T3 Code 渲染侧布局适配器：基于通用浮动抽屉底座（floating-drawer.mjs），
  * 同步 T3 Code 的 Tailwind / shadcn CSS 变量与 `html.dark` 主题，
- * 支持顶栏按钮锚点、右侧抽屉、Esc 收起与宿主模态弹窗让位。
+ * 优先挂载到 T3 稳定顶栏选择器（`[data-testid="topbar-actions"]` / `header[data-chat-header]` / `header`），
+ * 无顶栏时退回固定悬浮入口；严格过滤正文流式输出 mutation 并节流，避免每帧强制重排。
  */
 export function createT3CodeAdapter({
   host,
@@ -20,7 +21,11 @@ export function createT3CodeAdapter({
   const BACKDROP_TOP_LAYER = "2147483644";
   const FLOATING_TOP_LAYER = "2147483645";
   const RAIL_TOP_LAYER = "2147483646";
+  const EXPLICIT_TOPBAR_SELECTOR = '[data-testid="topbar-actions"], [data-slot="header-actions"], header [data-slot="actions"]';
+  const HEADER_SCOPE_SELECTOR = 'header[data-chat-header], header, [data-slot="header"], [role="banner"]';
   const MODAL_SELECTOR = '[aria-modal="true"], [role="alertdialog"], dialog[open], [data-radix-dialog-overlay], [data-base-ui-backdrop], [data-slot="dialog-overlay"]';
+  const STREAMING_IGNORE_SELECTOR = '[data-workspace-area="conversation"], .messages-timeline-scroll, [data-timeline-row-kind], [data-slot="sidebar"]';
+  const DOM_SYNC_THROTTLE_MS = 180;
   const ICON = '<svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.15" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">'
     + '<rect x="2.25" y="2.25" width="4.75" height="4.75" rx="1.4"/><rect x="2.25" y="9" width="4.75" height="4.75" rx="1.4"/><rect x="9" y="9" width="4.75" height="4.75" rx="1.4"/>'
     + '<path d="M11.4 1.9c.2 1.55.8 2.15 2.35 2.35-1.55.2-2.15.8-2.35 2.35-.2-1.55-.8-2.15-2.35-2.35 1.55-.2 2.15-.8 2.35-2.35Z"/></svg>';
@@ -30,8 +35,10 @@ export function createT3CodeAdapter({
   let disposed = false;
   let cardsAvailable = Boolean(hasCards);
   let topbarButton = null;
+  let cachedTopbarTop = 48;
   let modalYielded = false;
   let syncFrame = 0;
+  let throttleTimer = 0;
   let drawer = null;
 
   const isOwnNode = (node) => {
@@ -103,35 +110,54 @@ export function createT3CodeAdapter({
     return rect.width > 0 && rect.height > 0 ? rect : null;
   };
 
+  /**
+   * 仅检查明确顶栏/标题栏区域（绝不全页扫描 `document.querySelectorAll("button")`）：
+   * 1. 显式动作容器 `[data-testid="topbar-actions"]` / `[data-slot="header-actions"]` / `header [data-slot="actions"]`；
+   * 2. T3 稳定标题栏 `header[data-chat-header]` 或常规 `header` / `[data-slot="header"]` / `[role="banner"]` 内的右侧图标按钮；
+   * 3. 仅有可见 `header[data-chat-header]` 且无右侧按钮时，直接挂在标题栏末尾。
+   */
   const findTopbarAnchor = () => {
-    if (typeof document.querySelectorAll !== "function") return null;
+    if (typeof document.querySelector !== "function") return null;
     const innerWidth = window?.innerWidth || 1200;
-    // 1. 优先寻找显式顶栏动作区
-    const explicitBar = document.querySelector?.('[data-testid="topbar-actions"], [data-slot="header-actions"], header [data-slot="actions"]');
+
+    const explicitBar = document.querySelector(EXPLICIT_TOPBAR_SELECTOR);
     if (explicitBar && isVisibleRect(explicitBar)) {
-      const refButton = [...explicitBar.querySelectorAll("button")].find((btn) => !btn.hasAttribute(ENTRY_MARK) && isVisibleRect(btn)) ?? null;
+      const refButton = [...(explicitBar.querySelectorAll?.("button") ?? [])]
+        .find((btn) => !btn.hasAttribute(ENTRY_MARK) && isVisibleRect(btn)) ?? null;
       return { container: explicitBar, beforeNode: refButton, refButton };
     }
-    // 2. 退到顶栏右侧的原生图标按钮（top < 56px, 右半屏）
-    const candidates = [...document.querySelectorAll("header button, [data-slot=\"header\"] button, [role=\"banner\"] button, button")]
-      .filter((button) => {
-        if (button.hasAttribute(ENTRY_MARK)) return false;
-        if (button.closest?.('[data-sidebar-row], [data-thread-item], [role="dialog"], [role="menu"]')) return false;
+
+    const headers = [...(document.querySelectorAll?.(HEADER_SCOPE_SELECTOR) ?? [])]
+      .filter((el) => !isOwnNode(el) && isVisibleRect(el));
+    if (!headers.length) return null;
+
+    const candidates = [];
+    for (const header of headers) {
+      for (const button of header.querySelectorAll?.("button") ?? []) {
+        if (button.hasAttribute(ENTRY_MARK)) continue;
+        if (button.closest?.('[role="dialog"], [role="menu"]')) continue;
         const rect = isVisibleRect(button);
-        if (!rect) return false;
-        if (rect.top < 0 || rect.bottom > 56 || rect.width > 48 || rect.height > 44) return false;
-        if (rect.left < innerWidth / 2) return false;
-        return Boolean(button.querySelector?.("svg"));
-      });
-    if (!candidates.length) return null;
-    candidates.sort((a, b) => b.getBoundingClientRect().right - a.getBoundingClientRect().right);
-    for (const button of candidates) {
-      const parent = button.parentElement;
-      if (!parent) continue;
-      const display = window?.getComputedStyle?.(parent)?.display;
-      if (display === "flex" || display === "inline-flex" || parent.tagName === "HEADER") {
-        return { container: parent, beforeNode: button, refButton: button };
+        if (!rect) continue;
+        if (rect.top < 0 || rect.bottom > 64 || rect.width > 48 || rect.height > 44) continue;
+        if (rect.left < innerWidth / 2) continue;
+        if (button.querySelector?.("svg")) candidates.push({ button, right: rect.right });
       }
+    }
+    if (candidates.length) {
+      candidates.sort((a, b) => b.right - a.right);
+      for (const { button } of candidates) {
+        const parent = button.parentElement;
+        if (!parent) continue;
+        const display = window?.getComputedStyle?.(parent)?.display;
+        if (display === "flex" || display === "inline-flex" || parent.tagName === "HEADER") {
+          return { container: parent, beforeNode: button, refButton: button };
+        }
+      }
+    }
+
+    const chatHeader = headers.find((el) => el.hasAttribute?.("data-chat-header"));
+    if (chatHeader) {
+      return { container: chatHeader, beforeNode: null, refButton: null, autoMarginLeft: true };
     }
     return null;
   };
@@ -149,6 +175,11 @@ export function createT3CodeAdapter({
       topbarButton?.remove();
       topbarButton = null;
       return null;
+    }
+    // 快路径：按钮已稳定挂在有效顶栏容器里时不再重复遍历与触发强制重排。
+    if (topbarButton?.isConnected && topbarButton.closest?.(`${EXPLICIT_TOPBAR_SELECTOR}, ${HEADER_SCOPE_SELECTOR}`)) {
+      syncTopbarButtonState();
+      return { anchored: true, tier: "topbar", top: cachedTopbarTop, right: 14 };
     }
     const found = findTopbarAnchor();
     if (!found) {
@@ -175,6 +206,7 @@ export function createT3CodeAdapter({
     if (found.refButton?.className) {
       topbarButton.className = found.refButton.className;
     }
+    topbarButton.style.marginLeft = found.autoMarginLeft ? "auto" : "";
     if (found.beforeNode) {
       if (topbarButton.parentElement !== found.beforeNode.parentElement || topbarButton.nextElementSibling !== found.beforeNode) {
         found.beforeNode.before(topbarButton);
@@ -184,8 +216,8 @@ export function createT3CodeAdapter({
     }
     syncTopbarButtonState();
     const rect = topbarButton.getBoundingClientRect?.();
-    const top = rect && rect.bottom > 0 ? Math.round(rect.bottom + 6) : 48;
-    return { anchored: true, tier: "topbar", top, right: 14 };
+    cachedTopbarTop = rect && rect.bottom > 0 ? Math.round(rect.bottom + 6) : 48;
+    return { anchored: true, tier: "topbar", top: cachedTopbarTop, right: 14 };
   };
 
   const effectiveRootZIndex = (el) => {
@@ -246,16 +278,86 @@ export function createT3CodeAdapter({
     resolveAnchor: () => ensureTopbarEntry()
   });
 
+  const runSync = ({ theme = true, layout = true, modal = true } = {}) => {
+    if (disposed) return;
+    if (theme) drawer.syncTheme();
+    if (layout) drawer.syncLayout();
+    if (modal) syncModalLayer();
+  };
+
   const scheduleSync = () => {
     if (disposed || syncFrame) return;
     const raf = window?.requestAnimationFrame ?? ((fn) => { fn(); return 0; });
     syncFrame = raf(() => {
       syncFrame = 0;
-      if (disposed) return;
-      drawer.syncTheme();
-      drawer.syncLayout();
-      syncModalLayer();
+      runSync();
     });
+  };
+
+  const scheduleThrottledDomSync = () => {
+    if (disposed || throttleTimer || syncFrame) return;
+    if (typeof window?.setTimeout !== "function") {
+      scheduleSync();
+      return;
+    }
+    throttleTimer = window.setTimeout(() => {
+      throttleTimer = 0;
+      scheduleSync();
+    }, DOM_SYNC_THROTTLE_MS);
+  };
+
+  const nodeMatchesOrContains = (node, selector) => {
+    if (!node || node.nodeType !== 1) return false;
+    return Boolean(node.matches?.(selector) || node.querySelector?.(selector));
+  };
+
+  const classifyDomMutations = (records) => {
+    let urgent = false;
+    let layoutMayChange = false;
+    for (const record of records) {
+      const target = record.target;
+      if (isOwnNode(target)) continue;
+      if (record.type === "attributes") {
+        if (nodeMatchesOrContains(target, MODAL_SELECTOR) || modalYielded) {
+          urgent = true;
+          break;
+        }
+        continue;
+      }
+      // 跳过对话正文区 / 时间线 / 侧栏内部的高频流式输出变更（但顶栏脱钩或弹窗出现仍立即响应）。
+      const targetEl = target?.nodeType === 1 ? target : target?.parentElement;
+      const inStreamingArea = Boolean(targetEl?.closest?.(STREAMING_IGNORE_SELECTOR));
+      for (const node of record.addedNodes ?? []) {
+        if (isOwnNode(node)) continue;
+        if (nodeMatchesOrContains(node, MODAL_SELECTOR)) {
+          urgent = true;
+          break;
+        }
+        if (!inStreamingArea && (nodeMatchesOrContains(node, HEADER_SCOPE_SELECTOR) || nodeMatchesOrContains(node, EXPLICIT_TOPBAR_SELECTOR))) {
+          layoutMayChange = true;
+        }
+      }
+      if (urgent) break;
+      for (const node of record.removedNodes ?? []) {
+        if (isOwnNode(node)) continue;
+        if (modalYielded || nodeMatchesOrContains(node, MODAL_SELECTOR)) {
+          urgent = true;
+          break;
+        }
+        if (topbarButton && (node === topbarButton || node.contains?.(topbarButton))) {
+          urgent = true;
+          break;
+        }
+        if (!inStreamingArea && (nodeMatchesOrContains(node, HEADER_SCOPE_SELECTOR) || nodeMatchesOrContains(node, EXPLICIT_TOPBAR_SELECTOR))) {
+          layoutMayChange = true;
+        }
+      }
+      if (urgent) break;
+      if (!topbarButton?.isConnected && !inStreamingArea) {
+        layoutMayChange = true;
+      }
+    }
+    return { urgent, layoutMayChange };
   };
 
   const onEscapeKey = (event) => {
@@ -277,7 +379,9 @@ export function createT3CodeAdapter({
 
   const domObserver = typeof window?.MutationObserver === "function"
     ? new window.MutationObserver((records) => {
-      if (records.some((record) => !isOwnNode(record.target))) scheduleSync();
+      const { urgent, layoutMayChange } = classifyDomMutations(records);
+      if (urgent) scheduleSync();
+      else if (layoutMayChange) scheduleThrottledDomSync();
     })
     : null;
   if (document.body) {
@@ -295,9 +399,7 @@ export function createT3CodeAdapter({
   window?.addEventListener?.("keydown", onEscapeKey);
 
   // 初始化再同步一次顶栏锚点与模态层（此时 drawer 已构造完毕）
-  drawer.syncTheme();
-  drawer.syncLayout();
-  syncModalLayer();
+  runSync();
 
   return {
     setOpen: (next) => {
@@ -322,6 +424,7 @@ export function createT3CodeAdapter({
       if (disposed) return;
       disposed = true;
       if (syncFrame) window?.cancelAnimationFrame?.(syncFrame);
+      if (throttleTimer) window?.clearTimeout?.(throttleTimer);
       themeObserver?.disconnect();
       domObserver?.disconnect();
       mediaQuery?.removeEventListener?.("change", onMediaChange);

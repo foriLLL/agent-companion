@@ -2,10 +2,12 @@ import { isSafeSessionId } from "../../core/host-contract.mjs";
 
 /**
  * T3 Code 渲染侧会话定位与侧栏标记适配器：
- * - 从 `location.pathname` 解析 `/threads/<envId>/<threadId>`（以及侧栏 `[data-sidebar-row][aria-current="page"]`）；
+ * - 真实 T3 侧栏 DOM 结构为 `<li data-thread-item="${envId}:${threadId}"><div role="button" data-sidebar-row="${envId}:${threadId}">`；
+ *   项目分组行、草稿行、`settled:more`、`<projectKey>:more` 也带 `data-sidebar-row`，只识别 `li[data-thread-item]` 且排除 `:more`；
+ * - 按第一个 `:` 拆分 `envId` 与 `threadId`（兼容 `thread:delegated-task:...` 等自身含 `:` 的长 ID），并持续更新 `lastEnvId`；
  * - 跳转优先走 TanStack Router 的 `history.pushState({ __TSR_index, key, __TSR_key })` + `PopStateEvent("popstate")` 无刷新导航，
- *   兜底点击匹配侧栏项 `[data-sidebar-row]` / `[data-thread-item]`；
- * - 支持侧栏任务色条标记、落点脉冲与悬停「加入/移出看板」按钮。
+ *   兜底点击匹配侧栏行；
+ * - 支持侧栏任务色条标记、落点脉冲与避让 T3 原生行按钮（Snooze / Settle / Wake / Un-settle）的悬停「加入/移出看板」按钮。
  */
 export function createT3CodeThreads({ document, onError } = {}) {
   const window = document.defaultView;
@@ -17,7 +19,6 @@ export function createT3CodeThreads({ document, onError } = {}) {
   const LANDING = "data-agent-companion-task-landing";
   const ACTION_MARK = "data-agent-companion-row-action";
   const STYLE_ID = "agent-companion-thread-marks";
-  const MAX_ROW_HEIGHT = 72;
   const ICON_ADD = '<svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2.25" y="2.5" width="4.5" height="11" rx="1.2"/><rect x="9.25" y="2.5" width="4.5" height="5.2" rx="1.2"/><path d="M11.5 10.2v3.3M9.85 11.85h3.3"/></svg>';
   const ICON_ACTIVE = '<svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2.25" y="2.5" width="4.5" height="11" rx="1.2"/><rect x="9.25" y="2.5" width="4.5" height="5.2" rx="1.2"/><path d="m9.55 11.9 1.35 1.35 2.75-2.85"/></svg>';
 
@@ -26,6 +27,7 @@ export function createT3CodeThreads({ document, onError } = {}) {
   let rowAction = null;
   let hoveredRow = null;
   let hoveredId = null;
+  let hoveredProjectId = null;
   let hoverButton = null;
   let hoverListenersBound = false;
   let observer = null;
@@ -59,42 +61,60 @@ export function createT3CodeThreads({ document, onError } = {}) {
     return null;
   }
 
-  function extractRowInfo(row) {
-    if (!row || typeof row.getAttribute !== "function") return null;
-    const link = row.tagName === "A" ? row : row.querySelector?.('a[href*="/threads/"]');
-    const href = link?.getAttribute?.("href") ?? "";
-    const fromHref = href ? parseThreadRoute(href.replace(/^https?:\/\/[^/]+/, "")) : null;
-    const directId = row.getAttribute("data-thread-id")
-      || row.getAttribute("data-sidebar-row-id")
-      || row.getAttribute("data-thread-item")
-      || row.getAttribute("data-sidebar-row");
-    const id = (directId && isSafeSessionId(directId) ? directId : null) ?? fromHref?.id ?? null;
-    if (!id) return null;
-    const envId = row.getAttribute("data-env-id") || fromHref?.envId || null;
+  /**
+   * 拆解 T3 复合键 `${environmentId}:${threadId}`：
+   * 显式过滤 `:more` 结尾；仅按第一个 `:` 切分，保留 `thread:delegated-task:...` 等自身含 `:` 的完整线程 ID。
+   */
+  function parseCompositeKey(raw) {
+    if (typeof raw !== "string") return null;
+    const value = raw.trim();
+    if (!value || value.endsWith(":more")) return null;
+    const colon = value.indexOf(":");
+    if (colon > 0) {
+      const envId = value.slice(0, colon);
+      const id = value.slice(colon + 1);
+      if (envId && isSafeSessionId(id)) return { envId, id };
+      return null;
+    }
+    return isSafeSessionId(value) ? { envId: null, id: value } : null;
+  }
+
+  function extractRowInfo(node) {
+    if (!node || typeof node.getAttribute !== "function") return null;
+    const item = node.tagName === "LI" && node.hasAttribute?.("data-thread-item")
+      ? node
+      : node.closest?.("li[data-thread-item]") ?? null;
+    if (!item) return null;
+    const rawItem = item.getAttribute("data-thread-item") ?? "";
+    if (!rawItem || rawItem.endsWith(":more")) return null;
+
+    const row = (node !== item && node.hasAttribute?.("data-sidebar-row") ? node : null)
+      ?? item.querySelector?.("[data-sidebar-row]")
+      ?? item;
+    const rawRow = row !== item ? (row.getAttribute("data-sidebar-row") ?? "") : "";
+    if (rawRow.endsWith(":more")) return null;
+
+    const parsed = parseCompositeKey(rawItem) ?? (rawRow ? parseCompositeKey(rawRow) : null);
+    if (!parsed) return null;
+    const { envId, id } = parsed;
     if (envId) lastEnvId = envId;
+
     const projectId = row.getAttribute("data-project-id")
+      || item.getAttribute("data-project-id")
       || row.closest?.("[data-project-id]")?.getAttribute?.("data-project-id")
       || null;
-    return { row, id, envId, href: href || null, projectId };
+    return { item, row, id, envId, projectId };
   }
 
   function rows() {
     if (typeof document.querySelectorAll !== "function") return [];
     const found = [];
     const seen = new Set();
-    const push = (info) => {
-      if (!info || seen.has(info.row)) return;
+    for (const item of document.querySelectorAll("li[data-thread-item]")) {
+      const info = extractRowInfo(item);
+      if (!info || seen.has(info.row)) continue;
       seen.add(info.row);
       found.push(info);
-    };
-    for (const row of document.querySelectorAll("[data-sidebar-row], [data-thread-item]")) {
-      push(extractRowInfo(row));
-    }
-    if (found.length) return found;
-    for (const link of document.querySelectorAll('a[href*="/threads/"]')) {
-      const row = link.closest?.("[data-sidebar-row], [data-thread-item]") ?? link.parentElement ?? link;
-      const height = row?.getBoundingClientRect?.().height ?? 0;
-      if (height === 0 || height <= MAX_ROW_HEIGHT) push(extractRowInfo(row));
     }
     return found;
   }
@@ -102,24 +122,17 @@ export function createT3CodeThreads({ document, onError } = {}) {
   function rowEntryFor(target) {
     const el = target?.nodeType === 1 ? target : target?.parentElement;
     if (!el) return null;
-    const row = el.closest?.("[data-sidebar-row], [data-thread-item]");
-    if (row) return extractRowInfo(row);
-    const link = el.closest?.('a[href*="/threads/"]');
-    if (link) {
-      const parent = link.parentElement ?? link;
-      const height = parent?.getBoundingClientRect?.().height ?? 0;
-      if (height === 0 || height <= MAX_ROW_HEIGHT) return extractRowInfo(parent);
-    }
-    return null;
+    const item = el.closest?.("li[data-thread-item]");
+    if (!item) return null;
+    return extractRowInfo(item);
   }
 
   function rowTitleOf(row) {
     if (!row) return null;
-    const aria = row.getAttribute?.("aria-label")?.trim()
-      || row.querySelector?.('a[href*="/threads/"][aria-label]')?.getAttribute("aria-label")?.trim();
-    if (aria) return aria.slice(0, 200);
     const truncate = row.querySelector?.('[data-thread-title], [class*="truncate"]')?.textContent?.trim();
     if (truncate) return truncate.slice(0, 200);
+    const aria = row.getAttribute?.("aria-label")?.trim();
+    if (aria) return aria.slice(0, 200);
     const clone = row.cloneNode?.(true);
     if (!clone) return row.textContent?.replace(/\s+/g, " ").trim().slice(0, 200) || null;
     for (const node of clone.querySelectorAll?.(`[${ACTION_MARK}], button`) ?? []) node.remove();
@@ -140,7 +153,7 @@ export function createT3CodeThreads({ document, onError } = {}) {
 
   function activeSidebarEntry() {
     if (typeof document.querySelector !== "function") return null;
-    const active = document.querySelector('[data-sidebar-row][aria-current="page"], [data-thread-item][aria-current="page"]');
+    const active = document.querySelector('li[data-thread-item] [data-sidebar-row][aria-current="page"], li[data-thread-item][aria-current="page"]');
     return active ? extractRowInfo(active) : null;
   }
 
@@ -182,7 +195,8 @@ export function createT3CodeThreads({ document, onError } = {}) {
       `[${ACTION_MARK}]{flex:none;pointer-events:auto!important;color:var(--muted-foreground,currentColor)}`,
       `[${ACTION_MARK}]:hover{color:var(--foreground,currentColor)}`,
       `[${ACTION_MARK}][data-active="true"]{color:var(--agent-companion-task,currentColor)}`,
-      `[${ACTION_MARK}="fallback"]{position:absolute;right:6px;top:50%;transform:translateY(-50%);z-index:10;display:inline-flex;align-items:center;justify-content:center;width:24px;height:24px;padding:0;border:0;border-radius:6px;background:var(--sidebar-accent,color-mix(in srgb,currentColor 8%,transparent));color:inherit;cursor:pointer;opacity:0;transition:opacity .12s ease,background-color .12s ease}`,
+      `[${ACTION_MARK}="native"]{display:inline-flex;align-items:center;justify-content:center;padding:0 5px;border:0;border-radius:6px;background:transparent;cursor:pointer}`,
+      `[${ACTION_MARK}="fallback"]{position:absolute;right:var(--agent-companion-action-right,6px);top:var(--agent-companion-action-top,50%);transform:var(--agent-companion-action-transform,translateY(-50%));z-index:10;display:inline-flex;align-items:center;justify-content:center;width:24px;height:24px;padding:0;border:0;border-radius:6px;background:var(--sidebar-accent,color-mix(in srgb,currentColor 8%,transparent));color:inherit;cursor:pointer;opacity:0;transition:opacity .12s ease,background-color .12s ease}`,
       `*:hover>[${ACTION_MARK}="fallback"],*:focus-within>[${ACTION_MARK}="fallback"],[${ACTION_MARK}="fallback"]:hover,[${ACTION_MARK}="fallback"]:focus-visible{opacity:1}`,
       `[${ACTION_MARK}="fallback"]:hover{background:color-mix(in srgb,currentColor 14%,transparent)}`,
       `@media (prefers-reduced-motion:reduce){[${MARK}]::after,[${ACTION_MARK}="fallback"]{transition:none}[${MARK}][${LANDING}]{animation:none}}`
@@ -195,6 +209,7 @@ export function createT3CodeThreads({ document, onError } = {}) {
     hoverButton = null;
     hoveredRow = null;
     hoveredId = null;
+    hoveredProjectId = null;
   }
 
   function updateHoverButtonState(button, id) {
@@ -213,14 +228,70 @@ export function createT3CodeThreads({ document, onError } = {}) {
     }
   }
 
+  /**
+   * 适配 T3 真实侧栏行原生悬停按钮（Snooze / Settle / Discard / Wake / Un-settle）：
+   * - 若原生按钮位于 flex 动作容器内且按钮本身非 absolute，插在第一个原生按钮左侧（mode: "native"）；
+   * - 若原生按钮是单颗 absolute 定位（如 Wake / Un-settle）或无容器，在 fallback 模式下计算右侧留白避开原生按钮。
+   */
+  function findNativeActionAnchor(row) {
+    const explicitBox = row.querySelector?.('[data-sidebar-row-actions], [data-slot="row-actions"]') ?? null;
+    if (explicitBox) {
+      const refButton = [...explicitBox.querySelectorAll("button")].find((btn) => !btn.hasAttribute(ACTION_MARK)) ?? null;
+      if (refButton) return { mode: "native", refButton, nativeButtons: [refButton] };
+    }
+    const nativeButtons = [...(row.querySelectorAll?.("button") ?? [])].filter((btn) => !btn.hasAttribute(ACTION_MARK));
+    if (!nativeButtons.length) return { mode: "fallback", refButton: null, nativeButtons };
+
+    for (const btn of nativeButtons) {
+      const parent = btn.parentElement;
+      if (!parent || parent === row) continue;
+      const parentStyle = window?.getComputedStyle?.(parent);
+      const btnStyle = window?.getComputedStyle?.(btn);
+      const parentIsFlex = parentStyle?.display === "flex" || parentStyle?.display === "inline-flex";
+      const btnIsAbsolute = btnStyle?.position === "absolute" || btnStyle?.position === "fixed";
+      // T3 活跃行把 Snooze / Settle 放在同一个 `absolute right-0 flex items-stretch` <span> 里，
+      // 里面的按钮本身是静态流；插在第一个原生按钮之前可自然并排且同步显隐。
+      if (parentIsFlex && !btnIsAbsolute) {
+        const siblings = [...parent.children].filter((child) => !child.hasAttribute?.(ACTION_MARK));
+        const looksLikeActionGroup = siblings.every((child) => child.tagName === "BUTTON" || Boolean(child.querySelector?.("button")));
+        if (looksLikeActionGroup) {
+          return { mode: "native", refButton: btn, nativeButtons };
+        }
+      }
+    }
+    return { mode: "fallback", refButton: null, nativeButtons };
+  }
+
+  function computeFallbackPosition(row, nativeButtons) {
+    const rowRect = row.getBoundingClientRect?.();
+    let rightOffset = 6;
+    if (nativeButtons.length > 0) {
+      let minLeft = Infinity;
+      for (const btn of nativeButtons) {
+        const rect = btn.getBoundingClientRect?.();
+        if (rect && rect.width > 0 && rowRect && rect.left >= rowRect.left + rowRect.width * 0.4) {
+          if (rect.left < minLeft) minLeft = rect.left;
+        }
+      }
+      if (Number.isFinite(minLeft) && rowRect && rowRect.right > minLeft) {
+        rightOffset = Math.max(6, Math.round(rowRect.right - minLeft) + 4);
+      } else {
+        rightOffset = Math.max(34, nativeButtons.length * 26 + 8);
+      }
+    }
+    const isCardRow = row.getAttribute?.("data-testid") === "sidebar-row-card"
+      || (rowRect && rowRect.height > 44);
+    return {
+      right: `${rightOffset}px`,
+      top: isCardRow ? "6px" : "50%",
+      transform: isCardRow ? "none" : "translateY(-50%)"
+    };
+  }
+
   function mountHoverAction(entry) {
     if (!rowAction || !entry?.row?.isConnected) return;
     const { row, id, projectId } = entry;
-    const actionsBox = row.querySelector?.('[data-sidebar-row-actions], [data-slot="row-actions"]') ?? null;
-    const refButton = actionsBox
-      ? [...actionsBox.querySelectorAll("button")].find((btn) => !btn.hasAttribute(ACTION_MARK)) ?? null
-      : null;
-    const mode = refButton ? "native" : "fallback";
+    const { mode, refButton, nativeButtons } = findNativeActionAnchor(row);
     const button = hoverButton ?? document.createElement("button");
     if (!hoverButton) {
       button.type = "button";
@@ -232,23 +303,35 @@ export function createT3CodeThreads({ document, onError } = {}) {
         event.stopPropagation();
         if (!rowAction || !hoveredId || !hoveredRow?.isConnected) return;
         try {
-          rowAction.onTrigger?.({ id: hoveredId, title: rowTitleOf(hoveredRow), projectId: hoveredRow.getAttribute?.("data-project-id") || projectId || null });
+          rowAction.onTrigger?.({
+            id: hoveredId,
+            title: rowTitleOf(hoveredRow),
+            projectId: hoveredRow.getAttribute?.("data-project-id") || hoveredProjectId || null
+          });
         } catch (error) { try { onError?.(error); } catch {} }
       });
       hoverButton = button;
     }
     button.setAttribute(ACTION_MARK, mode);
-    if (refButton) {
+    if (mode === "native" && refButton) {
       button.className = refButton.className;
+      button.style.removeProperty("--agent-companion-action-right");
+      button.style.removeProperty("--agent-companion-action-top");
+      button.style.removeProperty("--agent-companion-action-transform");
       if (button.parentElement !== refButton.parentElement || button.nextElementSibling !== refButton) {
         refButton.before(button);
       }
     } else {
       button.className = "";
+      const pos = computeFallbackPosition(row, nativeButtons);
+      button.style.setProperty("--agent-companion-action-right", pos.right);
+      button.style.setProperty("--agent-companion-action-top", pos.top);
+      button.style.setProperty("--agent-companion-action-transform", pos.transform);
       if (button.parentElement !== row) row.append(button);
     }
     hoveredRow = row;
     hoveredId = id;
+    hoveredProjectId = projectId;
     updateHoverButtonState(button, id);
   }
 
@@ -328,9 +411,11 @@ export function createT3CodeThreads({ document, onError } = {}) {
     const needed = !disposed && (marks.size > 0 || Boolean(rowAction));
     if (needed && !observer && typeof window?.MutationObserver === "function" && document.documentElement) {
       observer = new window.MutationObserver((records) => {
+        const sidebar = document.querySelector?.('[data-slot="sidebar"]') ?? null;
         if (records.some((record) => {
           if (record.target?.hasAttribute?.(ACTION_MARK)) return false;
           if (record.type === "childList" && [...record.addedNodes, ...record.removedNodes].every((node) => node?.hasAttribute?.(ACTION_MARK))) return false;
+          if (sidebar && !sidebar.contains(record.target) && !record.target.contains?.(sidebar)) return false;
           return record.type === "attributes" || record.addedNodes.length || record.removedNodes.length;
         })) scheduleMarks();
       });
@@ -338,7 +423,7 @@ export function createT3CodeThreads({ document, onError } = {}) {
         childList: true,
         subtree: true,
         attributes: true,
-        attributeFilter: ["data-sidebar-row", "data-thread-id", "data-thread-item", "aria-current", "href"]
+        attributeFilter: ["data-sidebar-row", "data-thread-item", "aria-current"]
       });
     } else if (!needed && observer) {
       observer.disconnect();
@@ -382,11 +467,12 @@ export function createT3CodeThreads({ document, onError } = {}) {
   };
 
   function resolveEnvId(id) {
-    const row = rows().find((item) => item.id === id);
+    const all = rows();
+    const row = all.find((item) => item.id === id);
     if (row?.envId) return row.envId;
     const fromPath = parseThreadRoute(window?.location?.pathname);
     if (fromPath?.envId) return fromPath.envId;
-    const anyRowEnv = rows().find((item) => item.envId)?.envId;
+    const anyRowEnv = all.find((item) => item.envId)?.envId;
     return lastEnvId || anyRowEnv || null;
   }
 
@@ -409,7 +495,9 @@ export function createT3CodeThreads({ document, onError } = {}) {
       return { id, title: currentTitle(), projectId: active?.projectId ?? null };
     },
     has(id) {
-      return isSafeSessionId(id);
+      if (!isSafeSessionId(id)) return false;
+      if (currentId() === id) return true;
+      return rows().some((item) => item.id === id);
     },
     title(id) {
       if (!isSafeSessionId(id)) return null;
@@ -460,16 +548,13 @@ export function createT3CodeThreads({ document, onError } = {}) {
         if (currentId() !== id) {
           const entry = rows().find((item) => item.id === id);
           const envId = resolveEnvId(id);
-          const targetPath = entry?.href && entry.href.startsWith("/")
-            ? entry.href
-            : envId
-              ? `/threads/${encodeURIComponent(envId)}/${encodeURIComponent(id)}`
-              : null;
+          const targetPath = envId
+            ? `/threads/${encodeURIComponent(envId)}/${encodeURIComponent(id)}`
+            : null;
           if (targetPath && typeof window?.history?.pushState === "function" && typeof window?.PopStateEvent === "function") {
             navigateHistory(targetPath);
           } else if (entry?.row) {
-            const clickable = entry.row.querySelector?.('a[href*="/threads/"], button') ?? entry.row;
-            clickable.click?.();
+            entry.row.click?.();
           } else {
             return { ok: false, reason: "missing" };
           }
@@ -478,11 +563,11 @@ export function createT3CodeThreads({ document, onError } = {}) {
         if (marks.has(id)) { try { land(id); } catch (error) { try { onError?.(error); } catch {} } }
         return { ok: true };
       } catch (error) {
-        // history 导航失败时兜底点击侧栏行
+        // history 导航失败时兜底点击侧栏行（点击行容器本身，避免误触行内 Settle/Snooze 按钮）
         const entry = rows().find((item) => item.id === id);
         if (entry?.row) {
           try {
-            (entry.row.querySelector?.('a[href*="/threads/"], button') ?? entry.row).click?.();
+            entry.row.click?.();
             check();
             return { ok: true };
           } catch {}

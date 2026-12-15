@@ -669,7 +669,15 @@ namespace AgentCompanionNative {
         if (string.Equals(arg, "--type", StringComparison.Ordinal)
           || arg.StartsWith("--type=", StringComparison.Ordinal)
           || string.Equals(arg, "--import", StringComparison.Ordinal)
-          || arg.StartsWith("--import=", StringComparison.Ordinal)) {
+          || arg.StartsWith("--import=", StringComparison.Ordinal)
+          || string.Equals(arg, "--bootstrap-fd", StringComparison.Ordinal)
+          || arg.StartsWith("--bootstrap-fd=", StringComparison.Ordinal)) {
+          return true;
+        }
+        string normalized = arg.Replace('\\', '/');
+        if (normalized.IndexOf("apps/server/dist/bin.mjs", StringComparison.OrdinalIgnoreCase) >= 0
+          || normalized.IndexOf("compileCache.cjs", StringComparison.OrdinalIgnoreCase) >= 0
+          || arg.IndexOf("ELECTRON_RUN_AS_NODE", StringComparison.OrdinalIgnoreCase) >= 0) {
           return true;
         }
       }

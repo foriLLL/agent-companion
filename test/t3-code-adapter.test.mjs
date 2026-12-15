@@ -6,8 +6,12 @@ import { join } from "node:path";
 import test from "node:test";
 import { DatabaseSync } from "node:sqlite";
 import { createService as createUsageService } from "../cards/usage/service.mjs";
+import { defaultTaskBoardPath, defaultTaskRecentPath } from "../cards/tasks/task-board-storage.mjs";
+import { normalizeCodexRateLimits as reexportedNormalize } from "../cards/usage/codex-usage.mjs";
+import { normalizeCodexRateLimits as platformNormalize } from "../src/platform/usage/codex-usage.mjs";
 import { getHost, hasHost } from "../src/adapters/index.mjs";
 import { getRendererHost, hasRendererHost } from "../src/adapters/renderer.mjs";
+import { createT3CodeThreads } from "../src/adapters/t3-code/renderer-threads.mjs";
 import {
   filterT3CodeTargets,
   isT3CodeAppTarget,
@@ -219,18 +223,21 @@ test("T3CodeDescriptor 目标过滤：精确匹配 t3code://app 与 t3code-dev:/
   const targets = [
     { id: "main-prod", type: "page", url: "t3code://app/threads/local/019c8e12-3456-7890-abcd-ef0123456789", webSocketDebuggerUrl: "ws://127.0.0.1:9222/1" },
     { id: "main-dev", type: "page", url: "t3code-dev://app/", webSocketDebuggerUrl: "ws://127.0.0.1:9222/2" },
+    { id: "main-snapshot-title", type: "page", title: "Fix snapshot test - T3 Code", url: "t3code://app/threads/local/019c8e12-3456-7890-abcd-ef0123456789", webSocketDebuggerUrl: "ws://127.0.0.1:9222/7" },
+    { id: "main-pip-title", type: "page", title: "Debug preview pip layout - T3 Code", url: "t3code://app/threads/local/019c8e12-3456-7890-abcd-ef0123456790", webSocketDebuggerUrl: "ws://127.0.0.1:9222/9" },
     { id: "pair", type: "page", url: "t3code://pair/abc", webSocketDebuggerUrl: "ws://127.0.0.1:9222/3" },
     { id: "data-win", type: "page", url: "data:text/html,<h1>preview</h1>", webSocketDebuggerUrl: "ws://127.0.0.1:9222/4" },
     { id: "pip-path", type: "page", url: "t3code://app/preview-pip", webSocketDebuggerUrl: "ws://127.0.0.1:9222/5" },
     { id: "pip-query", type: "page", url: "t3code://app/?pip=1", webSocketDebuggerUrl: "ws://127.0.0.1:9222/6" },
-    { id: "snapshot-title", type: "page", title: "Preview Snapshot", url: "t3code://app/view", webSocketDebuggerUrl: "ws://127.0.0.1:9222/7" },
     { id: "iframe", type: "iframe", url: "t3code://app/", webSocketDebuggerUrl: "ws://127.0.0.1:9222/8" }
   ];
 
-  assert.deepEqual(filterT3CodeTargets(targets).map((t) => t.id), ["main-prod", "main-dev"]);
+  assert.deepEqual(filterT3CodeTargets(targets).map((t) => t.id), ["main-prod", "main-dev", "main-snapshot-title", "main-pip-title"]);
   assert.equal(isT3CodeAppTarget(targets[0]), true);
-  assert.equal(isT3CodeAppTarget(targets[2]), false);
-  assert.equal(isT3CodeAppTarget(targets[3]), false);
+  assert.equal(isT3CodeAppTarget(targets[2]), true, "会话标题含 snapshot 的主窗口不得被误排");
+  assert.equal(isT3CodeAppTarget(targets[3]), true, "会话标题含 preview pip 的主窗口不得被误排");
+  assert.equal(isT3CodeAppTarget(targets[4]), false);
+  assert.equal(isT3CodeAppTarget(targets[5]), false);
 });
 
 test("T3CodeDescriptor 进程过滤与快照：精确排除内嵌 server 子进程与 Helper", async () => {
@@ -393,10 +400,25 @@ test("T3 Code 额度适配：读取非敏感 settings.json 并经统一 Normaliz
   assert.deepEqual(providers.map((p) => p.id), ["codex", "antigravity", "claudeAgent"]);
 
   const hostApi = createHostApi({ host: "t3-code" });
-  assert.equal(hostApi.host.id, "t3-code");
+  assert.equal(hostApi.host, "t3-code", "api.host 保持字符串兼容 CARD_API_VERSION = 1");
+  assert.equal(hostApi.hostInfo.id, "t3-code");
+  assert.equal(hostApi.hostInfo.displayName, "T3 Code");
   assert.equal(hostApi.planHint, undefined);
+  assert.equal(hostApi.codex, undefined, "非 Codex 宿主不提供 api.codex 兼容层");
   assert.ok(hostApi.quota);
   await assert.rejects(() => hostApi.sessions.open("019c8e12-3456-7890-abcd-ef0123456789"), { code: "UNSUPPORTED" });
+
+  const codexHostApi = createHostApi({ host: "codex" });
+  assert.equal(codexHostApi.host, "codex");
+  assert.equal(codexHostApi.hostInfo.id, "codex");
+  assert.ok(codexHostApi.codex, "Codex 宿主保留 api.codex 兼容层");
+  assert.equal(typeof codexHostApi.codex.inspectProxy, "function");
+  assert.equal(typeof codexHostApi.codex.launchEnvironment, "function");
+  assert.equal(typeof codexHostApi.codex.createPlanHint, "function");
+  assert.match(defaultTaskBoardPath("/home/me", "codex"), /task-board\.json$/);
+  assert.match(defaultTaskRecentPath("/home/me", "codex"), /task-recent\.json$/);
+  assert.match(defaultTaskBoardPath("/home/me", hostApi.hostInfo), /task-board-t3-code\.json$/);
+  assert.equal(reexportedNormalize, platformNormalize, "cards/usage/codex-usage.mjs 应为平台层薄 re-export");
 
   // 通过 cards/usage/service.mjs 零硬编码桥接到 T3 Code 额度服务
   const sampleLimits = {
@@ -653,4 +675,337 @@ test("createCardRuntime({ host: 't3-code' }) 按能力矩阵挂载 5 张内置�
   assert.equal(runtime.getPlacement(), "standalone-button");
   await runtime.dispose();
   assert.equal(runtime.isMounted(), false);
+});
+
+test("T3CodeSessions [P1-3]：preparing / waiting / 各类交互条目 asking / interrupted 归入 stopped", async (t) => {
+  const dir = await makeTempDir(t, "t3-status-p1-3-");
+  const dbPath = join(dir, "statev2.sqlite");
+  const nowMs = Date.parse("2026-12-15T12:00:00.000Z");
+  createT3FixtureDb(dbPath, { nowMs });
+
+  const iso = (offsetMs) => new Date(nowMs + offsetMs).toISOString();
+  const db = new DatabaseSync(dbPath);
+  const addThread = (id, title) => db.prepare(`INSERT INTO orchestration_v2_projection_threads
+    (thread_id, project_id, title, default_provider, runtime_mode, interaction_mode, active_provider_thread_id, created_at, updated_at, archived_at, deleted_at, payload_json)
+    VALUES (?, 'proj-1', ?, 'codex', 'full-access', 'default', NULL, ?, ?, NULL, NULL, '{}')`)
+    .run(id, title, iso(-30_000), iso(-2_000));
+  const addRun = (runId, threadId, ordinal, status) => db.prepare(`INSERT INTO orchestration_v2_projection_runs
+    (run_id, thread_id, ordinal, provider, provider_thread_id, status, requested_at, completed_at, payload_json)
+    VALUES (?, ?, ?, 'codex', NULL, ?, ?, ?, '{}')`)
+    .run(runId, threadId, ordinal, status, iso(-20_000), status === "interrupted" ? iso(-2_000) : null);
+  const addItem = (itemId, threadId, runId, ordinal, type, status, payload = {}) => db.prepare(`INSERT INTO orchestration_v2_projection_turn_items
+    (turn_item_id, thread_id, run_id, node_id, provider_thread_id, provider_turn_id, parent_item_id, ordinal, type, status, updated_at, payload_json)
+    VALUES (?, ?, ?, 'n1', NULL, NULL, NULL, ?, ?, ?, ?, ?)`)
+    .run(itemId, threadId, runId, ordinal, type, status, iso(-2_000), JSON.stringify(payload));
+
+  const prepId = "019c8e12-1111-1111-1111-000000000001";
+  const waitRunId = "019c8e12-1111-1111-1111-000000000002";
+  const approvalId = "019c8e12-1111-1111-1111-000000000003";
+  const userInputId = "019c8e12-1111-1111-1111-000000000004";
+  const linkReqId = "019c8e12-1111-1111-1111-000000000005";
+  const interruptedId = "019c8e12-1111-1111-1111-000000000006";
+
+  addThread(prepId, "准备中");
+  addRun("r-prep", prepId, 1, "preparing");
+
+  addThread(waitRunId, "run waiting");
+  addRun("r-wait", waitRunId, 1, "waiting");
+
+  addThread(approvalId, "审批请求");
+  addRun("r-app", approvalId, 1, "running");
+  addItem("i-app", approvalId, "r-app", 1, "approval_request", "waiting", { reason: "允许执行 rm" });
+
+  addThread(userInputId, "用户输入请求");
+  addRun("r-ui", userInputId, 1, "running");
+  addItem("i-ui", userInputId, "r-ui", 1, "user_input_request", "pending", { question: "选哪个方案？" });
+
+  addThread(linkReqId, "链接请求");
+  addRun("r-link", linkReqId, 1, "running");
+  addItem("i-link", linkReqId, "r-link", 1, "link_request", "in_progress", { title: "绑定远端环境" });
+
+  addThread(interruptedId, "已中断");
+  addRun("r-int", interruptedId, 1, "interrupted");
+
+  db.close();
+
+  const sessions = new T3CodeSessions({ dbPath, now: () => nowMs });
+  assert.equal((await sessions.status(prepId)).status, "running");
+  assert.equal((await sessions.status(waitRunId)).status, "asking");
+  assert.equal((await sessions.trace(waitRunId)).turns[0].asking, true);
+
+  const stApproval = await sessions.status(approvalId);
+  assert.equal(stApproval.status, "asking");
+  assert.match(stApproval.summary, /允许执行 rm/);
+
+  const stUserInput = await sessions.status(userInputId);
+  assert.equal(stUserInput.status, "asking");
+  assert.match(stUserInput.summary, /选哪个方案/);
+
+  const stLink = await sessions.status(linkReqId);
+  assert.equal(stLink.status, "asking");
+  assert.match(stLink.summary, /绑定远端环境/);
+
+  assert.equal((await sessions.status(interruptedId)).status, "stopped");
+  assert.equal((await sessions.trace(interruptedId)).turns[0].status, "stopped");
+});
+
+test("T3CodeSessions [P1-4]：按最新 run.ordinal 选取计划，不展示旧 run 遗留的 active 计划", async (t) => {
+  const dir = await makeTempDir(t, "t3-plan-p1-4-");
+  const dbPath = join(dir, "statev2.sqlite");
+  const nowMs = Date.parse("2026-12-15T12:00:00.000Z");
+  createT3FixtureDb(dbPath, { nowMs });
+
+  const iso = (offsetMs) => new Date(nowMs + offsetMs).toISOString();
+  const db = new DatabaseSync(dbPath);
+  const twoRunsId = "019c8e12-2222-2222-2222-000000000001";
+  const stalePlanId = "019c8e12-2222-2222-2222-000000000002";
+
+  for (const [id, title] of [[twoRunsId, "两轮计划"], [stalePlanId, "旧计划被覆盖"]]) {
+    db.prepare(`INSERT INTO orchestration_v2_projection_threads
+      (thread_id, project_id, title, default_provider, runtime_mode, interaction_mode, active_provider_thread_id, created_at, updated_at, archived_at, deleted_at, payload_json)
+      VALUES (?, 'proj-1', ?, 'codex', 'full-access', 'default', NULL, ?, ?, NULL, NULL, '{}')`)
+      .run(id, title, iso(-50_000), iso(-1_000));
+  }
+
+  const insertRun = db.prepare(`INSERT INTO orchestration_v2_projection_runs
+    (run_id, thread_id, ordinal, provider, provider_thread_id, status, requested_at, completed_at, payload_json)
+    VALUES (?, ?, ?, 'codex', NULL, ?, ?, ?, '{}')`);
+  insertRun.run("r-old", twoRunsId, 1, "completed", iso(-40_000), iso(-30_000));
+  insertRun.run("r-new", twoRunsId, 2, "completed", iso(-20_000), iso(-1_000));
+
+  const insertPlan = db.prepare(`INSERT INTO orchestration_v2_projection_plans
+    (plan_id, thread_id, run_id, node_id, kind, status, payload_json)
+    VALUES (?, ?, ?, 'n1', 'todo_list', ?, ?)`);
+  // 第 1 次 run 的旧计划保持 status='active' 且 4/6
+  insertPlan.run("p-old", twoRunsId, "r-old", "active", JSON.stringify({
+    steps: [1, 2, 3, 4, 5, 6].map((n) => ({ text: `old-${n}`, status: n <= 4 ? "completed" : "pending" }))
+  }));
+  // 第 2 次 run 的新计划 status='completed' 且 6/6
+  insertPlan.run("p-new", twoRunsId, "r-new", "completed", JSON.stringify({
+    steps: [1, 2, 3, 4, 5, 6].map((n) => ({ text: `new-${n}`, status: "completed" }))
+  }));
+
+  // 旧 run 有未收尾 active 计划，新 run 无计划 -> 不应展示已被覆盖的旧计划
+  insertRun.run("rs-old", stalePlanId, 1, "completed", iso(-40_000), iso(-30_000));
+  insertRun.run("rs-new", stalePlanId, 2, "completed", iso(-20_000), iso(-1_000));
+  insertPlan.run("ps-old", stalePlanId, "rs-old", "active", JSON.stringify({
+    steps: [{ text: "stale-step", status: "in_progress" }]
+  }));
+  db.close();
+
+  const sessions = new T3CodeSessions({ dbPath, now: () => nowMs });
+  const latestPlan = await sessions.plan(twoRunsId);
+  assert.equal(latestPlan.planId, "p-new");
+  assert.equal(latestPlan.steps.length, 6);
+  assert.equal(latestPlan.steps.filter((s) => s.status === "completed").length, 6, "应返回第 2 次 run 的 6/6 计划");
+  assert.equal(await sessions.plan(stalePlanId), null, "早已被更新 run 覆盖的旧计划不应展示");
+});
+
+test("T3CodeSessions [P1-5 & P2-3]：无关线程写入不触发指纹变化、缓存命中零 SQL、批量查询合并与超大 payload_json 安全解析", async (t) => {
+  const dir = await makeTempDir(t, "t3-perf-p1-5-");
+  const dbPath = join(dir, "statev2.sqlite");
+  const nowMs = Date.parse("2026-12-15T12:00:00.000Z");
+  const ids = createT3FixtureDb(dbPath, { nowMs });
+
+  const iso = (offsetMs) => new Date(nowMs + offsetMs).toISOString();
+  const hugeId = "019c8e12-3333-3333-3333-000000000001";
+  const unrelatedId = "019c8e12-3333-3333-3333-000000000002";
+  const db = new DatabaseSync(dbPath);
+  db.prepare(`INSERT INTO orchestration_v2_projection_threads
+    (thread_id, project_id, title, default_provider, runtime_mode, interaction_mode, active_provider_thread_id, created_at, updated_at, archived_at, deleted_at, payload_json)
+    VALUES (?, 'proj-1', '大输出线程', 'codex', 'full-access', 'default', NULL, ?, ?, NULL, NULL, ?)`)
+    .run(hugeId, iso(-30_000), iso(-2_000), JSON.stringify({ modelSelection: { model: "gpt-5.4" }, hugeBlob: "x".repeat(500_000) }));
+  db.prepare(`INSERT INTO orchestration_v2_projection_runs
+    (run_id, thread_id, ordinal, provider, provider_thread_id, status, requested_at, completed_at, payload_json)
+    VALUES ('r-huge', ?, 1, 'codex', NULL, 'completed', ?, ?, '{}')`)
+    .run(hugeId, iso(-20_000), iso(-1_000));
+  // 插入含 > 2MB 命令输出的 turn_item 与带尾部提问的长回复
+  db.prepare(`INSERT INTO orchestration_v2_projection_turn_items
+    (turn_item_id, thread_id, run_id, node_id, provider_thread_id, provider_turn_id, parent_item_id, ordinal, type, status, updated_at, payload_json)
+    VALUES ('i-huge-cmd', ?, 'r-huge', 'n1', NULL, NULL, NULL, 1, 'command_execution', 'completed', ?, ?)`)
+    .run(hugeId, iso(-10_000), JSON.stringify({ input: "npm test", exitCode: 0, output: "A".repeat(2_200_000) }));
+  db.prepare(`INSERT INTO orchestration_v2_projection_turn_items
+    (turn_item_id, thread_id, run_id, node_id, provider_thread_id, provider_turn_id, parent_item_id, ordinal, type, status, updated_at, payload_json)
+    VALUES ('i-huge-msg', ?, 'r-huge', 'n1', NULL, NULL, NULL, 2, 'assistant_message', 'completed', ?, ?)`)
+    .run(hugeId, iso(-1_000), JSON.stringify({ text: `首行摘要\n${"B".repeat(50_000)}\n需要我现在合并吗？` }));
+
+  db.prepare(`INSERT INTO orchestration_v2_projection_threads
+    (thread_id, project_id, title, default_provider, runtime_mode, interaction_mode, active_provider_thread_id, created_at, updated_at, archived_at, deleted_at, payload_json)
+    VALUES (?, 'proj-1', '无关线程', 'codex', 'full-access', 'default', NULL, ?, ?, NULL, NULL, '{}')`)
+    .run(unrelatedId, iso(-30_000), iso(-5_000));
+  db.close();
+
+  const queries = [];
+  const sessions = new T3CodeSessions({
+    dbPath,
+    now: () => nowMs,
+    query: async (targetPath, sql) => {
+      queries.push(sql);
+      const { querySqlite } = await import("../src/sqlite.mjs");
+      return querySqlite(targetPath, sql);
+    }
+  });
+
+  // 1. 首次 fingerprint 走 1 条 SQL；未变化时再次调用走 stat 缓存（0 SQL）
+  const fp1 = await sessions.fingerprint([ids.mainId, ids.runningId]);
+  const qAfterFirstFp = queries.length;
+  assert.equal(qAfterFirstFp, 1, "fingerprint 首次只需 1 条轻量化 SQL");
+  const fp1Cached = await sessions.fingerprint([ids.mainId, ids.runningId]);
+  assert.equal(fp1Cached, fp1);
+  assert.equal(queries.length, qAfterFirstFp, "db+wal 未变时 fingerprint 应零 SQL 返回");
+
+  // 2. 更新无关线程（产生 WAL 写入）后，目标线程集合的 fingerprint 保持不变
+  const dbUnrelated = new DatabaseSync(dbPath);
+  dbUnrelated.prepare("UPDATE orchestration_v2_projection_threads SET title = ?, updated_at = ? WHERE thread_id = ?")
+    .run("无关线程已改名", iso(-100), unrelatedId);
+  dbUnrelated.close();
+  const fpAfterUnrelated = await sessions.fingerprint([ids.mainId, ids.runningId]);
+  assert.equal(fpAfterUnrelated, fp1, "无关线程写入不应改变受关注线程的 fingerprint");
+
+  // 3. 并发刷新 4 个线程的 status + plan 应合并为常数条 SQL（而非 3*N + 2 = 14 条）
+  queries.length = 0;
+  const targetIds = [ids.mainId, ids.runningId, ids.askingId, hugeId];
+  const statuses = await Promise.all(targetIds.map((id) => sessions.status(id)));
+  const plans = await Promise.all(targetIds.map((id) => sessions.plan(id)));
+  assert.ok(queries.length <= 6, `并发刷新 4 个线程的 status+plan 应合并为常数条 SQL，实际 ${queries.length}`);
+  assert.equal(statuses[0].status, "idle");
+  assert.equal(statuses[1].status, "running");
+  assert.equal(statuses[2].status, "asking");
+  assert.equal(statuses[3].status, "asking", "超长回复尾部的提问应被 text_tail 正确识别");
+  assert.match(statuses[3].summary, /需要我现在合并吗/);
+  assert.ok(plans[0]);
+
+  // 同一 dbStamp 下再次查 status/plan 命中缓存，零 SQL
+  const qBeforeHit = queries.length;
+  await Promise.all(targetIds.map((id) => sessions.status(id)));
+  await Promise.all(targetIds.map((id) => sessions.plan(id)));
+  assert.equal(queries.length, qBeforeHit, "同 dbStamp 二次读取 status/plan 应命中缓存零 SQL");
+
+  // 4. 大 payload_json 的 trace 正常解析，且 SQL 未直接拉取裸 payload_json
+  const hugeTrace = await sessions.trace(hugeId);
+  assert.equal(hugeTrace.model, "gpt-5.4");
+  assert.equal(hugeTrace.turns.length, 1);
+  assert.equal(hugeTrace.turns[0].asking, true);
+  assert.ok(hugeTrace.turns[0].segments.some((s) => s.lane === "shell" && s.label.includes("npm test")));
+  assert.ok(queries.every((sql) => !/,\s*payload_json\b/.test(sql)), "所有 SQL 均应通过 json_extract 提取字段，不直接拉整列 payload_json");
+});
+
+test("createT3CodeThreads [P0-1 & P2-2]：真实 li[data-thread-item] 解析、首冒号切分、干扰项过滤与 has() 精确判定", async () => {
+  const threadA = "019c8e12-3456-7890-abcd-ef0123456789";
+  const threadColon = "thread:delegated-task:019c8e12-3456-7890-abcd-ef0123456789";
+  const missingId = "019c8e12-9999-9999-9999-999999999999";
+
+  function makeNode(tag, attrs = {}, children = [], text = "") {
+    const map = new Map(Object.entries(attrs));
+    const node = {
+      nodeType: 1,
+      tagName: tag.toUpperCase(),
+      children,
+      parentElement: null,
+      textContent: text,
+      isConnected: true,
+      dataset: {},
+      style: { setProperty() {}, removeProperty() {} },
+      getAttribute: (k) => map.get(k) ?? null,
+      setAttribute: (k, v) => map.set(k, String(v)),
+      removeAttribute: (k) => map.delete(k),
+      hasAttribute: (k) => map.has(k),
+      querySelector(sel) {
+        const all = (n) => n.children.flatMap((c) => [c, ...all(c)]);
+        if (sel === "[data-sidebar-row]") return all(this).find((c) => c.hasAttribute("data-sidebar-row")) ?? null;
+        if (sel.includes("truncate")) return all(this).find((c) => c.getAttribute("class")?.includes("truncate")) ?? null;
+        return null;
+      },
+      querySelectorAll: () => [],
+      closest(sel) {
+        for (let cur = this; cur; cur = cur.parentElement) {
+          if (sel === "li[data-thread-item]" && cur.tagName === "LI" && cur.hasAttribute("data-thread-item")) return cur;
+          if (sel === "[data-project-id]" && cur.hasAttribute("data-project-id")) return cur;
+        }
+        return null;
+      },
+      click() { this.clicked = true; }
+    };
+    for (const c of children) c.parentElement = node;
+    return node;
+  }
+
+  const rowA = makeNode("div", { role: "button", "data-sidebar-row": `local:${threadA}`, "aria-current": "page" }, [
+    makeNode("span", { class: "truncate" }, [], "主线程")
+  ]);
+  const liA = makeNode("li", { "data-thread-item": `local:${threadA}`, "data-project-id": "proj-1" }, [rowA]);
+
+  const rowColon = makeNode("div", { role: "button", "data-sidebar-row": `local:${threadColon}` }, [
+    makeNode("span", { class: "truncate" }, [], "带冒号子代理")
+  ]);
+  const liColon = makeNode("li", { "data-thread-item": `local:${threadColon}`, "data-project-id": "proj-1" }, [rowColon]);
+
+  const liMore = makeNode("li", { "data-thread-item": "settled:more" }, [
+    makeNode("div", { role: "button", "data-sidebar-row": "settled:more" }, [], "Show more")
+  ]);
+  const groupRow = makeNode("div", { role: "button", "data-sidebar-row": "project:proj-1" }, [], "Project Header");
+  const projMoreRow = makeNode("div", { role: "button", "data-sidebar-row": "local:proj-1:more" }, [], "More");
+
+  const pushed = [];
+  const win = {
+    location: { pathname: "/" },
+    history: {
+      state: { __TSR_index: 0 },
+      pushState(state, _title, url) {
+        this.state = state;
+        win.location.pathname = url;
+        pushed.push(url);
+      }
+    },
+    PopStateEvent: class PopStateEvent extends Event {
+      constructor(type, init = {}) { super(type); this.state = init.state; }
+    },
+    dispatchEvent() {},
+    addEventListener() {},
+    removeEventListener() {},
+    setInterval: () => 1,
+    clearInterval() {},
+    setTimeout: () => 1,
+    clearTimeout() {},
+    getComputedStyle: () => ({ paddingLeft: "18px" })
+  };
+  const doc = {
+    defaultView: win,
+    title: "T3 Code",
+    head: { append() {} },
+    documentElement: { append() {} },
+    createElement: (tag) => makeNode(tag),
+    getElementById: () => null,
+    querySelector(sel) {
+      if (sel.includes('aria-current="page"')) return rowA;
+      return null;
+    },
+    querySelectorAll(sel) {
+      if (sel === "li[data-thread-item]") return [liA, liColon, liMore];
+      return [];
+    }
+  };
+
+  const threads = createT3CodeThreads({ document: doc });
+  // 首页 `/` 下仍可通过真实侧栏项识别存在性与标题
+  assert.equal(threads.has(threadA), true);
+  assert.equal(threads.has(threadColon), true);
+  assert.equal(threads.has(missingId), false, "未渲染且非当前路由的合法 ID 应返回 false");
+  assert.equal(threads.has("settled:more"), false);
+  assert.equal(threads.title(threadColon), "带冒号子代理");
+
+  // 标记只作用于真实线程行，不误伤分组行与 :more 项
+  threads.setMarks([{ id: threadA, color: 0 }, { id: threadColon, color: 3 }]);
+  assert.equal(rowA.getAttribute("data-agent-companion-task"), "0");
+  assert.equal(rowColon.getAttribute("data-agent-companion-task"), "3");
+  assert.equal(groupRow.getAttribute("data-agent-companion-task"), null);
+  assert.equal(projMoreRow.getAttribute("data-agent-companion-task"), null);
+  assert.equal(liMore.children[0].getAttribute("data-agent-companion-task"), null);
+
+  // 首页 `/` 点击看板任务可拿到侧栏拆出的 envId=local 并正确保留含 `:` 的完整 threadId
+  const res = await threads.reveal(threadColon);
+  assert.deepEqual(res, { ok: true });
+  assert.equal(pushed[0], `/threads/local/${encodeURIComponent(threadColon)}`);
+  assert.equal(threads.current().id, threadColon);
+  threads.dispose();
 });

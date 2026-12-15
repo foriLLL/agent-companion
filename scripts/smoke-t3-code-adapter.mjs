@@ -62,14 +62,16 @@ try {
   try {
     const baseUrl = `http://127.0.0.1:${server.address().port}`;
     const threadA = "019c8e12-3456-7890-abcd-ef0123456789";
-    const threadB = "thread:019c8e12-3456-7890-abcd-ef0123456789:subagent%3Aworker-alpha:long_id_0123456789abcdef0123456789abcdef0123456789abcdef0123456789";
+    const threadB = "thread:delegated-task:019c8e12-3456-7890-abcd-ef0123456789:subagent%3Aworker-alpha";
     const threadC = "019c8e12-3456-7890-abcd-ef01234567aa";
+    const missingId = "019c8e12-ffff-ffff-ffff-ffffffffffff";
 
     await connection.send("Page.enable");
-    await connection.send("Page.navigate", { url: `${baseUrl}/threads/local/${threadA}` });
+    // 先从首页 `/` 打开，验证在路由不含 envId 时也能从真实侧栏 `li[data-thread-item]` 解析出 envId 并完成无刷新跳转。
+    await connection.send("Page.navigate", { url: `${baseUrl}/` });
     await new Promise((resolve) => setTimeout(resolve, 400));
 
-    // 加载真实的 T3 Code 渲染侧布局与会话模块，模拟 T3 Code DOM 与 shadcn CSS 变量
+    // 加载真实的 T3 Code 渲染侧布局与会话模块，模拟真实 T3 Code DOM 与 shadcn CSS 变量
     await evaluate(`(async () => {
       const { createT3CodeAdapter } = await import('/src/adapters/t3-code/renderer-layout.mjs');
       const { createT3CodeThreads } = await import('/src/adapters/t3-code/renderer-threads.mjs');
@@ -93,30 +95,56 @@ try {
           .t3-btn { width: 28px; height: 28px; display: inline-flex; align-items: center; justify-content: center; border: 0; border-radius: 6px; background: transparent; cursor: pointer; }
           .shell { display: flex; height: calc(100vh - 42px); }
           aside { width: 260px; padding: 8px; background: var(--sidebar); border-right: 1px solid var(--border); }
-          [data-sidebar-row] { position: relative; display: flex; align-items: center; height: 34px; padding: 0 8px; border-radius: 6px; margin-bottom: 4px; }
-          [data-sidebar-row] a { text-decoration: none; color: inherit; flex: 1; }
+          aside ul { list-style: none; margin: 0; padding: 0; }
+          [data-sidebar-row] { position: relative; display: flex; align-items: center; height: 34px; padding: 0 8px; border-radius: 6px; margin-bottom: 4px; cursor: pointer; }
+          .row-trailing { position: relative; margin-left: auto; display: flex; align-items: center; height: 24px; }
+          .row-actions-flex { display: flex; align-items: stretch; gap: 2px; }
           main { flex: 1; padding: 16px; }
         </style>
-        <header id="topbar">
+        <header id="topbar" data-chat-header="true">
           <div data-testid="topbar-actions" style="display:flex;align-items:center;gap:6px">
             <button id="t3-settings" class="t3-btn" type="button"><svg width="16" height="16"><circle cx="8" cy="8" r="3"/></svg></button>
           </div>
         </header>
         <div class="shell">
-          <aside id="sidebar">
-            <div data-project-id="proj-1" data-workspace-root="/workspace/codex-companion" data-project-label="Companion Repo">Companion Repo</div>
-            <div id="row-a" data-sidebar-row="${threadA}" data-thread-id="${threadA}" data-project-id="proj-1" aria-current="page">
-              <a href="/threads/local/${threadA}"><span class="truncate">实现适配器</span></a>
-              <div data-sidebar-row-actions style="display:flex"><button type="button" class="t3-btn">…</button></div>
-            </div>
-            <div id="row-b" data-sidebar-row="${threadB}" data-thread-id="${threadB}" data-project-id="proj-1">
-              <a href="/threads/local/${encodeURIComponent(threadB)}"><span class="truncate">子代理调研</span></a>
-            </div>
-            <div id="row-c" data-thread-item="${threadC}" data-thread-id="${threadC}">
-              <button id="row-c-btn" type="button">兜底点击会话</button>
-            </div>
+          <aside id="sidebar" data-slot="sidebar">
+            <!-- 干扰项：项目分组行与 :more 展开行均带 data-sidebar-row，但不得被误识别为线程行 -->
+            <div id="group-row" role="button" data-sidebar-row="project:proj-1" data-project-id="proj-1" data-workspace-root="/workspace/codex-companion" data-project-label="Companion Repo">Companion Repo</div>
+            <ul data-project-id="proj-1">
+              <li data-thread-item="local:${threadA}">
+                <div id="row-a" role="button" tabindex="0" data-sidebar-row="local:${threadA}" data-testid="sidebar-row-slim" aria-current="page">
+                  <span class="truncate">实现适配器</span>
+                  <span class="row-trailing">
+                    <span class="row-actions-flex">
+                      <button id="native-snooze" type="button" class="t3-btn" aria-label="Snooze">z</button>
+                      <button id="native-settle" type="button" class="t3-btn" aria-label="Settle thread">✓</button>
+                    </span>
+                  </span>
+                </div>
+              </li>
+              <li data-thread-item="local:${threadB}">
+                <div id="row-b" role="button" tabindex="0" data-sidebar-row="local:${threadB}" data-testid="sidebar-row-slim">
+                  <span class="truncate">子代理调研</span>
+                  <span class="row-trailing">
+                    <button id="native-wake" type="button" class="t3-btn" style="position:absolute;right:0;top:0;width:24px;height:24px" aria-label="Wake thread now">☀</button>
+                  </span>
+                </div>
+              </li>
+              <li data-thread-item="remote-env:${threadC}">
+                <div id="row-c" role="button" tabindex="0" data-sidebar-row="remote-env:${threadC}" data-testid="sidebar-row-card" style="height:56px">
+                  <span class="truncate">远端线程</span>
+                </div>
+              </li>
+              <li data-thread-item="settled:more">
+                <div id="more-settled" role="button" data-sidebar-row="settled:more">Show more settled</div>
+              </li>
+            </ul>
+            <div id="more-project" role="button" data-sidebar-row="local:proj-1:more">More threads</div>
           </aside>
-          <main id="main"><textarea id="composer" placeholder="Ask T3 Code..."></textarea></main>
+          <main id="main" data-workspace-area="conversation">
+            <div class="messages-timeline-scroll" id="timeline"></div>
+            <textarea id="composer" placeholder="Ask T3 Code..."></textarea>
+          </main>
         </div>\`;
 
       globalThis.host = document.createElement('div');
@@ -155,6 +183,28 @@ try {
     assert.equal(initial.bg, "rgb(249, 250, 251)");
     assert.equal(initial.border, "rgb(228, 228, 231)");
     assert.equal(initial.scheme, "light");
+
+    // 1b. 对话区高频流式输出不应导致顶栏按钮重挂或全页 getComputedStyle 扫描
+    const streamCheck = await evaluate(`(async () => {
+      let computedCalls = 0;
+      const origGetComputedStyle = window.getComputedStyle.bind(window);
+      window.getComputedStyle = (...args) => { computedCalls += 1; return origGetComputedStyle(...args); };
+      const timeline = document.getElementById('timeline');
+      for (let i = 0; i < 20; i += 1) {
+        const chunk = document.createElement('div');
+        chunk.setAttribute('data-timeline-row-kind', 'message');
+        chunk.innerHTML = '<span>token ' + i + '</span><button type="button">Copy</button>';
+        timeline.append(chunk);
+      }
+      await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+      window.getComputedStyle = origGetComputedStyle;
+      return {
+        computedCalls,
+        stillMounted: Boolean(document.querySelector('[data-agent-companion-entry="topbar"]'))
+      };
+    })()`);
+    assert.equal(streamCheck.stillMounted, true);
+    assert.equal(streamCheck.computedCalls, 0, "正文区流式输出不应触发顶栏重排或全页 getComputedStyle");
 
     // 2. 点击顶栏按钮展开右侧抽屉，切换 html.dark 实时同步暗色主题
     await evaluate("document.querySelector('[data-agent-companion-entry=\"topbar\"]').click()");
@@ -204,7 +254,8 @@ try {
     assert.equal(await evaluate("adapter.getDiagnostics().entry"), "floating", "无顶栏锚点时应退回悬浮按钮");
     assert.equal(await evaluate("document.getElementById('agent-companion-entry').hidden"), false);
 
-    // 6. T3CodeThreads：路由解析、TanStack Router 无刷新跳转（含长 `:`/`%` 子代理 ID）、侧栏色条与悬停加入看板按钮
+    // 6. T3CodeThreads：真实 `li[data-thread-item=env:id]` 解析、过滤分组行与 `:more`、`has()` 精确判定、
+    // 首页无 envId 路由也能从侧栏拿到 envId 完成 TanStack Router 跳转，且悬停按钮避开原生行按钮
     await evaluate(`(() => {
       globalThis.threads = createT3CodeThreads({ document, onError: (error) => errors.push(error.message) });
       globalThis.routeChanges = 0;
@@ -212,7 +263,11 @@ try {
       globalThis.triggered = [];
       addEventListener('popstate', () => { pops += 1; });
       globalThis.unsub = threads.subscribe(() => { routeChanges += 1; });
-      threads.setMarks([{ id: ${JSON.stringify(threadA)}, color: 0 }, { id: ${JSON.stringify(threadB)}, color: 2 }]);
+      threads.setMarks([
+        { id: ${JSON.stringify(threadA)}, color: 0 },
+        { id: ${JSON.stringify(threadB)}, color: 2 },
+        { id: ${JSON.stringify(threadC)}, color: 4 }
+      ]);
       threads.setRowAction({
         state: (id) => ({ active: id === ${JSON.stringify(threadA)}, label: id === ${JSON.stringify(threadA)} ? '移出看板' : '加入看板' }),
         onTrigger: (payload) => triggered.push(payload)
@@ -223,17 +278,33 @@ try {
     const threadInfo = await evaluate(`({
       current: threads.current(),
       projectLabel: threads.projectLabel('/workspace/codex-companion'),
+      hasA: threads.has(${JSON.stringify(threadA)}),
+      hasB: threads.has(${JSON.stringify(threadB)}),
+      hasC: threads.has(${JSON.stringify(threadC)}),
+      hasMissing: threads.has(${JSON.stringify(missingId)}),
       rowAMark: document.getElementById('row-a').getAttribute('data-agent-companion-task'),
-      rowBMark: document.getElementById('row-b').getAttribute('data-agent-companion-task')
+      rowBMark: document.getElementById('row-b').getAttribute('data-agent-companion-task'),
+      rowCMark: document.getElementById('row-c').getAttribute('data-agent-companion-task'),
+      groupMark: document.getElementById('group-row').getAttribute('data-agent-companion-task'),
+      moreSettledMark: document.getElementById('more-settled').getAttribute('data-agent-companion-task'),
+      moreProjectMark: document.getElementById('more-project').getAttribute('data-agent-companion-task')
     })`);
     assert.equal(threadInfo.current.id, threadA);
     assert.equal(threadInfo.current.title, "实现适配器");
     assert.equal(threadInfo.current.projectId, "proj-1");
     assert.equal(threadInfo.projectLabel, "Companion Repo");
+    assert.equal(threadInfo.hasA, true);
+    assert.equal(threadInfo.hasB, true);
+    assert.equal(threadInfo.hasC, true);
+    assert.equal(threadInfo.hasMissing, false, "不存在的合法 ID 不应返回 true");
     assert.equal(threadInfo.rowAMark, "0");
     assert.equal(threadInfo.rowBMark, "2");
+    assert.equal(threadInfo.rowCMark, "4");
+    assert.equal(threadInfo.groupMark, null, "项目分组行不应被标记");
+    assert.equal(threadInfo.moreSettledMark, null, "settled:more 不应被标记");
+    assert.equal(threadInfo.moreProjectMark, null, "<projectKey>:more 不应被标记");
 
-    // 跳转到长 `:`/`%` 子代理 ID：走 TanStack Router pushState + popstate，不刷新页面
+    // 从首页 `/` 跳转到含多个 `:` 的长子代理 ID：按第一个 `:` 拆出 envId=local，保留完整 threadId
     const navResult = await evaluate(`(async () => {
       const res = await threads.reveal(${JSON.stringify(threadB)});
       return { res, pathname: location.pathname, state: history.state, pops, routeChanges, current: threads.current() };
@@ -246,17 +317,61 @@ try {
     assert.ok(navResult.routeChanges >= 1);
     assert.equal(navResult.current.id, threadB);
 
-    // 悬停侧栏项触发「加入看板」动作按钮
-    const hoverResult = await evaluate(`(() => {
+    // 跳转到不同环境的线程 C：使用该行自己的 envId=remote-env
+    const navC = await evaluate(`(async () => {
+      const res = await threads.reveal(${JSON.stringify(threadC)});
+      return { res, pathname: location.pathname };
+    })()`);
+    assert.deepEqual(navC.res, { ok: true });
+    assert.equal(navC.pathname, `/threads/remote-env/${encodeURIComponent(threadC)}`);
+
+    // 悬停干扰项（分组行 / :more）不得挂载动作按钮
+    const distractorHover = await evaluate(`(() => {
+      document.getElementById('group-row').dispatchEvent(new PointerEvent('pointerover', { bubbles: true }));
+      const onGroup = Boolean(document.querySelector('[data-agent-companion-row-action]'));
+      document.getElementById('more-settled').dispatchEvent(new PointerEvent('pointerover', { bubbles: true }));
+      const onMore = Boolean(document.querySelector('[data-agent-companion-row-action]'));
+      return { onGroup, onMore };
+    })()`);
+    assert.deepEqual(distractorHover, { onGroup: false, onMore: false });
+
+    // 悬停带原生 flex 动作组（Snooze + Settle）的 row-a：插入到 Snooze 左侧且不重叠
+    const hoverA = await evaluate(`(() => {
+      const rowA = document.getElementById('row-a');
+      rowA.dispatchEvent(new PointerEvent('pointerover', { bubbles: true }));
+      const btn = rowA.querySelector('[data-agent-companion-row-action]');
+      const snooze = document.getElementById('native-snooze');
+      const btnRect = btn?.getBoundingClientRect();
+      const snoozeRect = snooze?.getBoundingClientRect();
+      return {
+        mode: btn?.getAttribute('data-agent-companion-row-action'),
+        beforeSnooze: btn?.nextElementSibling?.id === 'native-snooze',
+        noOverlap: Boolean(btnRect && snoozeRect && btnRect.right <= snoozeRect.left + 1)
+      };
+    })()`);
+    assert.equal(hoverA.mode, "native");
+    assert.equal(hoverA.beforeSnooze, true, "应插入到原生行按钮左侧");
+    assert.equal(hoverA.noOverlap, true, "不得遮挡 T3 原生行按钮");
+
+    // 悬停带原生 absolute 右对齐按钮（Wake）的 row-b：fallback 模式向左避让原生按钮且点击触发回调
+    const hoverB = await evaluate(`(() => {
       const rowB = document.getElementById('row-b');
       rowB.dispatchEvent(new PointerEvent('pointerover', { bubbles: true }));
       const btn = rowB.querySelector('[data-agent-companion-row-action]');
+      const wake = document.getElementById('native-wake');
+      const btnRect = btn?.getBoundingClientRect();
+      const wakeRect = wake?.getBoundingClientRect();
       btn?.click();
-      return { mounted: Boolean(btn), triggered };
+      return {
+        mode: btn?.getAttribute('data-agent-companion-row-action'),
+        noOverlap: Boolean(btnRect && wakeRect && btnRect.right <= wakeRect.left + 1),
+        triggered
+      };
     })()`);
-    assert.equal(hoverResult.mounted, true);
-    assert.equal(hoverResult.triggered.length, 1);
-    assert.equal(hoverResult.triggered[0].id, threadB);
+    assert.equal(hoverB.mode, "fallback");
+    assert.equal(hoverB.noOverlap, true, "fallback 按钮应避让右侧原生 absolute 按钮");
+    assert.equal(hoverB.triggered.length, 1);
+    assert.equal(hoverB.triggered[0].id, threadB);
 
     // 清理后不残留 DOM / 样式 / 错误
     await evaluate("unsub(); threads.dispose(); adapter.dispose()");
