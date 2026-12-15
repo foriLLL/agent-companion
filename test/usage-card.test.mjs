@@ -5,8 +5,8 @@ import { EventEmitter } from "node:events";
 import { PassThrough } from "node:stream";
 import { codexCliCandidates, normalizeCodexRateLimits, readCodexRateLimits, resolveCodexCli } from "../cards/usage/codex-usage.mjs";
 import { createService, resolveProxyPort } from "../cards/usage/service.mjs";
-import { antigravityGroupLabel, antigravityWindowLabel, barResetText, failedUsageData, remainingColor, remainingTone, resetText, shortResetText, shouldUseCompactGrid, shouldUseRings, usageSections, windowLabel } from "../cards/usage/renderer.mjs";
-import { createAntigravityHostApi } from "../src/renderer/adapters/antigravity-host-api.mjs";
+import { barResetText, failedUsageData, remainingColor, remainingTone, resetText, shortResetText, shouldUseCompactGrid, shouldUseRings, usageSections, windowLabel } from "../cards/usage/renderer.mjs";
+import { antigravityGroupLabel, antigravityWindowLabel, antigravityWindowSeconds, createAntigravityHostApi, normalizeAntigravityQuota } from "../src/adapters/antigravity/renderer-quota.mjs";
 
 // 假的 `codex app-server`：按行读 JSON-RPC 请求，按脚本回包，记录收到的方法。
 function fakeAppServer({ result, error, exitEarly = false } = {}) {
@@ -266,6 +266,17 @@ test("Antigravity 宿主接口：经 Hub 自己的客户端读额度并整理成
   assert.equal(api.id, "antigravity");
   const quota = await api.quota({ force: true });
   assert.deepEqual(calls, [true]);
+  assert.equal(quota.ok, true);
+  assert.deepEqual(quota.providers, [{
+    id: "antigravity",
+    icon: "antigravity",
+    title: "Gemini 模型",
+    plan: "",
+    items: [
+      { label: "5 小时", hint: "5 hour", remaining: 95, resetsAt: 1_800_000_000, disabled: false },
+      { label: "每周", hint: "", remaining: null, resetsAt: null, disabled: false }
+    ]
+  }]);
   assert.deepEqual(quota.groups[0].buckets, [
     { id: "gemini-5h", window: "5h", name: "5 hour", remaining: 0.95, resetsAt: 1_800_000_000, description: "", disabled: false },
     { id: "gemini-weekly", window: "weekly", name: "", remaining: null, resetsAt: null, description: "", disabled: false }
@@ -362,7 +373,10 @@ test("多 provider 分组带套餐：plan 单独成字段（显示为灰色标�
   assert.equal(bare.plan, "");
 });
 
-test("分组标题的品牌图标：显式 icon 优先，否则按来源 id 推断；AGY 分组固定 antigravity", () => {
+test("分组标题的品牌图标：显式 icon 优先，否则按来源 id 推断；Antigravity 适配器输出归一化 providers 并固定 antigravity 图标", () => {
+  const normalizedAgy = normalizeAntigravityQuota({
+    groups: [{ displayName: "Gemini Models", buckets: [{ bucketId: "w", displayName: "Weekly", window: "weekly", remaining: { case: "remainingFraction", value: 0.5 }, resetTime: null }] }]
+  });
   const sections = usageSections({ providers: [
     { id: "codex-work", title: "Codex", items: [{ label: "30天", remaining: 100 }] },
     { id: "claude-work", title: "Claude (work)", items: [{ label: "周", remaining: 80 }] },
@@ -370,21 +384,24 @@ test("分组标题的品牌图标：显式 icon 优先，否则按来源 id 推�
     { id: "kimi", title: "Kimi", items: [{ label: "周", remaining: 50 }] },
     { id: "kimi", icon: "claude", title: "X", items: [{ label: "周", remaining: 50 }] },
     { id: "codex", icon: "<svg onload=alert(1)>", title: "Y", items: [{ label: "周", remaining: 50 }] },
-  ], groups: [{ name: "Gemini Models", buckets: [{ id: "w", name: "Weekly", window: "weekly", remaining: 0.5, resetsAt: null }] }] });
+    ...normalizedAgy.providers
+  ] });
   assert.deepEqual(sections.map((s) => s.icon), ["openai", "claude", "antigravity", "", "claude", "openai", "antigravity"]);
 });
 
-test("宿主原生数据也是左 5h 右 周：Antigravity 桶、Codex limits 按窗口长度排", async () => {
-  const { antigravityWindowSeconds } = await import("../cards/usage/renderer.mjs");
+test("宿主原生数据也是左 5h 右 周：Antigravity 适配器归一化桶、Codex limits 按窗口长度排", async () => {
   assert.deepEqual(["5h", "weekly", "daily", "30m", "junk"].map(antigravityWindowSeconds), [18000, 604800, 86400, 1800, null]);
-  const [agy] = usageSections({ groups: [{ name: "Gemini Models", buckets: [
-    { id: "gemini-w", name: "Weekly", window: "weekly", remaining: 0.99, resetsAt: null },
-    { id: "gemini-5", name: "5h", window: "5h", remaining: 0.98, resetsAt: null },
-  ] }] });
+  const normalizedAgy = normalizeAntigravityQuota({
+    groups: [{ displayName: "Gemini Models", buckets: [
+      { bucketId: "gemini-w", displayName: "Weekly", window: "weekly", remaining: { case: "remainingFraction", value: 0.99 }, resetTime: null },
+      { bucketId: "gemini-5", displayName: "5h", window: "5h", remaining: { case: "remainingFraction", value: 0.98 }, resetTime: null }
+    ] }]
+  });
+  const [agy] = usageSections(normalizedAgy);
   assert.deepEqual(agy.items.map((item) => item.remaining), [98, 99]);
   const [codex] = usageSections({ limits: [
     { id: "s", scope: null, windowMinutes: 10080, usedPercent: 40, resetsAt: null },
-    { id: "p", scope: null, windowMinutes: 300, usedPercent: 3, resetsAt: null },
+    { id: "p", scope: null, windowMinutes: 300, usedPercent: 3, resetsAt: null }
   ] });
   assert.deepEqual(codex.items.map((item) => item.remaining), [97, 60]);
 });

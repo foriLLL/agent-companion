@@ -469,7 +469,7 @@ ${TRACE_STYLE}
       summary: nextChips.map(([, text]) => text).join(" · "),
       tone: human ? "warn" : ""
     });
-    if (!threads) empty.textContent = t("任务看板需要在 Codex 注入模式下使用。", "Task Board requires injected mode.");
+    if (!threads) empty.textContent = t("任务看板需要在宿主注入模式下使用。", "Task Board requires injected mode.");
     else if (autoAdd) empty.textContent = t("还没有任务。新开的会话会自动加入看板，也可以把当前会话加进来。", "No tasks yet. New sessions will be pinned automatically, or pin the current chat.");
     else if (!current) empty.textContent = t("还没有任务。打开一个会话，就能把它加入看板。", "No tasks yet. Open a conversation to pin it here.");
     else empty.textContent = t("加入后会一直留在这里，做完点 ✓ 移出。", "Pinned tasks stay here until you click ✓ to remove them.");

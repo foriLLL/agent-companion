@@ -10,7 +10,8 @@ import { createSettingsPanel } from "../src/renderer/shell/settings-panel.mjs";
 import { createCardShell } from "../src/renderer/shell/card-shell.mjs";
 import { shortcutHintText } from "../cards/tasks/renderer.mjs";
 import { alertText } from "../cards/tasks/alerts.mjs";
-import { antigravityGroupLabel, antigravityWindowLabel, resetText, shortResetText, windowLabel } from "../cards/usage/renderer.mjs";
+import { antigravityGroupLabel, antigravityWindowLabel } from "../src/adapters/antigravity/renderer-quota.mjs";
+import { resetText, shortResetText, windowLabel } from "../cards/usage/renderer.mjs";
 
 class MiniElement extends EventTarget {
   constructor(tag, doc) {

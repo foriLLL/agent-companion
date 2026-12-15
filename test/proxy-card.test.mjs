@@ -11,7 +11,7 @@ const loadConfig = async () => ({ launch: { proxy: { enabled: false, port: 7891 
 test("代理状态：未带代理启动时不探测端口，并告知能否一键重启", async () => {
   let probed = false;
   const service = createService({
-    host: "antigravity",
+    host: { id: "antigravity", displayName: "Antigravity" },
     inspectProxy: async () => ({ running: true, proxyPort: null, canRestart: true }),
     probePortImpl: async () => { probed = true; return true; }
   });
@@ -22,6 +22,7 @@ test("代理状态：未带代理启动时不探测端口，并告知能否一�
 test("代理状态：带代理启动时报告端口可连通性", async () => {
   const ports = [];
   const service = createService({
+    host: { id: "codex", displayName: "Codex" },
     inspectProxy: async () => ({ running: true, proxyPort: 7890 }),
     probePortImpl: async (port) => { ports.push(port); return false; }
   });
@@ -31,6 +32,7 @@ test("代理状态：带代理启动时报告端口可连通性", async () => {
 
 test("代理状态：不支持检测的系统直接返回 unsupported，不探测端口", async () => {
   const service = createService({
+    host: { id: "codex", displayName: "Codex" },
     inspectProxy: async () => ({ supported: false, running: null, proxyPort: null, canRestart: true }),
     probePortImpl: async () => { throw new Error("不应探测"); }
   });

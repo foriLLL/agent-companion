@@ -21,5 +21,8 @@
   "capabilities": [
     "rpc",
     "host"
+  ],
+  "requires": [
+    "quota"
   ]
 }

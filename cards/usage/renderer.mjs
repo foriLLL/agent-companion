@@ -1,6 +1,5 @@
-// 额度卡片：各时间窗口（5 小时 / 每周 …）的剩余额度与重置时间。
-// 在 Codex 里显示 Codex 账号的额度（后台经官方 app-server 读）；在 Antigravity 里显示 Antigravity 自己的
-// 模型额度（ctx.host.quota()，即 Hub「模型额度」面板的数据，按 Gemini / Claude·GPT 分组）。
+// 额度卡片：消费统一 NormalizedQuota（providers 分组或 limits 窗口），零宿主分支。
+// 宿主适配器在页面提供 ctx.host.quota() 时优先读取页面侧额度，否则通过后台 RPC（status）读取。
 import { createTranslator } from "../../sdk/renderer.mjs";
 import { brandIconMarkup, normalizeBrand, providerBrand } from "./brand-icons.mjs";
 
@@ -61,28 +60,7 @@ export function remainingColor(remaining) {
     : `color-mix(in oklch, var(--bar-mid) ${weight(value * 2)}, var(--bar-low))`;
 }
 
-// Antigravity 的窗口写法：5h / weekly / daily，或 <数字><s|m|h|d>。
-export function antigravityWindowLabel(window, fallback = "额度", locale = "zh-CN") {
-  const en = locale === "en";
-  const value = String(window ?? "").trim().toLowerCase();
-  if (value === "weekly") return en ? "Weekly" : "每周";
-  if (value === "daily") return en ? "Daily" : "每天";
-  const match = /^(\d+)([smhd])$/.exec(value);
-  if (match) return en ? `${match[1]}${match[2]}` : `${match[1]} ${{ s: "秒", m: "分钟", h: "小时", d: "天" }[match[2]]}`;
-  return fallback || (en ? "Quota" : "额度");
-}
-
-// Antigravity 窗口写法 → 秒（5h / daily / weekly / <数字><s|m|h|d>）；认不出时为 null。
-export function antigravityWindowSeconds(window) {
-  const value = String(window ?? "").trim().toLowerCase();
-  if (value === "weekly") return 7 * 86400;
-  if (value === "daily") return 86400;
-  if (value === "monthly") return 30 * 86400;
-  const match = /^(\d+)([smhd])$/.exec(value);
-  return match ? Number(match[1]) * { s: 1, m: 60, h: 3600, d: 86400 }[match[2]] : null;
-}
-
-// 同一组里短窗口在前（5h → 日 → 周 → 月），不知道长度的排最后，同长度保持原顺序。三个宿主统一「左 5h、右 周」。
+// 同一组里短窗口在前（5h → 日 → 周 → 月），不知道长度的排最后，同长度保持原顺序。
 export function byWindowLength(items, lengthOf) {
   const length = (item) => {
     const value = lengthOf(item);
@@ -91,15 +69,6 @@ export function byWindowLength(items, lengthOf) {
   return items.map((item, index) => ({ item, index }))
     .sort((a, b) => length(a.item) - length(b.item) || a.index - b.index)
     .map(({ item }) => item);
-}
-
-// 分组名：按桶 id 前缀认出 Gemini 与第三方模型，其余用 Antigravity 给的名字。
-export function antigravityGroupLabel(group, locale = "zh-CN") {
-  const en = locale === "en";
-  const id = group?.buckets?.[0]?.id ?? "";
-  if (id.startsWith("gemini")) return en ? "Gemini Models" : "Gemini 模型";
-  if (id.startsWith("3p")) return en ? "Claude / GPT Models" : "Claude / GPT 模型";
-  return group?.name || (en ? "Models" : "模型");
 }
 
 // 圆环下的短写法：「1h48m 后」「12/1 04:08」；完整说法放在 title 里。
@@ -153,8 +122,9 @@ function providerSection(provider) {
   };
 }
 
-// 两家的数据整理成同一种形状：若干组，每组若干窗口（剩余百分比 0..100 或 null）。
-// 第三种来源 data.providers（多 provider 宿主）是可选扩展：Codex / Antigravity 原有数据里没有这个字段，行为不变。
+// 统一 NormalizedQuota 整理成若干分组，每组若干窗口（剩余百分比 0..100 或 null）：
+// - providers：多 provider 分组格式（宿主适配器归一化后输出）
+// - limits：单 provider 窗口格式
 export function usageSections(data, locale = "zh-CN") {
   return sectionsOf(data ?? {}, locale);
 }
@@ -164,13 +134,6 @@ function sectionsOf(data, locale = "zh-CN") {
   for (const provider of Array.isArray(data.providers) ? data.providers : []) {
     const section = providerSection(provider);
     if (section) sections.push(section);
-  }
-  for (const group of data.groups ?? []) {
-    if (!group.buckets?.length) continue;
-    sections.push({ title: antigravityGroupLabel(group, locale), icon: "antigravity", items: byWindowLength(group.buckets, (bucket) => antigravityWindowSeconds(bucket.window)).map((bucket) => ({
-      label: antigravityWindowLabel(bucket.window, bucket.name, locale), hint: bucket.description || bucket.name,
-      remaining: bucket.remaining === null ? null : Math.round(bucket.remaining * 100), resetsAt: bucket.resetsAt, disabled: bucket.disabled
-    })) });
   }
   if (data.limits?.length) {
     sections.push({ title: "", items: byWindowLength(data.limits, (limit) => limit.windowMinutes).map((limit) => ({
@@ -203,8 +166,11 @@ const REFRESH_ICON = '<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M13.2
 
 export function mount({ root, rpc, effects, signal, host, setHeader, isVisible, locale = "zh-CN" }) {
   const t = createTranslator(locale);
-  const antigravity = host?.id === "antigravity" && typeof host.quota === "function";
-  const headerTitle = antigravity ? t("模型额度", "Model Quota") : t("额度", "Usage");
+  const useHostQuota = typeof host?.quota === "function";
+  const quotaTitle = host?.quotaTitle;
+  const headerTitle = quotaTitle && typeof quotaTitle.zh === "string" && typeof quotaTitle.en === "string"
+    ? t(quotaTitle.zh, quotaTitle.en)
+    : t("额度", "Usage");
   setHeader?.({ title: headerTitle });
   root.innerHTML = `<style>
     :host{display:block;--text:var(--cc-card-fg-muted,color-mix(in srgb,currentColor 52%,transparent));
@@ -395,8 +361,8 @@ export function mount({ root, rpc, effects, signal, host, setHeader, isVisible, 
     button.setAttribute("data-busy", "");
     pending = (async () => {
       try {
-        const next = antigravity
-          ? { ok: true, fetchedAt: Date.now(), plan: null, limits: [], credits: null, ...(await host.quota({ force })) }
+        const next = useHostQuota
+          ? { ok: true, fetchedAt: Date.now(), plan: null, limits: [], credits: null, ...(await host.quota({ force, locale })) }
           : await rpc("status", force ? { force: true } : {});
         if (signal.aborted) return;
         data = next;

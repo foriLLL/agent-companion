@@ -5,8 +5,8 @@ import { rpcError } from "../../sdk/service.mjs";
 import { planSummary } from "./plan-summary.mjs";
 import { createSessionWatcher } from "./task-auto-add.mjs";
 import {
-  COLOR_COUNT, MAX_TASKS, THREAD_ID_PATTERN, TaskBoardStorage, TaskRecentStorage, defaultTaskBoardPath, defaultTaskRecentPath,
-  normalizeName, normalizeTask, pickColor
+  COLOR_COUNT, MAX_TASKS, TaskBoardStorage, TaskRecentStorage, defaultTaskBoardPath, defaultTaskRecentPath,
+  isSafeSessionId, normalizeName, normalizeTask, pickColor
 } from "./task-board-storage.mjs";
 
 // 长轮询：每 300ms 只比较文件指纹，有变化才重新解析；最多挂起 25 秒后照常返回。
@@ -20,16 +20,11 @@ function params(value, allowed) {
   return value;
 }
 
-function threadId(value) {
-  if (typeof value !== "string" || !THREAD_ID_PATTERN.test(value)) throw rpcError("RPC_INVALID_PARAMS", "会话 id 无效");
-  return value;
-}
-
 async function unsupportedOpen() {
   throw rpcError("UNSUPPORTED", "当前宿主不支持从看板打开会话");
 }
 
-// 「长任务先列计划」开关：只在配置里明确给出 planHint 时才动 Codex 指令文件，从没碰过开关的配置不读不写。
+// 「长任务先列计划」开关：只在配置里明确给出 planHint 且宿主具备 planHint 能力时才写入，从没碰过开关的配置不读不写。
 // 任务看板或整个 Companion 被停用时也删掉提示。
 function wantPlanHint(config) {
   const value = config?.cards?.tasks?.settings?.planHint;
@@ -42,20 +37,32 @@ function wantAutoAdd(config) {
   return config?.cards?.tasks?.settings?.autoAdd === true && config?.enabled !== false && config?.cards?.tasks?.enabled !== false;
 }
 
-// 宿主能力都来自平台注入的 api：
-// - api.sessions：当前宿主的会话数据源（source）与打开会话（open）；Codex 与 Antigravity 由平台各自实现，看板不区分；
-// - api.codex.createPlanHint：「长任务先列计划」写 Codex 的全局指令文件，只在 Codex 宿主使用。
-// 其余参数供测试替换。看板文件按宿主分开，两边的任务互不相混。
+// 宿主能力全部来自平台注入的 api（零宿主名硬编码）：
+// - api.host：{ id, displayName, capabilities, storageSuffix }
+// - api.sessions：当前宿主的会话数据源（source）、校验函数（isValidId）、打开会话（open）与新会话发现（listRecentUserSessions）
+// - api.planHint：宿主支持 planHint 能力时提供 { create() }
+// 其余参数供测试替换。看板文件按宿主分开，各宿主的任务互不相混。
 export function createService({
-  host = "codex", sessions, codex, logger = console,
-  taskBoard = new TaskBoardStorage({ path: defaultTaskBoardPath(undefined, host) }),
-  recentStorage = new TaskRecentStorage({ path: defaultTaskRecentPath(undefined, host) }),
-  codexSessions = sessions?.source,
-  openThread = sessions?.open ?? unsupportedOpen, planHint = null, autoAddIntervalMs
+  host = null, sessions, planHint = null, logger = console,
+  sessionSource = sessions?.source,
+  codexSessions = sessionSource,
+  isValidId = typeof sessions?.isValidId === "function" ? sessions.isValidId : isSafeSessionId,
+  taskBoard = new TaskBoardStorage({ path: defaultTaskBoardPath(undefined, host), isValidId }),
+  recentStorage = new TaskRecentStorage({ path: defaultTaskRecentPath(undefined, host), isValidId }),
+  openThread = sessions?.open ?? unsupportedOpen, autoAddIntervalMs
 } = {}) {
-  if (!codexSessions) throw new TypeError("任务看板需要平台提供会话数据源（api.sessions）");
-  let hint = planHint;
+  const source = codexSessions;
+  if (!source) throw new TypeError("任务看板需要平台提供会话数据源（api.sessions）");
+  const supportsPlanHint = typeof host === "object" && host !== null
+    ? host.capabilities?.planHint === true
+    : Boolean(planHint);
+  let hint = typeof planHint?.set === "function" ? planHint : null;
   let hintApplied = null;
+
+  function threadId(value) {
+    if (typeof value !== "string" || !isValidId(value)) throw rpcError("RPC_INVALID_PARAMS", "会话 id 无效");
+    return value;
+  }
 
   // 加入看板：客户端临时 id 已绑定时存真实 id，两个 id 都算同一任务；已在看板上返回 null（不改动）。
   // 满了抛 TASK_BOARD_FULL。新任务放最前，颜色取最少使用的。
@@ -63,21 +70,27 @@ export function createService({
     return taskBoard.mutate((tasks) => {
       if (tasks.some((task) => aliases.has(task.threadId))) return null;
       if (tasks.length >= MAX_TASKS) throw rpcError("TASK_BOARD_FULL", `看板最多保留 ${MAX_TASKS} 个任务，请先完成一些`);
-      const task = normalizeTask({ threadId: id, suggestedName: title, customName: null, color: pickColor(tasks), projectId, addedAt: Date.now() });
-      return [task, ...tasks];
+      const task = normalizeTask({ threadId: id, suggestedName: title, customName: null, color: pickColor(tasks), projectId, addedAt: Date.now() }, isValidId);
+      return task ? [task, ...tasks] : null;
     });
   }
   async function resolveIds(rawId) {
-    const id = await codexSessions.canonicalId(rawId);
-    return { id, aliases: new Set([id, ...await codexSessions.aliases(id)]) };
+    const id = await source.canonicalId(rawId);
+    return { id, aliases: new Set([id, ...await source.aliases(id)]) };
   }
 
-  // 自动加入：名字留空（view 从 session_index 补），项目 id 从 Codex 的项目分配里读；看板满了只记日志。
+  // 自动加入：优先走 api.sessions.listRecentUserSessions()，名字留空（view 从数据源补），项目 id 从数据源读。
   const watcher = createSessionWatcher({
-    codexSessions, logger, isValidId: (id) => THREAD_ID_PATTERN.test(id), ...(autoAddIntervalMs ? { intervalMs: autoAddIntervalMs } : {}),
+    sessions: source,
+    listRecentUserSessions: typeof sessions?.listRecentUserSessions === "function"
+      ? (options) => sessions.listRecentUserSessions(options)
+      : undefined,
+    logger,
+    isValidId,
+    ...(autoAddIntervalMs ? { intervalMs: autoAddIntervalMs } : {}),
     async onSession({ threadId: rawId }) {
       const { id, aliases } = await resolveIds(rawId);
-      const projectId = await codexSessions.projectOf(id).catch(() => null);
+      const projectId = await source.projectOf(id).catch(() => null);
       try { await insertTask(id, aliases, { projectId }); }
       catch (error) {
         if (error?.code !== "TASK_BOARD_FULL") throw error;
@@ -86,10 +99,10 @@ export function createService({
     }
   });
 
-  // 同一个会话可能在看板上有两条：先用客户端临时 id 手动加入，发出第一条消息后又被自动加入用真实 id 加了一次
-  // （Codex 写 id 绑定可能比会话记录晚，自动加入当时认不出是同一个）。绑定出现后只留先加入的那条，多的从看板文件删掉。
+  // 同一个会话可能在看板上有两条：先用客户端临时 id 手动加入，发出第一条消息后又被自动加入用真实 id 加了一次。
+  // 绑定出现后只留先加入的那条，多的从看板文件删掉。
   async function dedupe(board) {
-    const canonical = await Promise.all(board.tasks.map((task) => codexSessions.canonicalId(task.threadId)));
+    const canonical = await Promise.all(board.tasks.map((task) => source.canonicalId(task.threadId)));
     const keep = new Map();
     board.tasks.forEach((task, index) => {
       const kept = keep.get(canonical[index]);
@@ -105,18 +118,18 @@ export function createService({
 
   async function view(loaded, signal) {
     const board = await dedupe(loaded);
-    const titles = await codexSessions.titles();
+    const titles = await source.titles();
     const tasks = await Promise.all(board.tasks.map(async (task) => {
-      const { status, updatedAt, turnAt, activity = null, summary = null } = await codexSessions.status(task.threadId)
+      const { status, updatedAt, turnAt, activity = null, summary = null } = await source.status(task.threadId)
         .catch(() => ({ status: "missing", updatedAt: null, turnAt: null }));
-      const plan = planSummary(await codexSessions.plan?.(task.threadId).catch(() => null));
-      const suggestedName = titles.get(await codexSessions.canonicalId(task.threadId)) ?? task.suggestedName;
-      // unread：回合结束（回复、提问、中断）之后用户还没在 Codex 里看过。
+      const plan = planSummary(await source.plan?.(task.threadId).catch(() => null));
+      const suggestedName = titles.get(await source.canonicalId(task.threadId)) ?? task.suggestedName;
+      // unread：回合结束（回复、提问、中断）之后用户还没看过。
       const unread = status !== "running" && Number.isFinite(turnAt) && turnAt > task.seenAt;
       // 侧栏条目可能用真实 id，也可能用新建时的客户端临时 id，看板两个都认。
-      const aliases = await codexSessions.aliases(task.threadId);
-      // 自动加入时 Codex 可能还没写项目分配：没存项目 id 的按 Codex 当前的分配补上（只补返回值，不写盘）。
-      const projectId = task.projectId ?? await codexSessions.projectOf?.(task.threadId).catch(() => null) ?? null;
+      const aliases = await source.aliases(task.threadId);
+      // 自动加入时宿主可能还没写项目分配：没存项目 id 的按当前分配补上（只补返回值，不写盘）。
+      const projectId = task.projectId ?? await source.projectOf?.(task.threadId).catch(() => null) ?? null;
       return { ...task, projectId, aliases, suggestedName, name: task.customName ?? suggestedName ?? "未命名会话", status, updatedAt, turnAt, unread, activity, summary, plan };
     }));
     signal?.throwIfAborted();
@@ -131,11 +144,10 @@ export function createService({
     async applyConfig(config) {
       if (wantAutoAdd(config)) void watcher.start();
       else watcher.stop();
-      // 计划提示写的是 Codex 的指令文件，只由 Codex 宿主的服务管理。
-      if (host !== "codex") return;
+      if (!supportsPlanHint) return;
       const want = wantPlanHint(config);
       if (want === null || want === hintApplied) return;
-      hint ??= codex?.createPlanHint?.() ?? null;
+      hint ??= planHint?.create?.() ?? null;
       if (!hint) return;
       await hint.set(want);
       hintApplied = want;
@@ -158,7 +170,7 @@ export function createService({
         const boardStamp = async () => { try { const info = await stat(taskBoard.path); return `${info.mtimeMs}:${info.size}`; } catch { return "-"; } };
         let boardMark = await boardStamp();
         let board = await taskBoard.load();
-        const sessionsMark = () => codexSessions.fingerprint(board.tasks.map((task) => task.threadId));
+        const sessionsMark = () => source.fingerprint(board.tasks.map((task) => task.threadId));
         let stamp = `${boardMark}#${await sessionsMark()}`;
         let current = await view(board, signal);
         while (current.sig === since && Date.now() < deadline) {
@@ -182,15 +194,15 @@ export function createService({
         if (since !== null && typeof since !== "string") throw rpcError("RPC_INVALID_PARAMS", "since 无效");
         const deadline = Date.now() + Math.min(Math.max(Number(waitMs) || 0, 0), WATCH_MAX_MS);
         const read = async () => {
-          const [trace, plan] = await Promise.all([codexSessions.trace(id), codexSessions.plan?.(id).catch(() => null) ?? null]);
+          const [trace, plan] = await Promise.all([source.trace(id), source.plan?.(id).catch(() => null) ?? null]);
           const sig = createHash("sha1").update(JSON.stringify(trace)).digest("hex").slice(0, 16);
           return { threadId: id, ...trace, plan, sig };
         };
-        let stamp = await codexSessions.stamp(id);
+        let stamp = await source.stamp(id);
         let current = await read();
         while (current.sig === since && Date.now() < deadline) {
           await delay(WATCH_POLL_MS, undefined, { signal });
-          const next = await codexSessions.stamp(id);
+          const next = await source.stamp(id);
           if (next === stamp) continue;
           stamp = next;
           current = await read();
@@ -204,7 +216,7 @@ export function createService({
         const { id, aliases } = await resolveIds(threadId(rawId));
         return view(await insertTask(id, aliases, { title, projectId }), signal);
       },
-      // 最近在 Codex 里打开过的会话，越近越前（Option+Tab 的顺序）；后台服务重启、页面重新注入后仍在。
+      // 最近打开过的会话，越近越前（Option+Tab 的顺序）；后台服务重启、页面重新注入后仍在。
       async recent(input, { signal } = {}) {
         params(input, []);
         const recent = await recentStorage.load();
@@ -217,7 +229,7 @@ export function createService({
         signal?.throwIfAborted();
         return { recent: await recentStorage.visit(id) };
       },
-      // name 为空时回到推荐名（Codex 智能起名或 rename 的名字）。只改看板，不改 Codex 会话名。
+      // name 为空时回到推荐名。只改看板，不改宿主会话名。
       async rename(input, { signal }) {
         const { threadId: rawId, name } = params(input, ["threadId", "name"]);
         const id = threadId(rawId);
@@ -243,7 +255,7 @@ export function createService({
         });
         return view(board, signal);
       },
-      // 用户在 Codex 里看过这个会话；只会往后推，避免旧轮询覆盖新的已读时间。
+      // 用户看过这个会话；只会往后推，避免旧轮询覆盖新的已读时间。
       async seen(input, { signal }) {
         const { threadId: rawId, at } = params(input, ["threadId", "at"]);
         const id = threadId(rawId);
@@ -270,7 +282,7 @@ export function createService({
       // 撤销「完成」：按原位置放回，保留原颜色与自定义名字。
       async restore(input, { signal }) {
         const { task: raw, index } = params(input, ["task", "index"]);
-        const task = normalizeTask(raw);
+        const task = normalizeTask(raw, isValidId);
         if (!task || !Number.isSafeInteger(index) || index < 0) throw rpcError("RPC_INVALID_PARAMS", "任务无效");
         const board = await taskBoard.mutate((tasks) => {
           if (tasks.some((item) => item.threadId === task.threadId) || tasks.length >= MAX_TASKS) return null;
@@ -279,7 +291,7 @@ export function createService({
         return view(board, signal);
       },
       async open(input) {
-        await openThread(await codexSessions.canonicalId(threadId(params(input, ["threadId"]).threadId)));
+        await openThread(await source.canonicalId(threadId(params(input, ["threadId"]).threadId)));
         return { opened: true };
       }
     }

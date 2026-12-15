@@ -7,5 +7,6 @@
   "layout": { "height": "content", "minHeight": 0, "scroll": "outer", "collapsible": true },
   "lifecycle": { "hidden": "retain", "start": "immediate" },
   "state": { "scope": "global", "version": 1 },
-  "capabilities": ["rpc", "threads", "overlay", "attention"]
+  "capabilities": ["rpc", "threads", "overlay", "attention"],
+  "requires": ["sessions"]
 }

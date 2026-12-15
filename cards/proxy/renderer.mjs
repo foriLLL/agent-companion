@@ -85,7 +85,7 @@ export function mount({ root, rpc, effects, signal, locale = "zh-CN" }) {
   const noticeText = notice.querySelector(".notice-text");
   let pending = null;
   let restarting = false;
-  let appName = "Codex";
+  let appName = t("宿主应用", "Host App");
   let lastStatus = null;
 
   function show(tone, heading, text, hint = "") {
@@ -114,7 +114,7 @@ export function mount({ root, rpc, effects, signal, locale = "zh-CN" }) {
 
   function render(status) {
     lastStatus = status;
-    const { supported = true, app = "Codex", running, proxyPort, reachable, canRestart = false } = status;
+    const { supported = true, app = t("宿主应用", "Host App"), running, proxyPort, reachable, canRestart = false } = status;
     appName = app;
     const offerRestart = canOfferRestart(status);
     restartButton.hidden = !offerRestart || restarting;

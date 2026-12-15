@@ -2,7 +2,6 @@ import net from "node:net";
 
 const PROBE_TIMEOUT_MS = 1500;
 const DEFAULT_PROXY_PORT = 7890;
-const APP_NAMES = { codex: "Codex", antigravity: "Antigravity" };
 
 // 只探测 loopback 端口能否建立 TCP 连接，不发送任何数据，也不经代理访问外网。
 export function probeLoopbackPort(port, { timeoutMs = PROBE_TIMEOUT_MS } = {}) {
@@ -25,17 +24,19 @@ function rejectParams(params) {
 }
 
 /**
- * 当前宿主应用（Codex 或 Antigravity）是否经本机代理启动，以及一键以代理重启。
- * 检测与重启都由平台提供（api.app）：平台只正常退出宿主，绝不强杀。
+ * 当前宿主应用是否经本机代理启动，以及一键以代理重启。
+ * 宿主展示名、代理检测与重启都由平台提供（api.host.displayName / api.app）：平台只正常退出宿主，绝不强杀。
  */
 export function createService({
-  host = "codex", app, codex, config,
-  inspectProxy = app?.inspectProxy ?? codex?.inspectProxy ?? (async () => ({ supported: false })),
+  host = null, app, config,
+  inspectProxy = app?.inspectProxy ?? (async () => ({ supported: false })),
   restartWithProxy = app?.restartWithProxy ?? (async () => ({ accepted: false, reason: "unsupported" })),
   loadConfig = config?.load ?? (async () => null),
   probePortImpl = probeLoopbackPort
 } = {}) {
-  const appName = APP_NAMES[host] ?? "宿主应用";
+  const appName = (typeof host === "object" && typeof host?.displayName === "string" && host.displayName)
+    ? host.displayName
+    : "宿主应用";
   return {
     methods: {
       async status(_params, context) {

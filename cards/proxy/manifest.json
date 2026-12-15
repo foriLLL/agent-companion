@@ -19,5 +19,8 @@
   },
   "capabilities": [
     "rpc"
+  ],
+  "requires": [
+    "proxyLaunch"
   ]
 }

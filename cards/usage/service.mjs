@@ -17,13 +17,13 @@ export async function resolveProxyPort({ inspectCodexProxy, loadConfig }) {
   return null;
 }
 
-// 平台提供：api.codex.inspectProxy（正在运行的 Codex 的启动代理）、api.codex.launchEnvironment（带代理的子进程环境）、
+// 平台提供：api.app.inspectProxy（正在运行的宿主的启动代理）、api.app.launchEnvironment（带代理的子进程环境）、
 // api.config.load（读配置里的启动代理）。
 export function createService({
-  codex, config,
-  inspectCodexProxy = codex?.inspectProxy ?? (async () => ({})),
+  app, codex, config,
+  inspectCodexProxy = app?.inspectProxy ?? codex?.inspectProxy ?? (async () => ({})),
   loadConfig = config?.load,
-  launchEnvironment = codex?.launchEnvironment ?? ((_port, env) => ({ ...env })),
+  launchEnvironment = app?.launchEnvironment ?? codex?.launchEnvironment ?? ((_port, env) => ({ ...env })),
   readImpl = readCodexRateLimits,
   resolveCliImpl = resolveCodexCli,
   env = process.env,

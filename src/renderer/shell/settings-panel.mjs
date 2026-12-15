@@ -1,5 +1,5 @@
+import { getRendererHost, listRendererHosts } from "../../adapters/renderer.mjs";
 import { completeCardOrder } from "../../platform/config/runtime-config.mjs";
-import { PLAN_HINT_BODY, PLAN_TOOL_SNIPPET } from "../../codex-plan-hint-text.mjs";
 import { createTranslator, localizeTitle } from "../platform/i18n.mjs";
 
 // agent 拒绝重启时返回机器原因码，这里只展示对用户有意义的说明；{app} 换成当前宿主名。
@@ -14,10 +14,6 @@ const RESTART_REFUSALS = {
   error: ["后台服务出错", "Background service error"],
   "native-helper-missing": ["缺少原生助手，请手动退出并重新打开 {app}", "Native helper is missing. Please quit and reopen {app} manually."]
 };
-
-// 宿主集成的说明文字，供卡片设置展示：「长任务先列计划」写进 Codex 的规则全文与 config.toml 片段，
-// 与后台 createPlanHint 写入的内容同源。
-const CODEX_INFO = Object.freeze({ planHint: Object.freeze({ body: PLAN_HINT_BODY, toolSnippet: PLAN_TOOL_SNIPPET }) });
 
 // 这些错误表示请求根本没有得到后台回音，可能是连接断了。
 const NO_REPLY_CODES = new Set(["BRIDGE_UNAVAILABLE", "RPC_TIMEOUT", "TIMEOUT"]);
@@ -37,7 +33,7 @@ const ICONS = {
 // platform 缺省取页面 navigator，测试显式传入。
 // connection 来自 rpc-client：断开时说明正在自动恢复，恢复后自动重新读取，不用手动点重试。
 // cardSettings：[{ id, title, settings }]，settings 是卡片 renderer 导出的 settings(kit)，见 cardSection。
-export function createSettingsPanel({ document: doc, call, connection, onClose = () => {}, onUpdateStatus = () => {}, platform, cardSettings = [], cardTitles = null, locale = "zh-CN" }) {
+export function createSettingsPanel({ document: doc, call, connection, onClose = () => {}, onUpdateStatus = () => {}, platform, cardSettings = [], cardTitles = null, locale = "zh-CN", host: initialHost = null }) {
   const t = createTranslator(locale);
   const titleMap = new Map(cardTitles ?? []);
   const cardDisplayTitle = (card) => localizeTitle({ title: card?.title, titles: card?.titles ?? titleMap.get(card?.id) }, locale);
@@ -56,11 +52,27 @@ export function createSettingsPanel({ document: doc, call, connection, onClose =
   let confirming = false;
   // 卡片设置里正开着的确认框（同一时间只有一个）。
   let activeConfirmation = null;
-  // Linux 由应用菜单入口加载卡片，不能自动重开或重启 Codex。
+  // Linux 由应用菜单入口加载卡片，不能自动重开或重启宿主。
   let menuReopen = false;
-  // 宿主（codex / antigravity）由后台在 settings.get 里告知；只对 Codex 有意义的设置在别的宿主里隐藏。
-  let host = "codex";
-  const hostName = () => (host === "antigravity" ? "Antigravity" : "Codex");
+  const resolveHostInfo = (candidate) => {
+    if (candidate && typeof candidate === "object" && typeof candidate.id === "string") {
+      const registered = getRendererHost(candidate.id)?.descriptor;
+      return {
+        ...(registered ?? {}),
+        ...candidate,
+        capabilities: candidate.capabilities ?? registered?.capabilities ?? {},
+        planHint: candidate.planHint ?? registered?.planHint ?? null
+      };
+    }
+    if (typeof candidate === "string" && candidate) {
+      return getRendererHost(candidate)?.descriptor ?? { id: candidate, displayName: candidate, capabilities: {} };
+    }
+    return null;
+  };
+  let hostInfo = resolveHostInfo(initialHost) ?? listRendererHosts()[0]?.descriptor ?? { id: "", displayName: "", capabilities: {} };
+  const hostName = () => hostInfo?.displayName || t("宿主应用", "Host App");
+  const hostCapabilities = () => hostInfo?.capabilities ?? {};
+  const hostPlanHint = () => hostInfo?.planHint ?? null;
   let busyFocus = null;
   // 恢复连接时如果还有请求在途，等它结束后再重新读取。
   let reloadPending = false;
@@ -323,9 +335,11 @@ export function createSettingsPanel({ document: doc, call, connection, onClose =
     // 先确认面板可写再让卡片算补丁：卡片可能借这一步弹确认框。
     const guarded = (patch) => (value) => (busy || !config || destroyed ? null : scoped(patch(value)));
     const kit = Object.freeze({
-      id, group, mac, node, codex: CODEX_INFO, locale, t,
-      host: () => host,
+      id, group, mac, node, locale, t,
+      host: () => hostInfo?.id ?? "",
       hostName,
+      capabilities: hostCapabilities,
+      planHint: hostPlanHint,
       settings: () => config?.cards?.[id]?.settings ?? {},
       enabled: () => Boolean(config) && (config.cards?.[id]?.enabled ?? catalog.find(card => card.id === id)?.defaultEnabled) !== false,
       isOpen: () => !destroyed && !element.hidden,
@@ -672,7 +686,7 @@ export function createSettingsPanel({ document: doc, call, connection, onClose =
     if (busy || !config || destroyed) return;
     activeConfirmation?.cancel(false);
     if (menuReopen) {
-      showMessage(t("请退出 ChatGPT 后从应用菜单重新打开，新的代理设置即可生效", "Quit ChatGPT and reopen it from the app menu to apply the new proxy settings."));
+      showMessage(t("请退出 {app} 后从应用菜单重新打开，新的代理设置即可生效", "Quit {app} and reopen it from the app menu to apply the new proxy settings.", { app: hostName() }));
       return;
     }
     confirming = true;
@@ -697,7 +711,7 @@ export function createSettingsPanel({ document: doc, call, connection, onClose =
   restartRow.append(restartHint, restartButton);
   proxySection.append(portForm, portError, restartRow, confirmation);
   const autoSection = section(t("自动加载", "Auto-load"));
-  const autoRelaunchHint = node("small", t("刚打开的 Codex 会自动重开一次以加载卡片", "Freshly opened Codex instances reopen once to load cards"));
+  const autoRelaunchHint = node("small", t("刚打开的 {app} 会自动重开一次以加载卡片", "Freshly opened {app} instances reopen once to load cards", { app: hostName() }));
   const autoRelaunch = checkbox(autoSection, t("打开应用时自动加载", "Auto-load on app launch"), "auto-relaunch", value => ({ agent: { autoRelaunch: value } }),
     autoRelaunchHint);
   // 更新：Homebrew 安装可以自动或一键更新；macOS 源码安装主推 Homebrew 迁移命令，原源码命令折叠在下方；其它方式给命令或 Release 地址。
@@ -708,8 +722,9 @@ export function createSettingsPanel({ document: doc, call, connection, onClose =
     () => ["checking", "updating", "waiting-restart", "restarting"].includes(updateStatus?.phase));
   updateRow.append(updateText, checkUpdateButton);
   updateSection.append(updateRow);
+  const autoUpdateHint = node("small", t("有新版本时自动安装并重启后台服务，不会重启 {app}；视频播放中会等播完再生效", "Automatically install new releases and restart the background service without restarting {app} (waits if media is playing)", { app: hostName() }));
   const autoUpdate = checkbox(updateSection, t("自动更新", "Auto-update"), "auto-update", value => ({ updates: { auto: value } }),
-    t("有新版本时自动安装并重启后台服务，不会重启 Codex；视频播放中会等播完再生效", "Automatically install new releases and restart the background service without restarting Codex (waits if media is playing)"));
+    autoUpdateHint);
   const updateActions = node("div", null, "cc-settings-actions");
   const updateHint = node("p");
   const applyUpdateButton = control(button(t("立即更新", "Update now"), () => { void startUpdate(); }, null, "cc-primary"),
@@ -856,16 +871,17 @@ export function createSettingsPanel({ document: doc, call, connection, onClose =
     const currentLocale = config.locale === "zh-CN" || config.locale === "en" ? config.locale : "auto";
     for (const [value, input] of locales) input.checked = value === currentLocale;
     proxyEnabled.checked = config.launch?.proxy?.enabled ?? false;
-    // 显示方式只作用于 Codex；启动代理两个宿主共用，重启的是当前宿主。
-    const codexHost = host === "codex";
-    placementSection.parentNode.hidden = !codexHost;
+    const caps = hostCapabilities();
+    placementSection.parentNode.hidden = !caps.placement;
+    proxySection.parentNode.hidden = caps.proxyLaunch === false;
     restartButton.textContent = t("立即重启 {app}", "Restart {app}", { app: hostName() });
     confirmation.setAttribute("aria-label", t("确认重启 {app}", "Confirm restarting {app}", { app: hostName() }));
     confirmationTitle.textContent = t("确认重启 {app}？", "Restart {app}?", { app: hostName() });
     confirmationText.textContent = t("将正常退出并重新打开 {app}，未保存的输入可能丢失", "{app} will quit and reopen gracefully. Unsaved input may be lost.", { app: hostName() });
     restartHint.textContent = t("修改代理后需重启 {app} 生效", "Restart {app} to apply proxy changes", { app: hostName() });
-    autoSection.parentElement.hidden = menuReopen;
+    autoSection.parentElement.hidden = menuReopen || caps.autoRelaunch === false;
     autoRelaunchHint.textContent = t("刚打开的 {app} 会自动重开一次以加载卡片", "Freshly opened {app} instances reopen once to load cards", { app: hostName() });
+    autoUpdateHint.textContent = t("有新版本时自动安装并重启后台服务，不会重启 {app}；视频播放中会等播完再生效", "Automatically install new releases and restart the background service without restarting {app} (waits if media is playing)", { app: hostName() });
     for (const item of cardSections.values()) item.render();
     autoRelaunch.checked = config.agent?.autoRelaunch ?? true;
     autoUpdate.checked = config.updates?.auto !== false;
@@ -1027,7 +1043,7 @@ export function createSettingsPanel({ document: doc, call, connection, onClose =
   function renderStatus(agent) {
     statusDetails.replaceChildren();
     menuReopen = agent?.reopen === "menu";
-    autoSection.parentElement.hidden = menuReopen;
+    autoSection.parentElement.hidden = menuReopen || hostCapabilities().autoRelaunch === false;
     if (agent?.available !== true) {
       statusText.textContent = t("后台服务未运行", "Background service stopped");
       statusRow.dataset.state = "bad";
@@ -1035,29 +1051,24 @@ export function createSettingsPanel({ document: doc, call, connection, onClose =
     }
     statusText.textContent = t("后台服务运行中", "Background service running");
     statusRow.dataset.state = "ok";
-    if (host === "antigravity") {
-      const antigravity = agent.antigravity ?? {};
-      const details = [
-        [t("版本", "Version"), agent.version],
-        ["Antigravity", antigravity.attached ? t("已连接", "Connected") : t("未连接", "Disconnected")],
-        [t("调试端口", "Debug port"), antigravity.port],
-        [t("代理端口", "Proxy port"), antigravity.proxyPort],
-        [t("原生助手", "Native helper"), agent.nativeHelper ? (agent.nativeHelper === "ok" ? t("正常", "OK") : t("缺失", "Missing")) : null],
-        [t("最近事件", "Last event"), antigravity.lastEvent ? `${antigravity.lastEvent.event} · ${new Date(antigravity.lastEvent.at).toLocaleTimeString()}` : null]
-      ];
-      for (const [label, value] of details) {
-        if (value !== null && value !== undefined) statusDetails.append(node("dt", label), node("dd", String(value)));
-      }
-      return;
-    }
-    const codex = agent.codex ?? {};
+    const hostId = hostInfo?.id ?? "";
+    const hostStatus = agent.hostStatus ?? agent.hosts?.[hostId] ?? (hostId ? agent[hostId] : null) ?? {};
+    const connectionState = hostStatus.attached
+      ? t("已连接", "Connected")
+      : hostStatus.running === true
+        ? t("等待连接", "Waiting")
+        : hostStatus.running === false
+          ? t("未运行", "Not running")
+          : t("未连接", "Disconnected");
+    const lastEvent = hostStatus.lastEvent ?? (agent.hostStatus ? null : agent.lastEvent ?? null);
+    const hasNativeHelper = !menuReopen && typeof agent.nativeHelper === "string";
     const details = [
       [t("版本", "Version"), agent.version],
-      ["Codex", codex.attached ? t("已连接", "Connected") : codex.running ? t("等待连接", "Waiting") : t("未运行", "Not running")],
-      [t("调试端口", "Debug port"), codex.port],
-      [t("代理端口", "Proxy port"), codex.proxyPort],
-      [t("原生助手", "Native helper"), menuReopen ? null : agent.nativeHelper === "ok" ? t("正常", "OK") : t("缺失", "Missing")],
-      [t("最近事件", "Last event"), agent.lastEvent ? `${agent.lastEvent.event} · ${new Date(agent.lastEvent.at).toLocaleTimeString()}` : t("无", "None")]
+      [hostName(), connectionState],
+      [t("调试端口", "Debug port"), hostStatus.port],
+      [t("代理端口", "Proxy port"), hostStatus.proxyPort],
+      [t("原生助手", "Native helper"), hasNativeHelper ? (agent.nativeHelper === "ok" ? t("正常", "OK") : t("缺失", "Missing")) : null],
+      [t("最近事件", "Last event"), lastEvent ? `${lastEvent.event} · ${new Date(lastEvent.at).toLocaleTimeString()}` : (hostStatus.running !== undefined ? t("无", "None") : null)]
     ];
     for (const [label, value] of details) {
       if (value === null || value === undefined) continue;
@@ -1204,7 +1215,8 @@ export function createSettingsPanel({ document: doc, call, connection, onClose =
     if (settings.status === "fulfilled") {
       acceptConfig(settings.value.config);
       catalog = settings.value.catalog;
-      host = settings.value.host === "antigravity" ? "antigravity" : "codex";
+      const nextHost = resolveHostInfo(settings.value.hostInfo ?? settings.value.host);
+      if (nextHost) hostInfo = nextHost;
       renderConfig();
     } else config = null;
     renderUpdate(update.status === "fulfilled" ? update.value : null);
