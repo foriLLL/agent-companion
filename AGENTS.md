@@ -22,10 +22,13 @@ Antigravity（预览，macOS / Windows）与 T3 Code 和 Codex 走同一条桌�
 - `src/core/` — 纯平台底座，只依赖自身与 `node:` 内置模块（`test/core-import-boundaries.test.mjs` 检查）：
   `capabilities.mjs` 能力词汇与能力↔实现一致性、`host-contract.mjs` 宿主描述符与注册表、
   `host-runtime.mjs` `Map<hostId, HostRuntime>` 生命周期编排、`runtime-state.mjs` 按 `hosts[hostId]` 隔离的运行状态与串行写入器、
-  `fs/` 跨进程文件锁与原子替换、`board/` 任务看板（`contracts.mjs` 契约、`store.mjs` 跨进程事务存储、`controller.mjs` 唯一业务入口、
-  `projection.mjs` 视图投影、`watch.mjs` 每宿主一个 BoardWatchHub、`discovery.mjs` 新会话发现、`actions.mjs` 看板动作）、
+  `fs/` 跨进程文件锁与原子替换（死锁回收经目录式 guard 串行化：唯一 owner 条目 + rename / rmdir 原子操作，删锁前核对 inode）、
+  `board/` 任务看板（`contracts.mjs` 契约、`store.mjs` 跨进程事务存储、`controller.mjs` 唯一业务入口、
+  `projection.mjs` 视图投影、`watch.mjs` 每宿主一个 BoardWatchHub、`discovery.mjs` 新会话发现、`actions.mjs` 看板动作、
+  `agent-view.mjs` Agent 出口的严格字段白名单）、
   `actions/` Card Action 协议（卡片按统一 Schema 声明向 Agent 暴露的只读 / 写动作）
-- `src/adapters/` — 宿主适配器（`index.mjs` Node 注册表、`renderer.mjs` 渲染端注册表、`codex/` `antigravity/` `t3-code/`），
+- `src/adapters/` — 宿主适配器（`index.mjs` Node 注册表、`renderer.mjs` 渲染端注册表、`codex/` `antigravity/` `t3-code/`；
+  具体宿主之间不得互相 import，共用代码放 `shared/`，如 `shared/sessions/` 的会话文本辅助，`test/core-import-boundaries.test.mjs` 检查），
   `shared/desktop/` 是三个桌面宿主共用的进程层：`snapshot.mjs` 统一 `DesktopSnapshot`、`controller.mjs` 自动重开状态机、
   `host-supervisor.mjs` 监管器、`host-driver.mjs` 按适配器字段（`desktop.*`）组装的 HostDriver、`native-bridge.mjs` 原生助手、
   `debug-args.mjs` Chromium 调试参数解析
@@ -35,7 +38,8 @@ Antigravity（预览，macOS / Windows）与 T3 Code 和 Codex 走同一条桌�
   不引用 Core、不读底层数据）；`src/installer/skills.mjs` 安装器：各宿主适配器的 `skills.mjs` 解析目标目录
   （Codex 与 Antigravity 共用 `~/.agents/skills`，T3 Code 按启用的 Provider Driver 解析），按真实路径去重，清单记录
   `{ path, owners, version, contentHash }`，用户改过的文件不覆盖，共享目录还有其他 owner 时不删；
-  `agent install` / 启动只同步已装过的 Skill，`agent uninstall` 撤下（`agent-companion skills status|install|sync|uninstall`）
+  `agent install` / 启动只同步已装过的 Skill，`agent uninstall` 撤下（`agent-companion skills status|install|sync|uninstall`）；
+  按 lstat 拒绝写穿 / 删穿符号链接，批量操作逐个目标记账、失败回滚；有安装时在数据目录 `bin/agent-companion` 放受管 CLI 入口
 - `src/transports/cdp/` — CDP 传输：`targets.mjs` 目标发现、`connection.mjs` WebSocket 连接、`injector.mjs` 注入器（`CdpInjector`）
 - `src/agent/` — 组合入口：`main.mjs` 常驻运行时与单实例锁（按注册表遍历已启用宿主，没有主宿主分支）、`session.mjs` 注入会话
   （`createHostSession`）、`launch-agent.mjs` 安装/卸载/状态/重启命令、
@@ -68,7 +72,9 @@ Antigravity（预览，macOS / Windows）与 T3 Code 和 Codex 走同一条桌�
 - 卡片插件：`node src/cli.mjs cards list|install|update|remove|link|build|create`（测试里用临时 HOME /
   `AGENT_COMPANION_CARDS_DIR`，不要动真实数据目录里的卡片）
 - 任务看板控制面：`node src/cli.mjs board hosts|list|get|sessions|add|rename|archive|unarchive|remove|restore|group|color|read|close|pin … [--host <宿主>] [--json]`
-  （`src/commands/board.mjs`，一次执行一次退出；读操作不写盘、不启动或注入宿主）；任意卡片的动作：`node src/cli.mjs action <卡片 id> <动作> …`。
+  （`src/commands/board.mjs`，一次执行一次退出；读操作不写盘、不启动或注入宿主；输出只经 `agent-view.mjs` 白名单，
+  不含原始推理、命令参数或路径）；任意卡片的动作：`node src/cli.mjs action <卡片 id> <动作> …`（版本与宿主资格在 import 卡片代码前校验，
+  读动作只拿到接口的 `readOnly` 视图）。
   `src/cli.mjs` 按命令动态 import，控制面命令的导入图不含页面产物 / CDP / 媒体 / 宿主控制（`test/core-import-boundaries.test.mjs` 检查）
 - 原生冒烟：`node scripts/smoke-native.mjs`（默认档不抢焦点；`--interactive` 会激活窗口）
 - 旧一次性 CDP 启动与注入：`npm run start:legacy`
@@ -96,7 +102,8 @@ Antigravity（预览，macOS / Windows）与 T3 Code 和 Codex 走同一条桌�
   缺省为全部宿主，只对某个宿主有意义的卡片才写）、`apiVersion`（需要的平台接口版本，当前最高 2，新卡片写 2）、`description`、`homepage`（https）。
   Card API v2 另有 `optionalCapabilities`（宿主支持时才授予的页面能力，如 `threads`）、`serviceCapabilities` /
   `optionalServiceCapabilities`（后台接口 `sessions` / `board` / `planHint` / `quota` / `hostControl` / `mediaIntercept`）：
-  后台 `createService(api)` 只拿到声明过且宿主支持的接口，宿主缺少必需能力时卡片不出现；v1 卡片经 `createCardApiV1` 拿旧版完整接口
+  后台 `createService(api)` 只拿到声明过且宿主支持的接口，宿主缺少必需能力时卡片不出现；后台 `quota` 只认派生能力 `backendQuota`
+  （页面额度的宿主是 `rendererQuota`）；没声明 `rpc` 的卡片不能调用任何后台业务方法；v1 卡片经 `createCardApiV1` 拿旧版完整接口
 - `capabilities` 只声明用到的：`storage`（本地存档）、`rpc`（调用本卡的后台服务）、
   `threads`（宿主的会话列表：Codex 侧栏；Antigravity 只有当前会话与按 id 打开）、`overlay`（卡片区之外的顶层浮层）、`attention`（发提醒，可让平台暂停
   卡片里正在播放的媒体；`ctx.attention.notify({ key, tone, title, text, detail, color, pause, action })`，
