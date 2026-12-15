@@ -704,6 +704,31 @@ try {
     assert.equal(await evaluate("host.dataset.modalYielded ?? null"), null, "模态弹窗关闭后应撤掉 modalYielded 标记");
     assert.equal(await evaluate("getComputedStyle(document.getElementById('agent-companion-rail')).zIndex"), "2147483646", "恢复到顶层 z-index");
 
+    // 1b) 模态框出现在对话区内部（Stage 2 CR P1-14）：不是正文流式输出，不能落进低频兜底；入口稳定时也要立即让位。
+    await evaluate(`document.body.insertAdjacentHTML('beforeend', '<main id="modal-pane" data-cascade-id="5f13e99e-f461-4309-9796-ce99e2b141ef" style="position:fixed;left:0;top:40px;width:900px;height:500px">对话</main>')`);
+    await evaluate("new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => setTimeout(resolve, 300))))");
+    const inPaneModal = await evaluate(`new Promise((resolve) => {
+      const pane = document.getElementById('modal-pane');
+      const overlay = document.createElement('div');
+      overlay.id = 'mock-pane-modal';
+      overlay.style.cssText = 'position:fixed;inset:0;z-index:50;background:rgba(0,0,0,.4);display:grid;place-items:center';
+      overlay.innerHTML = '<div role="dialog" aria-modal="true" style="width:420px;height:180px;background:#fff;border-radius:16px">Inside pane</div>';
+      const started = performance.now();
+      pane.append(overlay);
+      const poll = () => {
+        if (adapter.getDiagnostics().modalYielded) resolve({ yielded: true, ms: Math.round(performance.now() - started) });
+        else if (performance.now() - started > 500) resolve({ yielded: false, ms: null });
+        else requestAnimationFrame(poll);
+      };
+      requestAnimationFrame(poll);
+    })`);
+    assert.equal(inPaneModal.yielded, true, `对话区内部新增的模态框应在 500ms 内触发让位：${JSON.stringify(inPaneModal)}`);
+    await evaluate("document.getElementById('mock-pane-modal')?.remove()");
+    await evaluate("new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)))");
+    assert.equal(await evaluate("adapter.getDiagnostics().modalYielded"), false, "对话区内的模态框关闭后恢复层级");
+    await evaluate("document.getElementById('modal-pane')?.remove()");
+    await evaluate("new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)))");
+
     // 2) 被 isolation:isolate 根容器隔离的模态遮罩：实测原生遮罩盖不到 rail 时自动启用圆角兜底蒙层并透传点击，连跑多帧不闪烁
     await evaluate(`(() => {
       const isolated = document.createElement('div');

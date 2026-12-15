@@ -4,8 +4,10 @@
 // 度量：
 // - 正文流式输出（每 50ms 追加一段消息）导致的额外布局同步次数（卡片区打开 / 关闭两种状态），预算 ≤2 次/s；
 // - 单次布局同步耗时 P95：稳态（流式输出 + 预热后的窗口缩放 12 次）期间 Adapter 诊断 layoutStats 新增的样本，预算 ≤2ms
-//   （窗口缩放本身必需的整页重排由探针先行强制并单独计时，不计入适配器；稳态没有任何同步时退回全程 P95）；
-// - 卡片区关闭时的连续 rAF：同一回调链在相邻帧里接连执行的最长长度，预算为 0 条链（≥3 帧算连续）；
+//   （窗口缩放本身必需的整页重排由探针先行强制并单独计时，不计入适配器）。适配器所有直接改动弹层位置的入口
+//   （完整扫描、几何跟随、宿主抽屉自己的定位）都计入样本；稳态一个样本都没有时不退回全程 P95，按「无统计」判为不达标；
+// - 卡片区关闭时的连续 rAF：按 rAF 的帧时间戳去重（同一帧里的多个回调算一帧），相邻帧里接连执行的最长长度，
+//   预算为 0 条链（≥3 帧算连续）；
 // - 关闭卡片后遗留的定时器、rAF、观察器与全局事件监听（相对挂载前的基线），预算 0；卡片 effects 的活动登记数，预算 0。
 //
 // 用法：node scripts/bench-renderer.mjs [--root <仓库目录>] [--hosts codex,antigravity,t3-code] [--json] [--no-assert]
@@ -81,7 +83,8 @@ const PROBE = `(() => {
   g.clearTimeout = (id) => { probe.timeouts.delete(id); orig.clearTimeout(id); };
   g.setInterval = (fn, ms, ...rest) => { const id = orig.setInterval(fn, ms, ...rest); probe.intervals.add(id); return id; };
   g.clearInterval = (id) => { probe.intervals.delete(id); orig.clearInterval(id); };
-  g.requestAnimationFrame = (fn) => { const id = orig.raf((time) => { probe.frames.delete(id); probe.rafTimes.push(performance.now()); if (probe.rafTimes.length > 5000) probe.rafTimes.shift(); fn(time); }); probe.frames.add(id); return id; };
+  // 记下 rAF 的帧时间戳（同一帧的回调拿到同一个 time），连续帧统计按帧去重，不把同一帧里的几个回调算成连续帧。
+  g.requestAnimationFrame = (fn) => { const id = orig.raf((time) => { probe.frames.delete(id); probe.rafTimes.push(time); if (probe.rafTimes.length > 5000) probe.rafTimes.shift(); fn(time); }); probe.frames.add(id); return id; };
   g.cancelAnimationFrame = (id) => { probe.frames.delete(id); orig.caf(id); };
   for (const name of ["MutationObserver", "ResizeObserver", "IntersectionObserver"]) {
     const Base = g[name];
@@ -129,14 +132,15 @@ const PROBE = `(() => {
   });
   // 相邻帧里接连执行的 rAF 回调链：从 since 起，最长链长与 ≥minFrames 帧的链条数。
   probe.rafChains = (since, minFrames) => {
-    const times = probe.rafTimes.filter((at) => at >= since);
+    const callbacks = probe.rafTimes.filter((at) => at >= since);
+    const times = [...new Set(callbacks)].sort((a, b) => a - b);
     let chains = 0; let longest = times.length ? 1 : 0; let run = 1;
     for (let i = 1; i < times.length; i += 1) {
       if (times[i] - times[i - 1] <= 34) { run += 1; } else { if (run >= minFrames) chains += 1; run = 1; }
       longest = Math.max(longest, run);
     }
     if (run >= minFrames && times.length) chains += 1;
-    return { callbacks: times.length, longest, chains };
+    return { callbacks: callbacks.length, frames: times.length, longest, chains };
   };
 })()`;
 
@@ -260,8 +264,10 @@ async function benchHost(connection, port, host) {
     mounted: mounted.cards.includes("tasks"),
     streamingLayoutsPerSecond: { open: rate(openStart, openEnd), hidden: rate(hiddenStart, hiddenEnd) },
     // 单次布局同步 P95：稳态（流式输出 + 窗口缩放）期间的样本；另附整个会话（含挂载、开合）的 P95 与最大值供参考。
-    layoutP95Ms: steadyP95 === null ? (Number.isFinite(hiddenEnd?.p95Ms) ? Number(hiddenEnd.p95Ms.toFixed(2)) : null) : Number(steadyP95.toFixed(2)),
-    layoutP95Source: steadyP95 === null ? "session" : "steady",
+    // 稳态没有样本：如实报告无统计（不退回全程 P95，避免计时盲区被掩盖）。
+    layoutP95Ms: steadyP95 === null ? null : Number(steadyP95.toFixed(2)),
+    layoutP95Source: "steady",
+    layoutByKind: resizeEnd?.byKind ?? null,
     resizeFlushP95Ms: flushes.length ? Number([...flushes].sort((a, b) => a - b)[Math.ceil(flushes.length * 0.95) - 1].toFixed(2)) : null,
     sessionLayoutP95Ms: hiddenEnd?.p95Ms === null || hiddenEnd?.p95Ms === undefined ? null : Number(hiddenEnd.p95Ms.toFixed(2)),
     layoutMaxMs: hiddenEnd ? Number(hiddenEnd.maxMs.toFixed(2)) : null,
@@ -330,13 +336,17 @@ if (JSON_OUTPUT) {
     const { open, hidden } = result.streamingLayoutsPerSecond;
     const l = result.leftovers;
     console.log([
-      result.host.padEnd(12), `${open ?? "—"}/${hidden ?? "—"}`.padStart(20), `${result.layoutP95Ms ?? "—"}ms(${result.layoutP95Source === "steady" ? result.steadySyncs : "全程"})`.padStart(13),
+      result.host.padEnd(12), `${open ?? "—"}/${hidden ?? "—"}`.padStart(20), `${result.layoutP95Ms ?? "—"}ms(${result.steadySyncs})`.padStart(13),
       `${result.sessionLayoutP95Ms ?? "—"}/${result.layoutMaxMs ?? "—"}ms`.padStart(13),
       `${result.hiddenRaf.callbacks}/${result.hiddenRaf.longest}/${result.hiddenRaf.chains}`.padStart(27),
       `${l.timeouts}/${l.intervals}/${l.frames}/${l.observers}/${l.listeners}`.padStart(40), String(result.effectsActiveAfterClose ?? "—").padStart(8)
     ].join(" "));
   }
   console.log(`（稳态 P95 不含窗口缩放本身必需的整页重排；该重排单独计时 P95：${results.map((result) => `${result.host} ${result.resizeFlushP95Ms ?? "—"}ms`).join("，")}）`);
+  for (const result of results) {
+    if (!result.layoutByKind) continue;
+    console.log(`  ${result.host} 分类（次数/P95/最大）：${Object.entries(result.layoutByKind).map(([kind, entry]) => `${kind} ${entry.runs}/${entry.p95Ms}/${entry.maxMs}ms`).join("，")}`);
+  }
   console.log(failures.length ? `未达标：\n  ${failures.join("\n  ")}` : "全部达标");
 }
 if (ASSERT && failures.length) process.exitCode = 1;

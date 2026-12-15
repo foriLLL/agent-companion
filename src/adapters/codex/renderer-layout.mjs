@@ -1452,7 +1452,8 @@ export function createCodexAdapter({ host, placement = "standalone-button", onVi
   const PLACEMENT_NODES = `${PLACEMENT_SCOPE},button[${SUMMARY_TOGGLE_ATTRIBUTE}]`;
   const touchesPlacementNode = (node) => node.nodeType === 1 && Boolean(node.matches?.(PLACEMENT_NODES) || node.querySelector?.(PLACEMENT_NODES));
   // 开合 / 主题这类语义属性（Summary 开关的 aria-pressed、Radix 的 data-state 等）不管出现在哪里都可能改变放置。
-  const SEMANTIC_ATTRIBUTES = new Set(["aria-pressed", "aria-expanded", "aria-controls", "data-state", "aria-modal", "open", "role", "data-theme"]);
+  // Summary 开关标记本身（data-thread-summary-panel-toggle）也算：Codex 可能给已有按钮动态加上标记，按钮节点并没有增删。
+  const SEMANTIC_ATTRIBUTES = new Set(["aria-pressed", "aria-expanded", "aria-controls", "data-state", "aria-modal", "open", "role", "data-theme", SUMMARY_TOGGLE_ATTRIBUTE]);
   const isPlacementMutation = (record) => {
     const target = record.target;
     if (target === document.documentElement || target === document.body) return true;
@@ -1537,7 +1538,7 @@ export function createCodexAdapter({ host, placement = "standalone-button", onVi
         observer.takeRecords();
         observer.observe(document.documentElement, {
           childList: true, subtree: true, attributes: true,
-          attributeFilter: ["style", "class", "data-theme", "aria-pressed", "aria-expanded", "aria-controls", "data-state", "aria-modal", "open", "role"]
+          attributeFilter: ["style", "class", "data-theme", "aria-pressed", "aria-expanded", "aria-controls", "data-state", "aria-modal", "open", "role", SUMMARY_TOGGLE_ATTRIBUTE]
         });
       }
     }

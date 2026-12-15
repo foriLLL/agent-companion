@@ -265,6 +265,7 @@ export function createT3CodeAdapter({
     }
   };
 
+  const layoutStats = createLayoutStats();
   drawer = createFloatingDrawerAdapter({
     host,
     placement,
@@ -278,17 +279,17 @@ export function createT3CodeAdapter({
     hasSettings,
     surface: "unified",
     readTheme,
-    resolveAnchor: () => ensureTopbarEntry()
+    resolveAnchor: () => ensureTopbarEntry(),
+    // 抽屉自己发起的定位（窗口缩放、开合）同样计入布局统计（Stage 2 CR P0-10：不留计时盲区）。
+    measure: (kind, fn) => layoutStats.measure(fn, kind)
   });
-
-  const layoutStats = createLayoutStats();
   const runSync = ({ theme = true, layout = true, modal = true } = {}) => {
     if (disposed) return;
     layoutStats.measure(() => {
       if (theme) drawer.syncTheme();
       if (layout) drawer.syncLayout();
       if (modal) syncModalLayer();
-    });
+    }, "full");
   };
 
   const scheduleSync = () => {

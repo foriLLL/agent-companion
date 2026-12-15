@@ -45,8 +45,8 @@ export function createAntigravityAdapter({ host, placement = "standalone-button"
       "data-ending-style", "aria-hidden", "aria-expanded", "aria-pressed", "aria-modal", "open", "role"
     ]
   };
-  // 弹层关闭时无需监听全页属性变化，避免流式输出期间频繁触发重检。
-  const IDLE_MUTATION_OPTIONS = { childList: true, subtree: true };
+  // 弹层关闭时只监听模态框语义属性（打开 / 关闭对话框），不监听全页样式属性，避免流式输出期间频繁触发重检。
+  const IDLE_MUTATION_OPTIONS = { childList: true, subtree: true, attributes: true, attributeFilter: ["aria-modal", "open", "role"] };
   // 弹层关闭、入口稳定时的重检节流；对话正文流式输出（对话容器内部的增删）最多每 SLOW_CHECK_MS 兜底一次。
   const IDLE_CHECK_MS = 500;
   const SLOW_CHECK_MS = 1000;
@@ -715,6 +715,15 @@ export function createAntigravityAdapter({ host, placement = "standalone-button"
     return "small";
   };
   const roomFailed = (node, kind) => failedRoom.get(node)?.has(kind) === true;
+  // 已实测成功的留白方案（按对话容器节点与方案缓存）：窗口在 medium / small 之间来回缩放、clearDock 之后再回到 medium 时
+  // 直接沿用，不再每次 probeRoom（探测要交替写样式、读几何，会强制多次重排）。节点被替换（结构变化）时自然失效；
+  // 每次打开卡片区与 failedRoom 一起清空，重新实测。
+  let verifiedRoom = new WeakMap();
+  const roomVerified = (node, kind) => verifiedRoom.get(node)?.has(kind) === true;
+  const markRoomVerified = (node, kind) => {
+    if (!verifiedRoom.has(node)) verifiedRoom.set(node, new Set());
+    verifiedRoom.get(node).add(kind);
+  };
   const markRoomFailed = (node, kind) => {
     if (!failedRoom.has(node)) failedRoom.set(node, new Set());
     failedRoom.get(node).add(kind);
@@ -819,7 +828,9 @@ export function createAntigravityAdapter({ host, placement = "standalone-button"
     };
     // large 档正文居中后右侧留白已经足够，不需要用 pad / clamp 推挤。
     if (breakpoint !== "medium") return;
-    const inside = collectInsideNodes(paneNode);
+    // 对话区内部节点只在真正探测时才收集（沿用已确认的方案时不必逐个读样式与几何）。
+    let insideNodes = null;
+    const inside = () => (insideNodes ??= collectInsideNodes(paneNode));
     const clear = (nodes) => nodes.every((node) => node.getBoundingClientRect().right <= limit + 1);
     const padBase = dockRoot === paneNode && dockKind === "pad"
       ? dockBase
@@ -839,7 +850,7 @@ export function createAntigravityAdapter({ host, placement = "standalone-button"
         const rect = paneNode.getBoundingClientRect();
         const padRight = Number.parseFloat(window.getComputedStyle(paneNode).paddingRight) || 0;
         if (rect.right > paneRect.right + 1 || padRight < padBase + reserve - 2) return false;
-        return inside.length === 0 || clear(inside);
+        return inside().length === 0 || clear(inside());
       }
     };
     // 第三级（clamp）：留白不起作用时，直接限制对话容器宽度。
@@ -851,13 +862,14 @@ export function createAntigravityAdapter({ host, placement = "standalone-button"
       probeDeclarations: `max-width:${maxWidth}px !important;`,
       declarations: `max-width:${maxWidth}px !important;${clampTransition}`,
       measure: () => paneNode.getBoundingClientRect().right,
-      works: () => paneNode.getBoundingClientRect().right <= limit + 1 && clear(inside)
+      works: () => paneNode.getBoundingClientRect().right <= limit + 1 && clear(inside())
     };
   };
   const planRoom = (context) => {
     for (const plan of roomPlans(context)) {
       if (roomFailed(plan.root, plan.kind)) continue;
-      if ((plan.root === dockRoot && plan.kind === dockKind) || probeRoom(plan)) return plan;
+      if ((plan.root === dockRoot && plan.kind === dockKind) || roomVerified(plan.root, plan.kind)) return plan;
+      if (measureLayout("probe", () => probeRoom(plan))) { markRoomVerified(plan.root, plan.kind); return plan; }
       markRoomFailed(plan.root, plan.kind);
     }
     return null;
@@ -980,6 +992,8 @@ export function createAntigravityAdapter({ host, placement = "standalone-button"
 
   let repositioning = false;
   let lastTarget = null;
+  // 纯几何更新（observe: false）发现结构变了（入口或对话容器换了 / 看不见了）时置位：调用方据此补一次完整扫描。
+  let structureDirty = false;
   const position = ({ observe = true } = {}) => {
     if (rail.hidden) {
       if (observe) syncLayoutObservation(null, null);
@@ -1006,6 +1020,9 @@ export function createAntigravityAdapter({ host, placement = "standalone-button"
       const prevLeft = rail.style.left;
       const prevRight = rail.style.right;
       const prevTop = rail.style.top;
+      const previousTarget = lastTarget;
+      const previousPane = trackedPane;
+      if (observe) structureDirty = false;
       // 帧追踪期间沿用上一次确认过的入口（仍挂着就只量位置），不必每帧做遮挡命中测试。
       const target = !observe && lastTarget?.isConnected ? lastTarget
         : (anchor?.isConnected && isAnchorVisible(anchor)) ? anchor : entries().find(isAnchorVisible) ?? null;
@@ -1024,6 +1041,9 @@ export function createAntigravityAdapter({ host, placement = "standalone-button"
         : findVisiblePane(minWidth);
       const paneRect = unclampedPaneRect(pane);
       paneSource = pane?.source ?? null;
+      if (!observe && ((previousTarget && target !== previousTarget) || (target && !targetRect) || (previousPane && pane?.node !== previousPane))) {
+        structureDirty = true;
+      }
       if (observe) syncLayoutObservation(pane?.node ?? null, target);
       else if (pane?.node?.isConnected) trackedPane = pane.node;
       let railLeft = window.innerWidth - 16 - width;
@@ -1057,20 +1077,23 @@ export function createAntigravityAdapter({ host, placement = "standalone-button"
   let motionUntil = 0;
   let motionHardStop = 0;
   let motionCooldownUntil = 0;
+  // 本次帧追踪期间弹层是否真的跟着动过：停稳后只有动过（或结构变了）才补一次完整扫描。
+  let motionMoved = false;
   const stopMotionTrack = () => {
     if (motionFrame) { window.cancelAnimationFrame(motionFrame); motionFrame = 0; }
     motionUntil = 0;
     motionHardStop = 0;
     motionCooldownUntil = 0;
+    motionMoved = false;
   };
   const stepMotionTrack = () => {
     motionFrame = 0;
     if (disposed || rail.hidden) { stopMotionTrack(); return; }
     const now = Date.now();
     let moved = false;
-    try { moved = position({ observe: false }); } catch (error) { reportError(error); }
+    try { moved = measureLayout("geometry", () => position({ observe: false })); } catch (error) { reportError(error); }
     // 只要目标边界仍在移动（CSS 过渡、弹簧动画、WAAPI、拖拽分栏线），就顺延帧追踪直到彻底停稳。
-    if (moved) motionUntil = Math.max(motionUntil, now + MOTION_SETTLE_MS);
+    if (moved) { motionUntil = Math.max(motionUntil, now + MOTION_SETTLE_MS); motionMoved = true; }
     if (now < motionUntil && now < motionHardStop) {
       motionFrame = window.requestAnimationFrame(stepMotionTrack);
     } else {
@@ -1078,7 +1101,10 @@ export function createAntigravityAdapter({ host, placement = "standalone-button"
       if (now >= motionHardStop && now < motionUntil) motionCooldownUntil = now + 1000;
       motionUntil = 0;
       motionHardStop = 0;
-      schedule({ immediate: true });
+      // 停稳后的完整复核只在追踪期间真的动过、或结构可能变了时才做（纯几何跟随不必重新扫描入口、遮挡与对话容器）。
+      const needsFull = motionMoved || structureDirty || !hasStableEntry();
+      motionMoved = false;
+      if (needsFull) schedule({ immediate: true });
     }
   };
   const trackMotion = (duration = MOTION_BURST_MS, { extendHardStop = true } = {}) => {
@@ -1095,28 +1121,46 @@ export function createAntigravityAdapter({ host, placement = "standalone-button"
   };
 
   let observer = null;
-  // 布局同步统计（诊断与 bench-renderer 用）：次数、耗时与最近 200 次的 P95。
+  // 布局同步统计（诊断与 bench-renderer 用）：次数、耗时与最近 200 次的 P95。所有直接改动弹层位置的入口
+  // （完整扫描 full、几何跟随 geometry）都经这里计时，嵌套的留白探测（probe）计入外层样本、另单独汇总，不藏耗时。
   // 工厂保持自包含（冒烟按 toString 注入页面），不引入模块。
   const layoutSamples = [];
   const layoutTotals = { runs: 0, totalMs: 0, maxMs: 0 };
-  const measureLayout = (fn) => {
+  const layoutKinds = new Map();
+  let layoutDepth = 0;
+  const measureLayout = (kind, fn) => {
     const startedAt = performance.now();
+    layoutDepth += 1;
     try { return fn(); } finally {
+      layoutDepth -= 1;
       const elapsed = performance.now() - startedAt;
-      layoutTotals.runs += 1;
-      layoutTotals.totalMs += elapsed;
-      layoutTotals.maxMs = Math.max(layoutTotals.maxMs, elapsed);
-      layoutSamples.push(elapsed);
-      if (layoutSamples.length > 200) layoutSamples.shift();
+      const entry = layoutKinds.get(kind) ?? { runs: 0, totalMs: 0, maxMs: 0, samples: [] };
+      entry.runs += 1;
+      entry.totalMs += elapsed;
+      entry.maxMs = Math.max(entry.maxMs, elapsed);
+      entry.samples.push(elapsed);
+      if (entry.samples.length > 200) entry.samples.shift();
+      layoutKinds.set(kind, entry);
+      if (layoutDepth === 0) {
+        layoutTotals.runs += 1;
+        layoutTotals.totalMs += elapsed;
+        layoutTotals.maxMs = Math.max(layoutTotals.maxMs, elapsed);
+        layoutSamples.push(elapsed);
+        if (layoutSamples.length > 200) layoutSamples.shift();
+      }
     }
   };
-  const layoutSnapshot = () => {
-    const sorted = [...layoutSamples].sort((a, b) => a - b);
-    return {
-      ...layoutTotals, p95Ms: sorted.length ? sorted[Math.min(sorted.length - 1, Math.ceil(sorted.length * 0.95) - 1)] : 0,
-      samples: layoutSamples.map((value) => Math.round(value * 100) / 100)
-    };
+  const p95Of = (values) => {
+    const sorted = [...values].sort((a, b) => a - b);
+    return sorted.length ? sorted[Math.min(sorted.length - 1, Math.ceil(sorted.length * 0.95) - 1)] : 0;
   };
+  const layoutSnapshot = () => ({
+    ...layoutTotals, p95Ms: p95Of(layoutSamples),
+    samples: layoutSamples.map((value) => Math.round(value * 100) / 100),
+    byKind: Object.fromEntries([...layoutKinds].map(([kind, entry]) => [kind, {
+      runs: entry.runs, totalMs: Math.round(entry.totalMs * 100) / 100, maxMs: Math.round(entry.maxMs * 100) / 100, p95Ms: Math.round(p95Of(entry.samples) * 100) / 100
+    }]))
+  });
   const observeDom = () => {
     if (disposed || !observer) return;
     observer.takeRecords();
@@ -1135,7 +1179,7 @@ export function createAntigravityAdapter({ host, placement = "standalone-button"
     const visible = open && available;
     withObserverPaused(() => {
       rail.hidden = !visible;
-      if (visible) { syncStyles(); ensureEntries(); syncRailLayer(); lastEntryCheck = Date.now(); position(); }
+      if (visible) { syncStyles(); ensureEntries(); syncRailLayer(); lastEntryCheck = Date.now(); measureLayout("full", () => position()); }
       else { stopMotionTrack(); syncLayoutObservation(null, null); layoutBreakpoint = null; paneSource = null; clearDock(); syncRailLayer(); syncBackdrop(); }
       setEntriesExpanded();
     });
@@ -1147,6 +1191,7 @@ export function createAntigravityAdapter({ host, placement = "standalone-button"
     const nextOpen = Boolean(value);
     if (nextOpen && !open) {
       failedRoom = new WeakMap();
+      verifiedRoom = new WeakMap();
       const overviewToggle = findActiveOverviewToggle()
         ?? (isOverviewPanelVisible() ? [...document.querySelectorAll(OVERVIEW_SELECTOR)].find(isAnchorVisible) : null);
       if (overviewToggle) {
@@ -1206,7 +1251,7 @@ export function createAntigravityAdapter({ host, placement = "standalone-button"
     if (disposed) return;
     lastEntryCheck = Date.now();
     let moved = false;
-    try { measureLayout(() => withObserverPaused(() => { ensureEntries(); syncRailLayer(); moved = position(); })); } catch (error) { reportError(error); }
+    try { measureLayout("full", () => withObserverPaused(() => { ensureEntries(); syncRailLayer(); moved = position(); })); } catch (error) { reportError(error); }
     if (moved && !rail.hidden) trackMotion(MOTION_SETTLE_MS, { extendHardStop: false });
   };
   const schedule = ({ immediate = false } = {}) => {
@@ -1226,13 +1271,16 @@ export function createAntigravityAdapter({ host, placement = "standalone-button"
     if (throttleTimer) { window.clearTimeout(throttleTimer); throttleTimer = 0; }
     frame = window.requestAnimationFrame(flush);
   };
+  // 窗口缩放是纯几何变化：有 ResizeObserver 时由它在本帧布局完成后、绘制前统一跟随一次（同帧合并，不在这里再定位一遍）；
+  // 没有时才在这里做一次几何跟随。入口、对话容器等结构没变就不做完整扫描。
   const onResize = () => {
     if (disposed) return;
-    if (!rail.hidden) {
-      try { position({ observe: false }); } catch (error) { reportError(error); }
-      trackMotion(MOTION_SETTLE_MS);
+    if (!rail.hidden && !layoutResizeObserver) {
+      let moved = false;
+      try { moved = measureLayout("geometry", () => position({ observe: false })); } catch (error) { reportError(error); }
+      if (moved) trackMotion(MOTION_SETTLE_MS, { extendHardStop: false });
     }
-    schedule({ immediate: true });
+    if (rail.hidden || structureDirty || !hasStableEntry()) schedule({ immediate: true });
   };
   const onThemeChange = () => { if (!disposed) withObserverPaused(syncStyles); };
   const isLayoutTarget = (raw) => {
@@ -1325,18 +1373,41 @@ export function createAntigravityAdapter({ host, placement = "standalone-button"
       schedule();
     }, SLOW_CHECK_MS);
   };
+  // 语义节点（模态框、对话框、Overview 面板）与它们的开合属性先于「正文内部变动」过滤判断：
+  // 对话容器里新弹出的模态框不是流式输出，必须立即重检层级与让位，不能落进低频兜底（入口稳定时兜底会直接返回）。
+  const SEMANTIC_NODES = `${MODAL_SELECTOR}, [role="dialog"], dialog, ${OVERVIEW_PANEL_SELECTOR}`;
+  const SEMANTIC_ATTRIBUTES = new Set(["aria-modal", "open", "role", "data-state", "data-open", "data-closed", "hidden", "inert", "data-ending-style"]);
+  const MAX_SEMANTIC_SCAN = 64;
+  const touchesSemanticNode = (node) => node?.nodeType === 1 && !isOwnNode(node)
+    && Boolean(node.matches?.(SEMANTIC_NODES) || node.querySelector?.(SEMANTIC_NODES));
+  const isSemanticMutation = (record) => {
+    const target = record.target;
+    if (target?.nodeType !== 1 || isOwnNode(target)) return false;
+    if (record.type === "attributes") {
+      return SEMANTIC_ATTRIBUTES.has(record.attributeName) && (target.matches?.(SEMANTIC_NODES) || record.attributeName === "aria-modal" || record.attributeName === "open");
+    }
+    if (record.type !== "childList") return false;
+    let scanned = 0;
+    for (const list of [record.addedNodes, record.removedNodes]) {
+      for (const node of list) {
+        if (++scanned > MAX_SEMANTIC_SCAN) return false;
+        if (touchesSemanticNode(node)) return true;
+      }
+    }
+    return false;
+  };
   observer = new MutationObserver((records) => {
     let external = false;
     let layoutChanged = false;
+    let semantic = false;
     for (const record of records) {
       if (isOwnMutation(record)) continue;
       external = true;
-      if (isLayoutMutation(record)) {
-        layoutChanged = true;
-        break;
-      }
+      if (isSemanticMutation(record)) { semantic = true; break; }
+      if (!layoutChanged && isLayoutMutation(record)) layoutChanged = true;
     }
     if (!external) return;
+    if (semantic) { schedule({ immediate: true }); return; }
     // 只有对话容器内部的变动（流式输出）：不唤醒帧追踪，也不每帧重排，低频兜底一次即可。
     if (!layoutChanged) { scheduleSlow(); return; }
     if (open && !rail.hidden) trackMotion(MOTION_BURST_MS);
@@ -1345,12 +1416,13 @@ export function createAntigravityAdapter({ host, placement = "standalone-button"
   observeDom();
   layoutResizeObserver = window.ResizeObserver ? new window.ResizeObserver(() => {
     if (disposed || rail.hidden) return;
-    // ResizeObserver 在当前帧布局完成后、绘制前触发：同步更新 fixed 坐标实现零帧滞后。
+    // ResizeObserver 在当前帧布局完成后、绘制前触发：同步更新 fixed 坐标实现零帧滞后（纯几何跟随，计入布局统计）。
+    // 只有结构变了（入口 / 对话容器换了或看不见了）才补一次完整扫描，尺寸变化本身不重新扫描、不重新探测留白。
     try {
-      const moved = position({ observe: false });
+      const moved = measureLayout("geometry", () => position({ observe: false }));
       if (moved) trackMotion(MOTION_SETTLE_MS, { extendHardStop: false });
     } catch (error) { reportError(error); }
-    schedule({ immediate: true });
+    if (structureDirty || !hasStableEntry()) schedule({ immediate: true });
   }) : null;
   const resizeObserver = window.ResizeObserver ? new window.ResizeObserver(syncBackdrop) : null;
   resizeObserver?.observe(rail);

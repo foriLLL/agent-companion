@@ -30,7 +30,9 @@ export function createFloatingDrawerAdapter({
   readTheme = null,
   icon = DEFAULT_ICON,
   // 开关快捷键：缺省 ⌥⌘J / Ctrl+Alt+J；宿主与原生快捷键冲突时由适配器换掉。
-  shortcut = { code: "KeyJ", label: { mac: "⌥⌘J", other: "Ctrl+Alt+J" } }
+  shortcut = { code: "KeyJ", label: { mac: "⌥⌘J", other: "Ctrl+Alt+J" } },
+  // 布局计时入口（宿主适配器的布局统计）：抽屉自己发起的每一次定位（窗口缩放、开合）都经它计时，不藏耗时。
+  measure = null
 } = {}) {
   if (!host?.shadowRoot) throw new TypeError("Floating drawer adapter requires a host with an open ShadowRoot");
   const document = host.ownerDocument;
@@ -40,6 +42,7 @@ export function createFloatingDrawerAdapter({
   const isToggleShortcut = (event) => event.code === shortcut.code && event.altKey && !event.shiftKey
     && (isMac ? (event.metaKey && !event.ctrlKey) : (event.ctrlKey && !event.metaKey));
   const reportError = (error) => { try { onError?.(error); } catch {} };
+  const timed = (kind, fn) => (typeof measure === "function" ? measure(kind, fn) : fn());
 
   let disposed = false;
   let open = false;
@@ -183,7 +186,7 @@ export function createFloatingDrawerAdapter({
     if (desired === open) return open;
     open = desired;
     syncTheme();
-    syncLayout();
+    timed("full", syncLayout);
     notifyVisibility(open, open ? "popover" : "closed");
     return open;
   };
@@ -196,7 +199,7 @@ export function createFloatingDrawerAdapter({
       setOpen(!open);
     }
   };
-  const onResize = () => { syncLayout(); };
+  const onResize = () => { timed("geometry", syncLayout); };
 
   floatingButton.addEventListener("click", onFloatingClick);
   window?.addEventListener?.("keydown", onKeyDown, true);

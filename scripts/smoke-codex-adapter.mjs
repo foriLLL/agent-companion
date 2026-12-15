@@ -321,6 +321,28 @@ try {
   await waitFor(`semanticAdapter.getDiagnostics().entry === 'floating'`, "标题栏消失后退回悬浮入口");
   assert.equal(await evaluate(`!document.getElementById('agent-companion-root-toolbar') && document.getElementById('agent-companion-root-shell').shadowRoot.querySelector('button').hidden === false`), true, "不把入口放进页面正文");
   await evaluate(`semanticAdapter.dispose()`);
+  // 已有按钮被动态加上 Summary 开关标记（按钮节点本身没有增删，Stage 2 CR P1-14）：属性变化同样触发放置复核，
+  // 下一帧就接到 Summary 开关旁边，不等低频兜底（SLOW_PLACEMENT_MS）。
+  await evaluate(`(() => {
+    document.body.innerHTML='<div style="display:flex;height:100%"><div style="flex:1"><div style="height:44px;display:flex"><div style="margin-left:auto;display:flex;gap:6px;align-items:center">'
+      + '<button aria-label="Zzz" style="width:28px;height:28px">S</button><button id="late-toggle" aria-label="Qqq" aria-pressed="false" style="width:28px;height:28px"><svg width="16" height="16"></svg></button></div></div>'
+      + '<button style="width:28px;height:28px">body</button></div></div>';
+    globalThis.lateAdapter=createCodexAdapter({host,onError:error=>errors.push(error.message)});
+  })()`);
+  await evaluate("new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)))");
+  assert.notEqual(await evaluate(`lateAdapter.getDiagnostics().entry`), "summary", "还没有 Summary 标记时不认作 Summary 开关");
+  const lateEntry = await evaluate(`new Promise((resolve) => {
+    const started = performance.now();
+    document.getElementById('late-toggle').setAttribute('data-thread-summary-panel-toggle', 'true');
+    const poll = () => {
+      if (lateAdapter.getDiagnostics().entry === 'summary') resolve({ entry: 'summary', ms: Math.round(performance.now() - started) });
+      else if (performance.now() - started > 600) resolve({ entry: lateAdapter.getDiagnostics().entry, ms: null });
+      else requestAnimationFrame(poll);
+    };
+    requestAnimationFrame(poll);
+  })`);
+  assert.equal(lateEntry.entry, "summary", `已有按钮动态加上 Summary 标记后入口及时跟上：${JSON.stringify(lateEntry)}`);
+  await evaluate(`lateAdapter.dispose()`);
   assert.deepEqual(await evaluate(`errors`), []);
 
   // 原生 Summary 布局：判定来自原生 layout chunk（这里用导出名打乱的同构替身），
