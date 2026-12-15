@@ -29,6 +29,13 @@ Antigravity（预览，macOS / Windows）与 T3 Code 和 Codex 走同一条桌�
   `shared/desktop/` 是三个桌面宿主共用的进程层：`snapshot.mjs` 统一 `DesktopSnapshot`、`controller.mjs` 自动重开状态机、
   `host-supervisor.mjs` 监管器、`host-driver.mjs` 按适配器字段（`desktop.*`）组装的 HostDriver、`native-bridge.mjs` 原生助手、
   `debug-args.mjs` Chromium 调试参数解析
+- `src/commands/` — 命令行：`app.mjs` 应用命令（agent、cards、launch …）、`board.mjs` 看板控制面、`action.mjs` 卡片动作、
+  `skills.mjs` Skill 管理；`src/adapters/board-hosts.mjs` 是控制面用的轻量宿主注册表（描述符 + 会话数据源 + Skill 目录解析）
+- `skills/` — 随包分发的独立 Agent Skill（`task-board/SKILL.md` 只教 Agent 调用 `agent-companion board … --json`，
+  不引用 Core、不读底层数据）；`src/installer/skills.mjs` 安装器：各宿主适配器的 `skills.mjs` 解析目标目录
+  （Codex 与 Antigravity 共用 `~/.agents/skills`，T3 Code 按启用的 Provider Driver 解析），按真实路径去重，清单记录
+  `{ path, owners, version, contentHash }`，用户改过的文件不覆盖，共享目录还有其他 owner 时不删；
+  `agent install` / 启动只同步已装过的 Skill，`agent uninstall` 撤下（`agent-companion skills status|install|sync|uninstall`）
 - `src/transports/cdp/` — CDP 传输：`targets.mjs` 目标发现、`connection.mjs` WebSocket 连接、`injector.mjs` 注入器（`CdpInjector`）
 - `src/agent/` — 组合入口：`main.mjs` 常驻运行时与单实例锁（按注册表遍历已启用宿主，没有主宿主分支）、`session.mjs` 注入会话
   （`createHostSession`）、`launch-agent.mjs` 安装/卸载/状态/重启命令、

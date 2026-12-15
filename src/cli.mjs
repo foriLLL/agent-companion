@@ -4,13 +4,14 @@ import { normalizeLegacyEnv } from "./platform/legacy-names.mjs";
 
 /**
  * 命令行入口：按命令动态 import，一次执行一次退出。
- * - board / action：Agent 控制面，导入图只含 Core、看板与轻量宿主描述（不含页面渲染产物、
+ * - board / action / skills：Agent 控制面与 Skill 管理，导入图只含 Core、看板与轻量宿主描述（不含页面渲染产物、
  *   CDP、媒体、主动控制宿主的模块），也不迁移数据目录、不启动或重启任何宿主；
  * - 其余命令（agent、cards、launch、inject …）交给 commands/app.mjs。
  */
 const LIGHT_COMMANDS = Object.freeze({
   board: async () => (await import("./commands/board.mjs")).runBoardCommand,
-  action: async () => (await import("./commands/action.mjs")).runActionCommand
+  action: async () => (await import("./commands/action.mjs")).runActionCommand,
+  skills: async () => (await import("./commands/skills.mjs")).runSkillsCommand
 });
 
 export async function runCli(argv = process.argv.slice(2), dependencies = {}) {

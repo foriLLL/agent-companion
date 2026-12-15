@@ -29,7 +29,8 @@ import {
   resolveT3CodeExecutable,
   t3CodeHostAdapter
 } from "../src/adapters/t3-code/index.mjs";
-import { createT3CodeQuotaService, readT3EnabledProviders } from "../src/adapters/t3-code/quota.mjs";
+import { createT3CodeQuotaService } from "../src/adapters/t3-code/quota.mjs";
+import { readT3EnabledProviders } from "../src/adapters/t3-code/settings.mjs";
 import { T3CodeSessions } from "../src/adapters/t3-code/sessions.mjs";
 import { openT3Code } from "../src/agent/open-t3-code.mjs";
 import { CARD_MANIFESTS } from "../src/card-registry.mjs";

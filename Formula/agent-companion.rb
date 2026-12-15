@@ -30,6 +30,8 @@ class AgentCompanion < Formula
     system node, "scripts/generate-renderer.mjs"
     system node, "scripts/build-native.mjs", "--target", native_target
     system npm, "prune", "--omit=dev", "--no-audit", "--no-fund"
+    # 整个源码树（含随包的独立 Agent Skill：skills/）装进 libexec；Skill 由 `agent-companion skills install` 装到各宿主。
+    odie "缺少 skills/task-board/SKILL.md" unless File.exist?("skills/task-board/SKILL.md")
     libexec.install Dir["*"]
 
     # 后台服务记的是这个脚本的固定路径（opt），升级 node 或本软件后都不会失效。
@@ -55,6 +57,7 @@ class AgentCompanion < Formula
       后台服务会自动更新到最新正式版（Companion 设置 › 更新 里可关闭）。
       手动升级：brew upgrade agent-companion（--HEAD 安装加 --fetch-HEAD），之后再执行一次 agent-companion agent install。
       卸载：先执行 agent-companion agent uninstall，再 brew uninstall agent-companion。
+      让 Codex / Antigravity / T3 Code 里的 Agent 管理任务看板：agent-companion skills install --host codex（或 --all）。
     EOS
   end
 

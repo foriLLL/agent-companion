@@ -249,6 +249,10 @@ LINUX_RUNTIME_FILES=(index.js package.json LICENSE GO_LICENSE dist/openhongguo.w
 # 内置卡片：cards/<id>/ 下只有这几个文件；与 scripts/package-cards.mjs 的 PACKAGED_CARD_FILES 一致。
 LINUX_CARDS_DIR="cards"
 LINUX_CARD_FILES=(manifest.json renderer.js service.mjs actions.mjs)
+# 独立 Agent Skill：skills/<name>/ 下只有这些文件；与 scripts/build-linux.mjs 的 PACKAGED_SKILL_FILES 一致。
+# 装进各宿主 Skill 目录由 `agent-companion skills install` 完成，install / 升级时 agent install 只同步已装过的。
+LINUX_SKILLS_DIR="skills"
+LINUX_SKILL_FILES=(task-board/SKILL.md)
 
 linux_install_dir() {
   if [ -n "${AGENT_COMPANION_INSTALL_DIR:-}" ]; then
@@ -272,6 +276,22 @@ linux_runtime_is_ours() {
     name="${entry#"$directory"/}"
     known=0
     for file in "${LINUX_RUNTIME_FILES[@]}"; do
+      if [ "$name" = "$file" ] && [ -f "$entry" ]; then known=1; fi
+      if [ "$name" != "$file" ] && [ "$name" = "${file%/*}" ] && [ -d "$entry" ]; then known=1; fi
+    done
+    [ "$known" = 1 ] || return 1
+  done < <(find "$directory" -mindepth 1)
+}
+
+# Skill 目录同样只能包含清单内的普通文件及其上级目录，不接受符号链接。
+linux_skills_are_ours() {
+  local directory="$1" entry name file known
+  if [ ! -d "$directory" ] || [ -L "$directory" ]; then return 1; fi
+  while IFS= read -r entry; do
+    if [ -L "$entry" ]; then return 1; fi
+    name="${entry#"$directory"/}"
+    known=0
+    for file in "${LINUX_SKILL_FILES[@]}"; do
       if [ "$name" = "$file" ] && [ -f "$entry" ]; then known=1; fi
       if [ "$name" != "$file" ] && [ "$name" = "${file%/*}" ] && [ -d "$entry" ]; then known=1; fi
     done
@@ -316,6 +336,10 @@ linux_dir_is_ours() {
       linux_cards_are_ours "$entry" || return 1
       continue
     fi
+    if [ "$name" = "$LINUX_SKILLS_DIR" ]; then
+      linux_skills_are_ours "$entry" || return 1
+      continue
+    fi
     known=0
     for file in "${LINUX_FILES[@]}"; do
       if [ "$name" = "$file" ]; then known=1; fi
@@ -338,6 +362,13 @@ uninstall_linux() {
       rmdir "$card"
     done
     rmdir "$INSTALL_DIR/$LINUX_CARDS_DIR"
+  fi
+  if [ -d "$INSTALL_DIR/$LINUX_SKILLS_DIR" ]; then
+    for file in "${LINUX_SKILL_FILES[@]}"; do
+      rm -f "${INSTALL_DIR:?}/$LINUX_SKILLS_DIR/$file"
+      rmdir "$INSTALL_DIR/$LINUX_SKILLS_DIR/${file%/*}" 2>/dev/null || true
+    done
+    rmdir "$INSTALL_DIR/$LINUX_SKILLS_DIR"
   fi
   if [ -d "$INSTALL_DIR/$LINUX_RUNTIME_DIR" ]; then
     for file in "${LINUX_RUNTIME_FILES[@]}"; do rm -f "${INSTALL_DIR:?}/$LINUX_RUNTIME_DIR/$file"; done

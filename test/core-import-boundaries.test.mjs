@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { existsSync, readFileSync } from "node:fs";
-import { resolve } from "node:path";
+import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
+import { join, resolve } from "node:path";
 import { ROOT, importGraph, importsOf, rel, resolveSpecifier, sourceFiles, under } from "./helpers/import-graph.mjs";
 
 // 依赖边界（docs 架构方案第 2.1 节）：Core 不得依赖 adapters / transports / agent / 卡片业务；
@@ -70,11 +70,28 @@ function forbiddenIn(files) {
   return [...files].map(rel).filter((file) => CLI_FORBIDDEN.some((prefix) => (prefix.endsWith("/") ? file.startsWith(prefix) : file === prefix)));
 }
 
-test("CLI 入口静态只依赖改名兼容模块；控制面命令（board / action）的完整导入图不含渲染产物、CDP、媒体与主动宿主控制", () => {
+test("CLI 入口静态只依赖改名兼容模块；控制面命令（board / action / skills）的完整导入图不含渲染产物、CDP、媒体与主动宿主控制", () => {
   const entry = resolve(ROOT, "src/cli.mjs");
   const staticImports = [...new Set(importsOf(entry).filter((specifier) => !specifier.startsWith("./commands/")))];
   assert.deepEqual(staticImports.sort(), ["./platform/legacy-names.mjs", "node:url"]);
-  const { files, external } = importGraph(["src/commands/board.mjs", "src/commands/action.mjs", "cards/tasks/actions.mjs"]);
+  const { files, external } = importGraph(["src/commands/board.mjs", "src/commands/action.mjs", "src/commands/skills.mjs", "cards/tasks/actions.mjs"]);
   assert.deepEqual(forbiddenIn(files), []);
   assert.deepEqual([...external].filter((name) => !name.startsWith("node:")), [], "不引入任何 npm 依赖");
+});
+
+test("独立 Skill 与 Core 互不耦合：skills/ 里只有文档，Core / 运行时代码不内嵌 Skill 文本、不引用 skills/ 目录", () => {
+  const skillFiles = [];
+  const walk = (dir) => {
+    for (const name of readdirSync(dir)) {
+      const path = join(dir, name);
+      if (statSync(path).isDirectory()) walk(path);
+      else skillFiles.push(rel(path));
+    }
+  };
+  walk(resolve(ROOT, "skills"));
+  assert.ok(skillFiles.length > 0);
+  assert.deepEqual(skillFiles.filter((file) => !file.endsWith(".md")), [], "Skill 只含 Markdown，不含可执行代码");
+  const runtime = [...sourceFiles("src/core"), ...sourceFiles("src/agent"), ...sourceFiles("src/renderer"), ...sourceFiles("src/platform")];
+  const offenders = runtime.filter((file) => /name: task-board|skills\/task-board|SKILL\.md/.test(readFileSync(file, "utf8")));
+  assert.deepEqual(offenders.map(rel), []);
 });

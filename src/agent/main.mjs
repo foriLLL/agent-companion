@@ -16,6 +16,7 @@ import { CompanionConfig, defaultCompanionConfigPath } from "../companion-config
 import { RuntimeState, defaultRuntimeStatePath, pidIsAlive } from "../runtime-state.mjs";
 import { watchCompanionConfig } from "../platform/config/watcher.mjs";
 import { decodeLegacyRuntimeState, legacyAgentStatusFields, legacyRuntimeStateCodec } from "../platform/legacy-runtime-state.mjs";
+import { syncInstalledSkills } from "../installer/lifecycle.mjs";
 import { createHostSession } from "./session.mjs";
 import { createAgentFileLogger } from "./logger.mjs";
 import { startMainThreadWatchdog } from "./watchdog.mjs";
@@ -510,6 +511,8 @@ export async function runAgent(options = {}) {
       await runtimes.add(hostAdapter.id, driver);
     }
     scheduleCardsRefresh();
+    // 新版本启动（含自动更新后）把用户装过的 Agent Skill 跟到当前版本；不新增安装，失败只记日志。
+    if (options.skillsSync !== false) void syncInstalledSkills({ home: deps.home, env: options.env, logger });
     return { running: true, stop, hosts: runtimes, platformFor, getAgentStatus: () => buildAgentStatus(), ...updateApi };
   } catch (error) {
     fileLogger?.error(`[agent-companion] agent 启动失败：${error.message}`);

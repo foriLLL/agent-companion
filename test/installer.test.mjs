@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import test from "node:test";
-import { HONGGUO_RUNTIME_DIR, HONGGUO_RUNTIME_FILES, PACKAGED_CARDS_DIR } from "../scripts/build-linux.mjs";
+import { HONGGUO_RUNTIME_DIR, HONGGUO_RUNTIME_FILES, PACKAGED_CARDS_DIR, PACKAGED_SKILLS_DIR, PACKAGED_SKILL_FILES } from "../scripts/build-linux.mjs";
 import { PACKAGED_CARD_FILES } from "../scripts/package-cards.mjs";
 import { renderInstaller } from "../scripts/prepare-installer.mjs";
 
@@ -91,7 +91,8 @@ test("Linux 卸载删掉发布包的全部文件（含内置卡片）后移除�
   const directory = join(temporary, "agent-companion");
   try {
     const files = [...bashArray("LINUX_FILES"), ...HONGGUO_RUNTIME_FILES.map((file) => `${HONGGUO_RUNTIME_DIR}/${file}`),
-      ...["emby", "proxy"].flatMap((id) => PACKAGED_CARD_FILES.map((file) => `${PACKAGED_CARDS_DIR}/${id}/${file}`))];
+      ...["emby", "proxy"].flatMap((id) => PACKAGED_CARD_FILES.map((file) => `${PACKAGED_CARDS_DIR}/${id}/${file}`)),
+      ...PACKAGED_SKILL_FILES.map((file) => `${PACKAGED_SKILLS_DIR}/${file}`)];
     for (const file of files) {
       mkdirSync(dirname(join(directory, file)), { recursive: true });
       writeFileSync(join(directory, file), "");
@@ -155,12 +156,16 @@ test("Linux 安装目录归属检查接受发布包的全部文件，拒绝多�
   assert.match(installer, new RegExp(`^LINUX_RUNTIME_DIR="${HONGGUO_RUNTIME_DIR}"$`, "m"));
   assert.ok(bashArray("LINUX_FILES").includes("openhongguo.LICENSE"));
   assert.deepEqual(bashArray("LINUX_CARD_FILES"), [...PACKAGED_CARD_FILES]);
+  assert.deepEqual(bashArray("LINUX_SKILL_FILES"), [...PACKAGED_SKILL_FILES]);
+  assert.match(installer, new RegExp(`^LINUX_SKILLS_DIR="${PACKAGED_SKILLS_DIR}"$`, "m"));
+  for (const file of PACKAGED_SKILL_FILES) assert.equal(existsSync(join(dirname(installerPath), "..", "skills", file)), true, `仓库里有 ${file}`);
   assert.match(installer, new RegExp(`^LINUX_CARDS_DIR="${PACKAGED_CARDS_DIR}"$`, "m"));
   const cardFiles = ["emby", "tasks"].flatMap((id) => PACKAGED_CARD_FILES.map((file) => `${PACKAGED_CARDS_DIR}/${id}/${file}`));
   const temporary = mkdtempSync(join(tmpdir(), "companion-installer-"));
   const bundle = (name, extra = []) => {
     const directory = join(temporary, name);
-    const files = [...bashArray("LINUX_FILES"), ...HONGGUO_RUNTIME_FILES.map((file) => `${HONGGUO_RUNTIME_DIR}/${file}`), ...cardFiles, ...extra];
+    const files = [...bashArray("LINUX_FILES"), ...HONGGUO_RUNTIME_FILES.map((file) => `${HONGGUO_RUNTIME_DIR}/${file}`), ...cardFiles,
+      ...PACKAGED_SKILL_FILES.map((file) => `${PACKAGED_SKILLS_DIR}/${file}`), ...extra];
     for (const file of files) {
       mkdirSync(dirname(join(directory, file)), { recursive: true });
       writeFileSync(join(directory, file), "");
@@ -175,6 +180,7 @@ test("Linux 安装目录归属检查接受发布包的全部文件，拒绝多�
     assert.equal(owned(bundle("foreign-runtime", [`${HONGGUO_RUNTIME_DIR}/dist/extra.bin`])), false);
     assert.equal(owned(bundle("foreign-card-file", [`${PACKAGED_CARDS_DIR}/emby/notes.txt`])), false);
     assert.equal(owned(bundle("foreign-card-dir", [`${PACKAGED_CARDS_DIR}/Bad_Name/manifest.json`])), false);
+    assert.equal(owned(bundle("foreign-skill-file", [`${PACKAGED_SKILLS_DIR}/task-board/notes.md`])), false);
     const linkedCard = bundle("linked-card");
     rmSync(join(linkedCard, PACKAGED_CARDS_DIR, "tasks", "renderer.js"));
     symlinkSync("/etc/hosts", join(linkedCard, PACKAGED_CARDS_DIR, "tasks", "renderer.js"));

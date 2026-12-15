@@ -143,6 +143,8 @@ async function main() {
   // 后台服务各自打成自包含的 service.mjs。
   console.log("[build-app] 打包内置卡片…");
   await packageBuiltinCards({ outDir: join(resources, "cards"), bunExecutable: bunBin });
+  // 独立 Agent Skill 同样放在后端同级（Resources/skills），由 `agent-companion skills install` 装进各宿主的 Skill 目录。
+  await cp(join(repoRoot, "skills"), join(resources, "skills"), { recursive: true });
 
   // 2. 随应用附带项目及所有直接打包依赖的许可说明。
   // FFmpeg 不再进入分发物；需要本机转码时只解析用户自行安装的 ffmpeg。

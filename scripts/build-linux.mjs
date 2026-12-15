@@ -19,6 +19,9 @@ export const TARGETS = {
 // 升级与卸载据此确认安装目录里只有 Companion 自己的文件。
 export const HONGGUO_RUNTIME_DIR = "openhongguo";
 export const PACKAGED_CARDS_DIR = "cards";
+// 独立 Agent Skill 随包放在二进制同级的 skills/（installer/skills.mjs 的 bundledSkillsDir）；install.sh 的 LINUX_SKILL_FILES 必须一致。
+export const PACKAGED_SKILLS_DIR = "skills";
+export const PACKAGED_SKILL_FILES = Object.freeze(["task-board/SKILL.md"]);
 export const HONGGUO_RUNTIME_FILES = Object.freeze([
   "index.js", "package.json", "LICENSE", "GO_LICENSE", "dist/openhongguo.wasm", "dist/wasm_exec.js"
 ]);
@@ -69,6 +72,12 @@ async function main() {
   // 内置卡片放在二进制同级的 cards/，与 macOS 的 Resources/cards 一致；install.sh 的归属检查按 PACKAGED_CARD_FILES。
   console.log("[build-linux] 打包内置卡片…");
   await packageBuiltinCards({ outDir: join(root, PACKAGED_CARDS_DIR), bunExecutable: bunBin });
+
+  for (const file of PACKAGED_SKILL_FILES) {
+    const destination = join(root, PACKAGED_SKILLS_DIR, file);
+    await mkdir(dirname(destination), { recursive: true });
+    await cp(join(repoRoot, "skills", file), destination);
+  }
 
   // 与 macOS 包一致：附带项目及打包依赖的许可说明；FFmpeg 不进入分发物。
   // 红果 SDK 是 wasm 包，放在二进制同级的 openhongguo 目录，运行时动态 import；

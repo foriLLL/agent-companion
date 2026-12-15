@@ -11,6 +11,7 @@ import { resolveNativeHelperPath, resolveWindowsRunnerPath } from "../adapters/s
 import { toDesktopSnapshot } from "../adapters/shared/desktop/snapshot.mjs";
 import { readHostState } from "../core/runtime-state.mjs";
 import { decodeLegacyRuntimeState } from "../platform/legacy-runtime-state.mjs";
+import { removeInstalledSkills, syncInstalledSkills } from "../installer/lifecycle.mjs";
 import { CdpInjector } from "../transports/cdp/injector.mjs";
 import { createAgentDependencies, hostEnabled, readAgentStatus, runAgent } from "./main.mjs";
 import { installLinuxAgent, uninstallLinuxAgent } from "./linux-service.mjs";
@@ -175,7 +176,7 @@ function windowsEnvironment(options, env, helperPath) {
   return environment;
 }
 
-export async function installAgent(options = {}) {
+async function registerAgentService(options = {}) {
   options = withProgram(options, options.env ?? process.env);
   const hostPlatform = options.hostPlatform ?? process.platform;
   if (hostPlatform === "linux") {
@@ -213,6 +214,13 @@ export async function installAgent(options = {}) {
   const { plistPath } = await writeAgentPlist(options);
   await bootstrapAgent(options, { uid, plistPath });
   return { installed: true, label, plistPath, ...(legacyRemoved ? { legacyRemoved: LEGACY_AGENT_LABEL } : {}) };
+}
+
+// 注册后台服务；顺带把用户装过的 Agent Skill 同步到这个版本（从不新增安装）。
+export async function installAgent(options = {}) {
+  const result = await registerAgentService(options);
+  const synced = await syncInstalledSkills({ home: options.home, env: options.env, logger: options.logger });
+  return synced.length ? { ...result, skillsSynced: synced.map(({ skill, path }) => ({ skill, path })) } : result;
 }
 
 export async function uninstallAgent(options = {}) {
@@ -262,7 +270,10 @@ export async function uninstallAgent(options = {}) {
   for (const hint of hints) {
     try { planHintRemoved = (await hint.set(false)) || planHintRemoved; } catch {}
   }
-  return { uninstalled: true, ...removed, unmounted, ...(unmountError ? { unmountError } : {}), ...(planHintRemoved ? { planHintRemoved } : {}) };
+  // 撤下 Companion 装进各宿主 Skill 目录的文件（共享目录还有其他 owner、或用户改过的保留）。
+  const skills = await removeInstalledSkills({ home: options.home, env: options.env, logger: options.logger });
+  return { uninstalled: true, ...removed, unmounted, ...(unmountError ? { unmountError } : {}), ...(planHintRemoved ? { planHintRemoved } : {}),
+    ...(skills.length ? { skills } : {}) };
 }
 
 // 正常重启一个桌面宿主（`agent restart-codex`，缺省为注册表的默认宿主）：恰好一个实例时温和退出、等它退出，再带调试端口打开。

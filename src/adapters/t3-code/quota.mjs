@@ -1,6 +1,4 @@
-import { readFile } from "node:fs/promises";
 import { homedir } from "node:os";
-import { join } from "node:path";
 import {
   CACHE_MS,
   MIN_REFRESH_MS,
@@ -8,7 +6,7 @@ import {
   readCodexRateLimits,
   resolveCodexCli
 } from "../../platform/usage/codex-usage.mjs";
-import { defaultT3CodeDataDir } from "./sessions.mjs";
+import { readT3EnabledProviders } from "./settings.mjs";
 
 export { CACHE_MS, MIN_REFRESH_MS };
 
@@ -20,43 +18,6 @@ function formatWindowLabel(minutes) {
   if (minutes % 1440 === 0) return `${minutes / 1440} 天`;
   if (minutes % 60 === 0) return `${minutes / 60} 小时`;
   return `${minutes} 分钟`;
-}
-
-/**
- * 读取 T3 Code 的非敏感设置（~/.t3/userdata/settings.json），解析已启用的 Provider 实例列表。
- * 严禁触碰 ~/.t3/userdata/secrets/。
- */
-export async function readT3EnabledProviders({ dataDir, home = homedir(), env = process.env, readFileImpl = readFile } = {}) {
-  const settingsPath = join(dataDir ?? defaultT3CodeDataDir({ env, home }), "settings.json");
-  let raw;
-  try {
-    raw = await readFileImpl(settingsPath, "utf8");
-  } catch (error) {
-    if (error?.code === "ENOENT") return [];
-    return [];
-  }
-  let parsed;
-  try {
-    parsed = JSON.parse(raw);
-  } catch {
-    return [];
-  }
-  const instances = parsed?.providerInstances;
-  if (!instances || typeof instances !== "object" || Array.isArray(instances)) return [];
-  const providers = [];
-  for (const [id, entry] of Object.entries(instances)) {
-    if (!entry || typeof entry !== "object") continue;
-    if (entry.enabled === false) continue;
-    const driver = String(entry.driver ?? id).trim();
-    const usageAccess = String(entry.usageAccess ?? "allowed").trim().toLowerCase();
-    providers.push({
-      id,
-      driver,
-      displayName: typeof entry.displayName === "string" && entry.displayName.trim() ? entry.displayName.trim() : null,
-      usageAccess
-    });
-  }
-  return providers;
 }
 
 function isCodexDriver(provider) {
