@@ -83,6 +83,7 @@ manifest：
 | `optionalCapabilities` | （v2）宿主支持时才授予的页面能力，例如 `threads` 需要宿主能联动侧栏 |
 | `serviceCapabilities` / `optionalServiceCapabilities` | （v2）后台需要的接口：`sessions` / `board` / `planHint` / `quota` / `hostControl` / `mediaIntercept`。必需接口宿主不支持时卡片不出现；可选接口不支持时不出现在 `api` 上 |
 | `description` / `homepage` | 可选：一句话说明（≤200 字）；主页（只接受 `https://`） |
+| `titles` / `hasSettings` | 可选的轻量元数据：其它语言的标题（`{ "en": "…" }`，最多 8 种、每个 ≤80 字）；`renderer.mjs` 导出了 `settings(kit)` 时写 `true`。界面代码还没送到页面（`first-visible`）时，标题与设置入口靠它们显示，应与 renderer 导出的 `titles` / `settings` 一致（旧版平台会拒绝这两个字段，面向旧版本发布的插件先不要写） |
 | `defaultEnabled` / `defaultOrder` | 缺省开关（用户安装的卡片一律按关闭处理）与排序 |
 | `layout` | `height`: `content` \| `viewport`，`minHeight`（非负数），`scroll`: `outer` \| `inner`（`inner` 卡片由平台自动提供「边界停顿 + 二次续滑」外层接力，卡内 `position: fixed` / `popover` 浮层不参与接力）；可选 `collapsible`（布尔，缺省 `false`，设为 `true` 时启用平台吸顶折叠标题条；注意旧版平台会拒绝该字段，使用前请确认面向支持的 Agent Companion 版本） |
 | `lifecycle` | `hidden`: `retain`（收起时保留）\| `suspend`（收起时暂停经 `ctx.effects` 登记的计时器）；`start`: `immediate` \| `first-visible` |

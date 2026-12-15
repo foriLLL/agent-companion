@@ -103,7 +103,9 @@ Antigravity（预览，macOS / Windows）与 T3 Code 和 Codex 走同一条桌�
   `layout`（`height`: `content` | `viewport`，`minHeight`，`scroll`: `inner` | `outer`）、
   `lifecycle`（`hidden`: `retain` | `suspend`，`start`: `immediate` | `first-visible`）、
   `state`（`scope`: `target` | `session` | `global`，`version`）、`capabilities`；可选 `hosts`（`codex` | `antigravity`，
-  缺省为全部宿主，只对某个宿主有意义的卡片才写）、`apiVersion`（需要的平台接口版本，当前最高 2，新卡片写 2）、`description`、`homepage`（https）。
+  缺省为全部宿主，只对某个宿主有意义的卡片才写）、`apiVersion`（需要的平台接口版本，当前最高 2，新卡片写 2）、`description`、`homepage`（https）、
+  `titles` / `hasSettings`（与界面代码分开的轻量元数据：其它语言的标题、renderer 是否导出 `settings`，未送到页面的卡片据此显示标题与设置入口）。
+  卡片 id 的唯一校验定义在 `src/core/card-id.mjs`（≤64 字符，manifest、页面 RPC 与按需加载共用）。
   Card API v2 另有 `optionalCapabilities`（宿主支持时才授予的页面能力，如 `threads`）、`serviceCapabilities` /
   `optionalServiceCapabilities`（后台接口 `sessions` / `board` / `planHint` / `quota` / `hostControl` / `mediaIntercept`）：
   后台 `createService(api)` 只拿到声明过且宿主支持的接口，宿主缺少必需能力时卡片不出现；后台 `quota` 只认派生能力 `backendQuota`
@@ -209,7 +211,8 @@ Codex 每次升级都可能改掉类名、data 属性、DOM 层级和打包方�
   formula 改名迁移后靠它拉起新版本，再由 `handoffLegacyAgent` 交接到新标签。批量替换名字时别把这些旧名字也替换掉
 - **Antigravity 数据**：会话状态读 `~/.gemini/antigravity/conversation_summaries.db` 的 `raw_summary`
   （`exa.jetski_cortex_pb.CascadeTrajectorySummary`，`src/adapters/antigravity/sessions.mjs` 按字段号容错解码），
-  库是 WAL，Hub 运行中实时写入；没有 `-wal/-shm` 时只读打开会 CANTOPEN(14)，退回 `immutable=1`。
+  库是 WAL，Hub 运行中实时写入；没有 `-wal/-shm` 时只读打开会 CANTOPEN(14)，只有 `-wal` 不存在或为空（没有未合并的提交）
+  时才退回 `immutable=1`，否则报 `SQLITE_SNAPSHOT_UNSAFE` 按读取失败降级（`src/sqlite.mjs`）。
   不连语言服务器的 API（要从它的进程里取 CSRF token，等同于取凭证）。开发与测试不得连接用户正在运行的 Antigravity：
   agent 只在真实进程入口（`cli.mjs`）开启 Antigravity 宿主，测试一律用假进程快照
 - `src/*.generated.mjs`（`renderer-embedded` 是 Core 与各宿主 Adapter，`renderer-assets` 是共享 HLS）、`src/card-registry.mjs`、
