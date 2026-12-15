@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, isAbsolute, join } from "node:path";
@@ -1042,17 +1043,16 @@ export class T3CodeSessions {
       GROUP BY thread_id
       UNION ALL
       SELECT 'p' AS src, thread_id,
-        CAST(COUNT(*) AS TEXT) || '|' || COALESCE(MAX(rowid), 0) || '|' || COALESCE(GROUP_CONCAT(status, ','), '') || '|' || CAST(COALESCE(SUM(length(payload_json)), 0) AS TEXT) AS sig
+        CAST(rowid AS TEXT) || '|' || COALESCE(status, '') || '|' || COALESCE(payload_json, '') AS sig
       FROM orchestration_v2_projection_plans
       WHERE thread_id IN (${inList})
-      GROUP BY thread_id
       UNION ALL
       SELECT 's' AS src, thread_id,
         CAST(COUNT(*) AS TEXT) || '|' || COALESCE(MAX(updated_at), '') || '|' || COALESCE(GROUP_CONCAT(status, ','), '') AS sig
       FROM orchestration_v2_projection_subagents
       WHERE thread_id IN (${inList})
       GROUP BY thread_id
-    ) ORDER BY src, thread_id`;
+    ) ORDER BY src, thread_id, sig`;
 
     let rows;
     try {
@@ -1089,7 +1089,8 @@ export class T3CodeSessions {
       }
     }
 
-    const value = rows.map((row) => `${row.src}:${row.thread_id}:${row.sig}`).join(";");
+    // 对规范化后的实际内容计算摘要（计划逐行带完整内容），等长的计划内容修改也会改变指纹。
+    const value = createHash("sha256").update(rows.map((row) => `${row.src}:${row.thread_id}:${row.sig}`).join("\n")).digest("hex").slice(0, 32);
     if (this.fingerprintCache.size >= MAX_FINGERPRINT_CACHE) {
       const oldest = this.fingerprintCache.keys().next().value;
       if (oldest !== undefined) this.fingerprintCache.delete(oldest);

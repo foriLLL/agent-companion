@@ -4,14 +4,14 @@ import { appendFile, mkdir, mkdtemp, readFile, rm, stat, symlink, writeFile } fr
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { applyPlanEvents, createPlanState, currentPlan, parseLiteral, parsePlanEvents, plansFromItem, planFromMessage } from "../src/codex-plan.mjs";
-import { planSummary } from "../cards/tasks/plan-summary.mjs";
+import { normalizeTaskPlan } from "../src/core/board/contracts.mjs";
 import { PLAN_HINT_BODY } from "../src/codex-plan-hint-text.mjs";
 import { PLAN_HINT_END, PLAN_HINT_START, PLAN_TOOL_MARKER, PLAN_TOOL_SNIPPET, createPlanHint, hasHint, hasPlanTool, userPlanTool, withHint,
   withPlanTool, withoutHint, withoutPlanTool } from "../src/codex-plan-hint.mjs";
 import { CodexSessions, threadCreatedAt } from "../src/codex-sessions.mjs";
 import { createService } from "../cards/tasks/service.mjs";
+import { createTestBoard, createTestTasksService } from "./helpers/board.mjs";
 import { ServiceRegistry } from "../src/platform/services/registry.mjs";
-import { TaskBoardStorage } from "../cards/tasks/task-board-storage.mjs";
 import { uninstallAgent } from "../src/agent/launch-agent.mjs";
 import { assertMode } from "./helpers/permissions.mjs";
 
@@ -171,8 +171,8 @@ test("工具与进度消息共用状态机，切换通道保留步骤时间且�
   assert.equal(plan.source, "message");
   assert.equal(plan.steps[0].start, Date.parse("2026-10-28T10:00:10Z"));
   assert.equal(plan.steps[1].start, Date.parse("2026-10-28T10:01:00Z"));
-  assert.equal(planSummary(plan).done, 2);
-  assert.equal(planSummary(plan).source, "message");
+  assert.equal(normalizeTaskPlan(plan).completed, 2);
+  assert.equal(normalizeTaskPlan(plan).source, "message");
   applyPlanEvents(state, parsePlanEvents(event("2026-10-28T10:03:00Z", "task_started")));
   assert.equal(currentPlan(state), null, "上一回合完成的消息计划也应过期");
 });
@@ -185,12 +185,12 @@ test("无计划工具的动态看板：带说明的 rollout 增量推送当前�
     messagePlan("2026-10-28T10:00:10Z", [["检查", "in_progress"], ["验证", "pending"]], undefined, { before: "当前会话没有 update_plan，改用进度快照。\n\n", after: "\n\n先检查现状。" })
   ]);
   const sessions = new CodexSessions({ codexHome, now: () => Date.parse("2026-10-28T10:01:00Z") });
-  const service = createService({ taskBoard: new TaskBoardStorage({ path: join(dir, "board.json") }), codexSessions: sessions });
+  const { service } = createTestTasksService(createTestBoard(t, { dataDir: dir, source: sessions }).controller);
   const first = await service.methods.add({ threadId: ID, title: "无工具计划" }, context);
   assert.equal(first.tasks[0].plan.total, 2);
-  assert.equal(first.tasks[0].plan.done, 0);
+  assert.equal(first.tasks[0].plan.completed, 0);
   assert.equal(first.tasks[0].plan.active, 0);
-  assert.equal(first.tasks[0].activity, "检查", "不把代码块标记显示为当前动作");
+  assert.equal(first.tasks[0].activity.label, "检查", "不把代码块标记显示为当前动作");
   const next = messagePlan("2026-10-28T10:00:30Z", [["检查", "completed"], ["验证", "in_progress"]], undefined, { after: "\n\n正在验证结果。" });
   await appendFile(path, next.slice(0, 50));
   assert.equal((await sessions.plan(ID)).steps[0].status, "in_progress", "半行先不解析");
@@ -198,16 +198,16 @@ test("无计划工具的动态看板：带说明的 rollout 增量推送当前�
   await appendFile(path, `${next.slice(50)}\n`);
   const update = await watching;
   assert.notEqual(update.sig, first.sig);
-  assert.deepEqual(update.tasks[0].plan, { total: 2, done: 1, active: 1, steps: [
-    { text: "检查", status: "completed" }, { text: "验证", status: "in_progress" }
-  ], source: "message" });
-  assert.equal(update.tasks[0].activity, "验证");
+  const plan = update.tasks[0].plan;
+  assert.deepEqual([plan.total, plan.completed, plan.active, plan.source], [2, 1, 1, "message"]);
+  assert.deepEqual(plan.steps.map(({ text, status }) => [text, status]), [["检查", "completed"], ["验证", "in_progress"]]);
+  assert.equal(update.tasks[0].activity.label, "验证");
   const trace = await service.methods.trace({ threadId: ID }, context);
   assert.equal(trace.plan.source, "message");
-  assert.equal(trace.plan.steps[1].start, Date.parse("2026-10-28T10:00:30Z"));
+  assert.equal(trace.plan.steps[1].startedAt, Date.parse("2026-10-28T10:00:30Z"));
   assert.deepEqual(trace.turns.at(-1).notes, [], "结构化计划不混入普通文字进展列表");
   await appendFile(path, `${messagePlan("2026-10-28T10:00:45Z", [["检查", "completed"], ["验证", "completed"]])}\n`);
-  assert.equal((await service.methods.list({}, context)).tasks[0].plan.done, 2);
+  assert.equal((await service.methods.list({}, context)).tasks[0].plan.completed, 2);
 });
 
 test("步骤计时：进行中从首次标记算起，直接跳到完成的从前一步完成算起；改措辞按位置对上", () => {
@@ -228,7 +228,11 @@ test("步骤计时：进行中从首次标记算起，直接跳到完成的从�
     { text: "跑测试", status: "completed", start: at("2026-10-28T10:05:10Z"), end: at("2026-10-28T10:05:10Z"), inferred: true }
   ]);
   assert.equal(plan.explanation, null, "说明取最新一份快照");
-  assert.deepEqual(planSummary(plan), { total: 3, done: 3, active: null, steps: plan.steps.map(({ text, status }) => ({ text, status })) });
+  const normalized = normalizeTaskPlan(plan);
+  assert.deepEqual([normalized.total, normalized.completed, normalized.active], [3, 3, null]);
+  assert.deepEqual(normalized.steps.map(({ text, status, estimated }) => [text, status, estimated === true]), [["检查", "completed", false], ["改名", "completed", false], ["跑测试", "completed", true]]);
+  assert.equal(normalized.steps[0].durationMs, 60_000, "有起止时间的步骤给出耗时");
+  assert.equal(normalized.startedAt, at("2026-10-28T10:00:10Z"));
 });
 
 test("计划是否过期：本回合的有效；上个回合没做完的还算；全部完成或更早的过期；大半步骤换了算新计划", () => {
@@ -292,11 +296,13 @@ test("看板与 Trace 带上计划：条目给摘要，Trace 给每步起止时�
     item("2026-10-28T10:00:05Z", { type: "message", role: "assistant", phase: "commentary", content: [{ type: "output_text", text: "我先看看工作区" }] }),
     execPlan("2026-10-28T10:00:10Z", [["检查", "completed"], ["改名", "in_progress"], ["测试", "pending"]])
   ]);
-  const service = createService({ taskBoard: new TaskBoardStorage({ path: join(dir, "board.json") }), codexSessions: new CodexSessions({ codexHome, now: () => Date.parse("2026-10-28T10:01:00Z") }) });
+  const { service } = createTestTasksService(createTestBoard(t, { dataDir: dir, source: new CodexSessions({ codexHome, now: () => Date.parse("2026-10-28T10:01:00Z") }) }).controller);
   const board = await service.methods.add({ threadId: ID, title: "改名" }, context);
-  assert.deepEqual(board.tasks[0].plan, { total: 3, done: 1, active: 1, steps: [{ text: "检查", status: "completed" }, { text: "改名", status: "in_progress" }, { text: "测试", status: "pending" }] });
+  const plan = board.tasks[0].plan;
+  assert.deepEqual([plan.total, plan.completed, plan.active], [3, 1, 1]);
+  assert.deepEqual(plan.steps.map(({ text, status }) => [text, status]), [["检查", "completed"], ["改名", "in_progress"], ["测试", "pending"]]);
   const trace = await service.methods.trace({ threadId: ID }, context);
-  assert.equal(trace.plan.steps[1].start, Date.parse("2026-10-28T10:00:10Z"));
+  assert.equal(trace.plan.steps[1].startedAt, Date.parse("2026-10-28T10:00:10Z"));
   assert.deepEqual(trace.turns.at(-1).notes, [{ at: Date.parse("2026-10-28T10:00:05Z"), text: "我先看看工作区" }]);
 });
 
@@ -456,7 +462,8 @@ test("config.toml 开关：保留原内容与 0600 权限、跟随符号链接�
 
 test("任务看板服务：只在配置明确给出开关时动文件，看板或 Companion 停用时删除；平台把配置转给卡片服务", async () => {
   const calls = [];
-  const service = createService({ codexSessions: {}, planHint: { set: async (value) => { calls.push(value); return true; } } });
+  const board = { startDiscovery() {}, stopDiscovery() {} };
+  const service = createService({ board, planHint: { create: () => ({ set: async (value) => { calls.push(value); return true; } }) } });
   await service.applyConfig({ enabled: true, cards: { tasks: { enabled: true, settings: {} } } });
   assert.deepEqual(calls, [], "没碰过开关不读不写");
   await service.applyConfig({ enabled: true, cards: { tasks: { enabled: true, settings: { planHint: true } } } });

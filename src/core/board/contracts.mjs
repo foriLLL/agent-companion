@@ -65,25 +65,32 @@ export function normalizeTaskPlan(raw) {
       if (inProgress) status = "pending";
       inProgress = true;
     }
-    const startedAt = finiteTime(step.startedAt);
-    const endedAt = finiteTime(step.endedAt);
+    // 数据源历史上用 start / end / inferred 表达步骤时间；推算出来的时间标记为 estimated，不当成实测耗时。
+    const startedAt = finiteTime(step.startedAt ?? step.start);
+    const endedAt = finiteTime(step.endedAt ?? step.end);
+    const estimated = step.estimated === true || step.inferred === true;
     steps.push({
       id: typeof step.id === "string" && step.id ? step.id.slice(0, 64) : `step-${index}`,
       text: label,
       status,
       ...(startedAt ? { startedAt } : {}),
       ...(endedAt ? { endedAt } : {}),
-      ...(startedAt && endedAt && endedAt >= startedAt ? { durationMs: endedAt - startedAt } : {})
+      ...(startedAt && endedAt && endedAt >= startedAt ? { durationMs: endedAt - startedAt } : {}),
+      ...(estimated ? { estimated: true } : {})
     });
   }
   if (steps.length === 0) return null;
   const active = steps.findIndex((step) => step.status === "in_progress");
   const source = PLAN_SOURCES.includes(raw.source) ? raw.source : "tool";
   const updatedAt = finiteTime(raw.updatedAt);
+  const startedAt = finiteTime(raw.startedAt ?? raw.createdAt);
+  const explanation = text(raw.explanation, 500);
   return {
     source,
     revision: contentDigest(steps.map(({ text: label, status }) => [label, status])),
     updatedAt,
+    ...(startedAt ? { startedAt } : {}),
+    ...(explanation ? { explanation } : {}),
     steps,
     active: active >= 0 ? active : null,
     completed: steps.filter((step) => step.status === "completed").length,
@@ -207,7 +214,7 @@ export function traceSignature(trace) {
     model: trace.model ?? null,
     contextWindow: trace.contextWindow ?? null,
     turns: trace.turns ?? [],
-    plan: trace.plan ? trace.plan.steps.map(({ text: label, status, startedAt, endedAt }) => [label, status, startedAt ?? null, endedAt ?? null]) : null,
+    plan: trace.plan ? trace.plan.steps.map(({ text: label, status, startedAt, endedAt, estimated }) => [label, status, startedAt ?? null, endedAt ?? null, estimated === true]) : null,
     truncated: trace.truncated === true
   });
 }

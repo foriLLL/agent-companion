@@ -573,13 +573,13 @@ export function createTraceView({ rpc, effects, signal, threads, element, fail, 
     if (!plan?.steps?.length) return [];
     const running = lastTurn.end === null;
     return plan.steps.flatMap((step, index) => {
-      if (!Number.isFinite(step.start)) return [];
+      if (!Number.isFinite(step.startedAt)) return [];
       const open = step.status === "in_progress";
-      const end = open ? (running ? null : Math.max(step.start, lastTurn.end)) : step.end;
+      const end = open ? (running ? null : Math.max(step.startedAt, lastTurn.end)) : (step.endedAt ?? null);
       if (end !== null && !Number.isFinite(end)) return [];
       // 和别的步骤一起被标成完成、用时不详的，不画零长度的段。
-      if (step.inferred && end !== null && end - step.start < 1000) return [];
-      return [{ kind: "step", lane: "plan", start: step.start, end, label: `${index + 1}. ${step.text}`, paused: open && !running }];
+      if (step.estimated && end !== null && end - step.startedAt < 1000) return [];
+      return [{ kind: "step", lane: "plan", start: step.startedAt, end, label: `${index + 1}. ${step.text}`, paused: open && !running }];
     });
   }
 
@@ -604,22 +604,22 @@ export function createTraceView({ rpc, effects, signal, threads, element, fail, 
       const done = plan.steps.filter((step) => step.status === "completed").length;
       const stopAt = running ? current : lastTurn.end;
       const finished = done === plan.steps.length;
-      const lastEnd = Math.max(...plan.steps.map((step) => step.end ?? -Infinity));
+      const lastEnd = Math.max(...plan.steps.map((step) => step.endedAt ?? -Infinity));
       const head = element("div", "plan-head");
       if (plan.source === "message") head.title = t("来源：助手结构化进度消息；状态由模型报告，不代表验证通过", "Source: structured assistant progress message (self-reported)");
-      const elapsed = element("span", "plan-elapsed", t(finished ? "共用 {dur}" : "已用 {dur}", finished ? "Total {dur}" : "Elapsed {dur}", { dur: seconds((finished ? lastEnd : stopAt) - plan.createdAt) }));
+      const elapsed = element("span", "plan-elapsed", t(finished ? "共用 {dur}" : "已用 {dur}", finished ? "Total {dur}" : "Elapsed {dur}", { dur: seconds((finished ? lastEnd : stopAt) - plan.startedAt) }));
       head.append(element("b", "", t("计划", "Plan")), element("span", "", finished ? t("{done} 步全部完成", "All {done} steps done", { done }) : t("第 {cur}/{total} 步", "Step {cur}/{total}", { cur: Math.min(done + 1, plan.steps.length), total: plan.steps.length })), elapsed);
-      if (running && !finished) live.push({ kind: "since", node: elapsed, start: plan.createdAt, prefix: t("已用 ", "Elapsed ") });
+      if (running && !finished) live.push({ kind: "since", node: elapsed, start: plan.startedAt, prefix: t("已用 ", "Elapsed ") });
       plan.steps.forEach((step, index) => {
         const open = step.status === "in_progress";
         const icon = step.status === "completed" ? SEGMENT_ICONS.done : open ? (running ? SPINNER : SEGMENT_ICONS.paused) : SEGMENT_ICONS.pending;
-        const end = open ? stopAt : step.end;
-        const span = Number.isFinite(step.start) && Number.isFinite(end) ? Math.max(0, end - step.start) : null;
+        const end = open ? stopAt : step.endedAt;
+        const span = Number.isFinite(step.startedAt) && Number.isFinite(end) ? Math.max(0, end - step.startedAt) : null;
         // 推断出的起点：不足 1 秒说明是和别的步骤一起标成完成的，单步用时不详，不显示；否则写「约」。
-        const duration = span === null || (step.inferred && span < 1000) ? "" : `${step.inferred ? t("约 ", "~") : ""}${seconds(span)}`;
+        const duration = span === null || (step.estimated && span < 1000) ? "" : `${step.estimated ? t("约 ", "~") : ""}${seconds(span)}`;
         const time = row(step.status, icon, `${index + 1}. ${step.text}`, duration);
-        if (step.inferred) time.title = t("没有单独标记这一步开始，用时按前一步完成时刻推断", "Start time inferred from previous step completion");
-        if (open && running && Number.isFinite(step.start)) live.push({ kind: "since", node: time, start: step.start, prefix: "" });
+        if (step.estimated) time.title = t("没有单独标记这一步开始，用时按前一步完成时刻推断", "Start time inferred from previous step completion");
+        if (open && running && Number.isFinite(step.startedAt)) live.push({ kind: "since", node: time, start: step.startedAt, prefix: "" });
       });
       box.append(head, list);
       if (plan.explanation) box.append(element("p", "plan-note", plan.explanation));

@@ -4,8 +4,8 @@ import { appendFile, mkdir, mkdtemp, readFile, rm, stat, utimes, writeFile } fro
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { CodexSessions, parseTrace, STALLED_AFTER_MS, defaultCodexHome, endsWithQuestion, lastLifecycle, threadCreatedAt } from "../src/codex-sessions.mjs";
-import { TaskBoardStorage, pickColor } from "../cards/tasks/task-board-storage.mjs";
-import { createService } from "../cards/tasks/service.mjs";
+import { pickColor } from "../src/core/board/projection.mjs";
+import { createTestBoard, createTestTasksService } from "./helpers/board.mjs";
 import { retireLabel, undoRestoreOrder } from "../cards/tasks/renderer.mjs";
 import { assertMode } from "./helpers/permissions.mjs";
 
@@ -161,21 +161,6 @@ test("session_index 同一会话取最后一次的名字，并按文件变化缓
   assert.equal(await sessions.titles(), titles);
 });
 
-test("看板 0600 原子写；无改动不增加 revision；颜色取最少使用的", async (t) => {
-  const dir = await withDir(t);
-  const storage = new TaskBoardStorage({ path: join(dir, "nested", "task-board.json") });
-  assert.deepEqual(await storage.load(), { revision: 0, tasks: [] });
-  const saved = await storage.mutate(() => [{ threadId: ID, suggestedName: " a  b ", customName: "", color: 3, projectId: "/p", addedAt: 1 }, { threadId: "bad id" }]);
-  assert.equal(saved.revision, 1);
-  assert.deepEqual(saved.tasks, [{ threadId: ID, suggestedName: "a b", customName: null, color: 3, projectId: "/p", addedAt: 1, seenAt: 1 }]);
-  assertMode(await stat(storage.path), 0o600);
-  assert.equal((await storage.mutate(() => null)).revision, 1);
-  await writeFile(storage.path, "{broken");
-  assert.deepEqual(await storage.load(), { revision: 0, tasks: [] });
-  assert.equal(pickColor([]), 0);
-  assert.equal(pickColor([{ color: 0 }, { color: 1 }, { color: 0 }]), 2);
-});
-
 async function serviceFixture(t, options = {}) {
   const dir = await withDir(t);
   const codexHome = join(dir, "codex");
@@ -183,15 +168,26 @@ async function serviceFixture(t, options = {}) {
   const rolloutPath = await writeRollout(codexHome, ID, [event("2026-10-28T10:00:00Z", "task_started"), event("2026-10-28T10:01:00Z", "task_complete")]);
   await writeFile(join(codexHome, "session_index.jsonl"), `${JSON.stringify({ id: ID, thread_name: "Codex 起的名字" })}\n`);
   const opened = [];
-  const taskBoard = new TaskBoardStorage({ path: join(dir, "task-board.json") });
-  const service = createService({
-    taskBoard, codexSessions: new CodexSessions({ codexHome }), openThread: async (id) => { opened.push(id); }, ...options
-  });
-  return { service, taskBoard, opened, rolloutPath, call: (method, params = {}) => service.methods[method](params, context) };
+  const { controller, store } = createTestBoard(t, { dataDir: dir, source: new CodexSessions({ codexHome }), openThread: async (id) => { opened.push(id); } });
+  const { service, call } = createTestTasksService(controller, options);
+  return { service, controller, store, dir, codexHome, opened, rolloutPath, call };
 }
 
+test("看板 0600 原子写；无改动不增加 revision；颜色取最少使用的（归档任务不占颜色）", async (t) => {
+  const { call, store } = await serviceFixture(t);
+  assert.deepEqual((await call("list")).revision, 0);
+  const added = await call("add", { threadId: ID, title: " a  b " });
+  assert.equal(added.revision, 1);
+  assert.equal(added.tasks[0].suggestedName, "Codex 起的名字");
+  assertMode(await stat(store.paths.board), 0o600);
+  assert.equal((await call("rename", { threadId: ID, name: null })).revision, 1, "无改动不写盘");
+  assert.equal(pickColor([]), 0);
+  assert.equal(pickColor([{ color: 0, archivedAt: null }, { color: 1, archivedAt: null }, { color: 0, archivedAt: null }]), 2);
+  assert.equal(pickColor([{ color: 0, archivedAt: 5 }]), 0);
+});
+
 test("加入看板默认用推荐名，可改名，留空回到推荐名；重复加入不改动", async (t) => {
-  const { call, taskBoard } = await serviceFixture(t);
+  const { call, store } = await serviceFixture(t);
   const empty = await call("list");
   assert.deepEqual([empty.revision, empty.tasks], [0, []]);
   let board = await call("add", { threadId: ID, title: "侧栏标题", projectId: "/repo" });
@@ -210,7 +206,7 @@ test("加入看板默认用推荐名，可改名，留空回到推荐名；重�
   assert.deepEqual(board.tasks.map((task) => [task.threadId, task.name, task.status, task.color]), [
     [OTHER, "第二个任务", "missing", 1], [ID, "Codex 起的名字", "idle", 0]
   ]);
-  assert.equal((await taskBoard.load()).tasks.length, 2, "任务长期保留在数据文件里");
+  assert.equal((await store.read()).tasks.length, 2, "任务长期保留在数据文件里");
 });
 
 test("完成即移出，可按原位置撤销；参数严格校验", async (t) => {
@@ -221,13 +217,15 @@ test("完成即移出，可按原位置撤销；参数严格校验", async (t) =
   const removed = await call("remove", { threadId: ID });
   assert.deepEqual(removed.tasks.map((task) => task.threadId), [OTHER]);
   assert.equal(removed.removed.index, 1);
-  const restored = await call("restore", removed.removed);
+  assert.match(removed.removed.token, /^[A-Za-z0-9_-]{6,64}$/);
+  const restored = await call("restore", { token: removed.removed.token });
   assert.deepEqual(restored.tasks.map((task) => [task.threadId, task.name, task.color]), [[OTHER, "二", 1], [ID, "自定义", 0]]);
   assert.equal((await call("remove", { threadId: "01a10000-0000-7000-8000-000000000000" })).removed, null);
   await assert.rejects(call("add", { threadId: "../etc" }), { code: "RPC_INVALID_PARAMS" });
   await assert.rejects(call("add", { threadId: ID, extra: 1 }), { code: "RPC_INVALID_PARAMS" });
   await assert.rejects(call("rename", { threadId: ID, name: 1 }), { code: "RPC_INVALID_PARAMS" });
-  await assert.rejects(call("restore", { task: { threadId: ID }, index: -1 }), { code: "RPC_INVALID_PARAMS" });
+  await assert.rejects(call("restore", { token: "x" }), { code: "RPC_INVALID_PARAMS" });
+  await assert.rejects(call("restore", { token: removed.removed.token }), { code: "NOT_FOUND" }, "撤销令牌只能用一次");
 });
 
 test("批量移出后撤销按移出的逆序放回，每个任务回到原位置", async (t) => {
@@ -245,11 +243,11 @@ test("批量移出后撤销按移出的逆序放回，每个任务回到原位�
   const entries = [];
   for (const id of [original[0], original[2], original[3]]) {
     const { removed } = await call("remove", { threadId: id });
-    entries.push({ task: removed.task, index: removed.index });
+    entries.push({ task: removed.task, index: removed.index, token: removed.token });
   }
   assert.deepEqual(entries.map(({ index }) => index), [0, 1, 1]);
   let board;
-  for (const { task, index } of undoRestoreOrder(entries)) board = await call("restore", { task, index });
+  for (const { token } of undoRestoreOrder(entries)) board = await call("restore", { token });
   assert.deepEqual(board.tasks.map((task) => task.threadId), original);
   assert.deepEqual(entries.map(({ task }) => task.threadId), [original[0], original[2], original[3]], "不改动传入的数组");
 });
@@ -288,7 +286,7 @@ test("第二行旧文字：减少动效或动画没开始时立即移除，否�
 });
 
 test("换颜色；回合结束后未读，看过之后已读且已读时间只往后推", async (t) => {
-  const { call } = await serviceFixture(t);
+  const { call, store } = await serviceFixture(t);
   let board = await call("add", { threadId: ID, title: "一" });
   // 回合在 2026-10-28 结束，早于加入时间，加入即视为已看过。
   assert.equal(board.tasks[0].unread, false);
@@ -296,7 +294,10 @@ test("换颜色；回合结束后未读，看过之后已读且已读时间只�
   board = await call("recolor", { threadId: ID, color: 7 });
   assert.equal(board.tasks[0].color, 7);
   await assert.rejects(call("recolor", { threadId: ID, color: 8 }), { code: "RPC_INVALID_PARAMS" });
-  board = await call("restore", { task: { ...(await call("remove", { threadId: ID })).removed.task, seenAt: 5 }, index: 0 });
+  board = await call("restore", { token: (await call("remove", { threadId: ID })).removed.token });
+  assert.equal(board.tasks[0].color, 7, "撤销放回保留颜色");
+  await store.transact((draft) => { draft.tasks[0].seenAt = 5; return { changed: true }; });
+  board = await call("list");
   assert.equal(board.tasks[0].unread, true, "已读时间早于回合结束");
   board = await call("seen", { threadId: ID, at: board.tasks[0].turnAt });
   assert.equal(board.tasks[0].unread, false);
@@ -321,7 +322,7 @@ test("长轮询：内容没变时挂起，会话记录追加后立即返回新�
   const next = await waiting;
   assert.ok(Date.now() - started < 1500, "变化后很快返回");
   assert.equal(next.tasks[0].status, "running");
-  assert.equal(next.tasks[0].activity, "运行 npm test");
+  assert.deepEqual(next.tasks[0].activity, { kind: "tool", label: "运行 npm test" }, "活动是结构化的");
   await assert.rejects(call("watch", { since: 1 }), { code: "RPC_INVALID_PARAMS" });
 });
 
@@ -395,18 +396,18 @@ test("深链兜底只接受合法会话 id", async (t) => {
   await assert.rejects(call("open", { threadId: "x;rm" }), { code: "RPC_INVALID_PARAMS" });
 });
 
-test("看板文件只含白名单字段", async (t) => {
-  const { call, taskBoard } = await serviceFixture(t);
+test("看板文件只含白名单字段（v2）", async (t) => {
+  const { call, store } = await serviceFixture(t);
   await call("add", { threadId: ID, title: "一", projectId: "/repo" });
-  const saved = JSON.parse(await readFile(taskBoard.path, "utf8"));
-  assert.deepEqual(Object.keys(saved), ["version", "revision", "tasks"]);
-  assert.deepEqual(Object.keys(saved.tasks[0]).sort(), ["addedAt", "color", "customName", "projectId", "seenAt", "suggestedName", "threadId"]);
+  const saved = JSON.parse(await readFile(store.paths.board, "utf8"));
+  assert.deepEqual(Object.keys(saved), ["version", "revision", "tasks", "suppressed", "trash"]);
+  assert.equal(saved.version, 2);
+  assert.deepEqual(Object.keys(saved.tasks[0]).sort(), ["addedAt", "archivedAt", "color", "customName", "group", "pinned", "projectId", "seenAt", "suggestedName", "threadId"]);
 });
 
 test("新建会话的客户端临时 id 按 Codex 绑定换成真实 id，看板两个 id 都认", async (t) => {
   const CLIENT = "55df1b41-eb1f-4317-a606-7543ae182ba0";
-  const { call, opened, taskBoard } = await serviceFixture(t);
-  const codexHome = join(dirname(taskBoard.path), "codex");
+  const { call, opened, codexHome } = await serviceFixture(t);
   const statePath = join(codexHome, ".codex-global-state.json");
   // 还没绑定：按原 id 存，状态为缺失。
   let board = await call("add", { threadId: CLIENT, title: "新会话" });
@@ -430,8 +431,8 @@ test("新建会话的客户端临时 id 按 Codex 绑定换成真实 id，看板
 test("Codex 26.1111 起绑定按窗口存在 electron-owner-atoms:<hash> 下，也能换成真实 id", async (t) => {
   const CLIENT = "52c64417-e96b-46fc-b3ef-2e698cbd06d0";
   const OTHER = "0a5423a2-c421-41db-9885-7d2a4741cd63";
-  const { call, taskBoard } = await serviceFixture(t);
-  const statePath = join(dirname(taskBoard.path), "codex", ".codex-global-state.json");
+  const { call, codexHome } = await serviceFixture(t);
+  const statePath = join(codexHome, ".codex-global-state.json");
   await call("add", { threadId: CLIENT, title: "新会话" });
   // 新旧两种位置同时存在、多个窗口各有一份时都要认；数组和非字符串值忽略。
   await writeFile(statePath, JSON.stringify({
@@ -444,17 +445,29 @@ test("Codex 26.1111 起绑定按窗口存在 electron-owner-atoms:<hash> 下，�
   assert.deepEqual(board.tasks.map((task) => [task.threadId, task.status, task.aliases]), [[CLIENT, "idle", [ID]]]);
 });
 
-test("归档后撤销放回的任务带 keepArchived 存回看板；其它值不保留", async (t) => {
-  const { call, taskBoard } = await serviceFixture(t);
+test("宿主归档的任务由控制面移进看板归档（不删除）；放回活跃看板后带 keepArchived，不再自动归档", async (t) => {
+  const { call, store, codexHome, rolloutPath } = await serviceFixture(t);
   await call("add", { threadId: ID, title: "一" });
-  const removed = await call("remove", { threadId: ID });
-  const restored = await call("restore", { task: { ...removed.removed.task, keepArchived: true }, index: removed.removed.index });
-  assert.equal(restored.tasks[0].keepArchived, true, "看板视图带上标记，渲染端据此不再自动移出");
-  assert.equal((await taskBoard.load()).tasks[0].keepArchived, true, "标记写入数据文件");
-  await call("remove", { threadId: ID });
-  const plain = await call("restore", { task: { ...removed.removed.task, keepArchived: "yes" }, index: 0 });
-  assert.equal("keepArchived" in plain.tasks[0], false);
-  assert.equal("keepArchived" in (await taskBoard.load()).tasks[0], false);
+  // 会话在 Codex 里归档：rollout 搬进 archived_sessions。
+  const { rename } = await import("node:fs/promises");
+  await mkdir(join(codexHome, "archived_sessions"), { recursive: true });
+  const live = (await call("list")).tasks[0];
+  assert.equal(live.archivePending, false);
+  await rename(rolloutPath, join(codexHome, "archived_sessions", rolloutPath.split(/[\\/]/).at(-1)));
+  const pending = await call("list");
+  assert.deepEqual([pending.tasks[0].hostStatus, pending.tasks[0].archivePending, pending.tasks[0].archived], ["archived", true, false], "读操作只标记，不写盘");
+  assert.equal((await store.read()).revision, 1);
+  const reconciled = await call("reconcile");
+  assert.deepEqual(reconciled.archived, [ID]);
+  assert.deepEqual(reconciled.tasks, [], "活跃看板里不再显示");
+  assert.equal(reconciled.archivedCount, 1);
+  const archived = await call("list", { archived: true });
+  assert.deepEqual(archived.tasks.map((task) => [task.threadId, task.archived, task.name]), [[ID, true, "Codex 起的名字"]], "保留可恢复记录");
+  const back = await call("unarchive", { threadId: ID });
+  assert.equal(back.tasks[0].keepArchived, true);
+  assert.equal(back.tasks[0].archivePending, false, "用户放回后不再自动归档");
+  assert.deepEqual((await call("reconcile")).archived, []);
+  assert.equal((await store.read()).tasks[0].keepArchived, true, "标记写入数据文件");
 });
 
 async function stateDatabase(home) {
@@ -465,8 +478,7 @@ async function stateDatabase(home) {
 }
 
 test("SQLite 绑定优先于迁移前的 JSON，自动加入和侧栏临时 id 对应同一条已读任务", async (t) => {
-  const { call, taskBoard, opened } = await serviceFixture(t);
-  const home = join(dirname(taskBoard.path), "codex");
+  const { call, store, opened, codexHome: home } = await serviceFixture(t);
   const temp = "52c64417-e96b-46fc-b3ef-2e698cbd06d0";
   const key = `client-new-thread:${temp}`;
   await writeFile(join(home, ".codex-global-state.json"), JSON.stringify({ "client-thread-bindings-v1": { [key]: OTHER } }));
@@ -478,7 +490,7 @@ test("SQLite 绑定优先于迁移前的 JSON，自动加入和侧栏临时 id �
     put.run("global", "thread-project-assignments", JSON.stringify({ [ID]: { projectId: "desktop" } }));
   } finally { db.close(); }
   await call("add", { threadId: ID });
-  await taskBoard.mutate((tasks) => tasks.map((task) => ({ ...task, seenAt: 1 })));
+  await store.transact((draft) => { for (const task of draft.tasks) task.seenAt = 1; return { changed: true }; });
   const { tasks: [task] } = await call("list");
   assert.deepEqual([task.aliases, task.projectId, task.unread], [[temp], "desktop", true]);
   assert.equal((await call("add", { threadId: temp })).tasks.length, 1);
@@ -488,8 +500,7 @@ test("SQLite 绑定优先于迁移前的 JSON，自动加入和侧栏临时 id �
 });
 
 test("SQLite 中只有 WAL 变化时也能唤醒看板，反向索引只补本机缺失的绑定", async (t) => {
-  const { call, taskBoard } = await serviceFixture(t);
-  const home = join(dirname(taskBoard.path), "codex");
+  const { call, codexHome: home } = await serviceFixture(t);
   const temp = "55df1b41-eb1f-4317-a606-7543ae182ba0";
   const db = await stateDatabase(home);
   try {
@@ -531,8 +542,8 @@ test("SQLite 不可读时兼容旧 JSON，数据库恢复后更新，短暂故�
 
 test("Codex 写入 .codex-global-state.json 绑定或项目归属后，长轮询立即返回新标题与归属", async (t) => {
   const CLIENT = "66df1b41-eb1f-4317-a606-7543ae182ba0";
-  const { call, taskBoard } = await serviceFixture(t);
-  const statePath = join(dirname(taskBoard.path), "codex", ".codex-global-state.json");
+  const { call, codexHome } = await serviceFixture(t);
+  const statePath = join(codexHome, ".codex-global-state.json");
   const initial = await call("add", { threadId: CLIENT, title: "新会话" });
   const watching = call("watch", { since: initial.sig, waitMs: 5000 });
   await new Promise((resolve) => setTimeout(resolve, 60));

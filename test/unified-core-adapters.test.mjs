@@ -4,12 +4,12 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { createService as createTasksService } from "../cards/tasks/service.mjs";
-import { TaskBoardStorage, TaskRecentStorage, isSafeSessionId } from "../cards/tasks/task-board-storage.mjs";
+import { createTaskBoardController } from "../src/core/board/controller.mjs";
 import { mount as mountUsageCard } from "../cards/usage/renderer.mjs";
 import { getHost, registerHost, unregisterHost } from "../src/adapters/index.mjs";
 import { registerRendererHost, requireRendererHost, unregisterRendererHost } from "../src/adapters/renderer.mjs";
 import { createHostSupervisor } from "../src/adapters/shared/desktop/host-supervisor.mjs";
-import { validateHostDescriptor } from "../src/core/host-contract.mjs";
+import { isSafeSessionId, validateHostDescriptor } from "../src/core/host-contract.mjs";
 import { CardCatalog } from "../src/platform/cards/catalog.mjs";
 import { matchesHost, validateManifest } from "../src/platform/registry/manifest.mjs";
 import { createCardApi, createHostApi } from "../src/platform/services/card-api.mjs";
@@ -275,7 +275,7 @@ test("card-runtime 严格按 capabilities 门控 ctx.rpc / ctx.storage，并在�
   await runtime2.dispose();
 });
 
-test("tasks 卡片通过 api.sessions.isValidId 与 listRecentUserSessions 支持长 `:`/`%` 子代理线程 ID", async (t) => {
+test("tasks 卡片经看板控制面（api.board）支持长 `:`/`%` 子代理线程 ID 与 listRecentUserSessions 自动加入", async (t) => {
   const dir = await mkdtemp(join(tmpdir(), "companion-t3-tasks-"));
   t.after(() => rm(dir, { recursive: true, force: true }));
 
@@ -302,26 +302,16 @@ test("tasks 卡片通过 api.sessions.isValidId 与 listRecentUserSessions 支�
       return t3Sessions.map((s) => (skipKeys?.has(s.key) ? { key: s.key, known: true, ready: true, id: null, createdAt: null } : s));
     }
   };
+  const hostInfo = { id: "t3-code", displayName: "T3 Code", capabilities: { sessions: true, sessionTrace: true, sessionDiscovery: true, planHint: false }, storageSuffix: "-t3-code" };
+  const board = createTaskBoardController({ hostInfo, source, dataDir: dir, isValidId: isSafeSessionId, logger: { info() {}, warn() {} } });
+  t.after(() => board.dispose());
   const api = createCardApi({
-    manifest: validateManifest(baseManifest("tasks", { capabilities: ["rpc"], requires: ["sessions"] })),
-    hostApi: {
-      host: "t3-code",
-      hostInfo: { id: "t3-code", displayName: "T3 Code", capabilities: { sessions: true, planHint: false }, storageSuffix: "-t3-code" },
-      sessions: {
-        source,
-        isValidId: isSafeSessionId,
-        open: async () => {},
-        listRecentUserSessions: (opts) => source.listRecentUserSessions(opts)
-      },
-      media: { interceptor: { register() {}, toUrl: (u) => u } }
-    }
+    manifest: validateManifest(baseManifest("tasks", { capabilities: ["rpc"], requires: ["sessions"], apiVersion: 2, serviceCapabilities: ["board"] })),
+    hostApi: { host: "t3-code", hostInfo, board, media: { interceptor: { register() {}, toUrl: (u) => u } } }
   });
+  assert.equal(api.board, board);
 
-  const service = createTasksService({
-    ...api,
-    taskBoard: new TaskBoardStorage({ path: join(dir, "task-board-t3-code.json"), isValidId: api.sessions.isValidId }),
-    recentStorage: new TaskRecentStorage({ path: join(dir, "task-recent-t3-code.json"), isValidId: api.sessions.isValidId })
-  });
+  const service = createTasksService(api);
   t.after(() => service.dispose());
 
   // 手动 add / rename / recolor / seen / visit / trace / remove / restore 全部支持长 `:`/`%` ID。
@@ -338,14 +328,15 @@ test("tasks 卡片通过 api.sessions.isValidId 与 listRecentUserSessions 支�
 
   const removed = await service.methods.remove({ threadId: longT3SubagentId }, {});
   assert.equal(removed.tasks.length, 0);
-  const restored = await service.methods.restore({ task: removed.removed.task, index: 0 }, {});
+  const restored = await service.methods.restore({ token: removed.removed.token }, {});
   assert.equal(restored.tasks[0].threadId, longT3SubagentId);
 
   // 自动加入通过 api.sessions.listRecentUserSessions() 发现新的长 ID 会话（不依赖 recentRollouts / sessionMeta）。
   const autoId = "thread:019c8e12:subagent%3Aauto-added-002";
-  await service.autoAdd.start();
+  await service.applyConfig({ enabled: true, cards: { tasks: { enabled: true, settings: { autoAdd: true } } } });
+  await board.discovery.start();
   t3Sessions.push({ key: "new:2", id: autoId, createdAt: Date.now(), ready: true });
-  await service.autoAdd.scanOnce();
+  await board.discovery.scanOnce();
   const listed = await service.methods.list({}, {});
   assert.ok(listed.tasks.some((task) => task.threadId === autoId), "应通过 listRecentUserSessions 自动加入新会话");
 

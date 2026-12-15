@@ -4,9 +4,9 @@ import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { CodexSessions, isDesktopUserSession } from "../src/codex-sessions.mjs";
-import { MAX_RECENT, MAX_TASKS, TaskBoardStorage, TaskRecentStorage } from "../cards/tasks/task-board-storage.mjs";
-import { createSessionWatcher } from "../cards/tasks/task-auto-add.mjs";
-import { createService } from "../cards/tasks/service.mjs";
+import { createSessionDiscovery } from "../src/core/board/discovery.mjs";
+import { MAX_ACTIVE_TASKS as MAX_TASKS, MAX_RECENT } from "../src/core/board/store.mjs";
+import { createTestBoard, createTestTasksService } from "./helpers/board.mjs";
 import { assertMode } from "./helpers/permissions.mjs";
 
 const context = { signal: new AbortController().signal };
@@ -43,16 +43,31 @@ async function fixture(t, options = {}) {
   const codexHome = join(dir, "codex");
   await mkdir(codexHome, { recursive: true });
   const warnings = [];
-  const taskBoard = new TaskBoardStorage({ path: join(dir, "task-board.json") });
-  const recentStorage = new TaskRecentStorage({ path: join(dir, "task-recent.json") });
-  const service = createService({
-    taskBoard, recentStorage, codexSessions: new CodexSessions({ codexHome }), openThread: async () => {},
-    logger: { warn: (message) => warnings.push(message) }, autoAddIntervalMs: 60_000, ...options
+  const { controller, store } = createTestBoard(t, {
+    dataDir: dir, source: new CodexSessions({ codexHome }), openThread: async () => {},
+    logger: { info() {}, warn: (message) => warnings.push(message) }, discoveryOptions: { intervalMs: 60_000 }
   });
+  const { service, call } = createTestTasksService(controller, options);
   t.after(() => service.dispose());
-  const call = (method, params = {}) => service.methods[method](params, context);
-  const ids = async () => (await taskBoard.load()).tasks.map((task) => task.threadId);
-  return { dir, codexHome, taskBoard, recentStorage, service, call, ids, warnings };
+  const ids = async () => (await store.read()).tasks.map((task) => task.threadId);
+  // 新会话发现由控制面持有；开启自动加入后才创建。
+  const discovery = () => controller.discovery;
+  return { dir, codexHome, store, controller, service, discovery, call, ids, warnings };
+}
+
+// 旧数据源替身（只列文件、逐个读 session_meta）→ listRecentUserSessions 的条目，用来驱动发现逻辑的边界情况。
+function fakeListing({ files, sessionMeta }) {
+  return async ({ skipKeys, baselineOnly }) => {
+    const keys = typeof files === "function" ? await files() : [...files];
+    if (baselineOnly) return keys.map((key) => ({ key, known: true, ready: true, id: null, createdAt: null }));
+    const entries = [];
+    for (const key of keys) {
+      if (skipKeys?.has(key)) { entries.push({ key, known: true, ready: true, id: null, createdAt: null }); continue; }
+      const meta = await sessionMeta(key);
+      entries.push(meta ? { key, ready: true, id: meta.id ?? null, createdAt: null } : { key, ready: false, id: null, createdAt: null });
+    }
+    return entries;
+  };
 }
 
 const autoAddConfig = (value = true, extra = {}) => ({ enabled: true, cards: { tasks: { enabled: true, settings: { autoAdd: value } } }, ...extra });
@@ -92,13 +107,13 @@ test("会话记录第一行：没写完时为 null，不是 session_meta 时为�
 });
 
 test("自动加入：启动时已有的会话不加，之后新开的桌面会话加到最前并带上项目 id", async (t) => {
-  const { codexHome, service, ids, call } = await fixture(t);
+  const { codexHome, service, discovery, ids, call } = await fixture(t);
   const before = idAt(Date.now() - 60_000);
   await writeSession(codexHome, before);
   await service.applyConfig(autoAddConfig());
-  assert.equal(service.autoAdd.running, true);
-  await service.autoAdd.start();
-  await service.autoAdd.scanOnce();
+  assert.equal(discovery().running, true);
+  await discovery().start();
+  await discovery().scanOnce();
   assert.deepEqual(await ids(), [], "基线里的会话不加");
 
   const fresh = idAt(Date.now());
@@ -106,7 +121,7 @@ test("自动加入：启动时已有的会话不加，之后新开的桌面会�
   await writeFile(join(codexHome, ".codex-global-state.json"), JSON.stringify({
     "thread-project-assignments": { [fresh]: { projectKind: "local", projectId: "987ca6a1-169e-42f0-92ee-b5c425f4a37c" } }
   }));
-  await service.autoAdd.scanOnce();
+  await discovery().scanOnce();
   const board = await call("list");
   assert.deepEqual(board.tasks.map((task) => [task.threadId, task.projectId, task.suggestedName, task.customName]), [
     [fresh, "987ca6a1-169e-42f0-92ee-b5c425f4a37c", null, null]
@@ -114,14 +129,14 @@ test("自动加入：启动时已有的会话不加，之后新开的桌面会�
 
   const second = idAt(Date.now());
   await writeSession(codexHome, second);
-  await service.autoAdd.scanOnce();
+  await discovery().scanOnce();
   assert.deepEqual(await ids(), [second, fresh], "新任务放最前");
 });
 
 test("自动加入：终端、exec、子代理、侧边对话与非用户来源不加；从归档恢复的旧会话不加", async (t) => {
-  const { codexHome, service, ids } = await fixture(t);
+  const { codexHome, service, discovery, ids } = await fixture(t);
   await service.applyConfig(autoAddConfig());
-  await service.autoAdd.start();
+  await discovery().start();
   for (const meta of [
     { ...DESKTOP, originator: "codex-tui" },
     { ...DESKTOP, source: "exec" },
@@ -135,30 +150,30 @@ test("自动加入：终端、exec、子代理、侧边对话与非用户来源�
   const directory = join(codexHome, "sessions", String(today.getFullYear()), pad(today.getMonth() + 1), pad(today.getDate()));
   await mkdir(directory, { recursive: true });
   await writeFile(join(directory, `rollout-x-${old}.jsonl`), `${JSON.stringify({ type: "session_meta", payload: { id: old, ...DESKTOP } })}\n`);
-  await service.autoAdd.scanOnce();
+  await discovery().scanOnce();
   assert.deepEqual(await ids(), []);
 });
 
 test("自动加入：第一行没写完时下一轮再读；移出看板后不再加回", async (t) => {
-  const { codexHome, service, ids, call } = await fixture(t);
+  const { codexHome, service, discovery, ids, call } = await fixture(t);
   await service.applyConfig(autoAddConfig());
-  await service.autoAdd.start();
+  await discovery().start();
   const id = idAt(Date.now());
   const path = await writeSession(codexHome, id, DESKTOP, { raw: `{"type":"session_meta","payload":{"id":"${id}"` });
-  await service.autoAdd.scanOnce();
+  await discovery().scanOnce();
   assert.deepEqual(await ids(), []);
   await writeSession(codexHome, id);
-  await service.autoAdd.scanOnce();
+  await discovery().scanOnce();
   assert.deepEqual(await ids(), [id]);
   await call("remove", { threadId: id });
   await writeFile(path, `${await readFile(path, "utf8")}{"type":"event_msg"}\n`);
-  await service.autoAdd.scanOnce();
+  await discovery().scanOnce();
   assert.deepEqual(await ids(), [], "处理过的文件不再处理");
   // 手动加过的会话也不重复加入。
   await call("add", { threadId: id });
   const other = idAt(Date.now());
   await writeSession(codexHome, other);
-  await service.autoAdd.scanOnce();
+  await discovery().scanOnce();
   assert.deepEqual(await ids(), [other, id]);
 });
 
@@ -167,9 +182,9 @@ test("自动加入：一直读不出第一行的文件 30 秒后放弃", async (
   const added = [];
   const reads = [];
   const files = ["a"];
-  const watcher = createSessionWatcher({
+  const watcher = createSessionDiscovery({
     now: () => now, intervalMs: 60_000, logger: { warn() {} }, onSession: ({ threadId }) => added.push(threadId),
-    codexSessions: { recentRollouts: async () => [...files], sessionMeta: async (path) => { reads.push(path); return null; } }
+    listRecentUserSessions: fakeListing({ files: () => files, sessionMeta: async (path) => { reads.push(path); return null; } })
   });
   await watcher.scanOnce();
   files.push("b");
@@ -189,12 +204,12 @@ test("自动加入：目录一时读不出来时这一轮作废，已处理过�
   const warnings = [];
   let files = [];
   let failure = null;
-  const watcher = createSessionWatcher({
+  const watcher = createSessionDiscovery({
     intervalMs: 60_000, logger: { warn: (message) => warnings.push(message) }, onSession: ({ threadId }) => added.push(threadId),
-    codexSessions: {
-      recentRollouts: async () => { if (failure) throw failure; return [...files]; },
+    listRecentUserSessions: fakeListing({
+      files: async () => { if (failure) throw failure; return [...files]; },
       sessionMeta: async () => ({ id, ...DESKTOP })
-    }
+    })
   });
   await watcher.start();
   files = ["a"];
@@ -231,14 +246,18 @@ test("最近两天的会话记录：目录不存在或不是目录时为空，�
 });
 
 test("自动加入：看板满了跳过并记日志，不抛", async (t) => {
-  const { codexHome, service, taskBoard, ids, warnings } = await fixture(t);
+  const { codexHome, service, discovery, store, ids, warnings } = await fixture(t);
   const base = Date.now() - 3600_000;
-  await taskBoard.mutate(() => Array.from({ length: MAX_TASKS }, (_, index) => ({ threadId: idAt(base + index), addedAt: 1 })));
+  await store.transact((draft) => {
+    draft.tasks = Array.from({ length: MAX_TASKS }, (_, index) => ({ threadId: idAt(base + index), customName: null, suggestedName: null,
+      projectId: null, group: null, color: 0, pinned: false, addedAt: 1, seenAt: 1, archivedAt: null }));
+    return { changed: true };
+  });
   await service.applyConfig(autoAddConfig());
-  await service.autoAdd.start();
+  await discovery().start();
   const id = idAt(Date.now());
   await writeSession(codexHome, id);
-  await service.autoAdd.scanOnce();
+  await discovery().scanOnce();
   const now = await ids();
   assert.equal(now.length, MAX_TASKS);
   assert.equal(now.includes(id), false);
@@ -247,32 +266,32 @@ test("自动加入：看板满了跳过并记日志，不抛", async (t) => {
 
 test("自动加入：开关关闭、任务看板或 Companion 停用、服务销毁时停止；与「长任务先列计划」互不影响", async (t) => {
   const planned = [];
-  const { service } = await fixture(t, { planHint: { set: async (value) => { planned.push(value); } } });
+  const { service, discovery } = await fixture(t, { planHint: { create: () => ({ set: async (value) => { planned.push(value); } }) } });
   await service.applyConfig(autoAddConfig(true, { cards: { tasks: { enabled: true, settings: { autoAdd: true, planHint: true } } } }));
-  assert.equal(service.autoAdd.running, true, "planHint 生效时也启动");
+  assert.equal(discovery().running, true, "planHint 生效时也启动");
   assert.deepEqual(planned, [true]);
   await service.applyConfig(autoAddConfig(false));
-  assert.equal(service.autoAdd.running, false);
+  assert.equal(discovery().running, false);
   await service.applyConfig(autoAddConfig());
-  assert.equal(service.autoAdd.running, true);
+  assert.equal(discovery().running, true);
   await service.applyConfig({ enabled: true, cards: { tasks: { enabled: false, settings: { autoAdd: true } } } });
-  assert.equal(service.autoAdd.running, false);
+  assert.equal(discovery().running, false);
   await service.applyConfig(autoAddConfig(true, { enabled: false }));
-  assert.equal(service.autoAdd.running, false);
+  assert.equal(discovery().running, false);
   await service.applyConfig({ enabled: true, cards: {} });
-  assert.equal(service.autoAdd.running, false, "缺省关闭");
+  assert.equal(discovery().running, false, "缺省关闭");
   await service.applyConfig(autoAddConfig());
   service.dispose();
-  assert.equal(service.autoAdd.running, false);
+  assert.equal(discovery().running, false);
 });
 
 test("自动加入：定时扫描，停止后不再扫描", async () => {
   const timers = [];
   let listed = 0;
-  const watcher = createSessionWatcher({
+  const watcher = createSessionDiscovery({
     intervalMs: 50, logger: { warn() {} }, onSession() {},
     setTimer: (fn, ms) => { const timer = { fn, ms, cancelled: false }; timers.push(timer); return () => { timer.cancelled = true; }; },
-    codexSessions: { recentRollouts: async () => { listed += 1; return []; }, sessionMeta: async () => null }
+    listRecentUserSessions: fakeListing({ files: async () => { listed += 1; return []; }, sessionMeta: async () => null })
   });
   await watcher.start();
   await watcher.start();
@@ -289,7 +308,8 @@ test("自动加入：定时扫描，停止后不再扫描", async () => {
 });
 
 test("最近打开：移到最前、去重、限长，已在最前不写盘；参数严格校验；文件损坏回退为空", async (t) => {
-  const { call, recentStorage, dir } = await fixture(t);
+  const { call, store, dir } = await fixture(t);
+  const recentStorage = { path: store.paths.recent, visit: (id) => store.visit(id) };
   const [a, b] = [idAt(Date.now()), idAt(Date.now())];
   assert.deepEqual(await call("recent"), { recent: [] });
   assert.deepEqual(await call("visit", { threadId: a }), { recent: [a] });
@@ -314,11 +334,12 @@ test("最近打开：移到最前、去重、限长，已在最前不写盘；�
   assert.deepEqual(await call("recent"), { recent: [] });
   await writeFile(recentStorage.path, JSON.stringify({ recent: [a, a, "bad id", 3, b] }));
   assert.deepEqual(await call("recent"), { recent: [a, b] });
-  assert.equal((await stat(join(dir, "task-board.json")).catch(() => null)), null, "不碰看板文件");
+  assert.equal((await stat(store.paths.board).catch(() => null)), null, "不碰看板文件");
+  assert.equal(dir.length > 0, true);
 });
 
 test("看板里没存项目 id 的任务按 Codex 当前的项目分配补上，只补返回值", async (t) => {
-  const { codexHome, call, taskBoard } = await fixture(t);
+  const { codexHome, call, store } = await fixture(t);
   const id = idAt(Date.now());
   const client = "55df1b41-eb1f-4317-a606-7543ae182ba0";
   await call("add", { threadId: id, title: "一" });
@@ -329,7 +350,7 @@ test("看板里没存项目 id 的任务按 Codex 当前的项目分配补上，
     "thread-project-assignments": { [client]: { projectId: "proj-1" }, "bad id": { projectId: "x" }, [idAt(Date.now())]: { projectId: 3 } }
   }));
   assert.equal((await call("list")).tasks[0].projectId, "proj-1");
-  assert.equal((await taskBoard.load()).tasks[0].projectId, null, "不写盘");
+  assert.equal((await store.read()).tasks[0].projectId, null, "不写盘");
   await call("remove", { threadId: id });
   await call("add", { threadId: id, projectId: "/repo" });
   assert.equal((await call("list")).tasks[0].projectId, "/repo", "已存的项目 id 优先");
@@ -342,10 +363,10 @@ test("自动加入：加入看板失败时下一轮重试，连续 30 秒仍失�
   const warnings = [];
   const files = [];
   const id = idAt(now);
-  const watcher = createSessionWatcher({
+  const watcher = createSessionDiscovery({
     now: () => now, intervalMs: 60_000, logger: { warn: (message) => warnings.push(message) },
     onSession: ({ threadId }) => { if (fail) throw new Error("EIO"); added.push(threadId); },
-    codexSessions: { recentRollouts: async () => [...files], sessionMeta: async () => ({ id, ...DESKTOP }) }
+    listRecentUserSessions: fakeListing({ files: () => files, sessionMeta: async () => ({ id, ...DESKTOP }) })
   });
   await watcher.start();
   files.push("a");
@@ -360,9 +381,9 @@ test("自动加入：加入看板失败时下一轮重试，连续 30 秒仍失�
   // 一直失败的 30 秒后放弃，不再反复尝试。
   fail = true;
   let tries = 0;
-  const stuck = createSessionWatcher({
+  const stuck = createSessionDiscovery({
     now: () => now, intervalMs: 60_000, logger: { warn() {} }, onSession: () => { tries += 1; throw new Error("EIO"); },
-    codexSessions: { recentRollouts: async () => [...files], sessionMeta: async () => ({ id, ...DESKTOP }) }
+    listRecentUserSessions: fakeListing({ files: () => files, sessionMeta: async () => ({ id, ...DESKTOP }) })
   });
   files.length = 0;
   await stuck.start();
@@ -377,21 +398,24 @@ test("自动加入：加入看板失败时下一轮重试，连续 30 秒仍失�
 });
 
 test("同一会话先用客户端临时 id 手动加入、又被自动加入用真实 id 加了一次：绑定出现后只留先加入的那条", async (t) => {
-  const { codexHome, call, ids, service, taskBoard } = await fixture(t);
+  const { codexHome, call, ids, service, discovery, store } = await fixture(t);
   const client = "55df1b41-eb1f-4317-a606-7543ae182ba0";
   const real = idAt(Date.now() + 1000);
   await call("add", { threadId: client, title: "手动加入的", projectId: "proj-1" });
   await service.applyConfig(autoAddConfig());
-  await service.autoAdd.scanOnce();
+  await discovery().scanOnce();
   // 会话记录先出现，绑定还没写：自动加入认不出是同一个会话。
   await writeSession(codexHome, real);
-  await service.autoAdd.scanOnce();
+  await discovery().scanOnce();
   assert.deepEqual(await ids(), [real, client]);
   await writeFile(join(codexHome, ".codex-global-state.json"), JSON.stringify({ "client-thread-bindings-v1": { [`client-new-thread:${client}`]: real } }));
   const listed = await call("list");
   assert.deepEqual(listed.tasks.map((task) => [task.threadId, task.suggestedName, task.projectId]), [[client, "手动加入的", "proj-1"]], "留下先加入的，名字和项目不丢");
-  assert.deepEqual(await ids(), [client], "多的那条从看板文件删掉");
-  const revision = (await taskBoard.load()).revision;
+  assert.deepEqual(await ids(), [real, client], "list 是只读的：重复条目只在视图里合并");
+  await call("reconcile");
+  assert.deepEqual(await ids(), [client], "归并事务把多的那条从看板文件删掉");
+  const revision = (await store.read()).revision;
   await call("list");
-  assert.equal((await taskBoard.load()).revision, revision, "没有重复时不写盘");
+  await call("reconcile");
+  assert.equal((await store.read()).revision, revision, "没有重复时不写盘");
 });

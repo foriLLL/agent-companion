@@ -1,5 +1,5 @@
-// 新会话自动加入看板：定期经宿主适配器提供的 listRecentUserSessions() 获取近期用户新开的会话，
-// 首次只取基线，之后将新出现的会话交给 onSession 加入看板。
+// 新会话自动发现：定期经宿主数据源的 listRecentUserSessions() 获取近期用户新开的会话，
+// 首次只取基线，之后将新出现的会话交给 onSession（控制面据此加入看板，并尊重手动移除留下的 suppression）。
 // - 启动后第一轮只取基线：已有的条目全部记为已知，不加；
 // - 处理过的条目（无论收不收）都记为已知，所以用户把自动加入的任务移出后不会被再加回来；
 // - 元数据暂未就绪（ready: false）时本轮不记，下轮再读；连续 GIVE_UP_MS 仍读不出来就放弃；加入看板失败同样重试到 GIVE_UP_MS；
@@ -9,9 +9,7 @@ export const AUTO_ADD_INTERVAL_MS = 2000;
 const GIVE_UP_MS = 30_000;
 const GRACE_MS = 10 * 60_000;
 
-export function createSessionWatcher({
-  sessions,
-  codexSessions,
+export function createSessionDiscovery({
   listRecentUserSessions,
   onSession,
   isValidId = (id) => typeof id === "string" && id !== "",
@@ -20,12 +18,7 @@ export function createSessionWatcher({
   logger = console,
   setTimer = (fn, ms) => { const timer = setTimeout(fn, ms); timer.unref?.(); return () => clearTimeout(timer); }
 }) {
-  const source = sessions ?? codexSessions;
-  const listEntries = typeof listRecentUserSessions === "function"
-    ? listRecentUserSessions
-    : typeof source?.listRecentUserSessions === "function"
-      ? (options) => source.listRecentUserSessions(options)
-      : null;
+  if (typeof listRecentUserSessions !== "function") throw new TypeError("新会话发现需要数据源提供 listRecentUserSessions");
 
   let running = false;
   let startedAt = 0;
@@ -36,34 +29,10 @@ export function createSessionWatcher({
   let ready = Promise.resolve();
   let generation = 0;
 
-  // 兼容旧测试替身（仅提供 recentRollouts / sessionMeta，不提供 listRecentUserSessions）。
-  async function legacyListEntries({ skipKeys, baselineOnly }) {
-    const keys = await source.recentRollouts();
-    if (baselineOnly) return keys.map((key) => ({ key, known: true, ready: true, id: null, createdAt: null }));
-    const entries = [];
-    for (const key of keys) {
-      if (skipKeys?.has(key)) {
-        entries.push({ key, known: true, ready: true, id: null, createdAt: null });
-        continue;
-      }
-      const meta = await source.sessionMeta(key).catch(() => null);
-      if (!meta) {
-        entries.push({ key, ready: false, id: null, createdAt: null });
-        continue;
-      }
-      const id = typeof meta.id === "string" ? meta.id : null;
-      const created = !id ? null : source.createdAt?.(meta) ?? null;
-      const userSession = source.isUserSession ? source.isUserSession(meta) : true;
-      entries.push({ key, ready: true, id: userSession ? id : null, createdAt: created });
-    }
-    return entries;
-  }
-
   // 每一轮记下开始时的 generation；中途被停止（或停止后又重新开始）就放弃本轮，不动新一轮的状态。
   async function scan() {
     const run = generation;
-    const reader = listEntries ?? legacyListEntries;
-    const entries = await reader({ skipKeys: known, baselineOnly: !known });
+    const entries = await listRecentUserSessions({ skipKeys: known, baselineOnly: !known });
     if (run !== generation) return;
     if (!known) {
       known = new Set(entries.map((entry) => entry.key));
@@ -92,7 +61,7 @@ export function createSessionWatcher({
         continue;
       }
       try {
-        await onSession({ threadId: id });
+        await onSession({ threadId: id, key });
         failing.delete(key);
       } catch (error) {
         // 加入失败（例如看板文件一时写不进去）：先不算处理过，下轮再试；连续 GIVE_UP_MS 仍失败才放弃。只在第一次记日志。

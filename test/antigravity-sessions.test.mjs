@@ -4,8 +4,8 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { AntigravitySessions, decodeSummary, describeAntigravityTool, parseAntigravityTrace, querySqlite } from "../src/antigravity-sessions.mjs";
-import { createSessionWatcher } from "../cards/tasks/task-auto-add.mjs";
-import { defaultTaskBoardPath, defaultTaskRecentPath } from "../cards/tasks/task-board-storage.mjs";
+import { createSessionDiscovery } from "../src/core/board/discovery.mjs";
+import { boardPaths } from "../src/core/board/store.mjs";
 
 // ---------- 最小 protobuf 编码器（只为造测试数据） ----------
 const varint = (value) => {
@@ -192,7 +192,8 @@ test("自动加入：只收 Hub 里新开的顶层会话，按摘要里的创建
   try {
     const added = [];
     let clock = T0;
-    const watcher = createSessionWatcher({ codexSessions: sessions, now: () => clock, onSession: async ({ threadId }) => { added.push(threadId); }, setTimer: () => () => {} });
+    const watcher = createSessionDiscovery({ listRecentUserSessions: (options) => sessions.listRecentUserSessions(options), now: () => clock,
+      onSession: async ({ threadId }) => { added.push(threadId); }, setTimer: () => () => {} });
     await watcher.start();
     rows = [...rows,
       row(OTHER, msg(field(5, 2), field(7, time(T0 + 1000)))),
@@ -217,42 +218,42 @@ test("sqlite 只读打不开 WAL 库时退回 immutable 快照读", async () => 
   await assert.rejects(querySqlite("/x.db", "SELECT 1", { execFileImpl: async () => { throw new Error("syntax error"); }, binary: "sqlite3" }), /syntax error/);
 });
 
-test("看板文件按宿主分开，Codex 沿用原文件名", () => {
-  assert.match(defaultTaskBoardPath("/home/me"), /task-board\.json$/);
-  assert.match(defaultTaskBoardPath("/home/me", "codex"), /task-board\.json$/);
-  assert.match(defaultTaskBoardPath("/home/me", "antigravity"), /task-board-antigravity\.json$/);
-  assert.match(defaultTaskRecentPath("/home/me", "antigravity"), /task-recent-antigravity\.json$/);
+test("看板文件按宿主分开，Codex 沿用原文件名（v1 原文件只读，v2 在旁边）", async () => {
+  const { requireHost } = await import("../src/adapters/index.mjs");
+  const codex = boardPaths({ dataDir: "/data", storageSuffix: requireHost("codex").storageSuffix });
+  const agy = boardPaths({ dataDir: "/data", storageSuffix: requireHost("antigravity").storageSuffix });
+  assert.match(codex.legacy, /[\\/]task-board\.json$/);
+  assert.match(codex.board, /[\\/]task-board\.v2\.json$/);
+  assert.match(agy.board, /task-board-antigravity\.v2\.json$/);
+  assert.match(agy.recent, /task-recent-antigravity\.json$/);
 });
 
 test("Antigravity 宿主的任务服务：不碰 Codex 计划提示，深链打开给出提示", async () => {
   const { createService } = await import("../cards/tasks/service.mjs");
   const { AntigravitySessions: Sessions } = await import("../src/antigravity-sessions.mjs");
+  const { createCardApi, createHostApi } = await import("../src/platform/services/card-api.mjs");
+  const { CARD_MANIFESTS } = await import("../src/card-registry.mjs");
   const dir = await mkdtemp(path.join(os.tmpdir(), "agy-tasks-"));
+  const hostApi = createHostApi({ host: "antigravity", dataDir: dir, sessionsFactory: () => new Sessions({ dataDir: dir, query: async () => [] }) });
   try {
-    const { TaskBoardStorage, TaskRecentStorage } = await import("../cards/tasks/task-board-storage.mjs");
-    const { createHostApi } = await import("../src/platform/services/card-api.mjs");
-    const hostApi = createHostApi({ host: "antigravity", sessionsFactory: () => new Sessions({ dataDir: dir, query: async () => [] }) });
     assert.ok(hostApi.sessions.source instanceof Sessions);
     assert.equal(hostApi.host, "antigravity");
     assert.equal(hostApi.planHint, undefined, "Antigravity 不具备 planHint 能力");
-    let hintCalls = 0;
-    const service = createService({
-      host: hostApi.host,
-      hostInfo: hostApi.hostInfo,
-      taskBoard: new TaskBoardStorage({ path: path.join(dir, "board.json") }),
-      recentStorage: new TaskRecentStorage({ path: path.join(dir, "recent.json") }),
-      codexSessions: new Sessions({ dataDir: dir, query: async () => [] }),
-      planHint: { async set() { hintCalls += 1; } }
-    });
+    // 任务卡片经 Card API v2 只拿到 board（以及宿主支持时的 planHint）。
+    const api = createCardApi({ manifest: CARD_MANIFESTS.find((manifest) => manifest.id === "tasks"), hostApi });
+    assert.ok(api.board);
+    assert.equal(api.planHint, undefined);
+    assert.equal(api.sessions, undefined, "v2 卡片拿不到未声明的会话数据源");
+    const service = createService(api);
     await service.applyConfig({ cards: { tasks: { enabled: true, settings: { planHint: true } } } });
-    assert.equal(hintCalls, 0);
     await assert.rejects(service.methods.open({ threadId: ID }, {}), (error) => error.code === "UNSUPPORTED");
     const added = await service.methods.add({ threadId: ID }, {});
     assert.equal(added.tasks[0].status, "missing");
+    assert.equal(added.hostId, "antigravity");
+    assert.match(api.board.paths.board, /task-board-antigravity\.v2\.json$/);
     service.dispose();
-    // 平台按宿主提供数据源与打开方式：Antigravity 宿主拿到 AntigravitySessions，打开会话给出提示。
-    const fallback = createService({ host: hostApi.host, hostInfo: hostApi.hostInfo, sessions: hostApi.sessions, taskBoard: new TaskBoardStorage({ path: path.join(dir, "b2.json") }), recentStorage: new TaskRecentStorage({ path: path.join(dir, "r2.json") }) });
-    await assert.rejects(fallback.methods.open({ threadId: ID }, {}), (error) => error.code === "UNSUPPORTED");
-    fallback.dispose();
-  } finally { await rm(dir, { recursive: true, force: true }); }
+  } finally {
+    hostApi.dispose();
+    await rm(dir, { recursive: true, force: true });
+  }
 });

@@ -22,7 +22,9 @@ Antigravity（预览，macOS / Windows）与 T3 Code 和 Codex 走同一条桌�
 - `src/core/` — 纯平台底座，只依赖自身与 `node:` 内置模块（`test/core-import-boundaries.test.mjs` 检查）：
   `capabilities.mjs` 能力词汇与能力↔实现一致性、`host-contract.mjs` 宿主描述符与注册表、
   `host-runtime.mjs` `Map<hostId, HostRuntime>` 生命周期编排、`runtime-state.mjs` 按 `hosts[hostId]` 隔离的运行状态与串行写入器、
-  `fs/` 跨进程文件锁与原子替换、`board/` 任务看板契约（`contracts.mjs`）与跨进程事务存储（`store.mjs`）
+  `fs/` 跨进程文件锁与原子替换、`board/` 任务看板（`contracts.mjs` 契约、`store.mjs` 跨进程事务存储、`controller.mjs` 唯一业务入口、
+  `projection.mjs` 视图投影、`watch.mjs` 每宿主一个 BoardWatchHub、`discovery.mjs` 新会话发现、`actions.mjs` 看板动作）、
+  `actions/` Card Action 协议（卡片按统一 Schema 声明向 Agent 暴露的只读 / 写动作）
 - `src/adapters/` — 宿主适配器（`index.mjs` Node 注册表、`renderer.mjs` 渲染端注册表、`codex/` `antigravity/` `t3-code/`），
   `shared/desktop/` 是三个桌面宿主共用的进程层：`snapshot.mjs` 统一 `DesktopSnapshot`、`controller.mjs` 自动重开状态机、
   `host-supervisor.mjs` 监管器、`host-driver.mjs` 按适配器字段（`desktop.*`）组装的 HostDriver、`native-bridge.mjs` 原生助手、
@@ -134,8 +136,10 @@ Codex 每次升级都可能改掉类名、data 属性、DOM 层级和打包方�
   入口不丢、关闭后原样恢复。
 - **按宿主区分**：宿主描述符上的 `isAppTarget` / `filterMainTargets` 决定 CDP 注入哪些页面（`src/transports/cdp/targets.mjs`），
   渲染入口 `entry.mjs` 从 `src/adapters/renderer.mjs` 取宿主条目交给 `card-runtime.mjs`（运行时与 Shell 不认识任何宿主，
-  宿主模态遮罩经适配器 `isModalOpen()`，主题只走 `--cc-*` 变量），任务服务按 `host` 依赖选数据源
-  （`CodexSessions` / `AntigravitySessions`，接口相同）和看板文件。只对某个宿主有意义的卡片在 manifest 里写 `hosts`。
+  宿主模态遮罩经适配器 `isModalOpen()`，主题只走 `--cc-*` 变量），任务看板的业务全部在
+  `src/core/board/controller.mjs`（TaskBoardController，经 Card API v2 的 `api.board` 交给任务卡片，CLI `agent-companion board` 用同一个），
+  数据源按宿主适配器的 `createSessions` 选（`CodexSessions` / `AntigravitySessions` / `T3CodeSessions`，接口相同），看板文件按 `storageSuffix` 分开；
+  读操作（list / get / sessions / watch / trace）不写盘，宿主归档与重复条目的归并走独立的 `reconcile` 事务。只对某个宿主有意义的卡片在 manifest 里写 `hosts`。
   Antigravity 的锚点先认 `[data-testid="toggle-overview-panel"]`，找不到（如新建会话页）再退到右上角标题栏最右侧的原生图标按钮（`titlebar-trailing`），都找不到时退到右上角自有悬浮按钮（避开右下角发送按钮）；
   侧栏任务色标记先认 `[data-sidebar-row-id] [data-cascade-id]`（正文区的对话容器也带 `data-cascade-id`，不能单用），
   再退到 `/c/<id>` 链接所在、高度像一行的元素；

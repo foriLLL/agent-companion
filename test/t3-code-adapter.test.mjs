@@ -6,7 +6,7 @@ import { join } from "node:path";
 import test from "node:test";
 import { DatabaseSync } from "node:sqlite";
 import { createService as createUsageService } from "../cards/usage/service.mjs";
-import { defaultTaskBoardPath, defaultTaskRecentPath } from "../cards/tasks/task-board-storage.mjs";
+import { boardPaths } from "../src/core/board/store.mjs";
 import { normalizeCodexRateLimits as reexportedNormalize } from "../cards/usage/codex-usage.mjs";
 import { normalizeCodexRateLimits as platformNormalize } from "../src/platform/usage/codex-usage.mjs";
 import { getHost, hasHost } from "../src/adapters/index.mjs";
@@ -39,6 +39,7 @@ import { createCardRuntime } from "../src/renderer/runtime/card-runtime.mjs";
 import { createCardShell } from "../src/renderer/shell/card-shell.mjs";
 import { createRpcClient } from "../src/renderer/platform/rpc-client.mjs";
 import { requireRendererHost } from "../src/adapters/renderer.mjs";
+import { normalizeSessionTrace } from "../src/core/board/contracts.mjs";
 
 const turn = () => new Promise((resolve) => setImmediate(resolve));
 
@@ -372,6 +373,21 @@ test("T3CodeSessions 完整 SQLite fixture：线程/项目/状态/计划/含子�
   assert.notEqual(st1, st2);
   assert.equal((await sessions.titles()).get(ids.mainId), "新标题");
 
+  // 等长的计划内容修改（「实现 sessions」→「实现 SESSIONS」）：指纹与 Trace 签名都必须变化，不能用长度充当内容版本。
+  const traceBefore = normalizeSessionTrace(await sessions.trace(ids.mainId), { threadId: ids.mainId, plan: await sessions.plan(ids.mainId) });
+  const fpBefore = await sessions.fingerprint([ids.mainId]);
+  const db3 = new DatabaseSync(dbPath);
+  const { payload_json: payload } = db3.prepare("SELECT payload_json FROM orchestration_v2_projection_plans WHERE plan_id = 'plan-1'").get();
+  const edited = payload.replace("实现 sessions", "实现 SESSIONS");
+  assert.equal(Buffer.byteLength(edited), Buffer.byteLength(payload));
+  db3.prepare("UPDATE orchestration_v2_projection_plans SET payload_json = ? WHERE plan_id = 'plan-1'").run(edited);
+  db3.close();
+  const fpAfter = await sessions.fingerprint([ids.mainId]);
+  const traceAfter = normalizeSessionTrace(await sessions.trace(ids.mainId), { threadId: ids.mainId, plan: await sessions.plan(ids.mainId) });
+  assert.notEqual(fpAfter, fpBefore, "等长计划修改改变指纹");
+  assert.notEqual(traceAfter.sig, traceBefore.sig, "等长计划修改改变 Trace 签名");
+  assert.ok(traceAfter.plan.steps.some((step) => step.text === "实现 SESSIONS"));
+
   // 缺失库 / 空库容错
   const emptyDbPath = join(dir, "empty.sqlite");
   const emptyDb = new DatabaseSync(emptyDbPath);
@@ -417,9 +433,9 @@ test("T3 Code 额度适配：读取非敏感 settings.json 并经统一 Normaliz
   assert.equal(typeof codexHostApi.codex.inspectProxy, "function");
   assert.equal(typeof codexHostApi.codex.launchEnvironment, "function");
   assert.equal(typeof codexHostApi.codex.createPlanHint, "function");
-  assert.match(defaultTaskBoardPath("/home/me", "codex"), /task-board\.json$/);
-  assert.match(defaultTaskRecentPath("/home/me", "codex"), /task-recent\.json$/);
-  assert.match(defaultTaskBoardPath("/home/me", hostApi.hostInfo), /task-board-t3-code\.json$/);
+  assert.match(boardPaths({ dataDir: "/data", storageSuffix: codexHostApi.hostInfo.storageSuffix }).legacy, /[\\/]task-board\.json$/);
+  assert.match(boardPaths({ dataDir: "/data", storageSuffix: codexHostApi.hostInfo.storageSuffix }).recent, /[\\/]task-recent\.json$/);
+  assert.match(boardPaths({ dataDir: "/data", storageSuffix: hostApi.hostInfo.storageSuffix }).board, /task-board-t3-code\.v2\.json$/);
   assert.equal(reexportedNormalize, platformNormalize, "cards/usage/codex-usage.mjs 应为平台层薄 re-export");
 
   // 通过 cards/usage/service.mjs 零硬编码桥接到 T3 Code 额度服务

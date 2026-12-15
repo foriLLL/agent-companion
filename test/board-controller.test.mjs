@@ -1,0 +1,258 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { chmod, readdir, readFile, stat, writeFile } from "node:fs/promises";
+import { join } from "node:path";
+import { normalizeActivity, normalizeSessionTrace, normalizeTaskPlan, traceSignature } from "../src/core/board/contracts.mjs";
+import { BOARD_FILE_LIMIT, MAX_ACTIVE_TASKS, MAX_ARCHIVED_TASKS } from "../src/core/board/store.mjs";
+import { assertMode } from "./helpers/permissions.mjs";
+import { createTestBoard, tempDir } from "./helpers/board.mjs";
+
+const A = "01a18216-3b02-7db0-b394-9543cce4d535";
+const B = "01a16ee9-4db8-79e2-87a3-af994b758350";
+const C = "01a10000-0000-7000-8000-00000000000c";
+
+/** 可控的内存会话数据源：状态、计划、标题与指纹都由测试直接改。 */
+function fakeSource() {
+  const sessions = new Map();
+  const source = {
+    sessions,
+    set(id, value) { sessions.set(id, { status: "idle", updatedAt: 1000, turnAt: 1000, activity: null, summary: null, plan: null, title: null, ...sessions.get(id), ...value }); },
+    async canonicalId(id) { return id; },
+    async aliases() { return []; },
+    async projectOf(id) { return sessions.get(id)?.projectId ?? null; },
+    async titles() { return new Map([...sessions].filter(([, value]) => value.title).map(([id, value]) => [id, value.title])); },
+    async status(id) {
+      const value = sessions.get(id);
+      if (value?.fail) throw Object.assign(new Error("disk busy"), { code: "EBUSY" });
+      return value ? { status: value.status, updatedAt: value.updatedAt, turnAt: value.turnAt, activity: value.activity, summary: value.summary } : { status: "missing" };
+    },
+    async plan(id) { return sessions.get(id)?.plan ?? null; },
+    async trace() { return { model: "m", contextWindow: 1000, turns: [{ start: 1000, end: 2000, status: "completed", segments: [{ kind: "tool", lane: "shell", start: 1000, end: 1500, label: "npm test" }] }] }; },
+    async stamp(id) { return JSON.stringify(sessions.get(id) ?? null); },
+    async fingerprint(ids) { return JSON.stringify(ids.map((id) => sessions.get(id) ?? null)); },
+    async listRecentUserSessions() { return []; }
+  };
+  return source;
+}
+
+async function fixture(t, options = {}) {
+  const dataDir = await tempDir(t);
+  const source = fakeSource();
+  for (const id of [A, B, C]) source.set(id, {});
+  const board = createTestBoard(t, { dataDir, source, ...options });
+  return { dataDir, source, ...board };
+}
+
+async function filesIn(dir) {
+  return (await readdir(dir)).sort();
+}
+
+test("v1 看板：读取只在内存迁移、零写盘；首次有效写入在锁内迁移到 v2 并冻结一份 v1 备份，v1 原文件不动", async (t) => {
+  const { dataDir, controller, paths } = await fixture(t);
+  const v1 = { version: 1, revision: 7, tasks: [
+    { threadId: A, suggestedName: "旧任务", customName: "改过名", color: 3, projectId: "/repo", addedAt: 10, seenAt: 20, keepArchived: true },
+    { threadId: "bad id", color: 1 },
+    { threadId: B, color: 9, addedAt: 30 }
+  ] };
+  const v1Text = JSON.stringify(v1);
+  await writeFile(paths.legacy, v1Text);
+  const before = await filesIn(dataDir);
+  const listed = await controller.list();
+  assert.equal(listed.revision, 7, "沿用 v1 的 revision");
+  assert.deepEqual(listed.tasks.map((task) => [task.threadId, task.name, task.color, task.keepArchived === true]), [[A, "改过名", 3, true], [B, "未命名会话", 0, false]]);
+  await controller.get(A);
+  await controller.sessions();
+  assert.deepEqual(await filesIn(dataDir), before, "list / get / sessions 不写任何文件");
+
+  const result = await controller.mutate({ type: "pin", threadId: A });
+  assert.equal(result.revision, 8);
+  const saved = JSON.parse(await readFile(paths.board, "utf8"));
+  assert.equal(saved.version, 2);
+  assert.equal(saved.tasks.find((task) => task.threadId === A).pinned, true);
+  assert.equal(await readFile(paths.backup, "utf8"), v1Text, "冻结备份是迁移前的原文");
+  assert.equal(await readFile(paths.legacy, "utf8"), v1Text, "旧版本写入器只会碰 v1 文件，v2 数据不受影响");
+  assertMode(await stat(paths.board), 0o600);
+  assertMode(await stat(paths.backup), 0o600);
+  // 之后 v1 文件再被旧版本改写也不影响 v2。
+  await writeFile(paths.legacy, JSON.stringify({ version: 1, revision: 99, tasks: [] }));
+  assert.equal((await controller.list()).revision, 8);
+  await controller.mutate({ type: "pin", threadId: A, pinned: false });
+  assert.equal(await readFile(paths.backup, "utf8"), v1Text, "备份只在第一次迁移时写");
+});
+
+test("损坏、未知新版本、超过 1 MiB 与权限异常一律 BOARD_CORRUPT 拒写，文件保持原样", async (t) => {
+  const { controller, paths } = await fixture(t);
+  const cases = [
+    ["{broken", "不是有效 JSON"],
+    [JSON.stringify({ version: 3, revision: 1, tasks: [] }), "更新版本"],
+    [JSON.stringify({ version: 2, revision: 1, tasks: [{ threadId: A }] }), "无效条目"],
+    [JSON.stringify({ version: 2, revision: -1, tasks: [] }), "revision"],
+    [`${" ".repeat(BOARD_FILE_LIMIT)}{}`, "1 MiB"]
+  ];
+  for (const [text, reason] of cases) {
+    await writeFile(paths.board, text);
+    await assert.rejects(controller.list(), (error) => error.code === "BOARD_CORRUPT" && error.message.includes(reason), reason);
+    await assert.rejects(controller.mutate({ type: "add", threadId: A }), { code: "BOARD_CORRUPT" });
+    assert.equal(await readFile(paths.board, "utf8"), text, `${reason}：拒写`);
+  }
+  if (process.platform !== "win32" && process.getuid?.() !== 0) {
+    await writeFile(paths.board, JSON.stringify({ version: 2, revision: 1, tasks: [] }));
+    await chmod(paths.board, 0o000);
+    t.after(() => chmod(paths.board, 0o600).catch(() => {}));
+    await assert.rejects(controller.mutate({ type: "add", threadId: A }), (error) => error.code === "BOARD_CORRUPT" && /权限/.test(error.message));
+  }
+});
+
+test("容量上限：活跃 100、归档 500，超限明确报错、零写入（不静默截断）", async (t) => {
+  const { controller, store } = await fixture(t);
+  const record = (index, archivedAt = null) => ({ threadId: `01a10000-0000-7000-8000-${String(index).padStart(12, "0")}`, customName: null, suggestedName: null,
+    projectId: null, group: null, color: 0, pinned: false, addedAt: 1, seenAt: 1, archivedAt });
+  await store.transact((draft) => { draft.tasks = Array.from({ length: MAX_ACTIVE_TASKS }, (_, index) => record(index)); return { changed: true }; });
+  await assert.rejects(controller.mutate({ type: "add", threadId: A }), { code: "TASK_BOARD_FULL" });
+  assert.equal((await store.read()).revision, 1);
+  await store.transact((draft) => {
+    draft.tasks = Array.from({ length: MAX_ARCHIVED_TASKS }, (_, index) => record(1000 + index, 5));
+    draft.tasks.push(record(5000));
+    return { changed: true };
+  });
+  await assert.rejects(controller.mutate({ type: "archive", threadId: record(5000).threadId }), { code: "ARCHIVE_FULL" });
+  assert.equal((await store.read()).tasks.at(-1).archivedAt, null);
+});
+
+test("全部写操作语义：add / rename(--reset) / group / color / pin / read / archive / unarchive / close / remove / restore", async (t) => {
+  let clock = 10_000;
+  const { controller, source, store } = await fixture(t, { now: () => clock });
+  source.set(A, { title: "宿主标题", turnAt: 9_000 });
+  let result = await controller.mutate({ type: "add", threadId: A, title: "加入时的标题" });
+  assert.deepEqual([result.added, result.revision], [true, 1]);
+  assert.equal((await controller.mutate({ type: "add", threadId: A })).changed, false, "重复加入不改动");
+  assert.equal((await controller.get(A)).task.name, "宿主标题");
+
+  await controller.mutate({ type: "rename", threadId: A, name: "  我的  任务 " });
+  assert.equal((await controller.get(A)).task.name, "我的 任务");
+  await controller.mutate({ type: "rename", threadId: A, name: null });
+  assert.equal((await controller.get(A)).task.name, "宿主标题", "reset 恢复宿主标题");
+
+  await controller.mutate({ type: "group", threadId: A, group: "本周交付" });
+  await controller.mutate({ type: "color", threadId: A, color: 6 });
+  await controller.mutate({ type: "pin", threadId: A });
+  await controller.mutate({ type: "add", threadId: B });
+  let view = await controller.list();
+  assert.deepEqual(view.tasks.map((task) => [task.threadId, task.pinned]), [[A, true], [B, false]], "置顶的任务排最前，与加入顺序无关");
+  assert.deepEqual([view.tasks[0].group, view.tasks[0].color], ["本周交付", 6]);
+  await assert.rejects(controller.mutate({ type: "color", threadId: A, color: 8 }), { code: "INVALID_ARGUMENT" });
+
+  // 已读水位：只往后推到最近已观察的回合。
+  source.set(A, { turnAt: 20_000 });
+  assert.equal((await controller.get(A)).task.unread, true);
+  await controller.mutate({ type: "read", threadId: A });
+  assert.equal((await controller.get(A)).task.unread, false);
+  assert.equal((await controller.mutate({ type: "read", threadId: A, at: 15_000 })).changed, false, "更早的已读时间不覆盖");
+
+  // 归档保留标题、分组、颜色与位置；unarchive 放回原处。
+  clock = 30_000;
+  await controller.mutate({ type: "archive", threadId: A });
+  view = await controller.list();
+  assert.deepEqual(view.tasks.map((task) => task.threadId), [B]);
+  assert.equal(view.archivedCount, 1);
+  const archived = (await controller.list({ archived: true })).tasks[0];
+  assert.deepEqual([archived.threadId, archived.archivedAt, archived.group, archived.color, archived.name], [A, 30_000, "本周交付", 6, "宿主标题"]);
+  await controller.mutate({ type: "unarchive", threadId: A });
+  assert.deepEqual((await controller.list()).tasks.map((task) => task.threadId), [A, B]);
+
+  // close = 已读 + 归档，原子完成（只增加一次 revision）。
+  source.set(B, { turnAt: 40_000 });
+  const revision = (await store.read()).revision;
+  result = await controller.mutate({ type: "close", threadId: B });
+  assert.equal(result.revision, revision + 1);
+  const closed = (await store.read()).tasks.find((task) => task.threadId === B);
+  assert.deepEqual([closed.seenAt, closed.archivedAt !== null], [40_000, true]);
+
+  // remove 留下撤销记录与 suppression；restore 按令牌放回原位置。
+  const removed = await controller.mutate({ type: "remove", threadId: A });
+  assert.equal(removed.removed.index, 1, "看板存储顺序（新加入在前），与置顶后的显示顺序无关");
+  assert.equal((await store.read()).suppressed.some((entry) => entry.threadId === A), true, "自动发现不再加回");
+  assert.equal((await controller.mutate({ type: "add", threadId: A, auto: true })).skipped, "suppressed");
+  await controller.mutate({ type: "restore", token: removed.removed.token });
+  const restored = await controller.get(A);
+  assert.deepEqual([restored.task.group, restored.task.color, restored.task.pinned], ["本周交付", 6, true]);
+  assert.equal((await store.read()).suppressed.some((entry) => entry.threadId === A), false);
+  await assert.rejects(controller.mutate({ type: "restore", token: removed.removed.token }), { code: "NOT_FOUND" });
+  await assert.rejects(controller.mutate({ type: "teleport" }), { code: "UNSUPPORTED" });
+});
+
+test("引用解析：完整 id、唯一前缀、--query；多候选报 AMBIGUOUS_TASK 并给出候选、零写入；--if-revision 冲突零写入", async (t) => {
+  const { controller, source, store } = await fixture(t);
+  source.set(A, { title: "重构播放器" });
+  source.set(B, { title: "重构看板" });
+  await controller.mutate({ type: "add", threadId: A });
+  await controller.mutate({ type: "add", threadId: B });
+  assert.equal((await controller.get("01a18216")).task.threadId, A, "唯一前缀");
+  await assert.rejects(controller.get("01a1"), (error) => error.code === "AMBIGUOUS_TASK" && error.candidates.length === 2);
+  await assert.rejects(controller.get(null, { query: "重构" }), { code: "AMBIGUOUS_TASK" });
+  assert.equal((await controller.get(null, { query: "看板" })).task.threadId, B);
+  await assert.rejects(controller.get("zzzzzzzz"), { code: "NOT_FOUND" });
+  await assert.rejects(controller.get("a/../b"), { code: "INVALID_ID" });
+  const revision = (await store.read()).revision;
+  await assert.rejects(controller.mutate({ type: "archive", query: "重构" }), { code: "AMBIGUOUS_TASK" });
+  await assert.rejects(controller.mutate({ type: "archive", threadId: A }, { ifRevision: revision - 1 }), { code: "REVISION_CONFLICT", revision });
+  assert.equal((await store.read()).revision, revision, "冲突与歧义都不写盘");
+  assert.equal((await controller.mutate({ type: "archive", threadId: A }, { ifRevision: revision })).revision, revision + 1);
+});
+
+test("等长计划内容修改：视图签名与 Trace 签名都变化；活动与计划同时给出、互不遮挡", async (t) => {
+  const { controller, source } = await fixture(t);
+  const plan = (text) => ({ steps: [{ text: "实现 descriptor", status: "completed" }, { text, status: "in_progress" }] });
+  source.set(A, { status: "running", activity: "运行 npm test", plan: plan("实现 sessions") });
+  await controller.mutate({ type: "add", threadId: A });
+  const before = await controller.list();
+  const traceBefore = await controller.trace(A);
+  assert.deepEqual(before.tasks[0].activity, { kind: "tool", label: "运行 npm test" });
+  assert.deepEqual([before.tasks[0].plan.active, before.tasks[0].plan.steps[1].text], [1, "实现 sessions"]);
+  source.set(A, { plan: plan("实现 SESSIONS") });
+  const after = await controller.list();
+  const traceAfter = await controller.trace(A);
+  assert.notEqual(after.sig, before.sig);
+  assert.notEqual(traceAfter.sig, traceBefore.sig);
+  assert.equal(after.revision, before.revision, "计划变化不是看板写入");
+  // Trace 签名排除动态 now，同内容两次读取签名一致。
+  assert.equal((await controller.trace(A)).sig, traceAfter.sig);
+});
+
+test("契约归一：计划上限与单个进行中、审批 / 输入等待优先、Trace 段数上限与截断标记", () => {
+  const many = normalizeTaskPlan({ steps: Array.from({ length: 80 }, (_, index) => ({ text: `${"步".repeat(300)}${index}`, status: "in_progress" })) });
+  assert.equal(many.total, 50);
+  assert.equal(many.steps[0].text.length, 200);
+  assert.equal(many.steps.filter((step) => step.status === "in_progress").length, 1);
+  assert.equal(normalizeTaskPlan({ steps: [] }), null);
+  assert.deepEqual(normalizeActivity("运行 npm test", "asking"), { kind: "waitingInput", label: "运行 npm test" });
+  assert.deepEqual(normalizeActivity("等待审批：git push", "asking").kind, "waitingApproval");
+  assert.deepEqual(normalizeActivity("在等你回答", "running").kind, "waitingInput");
+  assert.equal(normalizeActivity("运行 x", "missing"), null);
+  const segments = Array.from({ length: 2500 }, (_, index) => ({ lane: "shell", start: 1000 + index, end: 1001 + index, label: "x" }));
+  const trace = normalizeSessionTrace({ turns: [{ start: 1000, segments }] }, { threadId: A });
+  assert.equal(trace.truncated, true);
+  assert.equal(trace.turns[0].segments.length, 2000);
+  assert.equal(trace.sig, traceSignature(trace));
+  const child = normalizeSessionTrace({ turns: [{ start: 1, segments: [{ lane: "agent", start: 1, end: 2, label: "子代理", childThreadId: "c1" }] }] }, { threadId: A });
+  const otherChild = normalizeSessionTrace({ turns: [{ start: 1, segments: [{ lane: "agent", start: 1, end: 2, label: "子代理", childThreadId: "c2" }] }] }, { threadId: A });
+  assert.notEqual(child.sig, otherChild.sig, "子 Agent 关联变化改变签名");
+});
+
+test("暂时读不到会话：沿用最后一次可信快照并标记 degraded；宿主归档只标记待归档，归并在独立事务里", async (t) => {
+  const { controller, source, store } = await fixture(t);
+  source.set(A, { status: "running", activity: "思考中", title: "任务 A" });
+  await controller.mutate({ type: "add", threadId: A });
+  await controller.list();
+  source.set(A, { fail: true });
+  const degraded = (await controller.list()).tasks[0];
+  assert.deepEqual([degraded.status, degraded.name, degraded.degraded?.code], ["running", "任务 A", "EBUSY"]);
+  source.set(A, { fail: false, status: "archived" });
+  const pending = (await controller.list()).tasks[0];
+  assert.deepEqual([pending.hostStatus, pending.archivePending, pending.archived], ["archived", true, false]);
+  const revision = (await store.read()).revision;
+  assert.equal((await store.read()).revision, revision, "list 不写盘");
+  const result = await controller.mutate({ type: "reconcile" });
+  assert.deepEqual(result.archived, [A]);
+  assert.equal((await controller.list()).archivedCount, 1);
+});

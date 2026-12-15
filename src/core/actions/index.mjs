@@ -1,0 +1,189 @@
+/**
+ * Card Action 控制协议（纯逻辑）：任何卡片都可以按统一 Schema 声明向上暴露给 Agent 的只读 / 写动作。
+ * 同一份声明同时驱动 CLI（`agent-companion action <cardId> <action>`、`agent-companion board …`）与参数校验，
+ * 将来接 MCP 只需把 describeActions() 的结果包成工具清单、把调用转给 invokeAction()，业务零重复。
+ *
+ * 动作声明：
+ * {
+ *   name: "rename", kind: "read" | "write",
+ *   summary: { zh, en },
+ *   requires: ["board"],                       // 需要卡片 api 上存在的后台接口
+ *   params: [{ name, type, required?, positional?, flag?, nullable?, enum?, min?, max?, description? }],
+ *   check?(params),                            // 跨参数校验（例如「给出 id 或 --query 二选一」）
+ *   run(api, params, context)                  // context: { signal, ifRevision }
+ * }
+ * 写动作自动多一个可选参数 ifRevision（CLI `--if-revision`），用于乐观并发。
+ */
+
+export const ACTION_KINDS = Object.freeze(["read", "write"]);
+export const PARAM_TYPES = Object.freeze(["string", "integer", "boolean", "ref"]);
+const NAME = /^[a-z][a-z0-9-]*$/;
+const PARAM_NAME = /^[a-z][a-zA-Z0-9]*$/;
+const MAX_STRING = 2000;
+
+export function actionError(code, message, details = {}) {
+  return Object.assign(new Error(message), { code, ...details });
+}
+
+const kebab = (name) => name.replace(/[A-Z]/g, (letter) => `-${letter.toLowerCase()}`);
+
+const IF_REVISION = Object.freeze({
+  name: "ifRevision", type: "integer", min: 0, flag: "if-revision",
+  description: Object.freeze({ zh: "只在看板仍是这个 revision 时修改（乐观并发）", en: "Only apply when the revision still matches" })
+});
+
+function defineParam(raw, actionName) {
+  if (!raw || typeof raw !== "object" || !PARAM_NAME.test(raw.name ?? "")) throw new TypeError(`动作 ${actionName} 的参数名无效`);
+  if (!PARAM_TYPES.includes(raw.type)) throw new TypeError(`动作 ${actionName} 的参数 ${raw.name} 类型无效`);
+  if (raw.enum !== undefined && (!Array.isArray(raw.enum) || raw.enum.length === 0)) throw new TypeError(`动作 ${actionName} 的参数 ${raw.name} 的 enum 无效`);
+  return Object.freeze({
+    name: raw.name,
+    type: raw.type,
+    required: raw.required === true,
+    positional: raw.positional === true,
+    nullable: raw.nullable === true,
+    flag: raw.positional ? null : (raw.flag ?? kebab(raw.name)),
+    ...(raw.enum ? { enum: Object.freeze([...raw.enum]) } : {}),
+    ...(Number.isFinite(raw.min) ? { min: raw.min } : {}),
+    ...(Number.isFinite(raw.max) ? { max: raw.max } : {}),
+    ...(raw.description ? { description: Object.freeze({ ...raw.description }) } : {})
+  });
+}
+
+export function defineAction(raw) {
+  if (!raw || typeof raw !== "object" || !NAME.test(raw.name ?? "")) throw new TypeError(`动作名无效：${JSON.stringify(raw?.name)}`);
+  if (!ACTION_KINDS.includes(raw.kind)) throw new TypeError(`动作 ${raw.name} 的 kind 必须是 read / write`);
+  if (typeof raw.run !== "function") throw new TypeError(`动作 ${raw.name} 缺少 run`);
+  const params = (raw.params ?? []).map((param) => defineParam(param, raw.name));
+  if (raw.kind === "write" && !params.some((param) => param.name === "ifRevision")) params.push(IF_REVISION);
+  const names = params.map((param) => param.name);
+  if (new Set(names).size !== names.length) throw new TypeError(`动作 ${raw.name} 的参数名重复`);
+  return Object.freeze({
+    name: raw.name,
+    kind: raw.kind,
+    summary: Object.freeze({ zh: raw.summary?.zh ?? raw.name, en: raw.summary?.en ?? raw.name }),
+    requires: Object.freeze([...(raw.requires ?? [])]),
+    params: Object.freeze(params),
+    check: typeof raw.check === "function" ? raw.check : null,
+    run: raw.run
+  });
+}
+
+/** 一张卡片的动作集合（按名字索引，保持声明顺序）。 */
+export function defineCardActions(specs) {
+  const actions = specs.map(defineAction);
+  const byName = new Map(actions.map((action) => [action.name, action]));
+  if (byName.size !== actions.length) throw new TypeError("卡片动作名重复");
+  return Object.freeze({ list: Object.freeze(actions), get: (name) => byName.get(name) ?? null });
+}
+
+/** JSON 可序列化的动作描述（CLI `--describe`、将来的 MCP 工具清单）。 */
+export function describeActions(actions) {
+  return actions.list.map(({ name, kind, summary, requires, params }) => ({
+    name, kind, summary, requires: [...requires],
+    params: params.map(({ name: paramName, type, required, positional, nullable, flag, enum: values, min, max, description }) => ({
+      name: paramName, type, required, positional, nullable, ...(flag ? { flag: `--${flag}` } : {}),
+      ...(values ? { enum: [...values] } : {}), ...(min !== undefined ? { min } : {}), ...(max !== undefined ? { max } : {}),
+      ...(description ? { description } : {})
+    }))
+  }));
+}
+
+function coerce(param, value) {
+  if (value === null || value === undefined) {
+    if (value === null && !param.nullable) throw actionError("INVALID_ARGUMENT", `参数 ${param.name} 不能为空`);
+    return value;
+  }
+  switch (param.type) {
+    case "boolean":
+      if (typeof value !== "boolean") throw actionError("INVALID_ARGUMENT", `参数 ${param.name} 必须是布尔值`);
+      return value;
+    case "integer": {
+      const number = typeof value === "string" && /^-?\d+$/.test(value) ? Number(value) : value;
+      if (!Number.isSafeInteger(number)) throw actionError("INVALID_ARGUMENT", `参数 ${param.name} 必须是整数`);
+      if ((param.min !== undefined && number < param.min) || (param.max !== undefined && number > param.max)) {
+        throw actionError("INVALID_ARGUMENT", `参数 ${param.name} 超出范围 ${param.min ?? "-∞"}–${param.max ?? "∞"}`);
+      }
+      return number;
+    }
+    default: {
+      if (typeof value !== "string" || value.length > MAX_STRING) throw actionError("INVALID_ARGUMENT", `参数 ${param.name} 必须是不超过 ${MAX_STRING} 字符的字符串`);
+      if (param.enum && !param.enum.includes(value)) throw actionError("INVALID_ARGUMENT", `参数 ${param.name} 必须是 ${param.enum.join(" / ")}`);
+      if (param.type === "ref" && !/^[A-Za-z0-9_.:%-]{1,512}$/.test(value)) throw actionError("INVALID_ID", `参数 ${param.name} 不是合法的会话 id 或前缀`);
+      return value;
+    }
+  }
+}
+
+/** 严格校验参数：不允许多余字段，类型 / 范围 / 枚举不符报 INVALID_ARGUMENT，缺必需参数同样报错。 */
+export function normalizeActionParams(action, input = {}) {
+  if (!input || typeof input !== "object" || Array.isArray(input)) throw actionError("INVALID_ARGUMENT", "参数必须是对象");
+  const known = new Map(action.params.map((param) => [param.name, param]));
+  for (const key of Object.keys(input)) if (!known.has(key)) throw actionError("INVALID_ARGUMENT", `动作 ${action.name} 不接受参数 ${key}`);
+  const params = {};
+  for (const param of action.params) {
+    const value = coerce(param, input[param.name]);
+    if (value === undefined) {
+      if (param.required) throw actionError("INVALID_ARGUMENT", `动作 ${action.name} 缺少参数 ${param.name}`);
+      continue;
+    }
+    params[param.name] = value;
+  }
+  action.check?.(params);
+  return params;
+}
+
+/**
+ * 把命令行参数解析成动作参数：位置参数按声明顺序，其余是 `--flag value` / `--flag`（布尔）。
+ * 返回 { params, rest }：rest 是动作不认识、交给调用方处理的全局参数（例如 --host、--json）。
+ */
+export function parseActionArgv(action, argv, { globals = [] } = {}) {
+  const params = {};
+  const rest = [];
+  const positional = action.params.filter((param) => param.positional);
+  const flags = new Map(action.params.filter((param) => param.flag).map((param) => [`--${param.flag}`, param]));
+  const values = [];
+  for (let index = 0; index < argv.length; index += 1) {
+    const arg = argv[index];
+    if (arg === "--") { values.push(...argv.slice(index + 1)); break; }
+    const [flag, inline] = arg.startsWith("--") && arg.includes("=") ? [arg.slice(0, arg.indexOf("=")), arg.slice(arg.indexOf("=") + 1)] : [arg, undefined];
+    const param = flags.get(flag);
+    if (param) {
+      if (param.type === "boolean") {
+        if (inline !== undefined) throw actionError("INVALID_ARGUMENT", `${flag} 不接受取值`);
+        params[param.name] = true;
+      } else {
+        const value = inline ?? argv[++index];
+        if (value === undefined) throw actionError("INVALID_ARGUMENT", `${flag} 需要取值`);
+        params[param.name] = value;
+      }
+      continue;
+    }
+    const global = globals.find((entry) => entry.flag === flag);
+    if (global) {
+      rest.push(flag);
+      if (global.value) {
+        const value = inline ?? argv[++index];
+        if (value === undefined) throw actionError("INVALID_ARGUMENT", `${flag} 需要取值`);
+        rest.push(value);
+      }
+      continue;
+    }
+    if (arg.startsWith("--")) throw actionError("INVALID_ARGUMENT", `动作 ${action.name} 不认识参数 ${flag}`);
+    values.push(arg);
+  }
+  if (values.length > positional.length) throw actionError("INVALID_ARGUMENT", `动作 ${action.name} 多出了参数 ${values.slice(positional.length).join(" ")}`);
+  values.forEach((value, index) => { params[positional[index].name] = value; });
+  return { params, rest };
+}
+
+/** 调用动作：检查卡片 api 上是否有所需接口（UNSUPPORTED），校验参数，再执行。 */
+export async function invokeAction(actions, name, { api, params = {}, signal } = {}) {
+  const action = actions.get(name);
+  if (!action) throw actionError("UNSUPPORTED", `没有名为 ${name} 的动作`);
+  const missing = action.requires.filter((requirement) => !api?.[requirement]);
+  if (missing.length > 0) throw actionError("UNSUPPORTED", `当前宿主不提供动作 ${name} 需要的接口：${missing.join(", ")}`);
+  const normalized = normalizeActionParams(action, params);
+  signal?.throwIfAborted();
+  return action.run(api, normalized, { signal });
+}

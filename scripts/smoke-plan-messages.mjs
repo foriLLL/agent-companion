@@ -9,7 +9,8 @@ import { promisify } from "node:util";
 import { CdpConnection } from "../src/transports/cdp/connection.mjs";
 import { CodexSessions, threadCreatedAt } from "../src/codex-sessions.mjs";
 import { createService } from "../cards/tasks/service.mjs";
-import { TaskBoardStorage } from "../cards/tasks/task-board-storage.mjs";
+import { createTaskBoardController } from "../src/core/board/controller.mjs";
+import { codexDescriptor } from "../src/adapters/codex/descriptor.mjs";
 import { reserveLoopbackPort } from "../src/launcher.mjs";
 import { listCdpTargets } from "../src/transports/cdp/targets.mjs";
 
@@ -31,7 +32,8 @@ const snapshot = (done, role = "assistant") => record("response_item", {
   })}\n\`\`\`\n\n${done < steps.length ? `正在进行：${steps[done]}。` : "各阶段已完成。"}` }]
 });
 await writeFile(rollout, `${record("event_msg", { type: "task_started" })}\n${snapshot(0)}\n`);
-const service = createService({ taskBoard: new TaskBoardStorage({ path: join(temporary, "board.json") }), codexSessions: new CodexSessions({ codexHome }) });
+const board = createTaskBoardController({ hostInfo: codexDescriptor, source: new CodexSessions({ codexHome }), dataDir: temporary, isValidId: codexDescriptor.isValidSessionId });
+const service = createService({ board });
 await service.methods.add({ threadId: id, title: "无计划工具的动态进度" }, { signal: new AbortController().signal });
 const controllers = new Set();
 let chrome;
@@ -135,6 +137,7 @@ try {
 } finally {
   cdp?.close();
   for (const controller of controllers) controller.abort();
+  board.dispose();
   if (chrome && chrome.exitCode === null) {
     const exited = new Promise(resolve => chrome.once("exit", resolve));
     chrome.kill("SIGTERM");

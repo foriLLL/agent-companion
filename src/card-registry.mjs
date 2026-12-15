@@ -2,7 +2,7 @@
 // 内置卡片的 manifest 快照：运行时从卡片目录发现卡片，这里只作缺省值（一次性命令、测试）。
 import { validateCatalog } from "./platform/registry/manifest.mjs";
 
-export const CARD_REGISTRY_HASH = "4e04027b30d89dd13e728b2aa11d6d63968ff224eff4796c59c6dfeac14d272b";
+export const CARD_REGISTRY_HASH = "46b79ba7ec390373748d2ae0e400086d07edaab05086173a90d83101e708a451";
 
 export const CARD_MANIFESTS = validateCatalog([
   {
@@ -101,7 +101,7 @@ export const CARD_MANIFESTS = validateCatalog([
       "threads"
     ],
     "serviceCapabilities": [
-      "sessions"
+      "board"
     ],
     "optionalServiceCapabilities": [
       "planHint"

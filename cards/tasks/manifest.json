@@ -11,6 +11,6 @@
   "requires": ["sessions"],
   "apiVersion": 2,
   "optionalCapabilities": ["threads"],
-  "serviceCapabilities": ["sessions"],
+  "serviceCapabilities": ["board"],
   "optionalServiceCapabilities": ["planHint"]
 }

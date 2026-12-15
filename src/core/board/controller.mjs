@@ -1,0 +1,461 @@
+import { randomUUID } from "node:crypto";
+import {
+  assertSessionSource, boardError, normalizeSessionSnapshot, normalizeSessionTrace, DEFAULT_TRACE_TURNS
+} from "./contracts.mjs";
+import { createSessionDiscovery } from "./discovery.mjs";
+import { dedupeByCanonical, needsHostArchive, orderTasks, pickColor, projectTask, viewSignature } from "./projection.mjs";
+import { BoardStore, COLOR_COUNT, GROUP_LIMIT, boardPaths, normalizeName } from "./store.mjs";
+import { createBoardWatchHub } from "./watch.mjs";
+
+/**
+ * TaskBoardController：任务看板唯一的业务入口。任务卡片（RPC）、CLI（`agent-companion board`）与独立 Skill
+ * 都经它读写同一份看板：
+ *
+ *   任务卡片 ── RPC ─┐
+ *                    ├── TaskBoardController ── BoardStore（跨进程事务）+ SessionSource（宿主会话）
+ *   CLI / Skill ─────┘
+ *
+ * 读操作（list / get / sessions / watch / trace）不写盘；耗时的会话查询在锁外完成，锁内只做确定性修改。
+ */
+
+export const WATCH_MAX_MS = 25_000;
+const SNAPSHOT_CONCURRENCY = 4;
+const REF_PATTERN = /^[A-Za-z0-9_.:%-]{1,512}$/;
+const MIN_PREFIX = 4;
+const SEEN_FUTURE_MS = 60_000;
+const MUTATIONS = new Set(["add", "rename", "archive", "unarchive", "remove", "restore", "group", "color", "read", "close", "pin", "reconcile"]);
+
+async function mapLimit(items, limit, run) {
+  const results = new Array(items.length);
+  let next = 0;
+  await Promise.all(Array.from({ length: Math.min(limit, items.length) }, async () => {
+    while (next < items.length) {
+      const index = next++;
+      results[index] = await run(items[index], index);
+    }
+  }));
+  return results;
+}
+
+const clamp = (value, min, max) => Math.min(Math.max(Number(value) || 0, min), max);
+
+export function createTaskBoardController({
+  hostInfo,
+  source,
+  dataDir,
+  isValidId,
+  openThread = null,
+  store = new BoardStore({ paths: boardPaths({ dataDir, storageSuffix: hostInfo?.storageSuffix ?? "" }), isValidId }),
+  now = Date.now,
+  logger = console,
+  watchOptions = {},
+  discoveryOptions = {}
+}) {
+  if (!hostInfo?.id) throw new TypeError("TaskBoardController 需要宿主信息");
+  assertSessionSource(source, { hostId: hostInfo.id });
+  if (typeof isValidId !== "function") throw new TypeError("TaskBoardController 需要会话 id 校验函数");
+  const hostId = hostInfo.id;
+  const capabilities = hostInfo.capabilities ?? {};
+  const supportsPlan = capabilities.sessionPlan !== false && typeof source.plan === "function";
+  const supportsTrace = capabilities.sessionTrace !== false && typeof source.trace === "function";
+  const supportsDiscovery = capabilities.sessionDiscovery !== false && typeof source.listRecentUserSessions === "function";
+  // 最后一次可信快照：暂时读不到时沿用并标记 degraded，不让界面闪成「找不到」。
+  const trusted = new Map();
+  let watchedIds = [];
+  const hub = createBoardWatchHub({
+    store,
+    logger,
+    readSessionsStamp: () => source.fingerprint(watchedIds),
+    ...watchOptions
+  });
+  let discovery = null;
+
+  function assertId(value, field = "threadId") {
+    if (typeof value !== "string" || !isValidId(value)) throw boardError("INVALID_ID", `${field} 不是合法的会话 id`);
+    return value;
+  }
+
+  async function snapshotOf(record, titles) {
+    const id = record.threadId;
+    try {
+      const canonical = await source.canonicalId(id);
+      const [raw, plan, aliases, project] = await Promise.all([
+        source.status(id),
+        supportsPlan ? Promise.resolve(source.plan(id)).catch(() => null) : null,
+        source.aliases(id),
+        record.projectId ? null : Promise.resolve(source.projectOf?.(id)).catch(() => null)
+      ]);
+      const snapshot = normalizeSessionSnapshot({
+        threadId: id, aliases, raw, plan,
+        title: titles.get(canonical) ?? titles.get(id) ?? null,
+        project: typeof project === "string" && project ? { id: project, label: project } : null
+      });
+      trusted.set(id, snapshot);
+      return { snapshot, canonical };
+    } catch (error) {
+      const last = trusted.get(id);
+      const degraded = { code: error?.code ?? "SOURCE_UNAVAILABLE", retryable: true };
+      return {
+        snapshot: last ? { ...last, degraded } : normalizeSessionSnapshot({ threadId: id, raw: null, degraded }),
+        canonical: id
+      };
+    }
+  }
+
+  async function titlesMap() {
+    try { return (await source.titles?.()) ?? new Map(); } catch { return new Map(); }
+  }
+
+  /** 看板文档 → 视图。archived 为 true 时列看板归档，否则列活跃任务；query 按名字 / 标题 / id 过滤。 */
+  async function buildView(document, { archived = false, query = null, signal } = {}) {
+    const records = document.tasks.filter((task) => (task.archivedAt !== null) === archived);
+    const titles = await titlesMap();
+    const results = await mapLimit(records, SNAPSHOT_CONCURRENCY, (record) => snapshotOf(record, titles));
+    signal?.throwIfAborted();
+    const { kept } = dedupeByCanonical(records.map((record, index) => ({ ...record, index })), results.map((result) => result.canonical));
+    let tasks = kept.map(({ index, ...record }) => projectTask(record, results[index].snapshot));
+    if (!archived) watchedIds = records.map((record) => record.threadId);
+    if (query) {
+      const needle = query.toLowerCase();
+      tasks = tasks.filter((task) => [task.name, task.suggestedName, task.threadId, task.group].some((value) => value?.toLowerCase().includes(needle)));
+    }
+    tasks = orderTasks(tasks);
+    const activeCount = document.tasks.filter((task) => task.archivedAt === null).length;
+    const archivedCount = document.tasks.length - activeCount;
+    return {
+      hostId,
+      revision: document.revision,
+      epoch: hub.epoch,
+      viewSeq: hub.viewSeq,
+      archived,
+      tasks,
+      activeCount,
+      archivedCount,
+      sig: viewSignature(document.revision, tasks, { archived, archivedCount, query })
+    };
+  }
+
+  async function list({ archived = false, query = null, signal } = {}) {
+    return buildView(await store.read(), { archived: archived === true, query: query || null, signal });
+  }
+
+  /**
+   * 解析任务引用：完整 id、别名（客户端临时 id）、唯一前缀，或 query 按名字匹配。多候选报 AMBIGUOUS_TASK（附候选）。
+   */
+  async function resolve(document, { ref = null, query = null } = {}) {
+    const records = document.tasks;
+    const candidates = (matches) => matches.map((record) => ({
+      threadId: record.threadId, name: record.customName ?? record.suggestedName ?? null, archived: record.archivedAt !== null
+    }));
+    const pick = (matches, what) => {
+      if (matches.length === 1) return matches[0];
+      if (matches.length === 0) throw boardError("NOT_FOUND", `看板上没有匹配 ${what} 的任务`);
+      throw boardError("AMBIGUOUS_TASK", `${what} 匹配到 ${matches.length} 个任务，请给出更完整的 id`, { candidates: candidates(matches) });
+    };
+    if (query !== null) {
+      if (typeof query !== "string" || !query.trim()) throw boardError("INVALID_ARGUMENT", "query 不能为空");
+      const needle = query.trim().toLowerCase();
+      const titles = await titlesMap();
+      const matches = records.filter((record) => [record.customName, record.suggestedName, titles.get(record.threadId), record.group, record.threadId]
+        .some((value) => typeof value === "string" && value.toLowerCase().includes(needle)));
+      return pick(matches, `「${query}」`);
+    }
+    if (typeof ref !== "string" || !REF_PATTERN.test(ref) || ref.includes("..")) throw boardError("INVALID_ID", "任务引用不是合法的会话 id 或前缀");
+    const exact = records.find((record) => record.threadId === ref);
+    if (exact) return exact;
+    if (isValidId(ref)) {
+      const canonical = await source.canonicalId(ref);
+      const aliases = new Set([ref, canonical, ...await source.aliases(canonical)]);
+      const matches = records.filter((record) => aliases.has(record.threadId));
+      if (matches.length > 0) return pick(matches, ref);
+    }
+    if (ref.length < MIN_PREFIX) throw boardError("NOT_FOUND", `看板上没有 id 为 ${ref} 的任务（前缀至少 ${MIN_PREFIX} 个字符）`);
+    return pick(records.filter((record) => record.threadId.startsWith(ref)), ref);
+  }
+
+  async function get(ref, { query = null, trace: withTrace = false, signal } = {}) {
+    const document = await store.read();
+    const record = await resolve(document, { ref, query });
+    const titles = await titlesMap();
+    const { snapshot } = await snapshotOf(record, titles);
+    signal?.throwIfAborted();
+    return {
+      hostId,
+      revision: document.revision,
+      task: projectTask(record, snapshot),
+      ...(withTrace ? { trace: supportsTrace ? await readTrace(record.threadId) : null } : {})
+    };
+  }
+
+  /** 宿主里的会话（带看板归属），供 Agent 选择要加入看板的会话。 */
+  async function sessions({ query = null, limit = 50, signal } = {}) {
+    const [titles, document] = await Promise.all([titlesMap(), store.read()]);
+    signal?.throwIfAborted();
+    const onBoard = new Map(document.tasks.map((task) => [task.threadId, task]));
+    const needle = typeof query === "string" && query.trim() ? query.trim().toLowerCase() : null;
+    const entries = [...titles].map(([threadId, title]) => ({
+      threadId, title, onBoard: onBoard.has(threadId), archived: onBoard.get(threadId)?.archivedAt != null
+    })).filter((entry) => !needle || entry.title?.toLowerCase().includes(needle) || entry.threadId.toLowerCase().includes(needle));
+    return { hostId, total: entries.length, sessions: entries.slice(0, clamp(limit, 1, 500)) };
+  }
+
+  /** 实时刷新：内容与 since 不同就立即返回；否则挂起到看板文件或会话记录变化，最多 waitMs。 */
+  async function watch({ since = null, waitMs = 20_000, signal } = {}) {
+    if (since !== null && typeof since !== "string") throw boardError("INVALID_ARGUMENT", "since 无效");
+    const deadline = now() + clamp(waitMs, 0, WATCH_MAX_MS);
+    let view = await list({ signal });
+    while (view.sig === since && now() < deadline) {
+      const { changed } = await hub.wait({ waitMs: deadline - now(), signal });
+      if (!changed) break;
+      view = await list({ signal });
+    }
+    signal?.throwIfAborted();
+    return view;
+  }
+
+  async function readTrace(id, maxTurns = DEFAULT_TRACE_TURNS) {
+    const [raw, plan] = await Promise.all([
+      source.trace(id),
+      supportsPlan ? Promise.resolve(source.plan(id)).catch(() => null) : null
+    ]);
+    return normalizeSessionTrace(raw, { threadId: id, plan, maxTurns });
+  }
+
+  /** 单个会话的 Trace（长轮询）：since 与当前签名不同立即返回，否则等会话记录变化或超时。 */
+  async function trace(ref, { since = null, waitMs = 0, maxTurns = DEFAULT_TRACE_TURNS, signal } = {}) {
+    if (!supportsTrace) throw boardError("UNSUPPORTED", "当前宿主不提供会话 Trace");
+    const id = assertId(ref);
+    if (since !== null && typeof since !== "string") throw boardError("INVALID_ARGUMENT", "since 无效");
+    const turns = clamp(maxTurns, 1, 50);
+    const deadline = now() + clamp(waitMs, 0, WATCH_MAX_MS);
+    let current = await readTrace(id, turns);
+    while (current.sig === since && now() < deadline) {
+      const changed = await hub.waitStamp(`trace:${id}`, () => source.stamp(id), { waitMs: deadline - now(), signal });
+      if (!changed) break;
+      current = await readTrace(id, turns);
+    }
+    signal?.throwIfAborted();
+    return { ...current, now: now() };
+  }
+
+  // ---- 写操作：锁外解析与查询，锁内只做确定性修改 ----
+
+  async function prepare(command, document) {
+    const { type } = command;
+    if (type === "add") {
+      const raw = assertId(command.threadId);
+      const id = await source.canonicalId(raw);
+      const aliases = [...new Set([raw, id, ...await source.aliases(id)])];
+      const projectId = typeof command.projectId === "string" && command.projectId.length <= 1024 ? command.projectId
+        : await Promise.resolve(source.projectOf?.(id)).catch(() => null) ?? null;
+      return { id, aliases, projectId, title: normalizeName(command.title), auto: command.auto === true, key: typeof command.key === "string" ? command.key : null };
+    }
+    if (type === "restore") {
+      if (typeof command.token !== "string" || !/^[A-Za-z0-9_-]{6,64}$/.test(command.token)) throw boardError("INVALID_ARGUMENT", "撤销令牌无效");
+      return { token: command.token };
+    }
+    if (type === "reconcile") {
+      // 归档策略：宿主已归档、看板未归档且用户没要求保留的任务移进看板归档；同一会话的重复条目只留先加入的那条。
+      const active = document.tasks.filter((task) => task.archivedAt === null);
+      const titles = await titlesMap();
+      const results = await mapLimit(active, SNAPSHOT_CONCURRENCY, (record) => snapshotOf(record, titles));
+      const archive = active.filter((record, index) => needsHostArchive(record, results[index].snapshot)).map((record) => record.threadId);
+      const { duplicates } = dedupeByCanonical(active, results.map((result) => result.canonical));
+      return { archive, duplicates };
+    }
+    const record = await resolve(document, { ref: command.threadId ?? command.ref ?? null, query: command.query ?? null });
+    const prepared = { id: record.threadId };
+    if (type === "rename") {
+      if (command.name !== null && typeof command.name !== "string") throw boardError("INVALID_ARGUMENT", "名字无效");
+      prepared.name = normalizeName(command.name);
+    } else if (type === "group") {
+      if (command.group !== null && typeof command.group !== "string") throw boardError("INVALID_ARGUMENT", "分组无效");
+      prepared.group = normalizeName(command.group, GROUP_LIMIT);
+    } else if (type === "color") {
+      if (!Number.isInteger(command.color) || command.color < 0 || command.color >= COLOR_COUNT) throw boardError("INVALID_ARGUMENT", `颜色必须是 0–${COLOR_COUNT - 1}`);
+      prepared.color = command.color;
+    } else if (type === "pin") {
+      prepared.pinned = command.pinned !== false;
+    } else if (type === "read" || type === "close") {
+      if (command.at !== undefined) {
+        if (!Number.isSafeInteger(command.at) || command.at <= 0 || command.at > now() + SEEN_FUTURE_MS) throw boardError("INVALID_ARGUMENT", "已读时间无效");
+        prepared.at = command.at;
+      } else {
+        // 已读水位推到最近已观察到的回合；不代替任何审批。
+        const { snapshot } = await snapshotOf(record, new Map());
+        prepared.at = Math.max(snapshot.turnAt ?? 0, record.seenAt) || now();
+      }
+    }
+    return prepared;
+  }
+
+  function findRecord(draft, id) {
+    const record = draft.tasks.find((task) => task.threadId === id);
+    if (!record) throw boardError("NOT_FOUND", "任务已不在看板上");
+    return record;
+  }
+
+  function apply(draft, type, prepared) {
+    const at = now();
+    const change = (value) => ({ changed: true, value });
+    const same = (value) => ({ changed: false, value });
+    switch (type) {
+      case "add": {
+        const aliasSet = new Set(prepared.aliases);
+        const existing = draft.tasks.find((task) => aliasSet.has(task.threadId));
+        if (prepared.auto && draft.suppressed.some((entry) => aliasSet.has(entry.threadId) || (prepared.key && entry.key === prepared.key))) {
+          return same({ threadId: prepared.id, skipped: "suppressed" });
+        }
+        if (existing) {
+          if (existing.archivedAt !== null && !prepared.auto) {
+            existing.archivedAt = null;
+            existing.keepArchived = true;
+            return change({ threadId: existing.threadId, unarchived: true });
+          }
+          return same({ threadId: existing.threadId });
+        }
+        draft.suppressed = draft.suppressed.filter((entry) => !aliasSet.has(entry.threadId));
+        draft.tasks.unshift({
+          threadId: prepared.id, customName: null, suggestedName: prepared.title, projectId: prepared.projectId,
+          group: null, color: pickColor(draft.tasks), pinned: false, addedAt: at, seenAt: at, archivedAt: null
+        });
+        return change({ threadId: prepared.id, added: true });
+      }
+      case "rename": {
+        const record = findRecord(draft, prepared.id);
+        if (record.customName === prepared.name) return same({ threadId: record.threadId });
+        record.customName = prepared.name;
+        return change({ threadId: record.threadId });
+      }
+      case "group": {
+        const record = findRecord(draft, prepared.id);
+        if (record.group === prepared.group) return same({ threadId: record.threadId });
+        record.group = prepared.group;
+        return change({ threadId: record.threadId });
+      }
+      case "color": {
+        const record = findRecord(draft, prepared.id);
+        if (record.color === prepared.color) return same({ threadId: record.threadId });
+        record.color = prepared.color;
+        return change({ threadId: record.threadId });
+      }
+      case "pin": {
+        const record = findRecord(draft, prepared.id);
+        if (record.pinned === prepared.pinned) return same({ threadId: record.threadId });
+        record.pinned = prepared.pinned;
+        return change({ threadId: record.threadId });
+      }
+      case "archive": {
+        const record = findRecord(draft, prepared.id);
+        if (record.archivedAt !== null) return same({ threadId: record.threadId });
+        record.archivedAt = at;
+        return change({ threadId: record.threadId });
+      }
+      case "unarchive": {
+        const record = findRecord(draft, prepared.id);
+        if (record.archivedAt === null) return same({ threadId: record.threadId });
+        record.archivedAt = null;
+        // 用户明确要它回到看板：宿主那边仍归档着也不再自动归档。
+        record.keepArchived = true;
+        return change({ threadId: record.threadId });
+      }
+      case "read":
+      case "close": {
+        const record = findRecord(draft, prepared.id);
+        let changed = false;
+        if (prepared.at > record.seenAt) { record.seenAt = prepared.at; changed = true; }
+        if (type === "close" && record.archivedAt === null) { record.archivedAt = at; changed = true; }
+        return { changed, value: { threadId: record.threadId, seenAt: record.seenAt } };
+      }
+      case "remove": {
+        const index = draft.tasks.findIndex((task) => task.threadId === prepared.id);
+        if (index < 0) throw boardError("NOT_FOUND", "任务已不在看板上");
+        const [task] = draft.tasks.splice(index, 1);
+        const token = randomUUID().replaceAll("-", "").slice(0, 16);
+        draft.trash.push({ token, task, index, removedAt: at });
+        // 手动移除留下 suppression：自动发现不会再把它加回来。
+        draft.suppressed = [...draft.suppressed.filter((entry) => entry.threadId !== task.threadId), { threadId: task.threadId, at }];
+        return change({ threadId: task.threadId, removed: { task, index, token } });
+      }
+      case "restore": {
+        const entry = draft.trash.find((item) => item.token === prepared.token);
+        if (!entry) throw boardError("NOT_FOUND", "撤销记录不存在或已过期");
+        draft.trash = draft.trash.filter((item) => item !== entry);
+        if (draft.tasks.some((task) => task.threadId === entry.task.threadId)) return change({ threadId: entry.task.threadId, restored: false });
+        draft.tasks.splice(Math.min(entry.index, draft.tasks.length), 0, entry.task);
+        draft.suppressed = draft.suppressed.filter((item) => item.threadId !== entry.task.threadId);
+        return change({ threadId: entry.task.threadId, restored: true });
+      }
+      case "reconcile": {
+        const archived = [];
+        for (const id of prepared.archive) {
+          const record = draft.tasks.find((task) => task.threadId === id);
+          if (record && record.archivedAt === null && record.keepArchived !== true) { record.archivedAt = at; archived.push(id); }
+        }
+        const drop = new Set(prepared.duplicates);
+        const removed = draft.tasks.filter((task) => drop.has(task.threadId)).map((task) => task.threadId);
+        draft.tasks = draft.tasks.filter((task) => !drop.has(task.threadId));
+        return { changed: archived.length > 0 || removed.length > 0, value: { archived, removed } };
+      }
+      default:
+        throw boardError("UNSUPPORTED", `未知的看板操作 ${type}`);
+    }
+  }
+
+  /** 执行一次看板修改；ifRevision 给出时乐观并发校验。返回 { revision, changed, ...操作结果 }。 */
+  async function mutate(command, { ifRevision } = {}) {
+    if (!command || !MUTATIONS.has(command.type)) throw boardError("UNSUPPORTED", `未知的看板操作 ${command?.type}`);
+    const document = await store.read();
+    const prepared = await prepare(command, document);
+    const result = await store.transact((draft) => apply(draft, command.type, prepared), { ifRevision });
+    if (result.changed) hub.bump(command.type);
+    return { hostId, revision: result.board.revision, changed: result.changed, ...(result.value ?? {}) };
+  }
+
+  async function open(ref) {
+    if (typeof openThread !== "function") throw boardError("UNSUPPORTED", `当前宿主不支持从看板打开会话`);
+    const id = assertId(ref);
+    await openThread(await source.canonicalId(id));
+    return { opened: true };
+  }
+
+  return Object.freeze({
+    hostId,
+    hostInfo,
+    paths: store.paths,
+    supports: Object.freeze({ plan: supportsPlan, trace: supportsTrace, discovery: supportsDiscovery, open: typeof openThread === "function" }),
+    list,
+    get,
+    sessions,
+    watch,
+    trace,
+    mutate,
+    open,
+    recent: () => store.readRecent(),
+    visit: (id) => store.visit(assertId(id)),
+    /** 新会话自动加入：开启后首轮只取基线，之后新开的用户会话加入看板（尊重手动移除留下的 suppression）。 */
+    startDiscovery() {
+      if (!supportsDiscovery) return Promise.resolve();
+      discovery ??= createSessionDiscovery({
+        listRecentUserSessions: (options) => source.listRecentUserSessions(options),
+        isValidId,
+        logger,
+        ...discoveryOptions,
+        onSession: async ({ threadId, key }) => {
+          try { await mutate({ type: "add", threadId, auto: true, key }); }
+          catch (error) {
+            if (error?.code !== "TASK_BOARD_FULL") throw error;
+            logger.warn?.(`[agent-companion] 看板已满，新会话没有自动加入`);
+          }
+        }
+      });
+      return discovery.start();
+    },
+    stopDiscovery() { discovery?.stop(); },
+    get discovery() { return discovery; },
+    dispose() {
+      discovery?.stop();
+      hub.dispose();
+    }
+  });
+}

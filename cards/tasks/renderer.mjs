@@ -36,9 +36,11 @@ export function retireLabel(label, view = globalThis) {
   label.addEventListener("animationcancel", drop, { once: true });
 }
 
-// 长轮询：服务端在会话记录变化时立即返回，没变化最多挂 20 秒；出错后隔一会儿再连。
+// 长轮询：服务端在看板或会话记录变化时立即返回，没变化最多挂 20 秒，超时后立刻续订（没有盲区）；
+// 只有出错才按指数退避重连。
 const WATCH_WAIT_MS = 20_000;
-const WATCH_RETRY_MS = 3000;
+const WATCH_RETRY_MS = 1000;
+const WATCH_RETRY_MAX_MS = 30_000;
 const DISCONNECTED_CODES = new Set(["RPC_TIMEOUT", "BRIDGE_UNAVAILABLE"]);
 const UNDO_MS = 6000;
 // 切换面板最多列出这么多个看板外的会话。
@@ -80,9 +82,11 @@ export function urgencyOf(task) {
   return 3;
 }
 // 看板的显示顺序：按 rankOf 分档，同档保持后台给的顺序（Codex / Antigravity 是加入顺序，Paseo 是置顶 + 加入先后）。
+// 看板置顶的任务固定在最前（各自仍按档位排），其余按档位分组。
 export function boardDisplayOrder(tasks) {
   return tasks.map((task, index) => ({ task, index }))
-    .sort((a, b) => rankOf(a.task) - rankOf(b.task) || a.index - b.index).map(({ task }) => task);
+    .sort((a, b) => Number(Boolean(b.task.pinned)) - Number(Boolean(a.task.pinned)) || rankOf(a.task) - rankOf(b.task) || a.index - b.index)
+    .map(({ task }) => task);
 }
 // 把列表的子节点排成 nodes 的顺序，只动不在位的节点：没变的条目留在原地。
 // 不能整体 replaceChildren：被移出再插回的条目会让浏览器对鼠标下的条目重新派发 pointerenter，
@@ -282,6 +286,11 @@ ${ROW_STYLE}
     .state[data-tone=muted]{color:var(--muted)}
     .state[data-tone=quiet]{color:var(--muted);font-weight:400}
     .when{text-align:right;font-size:11px;color:var(--muted);white-space:nowrap;font-variant-numeric:tabular-nums}
+    .title{display:flex;align-items:center;gap:5px;min-width:0}
+    .title .name{min-width:0}
+    .group{flex:none;max-width:9em;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;padding:0 5px;border-radius:4px;
+      font-size:10.5px;line-height:16px;color:var(--muted);box-shadow:inset 0 0 0 .5px var(--line-strong)}
+    li[data-board-pinned] .name::before{content:"📌";font-size:10px;margin-right:3px;opacity:.7}
     .task[data-tone=danger] .meta .label{color:var(--danger)}
     .main .progress{margin-top:5px}
     /* 悬停操作放在第二行右侧：与行高变量联动定位，无底板无阴影，透明融入行背景，第一行标题/状态/时间纹丝不动。 */
@@ -440,6 +449,9 @@ ${TRACE_STYLE}
     addButton.title = current?.title ?? "";
     const total = board?.tasks.length ?? 0;
     count.textContent = total ? String(total) : "";
+    // 看板归档的任务不在列表里显示（经 CLI / Skill 管理），计数提示还在归档里的数量。
+    if (board?.archivedCount) count.title = t("另有 {n} 个已归档任务", "{n} archived tasks not shown", { n: board.archivedCount });
+    else count.removeAttribute("title");
     const hintText = overlay && threads ? shortcutHintText({ enabled: switcherOn, key: switcherKey, mac, locale }) : "";
     const hintTitle = hintText ? t(
       "按住 {key} 连按 Tab 快速切换任务（可在设置中修改）",
@@ -528,12 +540,13 @@ ${TRACE_STYLE}
     if (!projectId) return "";
     return threads?.projectLabel?.(projectId) ?? (/[\\/]/.test(projectId) ? projectId.split(/[\\/]/).filter(Boolean).at(-1) ?? "" : "");
   }
-  // 第二行：进行中显示计划里正在做的那一步，没有计划时显示 Codex 此刻在做什么；其余显示最后一句回复（提问时是问题本身）。
+  // 第二行：进行中同时显示此刻的活动与计划里正在做的那一步（两者独立，互不遮挡）；其余显示最后一句回复（提问时是问题本身）。
   // 切换面板没有右侧一栏，时间写在第二行开头；看板把时间放在标题行右侧（whenOf），第二行不再重复。
   function metaOf(task, { withTime = true } = {}) {
     if (task.status === "running") {
       const step = Number.isInteger(task.plan?.active) ? task.plan.steps[task.plan.active]?.text : null;
-      return { live: true, text: step || task.activity || t("思考中", "Thinking") };
+      const activity = task.activity?.label || t("思考中", "Thinking");
+      return { live: true, text: step && step !== activity ? `${activity} · ${step}` : activity };
     }
     if (task.status === "archived" || task.status === "missing") return { text: statusLabel(task, locale) };
     const when = withTime ? ago(task.turnAt ?? task.updatedAt, Date.now(), locale) : "";
@@ -645,22 +658,22 @@ ${TRACE_STYLE}
       cell.dataset.status = step.status;
       bar.append(cell);
     }
-    strip.append(bar, element("span", "progress-count", `${plan.done}/${plan.total}`));
+    strip.append(bar, element("span", "progress-count", `${plan.completed}/${plan.total}`));
     strip.title = [
       t("计划 {done}/{total} 步{src}", "Plan {done}/{total}{src}", {
-        done: plan.done, total: plan.total,
+        done: plan.completed, total: plan.total,
         src: plan.source === "message" ? t(" · 助手进度消息", " · assistant progress") : ""
       }),
       ...plan.steps.map((step, index) => `${STEP_MARK[step.status] ?? "○"} ${index + 1}. ${step.text}`)
     ].join("\n");
     strip.setAttribute("role", "img");
-    strip.setAttribute("aria-label", t("计划进度：完成 {done} 步，共 {total} 步", "Plan progress: {done} of {total} steps completed", { done: plan.done, total: plan.total }));
+    strip.setAttribute("aria-label", t("计划进度：完成 {done} 步，共 {total} 步", "Plan progress: {done} of {total} steps completed", { done: plan.completed, total: plan.total }));
     return strip;
   }
   // 计划变了只换进度条，不重建条目，第二行的扫光和浮层锚点都不受影响。
   function syncProgress(main, plan) {
     const current = main.querySelector(".progress");
-    const sig = plan?.total ? JSON.stringify(plan) : "";
+    const sig = plan?.total ? JSON.stringify(plan.steps.map(({ text, status }) => [text, status])) : "";
     if ((current?.dataset.sig ?? "") === sig) return;
     const next = sig ? progressStrip(plan) : null;
     if (next) next.dataset.sig = sig;
@@ -693,7 +706,12 @@ ${TRACE_STYLE}
     const whenNode = element("span", "when", whenOf(task));
     const whenTip = whenTitleOf(task);
     if (whenTip) whenNode.title = whenTip;
-    line1.append(element("span", "name", displayName(task)), boardState(task), whenNode);
+    // 用户自定义的看板分组与宿主项目归属无关，显示成名字后的小标签（与名字同占标题列）。
+    const title = element("span", "title");
+    title.append(element("span", "name", displayName(task)));
+    if (task.group) title.append(element("span", "group", task.group));
+    line1.append(title, boardState(task), whenNode);
+    if (task.pinned) item.dataset.boardPinned = "";
     const meta = element("span", "meta");
     setLabel(meta, metaOf(task, BOARD_META));
     main.append(line1, meta);
@@ -811,7 +829,9 @@ ${TRACE_STYLE}
 
   function accept(next) {
     if (signal.aborted || !next) return;
-    // 忽略乱序迟到的旧版快照（例如 watch 在本地修改前已算好旧 revision），避免短暂回退旧标题或旧列表。
+    // 丢弃乱序迟到的旧视图：同一个后台运行时（epoch）里 viewSeq 只增不减；revision 回退同样丢弃，避免短暂回退旧标题或旧列表。
+    if (board && next.epoch === board.epoch && Number.isSafeInteger(next.viewSeq) && Number.isSafeInteger(board.viewSeq)
+      && next.viewSeq < board.viewSeq && next.revision <= board.revision) return;
     if (board && Number.isSafeInteger(next.revision) && next.revision > 0 && Number.isSafeInteger(board.revision) && next.revision < board.revision) return;
     const previous = alertsArmed ? board : null;
     board = next;
@@ -824,7 +844,7 @@ ${TRACE_STYLE}
     threads?.setMarks(board.tasks.flatMap((task) => idsOf(task).map((id) => ({ id, color: task.color }))));
     render();
     switcher?.refresh();
-    void removeArchived();
+    void reconcileArchived();
   }
 
   async function mutate(method, params) {
@@ -848,19 +868,20 @@ ${TRACE_STYLE}
     const controller = new AbortController();
     watching = controller;
     void (async () => {
+      let retryMs = WATCH_RETRY_MS;
       while (!controller.signal.aborted && !signal.aborted) {
         try {
           // 停过同步后的第一次请求不带 since，立即拿到当前看板作提醒基线（停止期间的旧变化不补发）；
-          // 之后服务端挂起到有变化才返回，返回的变化都发生在同步期间，可以提醒。
+          // 之后服务端挂起到有变化才返回，返回的变化都发生在同步期间，可以提醒。超时返回未变化的结果后立即续订。
           const since = alertsArmed ? board?.sig ?? null : null;
           const next = await rpc("watch", { since, waitMs: WATCH_WAIT_MS }, { signal: controller.signal, timeoutMs: WATCH_WAIT_MS + 15_000 });
           accept(next);
-          // 服务端只在超时后才返回未变化的结果；万一立即返回，也歇一下再连，避免空转。
-          if (since !== null && next?.sig === since) await new Promise((resolve) => effects.timeout(resolve, WATCH_RETRY_MS));
+          retryMs = WATCH_RETRY_MS;
         } catch (error) {
           if (controller.signal.aborted || signal.aborted) break;
           failSync(error);
-          await new Promise((resolve) => effects.timeout(resolve, WATCH_RETRY_MS));
+          await new Promise((resolve) => effects.timeout(resolve, retryMs));
+          retryMs = Math.min(retryMs * 2, WATCH_RETRY_MAX_MS);
         }
       }
     })();
@@ -948,11 +969,12 @@ ${TRACE_STYLE}
     try { await rpc("open", { threadId: task.threadId }); } catch (error) { fail(error); }
   }
 
-  // undo：可撤销的一批移出，{ entries: [{ task, index }], keepArchived }。
+  // undo：可撤销的一批操作。完成（移出）用后台给的撤销令牌放回原位；宿主归档带来的看板归档用 unarchive 放回，
+  // 放回后控制面记下 keepArchived，以后不再自动归档。
   // glyph 是提示左侧的小图标（ICONS 里的名字）；连续两次提示时先收起再显示，让入场和倒计时线从头开始。
-  function offerUndo(entries, text, { keepArchived = false, glyph = "done" } = {}) {
+  function offerUndo(entries, text, { glyph = "done" } = {}) {
     cancelUndo();
-    undo = { entries, keepArchived };
+    undo = { entries };
     toastGlyph.innerHTML = icon(glyph);
     toastText.textContent = text;
     toast.title = text;
@@ -965,50 +987,42 @@ ${TRACE_STYLE}
   async function complete(task) {
     const next = await mutate("remove", { threadId: task.threadId });
     if (!next?.removed) return false;
-    offerUndo([next.removed], t("已完成「{name}」", 'Completed "{name}"', { name: clipName(displayName(task)) }));
+    offerUndo([{ task: next.removed.task, token: next.removed.token }], t("已完成「{name}」", 'Completed "{name}"', { name: clipName(displayName(task)) }));
     return true;
   }
 
-  // 会话在 Codex 里归档后自动移出看板，可撤销；撤销放回的任务记下 keepArchived，以后不再自动移出。
-  // 只认 archived：missing 可能只是会话文件暂时找不到，不能据此删任务。
-  const removingArchived = new Set();
-  async function removeArchived() {
-    const targets = board?.tasks.filter((task) => task.status === "archived" && !task.keepArchived && !removingArchived.has(task.threadId)) ?? [];
-    if (!targets.length) return;
-    for (const task of targets) removingArchived.add(task.threadId);
-    const removed = [];
-    try {
-      for (const task of targets) {
-        const next = await mutate("remove", { threadId: task.threadId });
-        if (signal.aborted) return;
-        if (next?.removed) removed.push({ ...next.removed, name: displayName(task) });
-      }
-    } finally {
-      for (const task of targets) removingArchived.delete(task.threadId);
-    }
-    if (!removed.length) return;
-    // 保持移出顺序；撤销时由 undoRestoreOrder 倒序放回，各回原位。
-    const entries = removed.map(({ task, index }) => ({ task, index }));
-    // 与「已完成」同样简短，长名字也能看到动作本身。
+  // 会话在宿主里归档后，由后台的归档策略移进看板归档（可恢复，不删除）；这里只在看到 archivePending 时请后台执行。
+  // 只认宿主明确的 archived：missing 可能只是会话文件暂时找不到，不能据此归档。
+  let reconciling = false;
+  async function reconcileArchived() {
+    const targets = board?.tasks.filter((task) => task.archivePending) ?? [];
+    if (!targets.length || reconciling) return;
+    reconciling = true;
+    let next = null;
+    try { next = await mutate("reconcile", {}); }
+    finally { reconciling = false; }
+    if (signal.aborted || !next?.archived?.length) return;
+    const archived = targets.filter((task) => next.archived.includes(task.threadId));
+    if (!archived.length) return;
     offerUndo(
-      entries,
-      removed.length === 1
-        ? t("已归档「{name}」", 'Archived "{name}"', { name: clipName(removed[0].name) })
-        : t("已移出 {n} 个已归档任务", "Removed {n} archived tasks", { n: removed.length }),
-      { keepArchived: true, glyph: "archive" }
+      archived.map((task) => ({ task, unarchive: true })),
+      archived.length === 1
+        ? t("已归档「{name}」", 'Archived "{name}"', { name: clipName(displayName(archived[0])) })
+        : t("已归档 {n} 个任务", "Archived {n} tasks", { n: archived.length }),
+      { glyph: "archive" }
     );
   }
 
-  // 撤销最近一批移出；看板提示条的按钮和切换面板里的 Z 共用。没有可撤销的返回 null，否则返回放回的任务。
+  // 撤销最近一批操作；看板提示条的按钮和切换面板里的 Z 共用。没有可撤销的返回 null，否则返回放回的任务。
   function undoLast() {
     if (!undo) return null;
-    const { entries, keepArchived } = undo;
+    const { entries } = undo;
     undo = null;
     cancelUndo();
     toast.hidden = true;
     void (async () => {
-      for (const { task, index } of undoRestoreOrder(entries)) {
-        await mutate("restore", { task: keepArchived ? { ...task, keepArchived: true } : task, index });
+      for (const entry of undoRestoreOrder(entries)) {
+        await (entry.unarchive ? mutate("unarchive", { threadId: entry.task.threadId }) : mutate("restore", { token: entry.token }));
         if (signal.aborted) return;
       }
     })();

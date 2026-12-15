@@ -56,9 +56,9 @@ function hostControl(platform) {
 export class AgentCompanionService {
   constructor({
     configStore = new CompanionConfig(), inspectProxy, logger = console, modules, manifests = CARD_MANIFESTS,
-    cards = null, platform = {}, host, hostApi = createHostApi({ host, inspectProxy, control: hostControl(platform) }),
-    packageDirs = {}, dependencies = {},
-    dataRoot = null
+    cards = null, platform = {}, host, packageDirs = {}, dependencies = {},
+    dataRoot = null,
+    hostApi = createHostApi({ host, inspectProxy, control: hostControl(platform), dataDir: dataRoot, logger })
   } = {}) {
     // 宿主必须显式给出且已注册（未知宿主抛 UNKNOWN_HOST）；设置页需要的 planHint 文案同样来自描述符。
     const hostDescriptor = requireHost(host).descriptor;
@@ -69,6 +69,7 @@ export class AgentCompanionService {
       capabilities: hostDescriptor.capabilities,
       ...(hostDescriptor.planHint ? { planHint: hostDescriptor.planHint } : {})
     });
+    this.hostApi = hostApi;
     this.configStore = configStore;
     this.platform = platform;
     this.logger = logger;
@@ -303,5 +304,8 @@ export class AgentCompanionService {
   }
   disposeContext(targetId, executionContextId) { return this.registry.disposeContext(targetId, executionContextId); }
   disposeTarget(targetId) { return this.registry.disposeTarget(targetId); }
-  dispose() { return this.registry.dispose(); }
+  async dispose() {
+    try { await this.registry.dispose(); }
+    finally { this.hostApi.dispose?.(); }
+  }
 }

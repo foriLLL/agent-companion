@@ -55,6 +55,11 @@ test("boardDisplayOrder：按档位分组，同档保持后台给的顺序", () 
   assert.deepEqual(ids(CODEX), ids(CODEX.map((task) => task)), "不改动传入的数组");
 });
 
+test("boardDisplayOrder：看板置顶的任务固定在最前，置顶组内仍按档位排", () => {
+  const pinned = CODEX.map((task) => (["c-missing", "c-run"].includes(task.threadId) ? { ...task, pinned: true } : task));
+  assert.deepEqual(ids(boardDisplayOrder(pinned)).slice(0, 3), ["c-run", "c-missing", "c-ask-new"]);
+});
+
 for (const [name, tasks] of [["Codex", CODEX], ["Antigravity", ANTIGRAVITY]]) {
   test(`${name}：逐个点开每个未读任务（unread: true → false），看板顺序完全不变`, () => {
     const before = ids(boardDisplayOrder(tasks));

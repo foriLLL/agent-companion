@@ -1,5 +1,6 @@
 import { join } from "node:path";
 import { requireHost } from "../../adapters/index.mjs";
+import { createTaskBoardController } from "../../core/board/controller.mjs";
 import { isSafeSessionId } from "../../core/host-contract.mjs";
 import { registerMediaInterceptPort, toMediaInterceptUrl } from "../media/media-intercept.mjs";
 import { companionDataDir } from "../paths.mjs";
@@ -25,7 +26,7 @@ async function unsupportedOpen(displayName) {
  */
 export function createHostApi({
   host, inspectProxy, control = {}, platform = process.platform, execFileImpl,
-  sessionsFactory
+  sessionsFactory, dataDir = null, logger = console
 } = {}) {
   const adapter = requireHost(host);
   const capabilities = adapter.capabilities;
@@ -37,6 +38,7 @@ export function createHostApi({
   });
 
   let sessions = undefined;
+  let board = null;
   if (capabilities.sessions || typeof sessionsFactory === "function") {
     let source = null;
     const factory = typeof sessionsFactory === "function"
@@ -53,6 +55,13 @@ export function createHostApi({
       listRecentUserSessions: (options) => sessions.source.listRecentUserSessions(options)
     });
   }
+  // 任务看板控制面：每个宿主会话一份（共享一个 BoardWatchHub），第一次有卡片要用时才创建。
+  const boardController = () => board ??= createTaskBoardController({
+    hostInfo, source: sessions.source, isValidId: adapter.isValidSessionId ?? isSafeSessionId,
+    dataDir: dataDir ?? companionDataDir(), logger,
+    openThread: capabilities.deepLinkOpen && typeof adapter.openThread === "function"
+      ? (id) => adapter.openThread(id, { platform, execFileImpl }) : null
+  });
 
   const planHint = capabilities.planHint && typeof adapter.createPlanHint === "function"
     ? Object.freeze({ create: (options) => adapter.createPlanHint(options) })
@@ -95,7 +104,7 @@ export function createHostApi({
     });
   }
 
-  return Object.freeze({
+  const api = {
     host: adapter.id,
     hostInfo,
     ...(sessions ? { sessions } : {}),
@@ -103,8 +112,16 @@ export function createHostApi({
     ...(quota ? { quota } : {}),
     ...(codex ? { codex } : {}),
     ...(app ? { app } : {}),
-    media
-  });
+    media,
+    /** 释放宿主级资源（看板的监听与新会话发现）。 */
+    dispose() {
+      board?.dispose();
+      board = null;
+    }
+  };
+  // 看板控制面按需创建：只有声明了 board 的卡片取用它时才实例化。
+  if (sessions) Object.defineProperty(api, "board", { enumerable: true, get: boardController });
+  return Object.freeze(api);
 }
 
 function cardApiBase({ manifest, packageDir, hostApi, logger, loadConfig, dataRoot, extras, apiVersion }) {
