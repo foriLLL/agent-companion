@@ -69,27 +69,56 @@ export function unavailableQuota({ id = "quota", title = "", state = "unavailabl
 
 /**
  * 统一读取节奏：缓存 cacheMs，手动刷新至少间隔 minRefreshMs，并发调用共享一次读取；
- * 读取失败时保留上一次成功的窗口并标记 stale（provider 的状态与原因换成这次的）。
- * fetch({ signal }) 返回 QuotaSnapshot（或能被 normalizeQuotaSnapshot 接受的对象）。
+ * - 尝试时间独立记录：成功、失败都进入同一段冷却（失败不会让下一次调用绕过节奏立刻再读）；
+ * - 读取进行中时任何 read（含 force）都等待同一次读取，不会先拿到旧快照；
+ * - 某个 provider 读取失败时，只有**同一身份**（cacheKey，缺省为 id）上一次成功的窗口才会沿用并标记 stale，
+ *   不同实例、不同 Home、不同授权状态的结果绝不互相顶替；整次读取抛错（身份都无法确认）时不沿用任何旧窗口。
+ * fetch({ signal }) 返回 QuotaSnapshot（或能被 normalizeQuotaSnapshot 接受的对象）；provider 上可带
+ * cacheKey（字符串，不会出现在输出里）声明它的身份。
  */
 export function createQuotaCache({ fetch, now = Date.now, cacheMs = QUOTA_CACHE_MS, minRefreshMs = QUOTA_MIN_REFRESH_MS }) {
   let snapshot = null;
-  let attemptedAt = 0;
+  let keys = [];
+  let attemptedAt = null;
   let inflight = null;
   const lifecycle = new AbortController();
 
-  const failed = (current) => current.providers.length > 0 && current.providers.every((provider) => provider.state === "error");
+  const keyOf = (raw, normalized) => (typeof raw?.cacheKey === "string" && raw.cacheKey ? raw.cacheKey : `id:${normalized.id}`);
+
+  function merge(next, nextKeys) {
+    if (!snapshot) return { value: next, stale: false };
+    const previous = new Map();
+    snapshot.providers.forEach((provider, index) => {
+      if (provider.state === "ok" && provider.windows.length) previous.set(keys[index], provider);
+    });
+    let stale = false;
+    const providers = next.providers.map((provider, index) => {
+      if (provider.state !== "error" || nextKeys[index] === undefined) return provider;
+      const last = previous.get(nextKeys[index]);
+      if (!last) return provider;
+      stale = true;
+      // 沿用的是同一身份上一次成功的窗口：状态保持 ok，原因换成这次的失败说明。
+      return { ...last, ...(provider.message ? { message: provider.message } : {}) };
+    });
+    return { value: stale ? { ...next, providers, stale: true } : next, stale };
+  }
 
   function refresh() {
     inflight ??= (async () => {
       attemptedAt = now();
       let next;
-      try { next = normalizeQuotaSnapshot(await fetch({ signal: lifecycle.signal }), { now }); }
-      catch (error) { next = unavailableQuota({ state: "error", message: error?.message ?? String(error), now }); }
-      // 失败时沿用上一次成功的窗口（标记 stale），界面不会因为一次网络抖动清空。
-      snapshot = failed(next) && snapshot && !failed(snapshot)
-        ? { ...snapshot, stale: true, providers: snapshot.providers.map((provider) => ({ ...provider, message: next.providers[0]?.message })) }
-        : next;
+      let nextKeys = [];
+      try {
+        const raw = await fetch({ signal: lifecycle.signal });
+        next = normalizeQuotaSnapshot(raw, { now });
+        const rawProviders = Array.isArray(raw?.providers) ? raw.providers : [];
+        nextKeys = next.providers.map((provider, index) => keyOf(rawProviders[index], provider));
+      } catch (error) {
+        next = unavailableQuota({ state: "error", message: error?.message ?? String(error), now });
+        nextKeys = [];
+      }
+      snapshot = merge(next, nextKeys).value;
+      keys = nextKeys;
       return snapshot;
     })().finally(() => { inflight = null; });
     return inflight;
@@ -97,10 +126,14 @@ export function createQuotaCache({ fetch, now = Date.now, cacheMs = QUOTA_CACHE_
 
   return {
     async read({ force = false } = {}) {
-      const age = snapshot ? now() - attemptedAt : Infinity;
-      const due = !snapshot || age >= cacheMs || (force && age >= minRefreshMs);
-      const result = due ? await refresh() : snapshot;
-      return { ...result, nextRefreshAt: attemptedAt + minRefreshMs };
+      let result;
+      if (inflight) result = await inflight;
+      else {
+        const age = attemptedAt === null ? Infinity : now() - attemptedAt;
+        const due = !snapshot || age >= cacheMs || (force && age >= minRefreshMs);
+        result = due ? await refresh() : snapshot;
+      }
+      return { ...result, nextRefreshAt: (attemptedAt ?? now()) + minRefreshMs };
     },
     get snapshot() { return snapshot; },
     dispose() { lifecycle.abort(); }
