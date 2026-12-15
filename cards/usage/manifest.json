@@ -1,6 +1,7 @@
 {
   "id": "usage",
   "title": "额度",
+  "titles": { "en": "Usage" },
   "version": 1,
   "defaultEnabled": false,
   "defaultOrder": 2,

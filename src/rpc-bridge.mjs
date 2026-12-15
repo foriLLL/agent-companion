@@ -1,12 +1,17 @@
+import { CARD_ID_PATTERN } from "./core/card-id.mjs";
+
 export const RPC_BINDING_NAME = "__AGENT_COMPANION_RPC__";
 export const RPC_CANCEL_METHOD = "rpc.cancel";
 // 传输层自检：页面经 binding 发出、后台收到、回包投递回页面，整条链路走一遍，不进入任何业务服务。
 export const RPC_PING_METHOD = "rpc.ping";
-// 按需送页面代码：页面经 rpc.load 请求共享资源（{ kind: "asset", id, hash }）或卡片界面（{ kind: "card", id }），
-// bridge 只执行注入产物里预构建、已登记且哈希一致的代码（loadCode 解析，解析不到一律拒绝），执行完才回包。
+// 按需送页面代码：页面经 rpc.load 请求共享资源（{ kind: "asset", id, hash }）或卡片界面
+// （{ kind: "card", id, hash, artifact }：带着页面拿到的卡片哈希与注入产物版本），bridge 只执行当前注入产物里预构建、
+// 已登记、哈希与产物版本一致、且当前配置启用的代码（loadCode 解析，解析不到一律拒绝），执行完才回包。
 export const RPC_LOAD_METHOD = "rpc.load";
-const LOAD_ID = /^[a-z][a-z0-9-]{0,63}$/;
+// 卡片 id 与 manifest 共用同一个定义；共享资源 id 用同样的字符集。
+const LOAD_ID = CARD_ID_PATTERN;
 const LOAD_HASH = /^[0-9a-f]{16,64}$/;
+const LOAD_TOKEN = /^[A-Za-z0-9_.:-]{1,128}$/;
 // Subtitle burn-in may need to download a track and wait up to 40 seconds for
 // FFmpeg's first fragmented-MP4 initialization box. Keep the bridge deadline
 // above that end-to-end path; renderer requests still cancel shorter methods.
@@ -218,7 +223,7 @@ function parseRequest(payload) {
   }
 
   const modern = Object.hasOwn(request, "cardId") || Object.hasOwn(request, "generation");
-  if (modern && (typeof request.cardId !== "string" || !/^[a-z][a-z0-9-]*$/.test(request.cardId)
+  if (modern && (typeof request.cardId !== "string" || !CARD_ID_PATTERN.test(request.cardId)
     || !Number.isSafeInteger(request.generation) || request.generation < 0
     || (request.method !== RPC_CANCEL_METHOD && !request.method.startsWith(`${request.cardId}.`)))) {
     const error = new RpcBridgeError("RPC_INVALID_REQUEST", "RPC 卡片命名空间或 generation 无效");
@@ -510,9 +515,10 @@ export class CdpRpcBridge {
 
   // 在请求方所在的执行上下文里执行预构建代码；参数、登记与哈希任一不符都拒绝，不执行任何东西。
   async #handleLoad(executionContextId, request) {
-    const { kind, id, hash } = request.params ?? {};
-    const valid = (kind === "asset" || kind === "card") && LOAD_ID.test(id ?? "") && (hash === undefined || LOAD_HASH.test(hash));
-    const expression = valid ? this.#loadCode?.({ kind, id, hash }) ?? null : null;
+    const { kind, id, hash, artifact } = request.params ?? {};
+    const hashOk = kind === "asset" ? hash === undefined || LOAD_HASH.test(hash) : hash === undefined || LOAD_TOKEN.test(hash);
+    const valid = (kind === "asset" || kind === "card") && LOAD_ID.test(id ?? "") && hashOk && (artifact === undefined || LOAD_TOKEN.test(artifact));
+    const expression = valid ? this.#loadCode?.({ kind, id, hash, artifact }) ?? null : null;
     if (typeof expression !== "string") {
       await this.#sendResponse(executionContextId, { id: request.id, ok: false, error: sanitizeRpcError(new RpcBridgeError("RPC_LOAD_UNAVAILABLE", "请求的页面代码不可用")) });
       return;

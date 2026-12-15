@@ -1,6 +1,7 @@
 {
   "id": "emby",
   "title": "Emby",
+  "titles": { "en": "Emby" },
   "version": 1,
   "defaultEnabled": true,
   "defaultOrder": 40,

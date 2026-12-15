@@ -51,6 +51,7 @@ const injection = {
   mount: buildInjectionSource("mount", { host: "codex", config: injectionConfig, artifact }),
   // 页面按需拉取（rpc.load）时 bridge 送进页面的代码：与注入器经 resolveLoadCode 解析出的完全相同。
   loads: Object.fromEntries(artifact.manifests.map(manifest => [manifest.id, cardDefineSource(artifact.renderers.get(manifest.id))])),
+  hashes: Object.fromEntries(artifact.manifests.map(manifest => [manifest.id, artifact.renderers.get(manifest.id).hash])),
   define: cardDefineSource(artifact.renderers.get("usage")), usageHash: artifact.renderers.get("usage").hash
 };
 const server = createServer(async (req, res) => {

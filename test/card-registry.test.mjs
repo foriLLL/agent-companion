@@ -317,3 +317,32 @@ test("内置卡片只引入自己的目录、sdk/、node: 内置模块与运行�
   }
   assert.deepEqual(violations, []);
 });
+
+// ---- Stage 2 CR P2-1 / P2-2 ----
+
+test("卡片 id 与页面 RPC / 按需加载共用一个校验定义（最长 64 字符）；manifest 可带轻量元数据 titles / hasSettings", async () => {
+  const { CARD_ID_PATTERN, isCardId } = await import("../src/core/card-id.mjs");
+  const longest = `a${"b".repeat(63)}`;
+  assert.equal(validateManifest(manifest({ id: longest })).id, longest);
+  assert.throws(() => validateManifest(manifest({ id: `${longest}c` })), { code: "INVALID_VALUE" }, "装得上的卡片按需加载一定也认：超长 id 在安装时就拒绝");
+  assert.equal(isCardId(longest), true);
+  assert.equal(isCardId(`${longest}c`), false);
+  const bridge = await readFile(new URL("../src/rpc-bridge.mjs", import.meta.url), "utf8");
+  assert.match(bridge, /CARD_ID_PATTERN/, "页面 RPC 通道用同一个定义");
+  assert.equal(String(CARD_ID_PATTERN), "/^[a-z][a-z0-9-]{0,63}$/");
+
+  const withMeta = validateManifest(manifest({ titles: { en: "Alpha", "zh-TW": "甲" }, hasSettings: true }));
+  assert.deepEqual(withMeta.titles, { en: "Alpha", "zh-TW": "甲" });
+  assert.equal(withMeta.hasSettings, true);
+  for (const titles of [[], { EN: "x" }, { en: "" }, { en: "x".repeat(81) }]) {
+    assert.throws(() => validateManifest(manifest({ titles })), { code: "INVALID_VALUE" }, JSON.stringify(titles));
+  }
+  assert.throws(() => validateManifest(manifest({ hasSettings: "yes" })), { code: "INVALID_VALUE" });
+  // 内置卡片的轻量元数据与界面模块一致（模块还没送到页面时就靠它显示标题与设置入口）。
+  for (const id of ["emby", "hongguo", "proxy", "tasks", "usage"]) {
+    const data = JSON.parse(await readFile(new URL(`../cards/${id}/manifest.json`, import.meta.url), "utf8"));
+    const module = await import(`../cards/${id}/renderer.mjs`);
+    assert.deepEqual(data.titles, { ...module.titles }, `${id}.titles`);
+    assert.equal(data.hasSettings === true, typeof module.settings === "function", `${id}.hasSettings`);
+  }
+});

@@ -702,13 +702,19 @@ export async function settingsBundle() {
 export async function cardBundles() {
   const injection = await (await fetch("/fixture-injection.json")).json();
   const sent = [];
+  // 模拟后台当前的注入产物版本：换产物（整页重新注入）时跟着换，旧运行时按旧版本拉取会被拒绝。
+  let currentArtifact = injection.hash;
+  const rejectedLoads = [];
   const previousBinding = globalThis.__AGENT_COMPANION_RPC__;
   globalThis.__AGENT_COMPANION_RPC__ = raw => {
     const request = JSON.parse(raw);
     sent.push(request);
     // 模拟 bridge 处理 rpc.load：只执行注入产物里登记过的卡片代码。
     if (request.method === "rpc.load") {
-      const code = request.params.kind === "card" ? injection.loads[request.params.id] : null;
+      // 与注入器的 resolveLoadCode 一致：卡片请求必须带着当前产物版本与卡片哈希。
+      const matches = request.params.hash === injection.hashes[request.params.id] && request.params.artifact === currentArtifact;
+      if (!matches) rejectedLoads.push(request.params);
+      const code = request.params.kind === "card" && matches ? injection.loads[request.params.id] : null;
       if (!code) return Promise.reject(Object.assign(Error("unavailable"), { code: "RPC_LOAD_UNAVAILABLE" }));
       return Promise.resolve({ loaded: true, status: (0, eval)(code).status });
     }
@@ -751,6 +757,7 @@ export async function cardBundles() {
     panel().querySelector(".cc-settings-message").textContent = "已卸载 插件演示";
     equal(runtime.getUiState(), { open: true, settings: { open: true, notice: "已卸载 插件演示" } }, "重建前的界面状态");
     const nextHash = "f".repeat(64);
+    currentArtifact = nextHash;
     const remounted = (0, eval)(injection.mount.replaceAll(injection.hash, nextHash));
     equal(remounted.status, "mounted", "换产物后整页重新注入");
     const next = globalThis.__AGENT_COMPANION__;
@@ -760,6 +767,9 @@ export async function cardBundles() {
     await until(() => panel().querySelector(".cc-settings-message").textContent === "已卸载 插件演示", "重建后接着显示原来的提示");
     await until(() => next.runtime.getDiagnostics().cards.proxy?.active === true, "重建后 proxy 卡片挂载");
     equal(next.runtime.getDiagnostics().errors.length, 0, "重建后出错");
+    equal(rejectedLoads.length, 0, "同一产物版本的拉取都被接受");
+    const staleLoad = sent.filter(item => item.method === "rpc.load").at(-1).params;
+    equal(staleLoad.artifact, nextHash, "重建后的运行时按新产物版本拉取");
     return { artifact: injection.hash.slice(0, 16), available: injection.cards.length, pulled: ["proxy", "usage"], remountKeepsUi: true };
   } finally {
     globalThis.__AGENT_COMPANION_RENDERER__?.bootstrap({ action: "unmount" });

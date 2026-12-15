@@ -1,6 +1,7 @@
 {
   "id": "hongguo",
   "title": "红果短剧",
+  "titles": { "en": "Hongguo" },
   "version": 1,
   "defaultEnabled": true,
   "defaultOrder": 20,

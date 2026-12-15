@@ -1,6 +1,7 @@
 {
   "id": "proxy",
   "title": "代理状态",
+  "titles": { "en": "Proxy Status" },
   "version": 2,
   "defaultEnabled": true,
   "defaultOrder": 0,

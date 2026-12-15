@@ -1,4 +1,5 @@
 import { HOST_CAPABILITIES, HOST_ID_PATTERN, isKnownHostCapability, satisfiesRequires } from "../../core/capabilities.mjs";
+import { CARD_ID_PATTERN } from "../../core/card-id.mjs";
 
 /**
  * 卡片 manifest 校验。纯数据，不读文件系统，可在浏览器与 Node 中共用。
@@ -62,11 +63,14 @@ export const STATE_SCOPES = Object.freeze(["global", "target", "session"]);
 
 export const CAPABILITIES = Object.freeze(["storage", "rpc", "threads", "overlay", "attention", "host"]);
 export const V2_MANIFEST_FIELDS = Object.freeze(["optionalCapabilities", "serviceCapabilities", "optionalServiceCapabilities"]);
-export const OPTIONAL_MANIFEST_FIELDS = Object.freeze(["hosts", "requires", "apiVersion", "description", "homepage", ...V2_MANIFEST_FIELDS]);
+// titles / hasSettings：与界面代码分开的轻量元数据——还没送到页面的 first-visible 卡片也能显示本地化标题与设置入口。
+export const OPTIONAL_MANIFEST_FIELDS = Object.freeze(["hosts", "requires", "apiVersion", "description", "homepage", "titles", "hasSettings", ...V2_MANIFEST_FIELDS]);
+const TITLE_LOCALE = /^[a-z]{2}(?:-[A-Z]{2})?$/;
 
 export { HOST_CAPABILITIES, HOST_ID_PATTERN };
 
-const ID_PATTERN = /^[a-z][a-z0-9-]*$/;
+// 与页面 RPC 通道、按需加载共用同一个定义（含 64 字符上限）：能装上的卡片一定能被按需加载。
+const ID_PATTERN = CARD_ID_PATTERN;
 
 export class ManifestValidationError extends Error {
   constructor(message, { code, field } = {}) {
@@ -211,6 +215,16 @@ export function validateManifest(input) {
   if (Object.hasOwn(input, "homepage") && (typeof input.homepage !== "string" || !/^https:\/\/[^\s]+$/.test(input.homepage))) {
     fail("INVALID_VALUE", "homepage", "homepage 必须是 https 地址");
   }
+  if (Object.hasOwn(input, "titles")) {
+    const titles = input.titles;
+    const entries = titles && typeof titles === "object" && !Array.isArray(titles) ? Object.entries(titles) : null;
+    if (!entries || entries.length > 8 || entries.some(([locale, value]) => !TITLE_LOCALE.test(locale) || typeof value !== "string" || !value.trim() || value.length > 80)) {
+      fail("INVALID_VALUE", "titles", "titles 必须是 { 语言: 标题 } 对象（最多 8 种语言，每个标题 1–80 字符）");
+    }
+  }
+  if (Object.hasOwn(input, "hasSettings") && typeof input.hasSettings !== "boolean") {
+    fail("INVALID_VALUE", "hasSettings", "hasSettings 必须是布尔值");
+  }
 
   return Object.freeze({
     id: input.id,
@@ -238,6 +252,8 @@ export function validateManifest(input) {
     ...(Object.hasOwn(input, "apiVersion") ? { apiVersion: input.apiVersion } : {}),
     ...(Object.hasOwn(input, "description") ? { description: input.description } : {}),
     ...(Object.hasOwn(input, "homepage") ? { homepage: input.homepage } : {}),
+    ...(Object.hasOwn(input, "titles") ? { titles: Object.freeze({ ...input.titles }) } : {}),
+    ...(input.hasSettings === true ? { hasSettings: true } : {}),
     ...(optionalCapabilities ? { optionalCapabilities: Object.freeze([...optionalCapabilities]) } : {}),
     ...(serviceCapabilities ? { serviceCapabilities: Object.freeze([...serviceCapabilities]) } : {}),
     ...(optionalServiceCapabilities ? { optionalServiceCapabilities: Object.freeze([...optionalServiceCapabilities]) } : {})

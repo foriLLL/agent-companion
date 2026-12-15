@@ -384,11 +384,18 @@ test("首屏只送启用的 immediate 卡片；其余由页面按需拉取（rpc
     };
     check();
   });
-  const loaded = await load("page-load-1", { kind: "card", id: "emby" });
+  const current = injector.artifact;
+  const stale = await load("page-load-0", { kind: "card", id: "emby" });
+  assert.match(stale.reply, /RPC_LOAD_UNAVAILABLE/, "没带产物版本与卡片哈希（旧运行时）的请求一律拒绝");
+  const loaded = await load("page-load-1", { kind: "card", id: "emby", hash: current.renderers.get("emby").hash, artifact: current.hash });
   assert.equal(defines().length, 1);
   assert.ok(defines()[0].params.expression.includes("/* emby */"));
   assert.equal(defines()[0].params.contextId, 7, "在请求方的执行上下文里执行");
   assert.match(loaded.reply, /"ok":true/);
+  injector.setConfig({ config: { ...initial, revision: 3, cards: { emby: { enabled: false, settings: {} } } } });
+  const disabled = await load("page-load-disabled", { kind: "card", id: "emby", hash: current.renderers.get("emby").hash, artifact: current.hash });
+  assert.match(disabled.reply, /RPC_LOAD_UNAVAILABLE/, "已关闭的卡片不送代码");
+  injector.setConfig({ config: { ...initial, revision: 4, cards: { emby: { enabled: true, settings: {} } } } });
   const rejected = await load("page-load-2", { kind: "card", id: "not-a-card" });
   assert.match(rejected.reply, /RPC_LOAD_UNAVAILABLE/, "产物里没有的卡片一律拒绝");
   const asset = BUILTIN_ARTIFACT.assets.get("media-hls");
@@ -724,4 +731,38 @@ test("已有正常 RPC 回包时跳过探活，不因媒体流量触发冗余 rp
   clock.advance(5_000);
   await injector.scanNow();
   assert.equal(probeCalls(socket).length, 1);
+});
+
+// ---- Stage 2 CR P1-11 ----
+
+test("配置与产物变化立即唤醒扫描：健康状态下不必等常规的长间隔才把新配置推进页面", async (t) => {
+  const { injector, socket } = await runningInjector(t, { idleScanMs: 60_000, activeScanMs: 60_000 });
+  await injector.scanNow();
+  const before = configCalls(socket).length;
+  injector.setConfig({ cards: { emby: { settings: { audio: "eng" } } }, revision: 9 });
+  const deadline = Date.now() + 2_000;
+  while (configCalls(socket).length === before && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 20));
+  assert.equal(configCalls(socket).length, before + 1, "配置变化后很快推进页面，而不是等 60 秒");
+  const mounts = mountCalls(socket).length;
+  injector.setArtifact(createInjectionArtifact({ manifests: CARD_MANIFESTS,
+    renderers: CARD_MANIFESTS.map(({ id }) => ({ id, hash: `hash-${id}-v2`, code: `/* ${id} v2 */` })) }));
+  const until = Date.now() + 2_000;
+  while (mountCalls(socket).length === mounts && Date.now() < until) await new Promise((resolve) => setTimeout(resolve, 20));
+  assert.equal(mountCalls(socket).length, mounts + 1, "产物变化后很快整体重新注入");
+});
+
+test("新文档代码段的更新键跟踪 immediate 卡片集合：启用 / 关闭 immediate 卡片时重新登记，新文档不再执行已关闭卡片的代码", async (t) => {
+  const { injector, socket } = await runningInjector(t, { config: { revision: 1, cards: { tasks: { enabled: true, settings: {} } } } });
+  const registrations = () => socket.calls.filter(({ method }) => method === "Page.addScriptToEvaluateOnNewDocument");
+  const codeSegments = () => [...socket.scripts.values()].filter((source) => !source.startsWith("globalThis.__AGENT_COMPANION_RENDERER__.bootstrap("));
+  assert.ok(codeSegments().some((source) => source.includes('.register("tasks"')), "启用的 immediate 卡片在代码段里");
+  const before = registrations().length;
+  injector.setConfig({ config: { revision: 2, cards: { tasks: { enabled: false, settings: {} } } } });
+  await injector.scanNow();
+  assert.ok(registrations().length > before + 1, "代码段与配置段都重新登记");
+  assert.ok(codeSegments().every((source) => !source.includes('.register("tasks"')), "关闭的 immediate 卡片不再留在新文档代码段里");
+  const after = registrations().length;
+  injector.setConfig({ config: { revision: 3, cards: { tasks: { enabled: false, settings: { x: 1 } } } } });
+  await injector.scanNow();
+  assert.equal(registrations().length, after + 1, "只改设置（immediate 卡片集合不变）只换配置段");
 });

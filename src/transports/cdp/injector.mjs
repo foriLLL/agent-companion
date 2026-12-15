@@ -1,5 +1,5 @@
 import {
-  buildInjectionSource, buildConfigUpdateSource, buildStaticSource, bootstrapSource, resolveLoadCode, BRIDGE_KEY, PLATFORM_ARTIFACT
+  buildInjectionSource, buildConfigUpdateSource, buildStaticSource, bootstrapSource, immediateRenderers, resolveLoadCode, BRIDGE_KEY, PLATFORM_ARTIFACT
 } from "../../injection.mjs";
 import { attachMediaIntercept } from "../../platform/media/media-intercept.mjs";
 import { normalizeRuntimeConfig } from "../../platform/config/runtime-config.mjs";
@@ -44,6 +44,7 @@ export class CdpInjector {
   #runtimePrelude;
   #scanning = null;
   #stopped = false;
+  #running = false;
   #config;
   #artifact;
   #now;
@@ -107,9 +108,16 @@ export class CdpInjector {
   }
 
   // 卡片目录变化（安装、卸载、更新）后换上新产物；下一轮扫描发现页面里的身份不同，整体重新注入。
+  // 产物或配置一变就提前调度一轮扫描：健康状态下的常规扫描间隔可能长达十几秒，不能让页面一直跑旧代码 / 旧配置。
   setArtifact(artifact) {
     this.#artifact = artifact;
     this.#config = normalizeRuntimeConfig(this.#config, artifact.manifests);
+    this.#wakeScan();
+  }
+
+  // 常驻扫描已经启动时才提前唤醒（一次性注入、还没 start 或已 stop 的注入器不建定时器）。
+  #wakeScan() {
+    if (this.#running && !this.#stopped) this.#scheduleScan(EVENT_SCAN_DELAY_MS);
   }
 
   get enabled() {
@@ -155,6 +163,7 @@ export class CdpInjector {
     }, this.#artifact.manifests);
     if (next.revision !== null && this.#config.revision !== null && next.revision < this.#config.revision) return false;
     this.#config = next;
+    this.#wakeScan();
     return true;
   }
 
@@ -172,7 +181,9 @@ export class CdpInjector {
    */
   async #registerNewDocument(connection, target, config, force = false) {
     const previous = this.#newDocumentScripts.get(target.id) ?? {};
-    const codeKey = this.#artifact.hash;
+    // 代码段里含当前配置下启用的 immediate 卡片：更新键同时跟踪产物与这组卡片，启用 / 关闭 immediate 卡片时重新登记，
+    // 新文档不会再执行已关闭卡片的代码，也不会缺少新启用的卡片。
+    const codeKey = JSON.stringify([this.#artifact.hash, immediateRenderers(this.#artifact, config).map(({ id, hash }) => [id, hash])]);
     const configKey = JSON.stringify(config);
     const remove = async (identifier) => {
       // CDP 重连后旧注册可能已被浏览器撤销，允许此时重新登记。
@@ -251,6 +262,7 @@ export class CdpInjector {
     await this.#runScan();
     signal?.throwIfAborted();
     if (this.#stopped) return;
+    this.#running = true;
     void this.#watchTargets();
     this.#scheduleScan();
   }
@@ -300,6 +312,7 @@ export class CdpInjector {
 
   stop() {
     this.#stopped = true;
+    this.#running = false;
     if (this.#scanTimer) clearTimeout(this.#scanTimer.handle);
     this.#scanTimer = null;
     this.#targetEvents?.close();
@@ -503,7 +516,7 @@ export class CdpInjector {
         targetId: target.id,
         mediaTransport: mediaIntercept?.active ? "intercept" : undefined,
         // 页面按需拉取的卡片界面与共享资源：只认当前产物里预构建、已登记（共享资源还要哈希一致）的代码。
-        loadCode: (request) => resolveLoadCode(this.#artifact, request),
+        loadCode: (request) => resolveLoadCode(this.#artifact, request, { config: this.#config }),
         logger: this.#logger,
         timeoutMs: this.#rpcTimeoutMs
       });

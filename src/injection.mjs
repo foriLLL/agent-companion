@@ -79,13 +79,19 @@ export function assetDefineSource(asset) {
 }
 
 /**
- * 页面按需拉取代码（rpc.load）时的解析：只认产物里预构建、已登记的卡片与共享资源，共享资源还要求哈希一致；
- * 其它一律返回 null（bridge 据此拒绝，不执行任何东西）。
+ * 页面按需拉取代码（rpc.load）时的解析：只认产物里预构建、已登记的卡片与共享资源，其它一律返回 null（bridge 据此拒绝，
+ * 不执行任何东西）。
+ * - 卡片：请求必须带着页面拿到的卡片哈希（hash）与注入产物版本（artifact），两者都与当前产物一致才执行——旧运行时
+ *   按 id 拉不到新产物里的同名卡片；给了 config 时卡片还必须在当前配置里启用（关闭的卡片不运行任何代码）；
+ * - 共享资源：哈希一致才执行。
  */
-export function resolveLoadCode(artifact, { kind, id, hash } = {}) {
+export function resolveLoadCode(artifact, { kind, id, hash, artifact: artifactHash } = {}, { config = null } = {}) {
   if (kind === "card") {
     const renderer = artifact.renderers.get(id);
-    return renderer && artifact.manifests.some((manifest) => manifest.id === id) ? cardDefineSource(renderer) : null;
+    if (!renderer || !artifact.manifests.some((manifest) => manifest.id === id)) return null;
+    if (hash !== renderer.hash || artifactHash !== artifact.hash) return null;
+    if (config && !enabledRenderers(artifact, config).some((entry) => entry.id === id)) return null;
+    return cardDefineSource(renderer);
   }
   if (kind === "asset") {
     const asset = artifact.assets.get(id);
@@ -104,7 +110,12 @@ export function platformSource(artifact, host = artifact.host) {
 export function bootstrapValue(action, { artifact = PLATFORM_ARTIFACT, config = {}, host } = {}) {
   return {
     action, config, ...(typeof host === "string" ? { host } : {}), artifactHash: artifact.hash, version: INJECTION_VERSION,
-    ...(action === "mount" ? { manifests: artifact.manifests, assets: Object.fromEntries([...artifact.assets.values()].map(({ id, hash }) => [id, hash])) } : {})
+    ...(action === "mount" ? {
+      manifests: artifact.manifests,
+      // 每张卡片当前产物里的界面哈希：页面按需拉取时带上它与 artifactHash，后台核对后才执行。
+      cards: Object.fromEntries(artifact.manifests.map(({ id }) => [id, artifact.renderers.get(id)?.hash ?? null])),
+      assets: Object.fromEntries([...artifact.assets.values()].map(({ id, hash }) => [id, hash]))
+    } : {})
   };
 }
 

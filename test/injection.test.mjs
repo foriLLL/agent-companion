@@ -47,8 +47,15 @@ test("首屏只带启用的 immediate 卡片；first-visible 卡片与共享资�
   for (const manifest of CARD_MANIFESTS) assert.equal(mount.includes(`/* ${manifest.id} */`), immediate.includes(manifest.id), manifest.id);
   const eager = buildInjectionSource("mount", { artifact, config: {}, deferCards: false });
   assert.ok(eager.includes("/* emby */"), "一次性注入（没有常驻 bridge）送全部已启用卡片");
-  assert.match(resolveLoadCode(artifact, { kind: "card", id: "emby" }), /\.defineCard\("emby", "hash-emby"/);
-  assert.equal(resolveLoadCode(artifact, { kind: "card", id: "unknown" }), null);
+  const card = (id, extra = {}) => ({ kind: "card", id, hash: `hash-${id}`, artifact: artifact.hash, ...extra });
+  assert.match(resolveLoadCode(artifact, card("emby")), /\.defineCard\("emby", "hash-emby"/);
+  assert.equal(resolveLoadCode(artifact, card("unknown")), null);
+  // Stage 2 CR P1-12：请求必须带着当前产物版本与卡片哈希；旧运行时按 id 拉不到新产物里的同名卡片，关闭的卡片不送。
+  assert.equal(resolveLoadCode(artifact, { kind: "card", id: "emby" }), null, "没带哈希与产物版本一律拒绝");
+  assert.equal(resolveLoadCode(artifact, card("emby", { hash: "hash-emby-old" })), null, "卡片哈希对不上");
+  assert.equal(resolveLoadCode(artifact, card("emby", { artifact: "0".repeat(64) })), null, "产物版本对不上（旧运行时）");
+  assert.equal(resolveLoadCode(artifact, card("emby"), { config: { cards: { emby: { enabled: false } } } }), null, "当前配置里关闭的卡片不送");
+  assert.match(resolveLoadCode(artifact, card("emby"), { config: { cards: { emby: { enabled: true } } } }), /defineCard/);
   const hls = RENDERER_ASSETS["media-hls"];
   assert.match(resolveLoadCode(artifact, { kind: "asset", id: "media-hls", hash: hls.hash }), /\.defineAsset\("media-hls"/);
   assert.equal(resolveLoadCode(artifact, { kind: "asset", id: "media-hls", hash: "0".repeat(64) }), null, "哈希不一致一律拒绝");
