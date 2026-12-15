@@ -584,7 +584,14 @@ export async function runAgent(options = {}) {
           ...(options.notifyImpl ? { notifyImpl: options.notifyImpl } : {}),
           now, setTimer, clearTimer,
           seenKeys: hostInitialState.handledKeys,
+          lastAttemptAt: hostInitialState.lastAttemptAt ?? 0,
           onHandledKey: (key) => adapter.rememberHostKey(hostAdapter.id, key),
+          onAttached: (entry) => adapter.updateHostState(hostAdapter.id, { port: entry.port, pid: entry.pid, key: entry.key }),
+          onDetached: () => adapter.updateHostState(hostAdapter.id, { port: null, pid: null, key: null }),
+          onRecord: (event, details, lastEvent) => adapter.updateHostState(hostAdapter.id, {
+            lastEvent,
+            ...(event === "attempt" && Number.isFinite(details?.lastAttemptAt) ? { lastAttemptAt: details.lastAttemptAt } : {})
+          }),
           ...hostConfig
         };
         const supervisor = customFactory

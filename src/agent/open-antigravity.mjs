@@ -1,7 +1,7 @@
 import { execFile, spawn } from "node:child_process";
 import { setTimeout as sleep } from "node:timers/promises";
 import { promisify } from "node:util";
-import { buildCodexLaunchEnvironment, buildProxyLaunchEnv, configuredProxyPort, reserveLoopbackPort } from "../launcher.mjs";
+import { buildCodexLaunchEnvironment, buildProxyLaunchEnv, configuredProxyPort, reserveLoopbackPort, sanitizeElectronLaunchEnv } from "../launcher.mjs";
 import {
   buildAntigravityLaunchArgs,
   createAntigravitySnapshot,
@@ -79,7 +79,10 @@ export async function openAntigravity({
     child.unref?.();
   } else {
     const envArgs = proxyPort === null ? [] : Object.entries(buildProxyLaunchEnv(proxyPort).env).flatMap(([key, value]) => ["--env", `${key}=${value}`]);
-    await execFileImpl("/usr/bin/open", ["-a", targetApp, ...envArgs, "--args", ...launchArgs], { timeout: 10_000 });
+    await execFileImpl("/usr/bin/open", ["-a", targetApp, ...envArgs, "--args", ...launchArgs], {
+      timeout: 10_000,
+      env: sanitizeElectronLaunchEnv(env)
+    });
   }
   return { launched: true, port, restarted: apps.length > 0, ...(proxyPort === null ? {} : { proxyPort }) };
 }

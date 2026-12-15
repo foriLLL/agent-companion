@@ -85,9 +85,17 @@ export function createAgentAdapter({
   });
   connector.setConfig(config);
 
+  function clearHostAttachments(currentState) {
+    let next = mergeHostState(currentState, hostId, { port: null, pid: null, key: null });
+    for (const id of Object.keys(next.hosts ?? {})) {
+      if (id !== hostId) next = mergeHostState(next, id, { port: null, pid: null, key: null });
+    }
+    return next;
+  }
+
   const adapter = {
     initialize: (startedAt = now()) => persist((currentState) => ({
-      ...mergeHostState(currentState, hostId, { port: null, pid: null, key: null }),
+      ...clearHostAttachments(currentState),
       agentPid: pid,
       daemonPid: null,
       startedAt
@@ -138,6 +146,10 @@ export function createAgentAdapter({
       });
       logger.info?.(`[agent-companion] ${event} ${JSON.stringify(details)}`);
     },
+    async updateHostState(targetHostId, patchOrUpdater) {
+      if (closed || !targetHostId) return;
+      await persistHostPatch(targetHostId, patchOrUpdater).catch(() => {});
+    },
     async rememberHostKey(targetHostId, key) {
       if (closed || !targetHostId || !key) return;
       await persistHostPatch(targetHostId, (currentHost) => {
@@ -159,7 +171,7 @@ export function createAgentAdapter({
       closed = true;
       await connector.close("agent-stop");
       await persist((currentState) => ({
-        ...mergeHostState(currentState, hostId, { port: null, pid: null, key: null }),
+        ...clearHostAttachments(currentState),
         agentPid: null
       }));
     }

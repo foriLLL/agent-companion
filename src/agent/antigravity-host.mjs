@@ -37,7 +37,8 @@ export function createAntigravityHost({
   notifyImpl,
   now = Date.now,
   intervalMs = 3000, retryMs = 1000, maxRetryMs = 30_000,
-  freshWindowMs, cooldownMs, stableAttachMs, quitTimeoutMs, seenKeys = [], onHandledKey = null,
+  freshWindowMs, cooldownMs, stableAttachMs, quitTimeoutMs, seenKeys = [], lastAttemptAt = 0,
+  onHandledKey = null, onAttached = null, onDetached = null, onRecord = null,
   setTimer = setTimeout, clearTimer = clearTimeout, sleepImpl = (ms, signal) => sleep(ms, undefined, { signal })
 } = {}) {
   const bridge = nativeBridge !== undefined ? nativeBridge
@@ -82,7 +83,11 @@ export function createAntigravityHost({
     clearTimer,
     sleepImpl,
     seenKeys,
+    lastAttemptAt,
     onHandledKey,
+    onAttached,
+    onDetached,
+    onRecord,
     autoRelaunch: () => supervisorConfig?.agent?.autoRelaunch === true,
     ...(freshWindowMs !== undefined ? { freshWindowMs } : {}),
     ...(cooldownMs !== undefined ? { cooldownMs } : {}),

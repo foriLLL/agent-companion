@@ -134,8 +134,17 @@ function hasProxyPort(proxyPort) {
   return true;
 }
 
-export function buildCodexLaunchEnvironment(proxyPort, baseEnvironment = process.env) {
+/** 剥离 ELECTRON_RUN_AS_NODE（大小写无关），避免在 Electron 子终端里启动宿主应用时误入 Node 模式静默退出。 */
+export function sanitizeElectronLaunchEnv(baseEnvironment = process.env) {
   const environment = { ...baseEnvironment };
+  for (const name of Object.keys(environment)) {
+    if (name.toLowerCase() === "electron_run_as_node") delete environment[name];
+  }
+  return environment;
+}
+
+export function buildCodexLaunchEnvironment(proxyPort, baseEnvironment = process.env) {
+  const environment = sanitizeElectronLaunchEnv(baseEnvironment);
   // 代理是本次 Codex 启动的显式选择，避免继承 Companion 进程的旧代理值（兼容 Windows 环境变量大小写）。
   const proxyKeys = new Set(["http_proxy", "https_proxy", "all_proxy"]);
   for (const name of Object.keys(environment)) {

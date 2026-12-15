@@ -7,7 +7,7 @@ import {
   resolveT3CodeAppPath,
   resolveT3CodeExecutable
 } from "../adapters/t3-code/index.mjs";
-import { buildCodexLaunchEnvironment, buildProxyLaunchEnv, configuredProxyPort, reserveLoopbackPort } from "../launcher.mjs";
+import { buildCodexLaunchEnvironment, buildProxyLaunchEnv, configuredProxyPort, reserveLoopbackPort, sanitizeElectronLaunchEnv } from "../launcher.mjs";
 
 const execFileAsync = promisify(execFile);
 
@@ -86,7 +86,10 @@ export async function openT3Code({
     child.unref?.();
   } else {
     const envArgs = proxyPort === null ? [] : Object.entries(buildProxyLaunchEnv(proxyPort).env).flatMap(([key, value]) => ["--env", `${key}=${value}`]);
-    await execFileImpl("/usr/bin/open", ["-a", targetApp, ...envArgs, "--args", ...launchArgs], { timeout: 10_000 });
+    await execFileImpl("/usr/bin/open", ["-a", targetApp, ...envArgs, "--args", ...launchArgs], {
+      timeout: 10_000,
+      env: sanitizeElectronLaunchEnv(env)
+    });
   }
   return { launched: true, port, restarted: apps.length > 0, ...(proxyPort === null ? {} : { proxyPort }) };
 }

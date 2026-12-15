@@ -382,3 +382,38 @@ test("Antigravity 宿主：inspectProxy（原生助手与轮询模式）、proxy
   await nativeHost.stop();
   assert.deepEqual(await nativeHost.requestRestart({ reason: "proxy", proxyPort: 7894 }), { accepted: false, reason: "stopped" });
 });
+
+test("打开 Antigravity 时剥离 ELECTRON_RUN_AS_NODE，并透传 onAttached / onDetached 回调", async () => {
+  let openOptions = null;
+  await openAntigravity({
+    platform: "darwin",
+    env: { PATH: "/usr/bin", ELECTRON_RUN_AS_NODE: "1" },
+    snapshot: async () => [],
+    reservePort: async () => 9560,
+    execFileImpl: async (_file, _args, options) => { openOptions = options; return { stdout: "" }; }
+  });
+  assert.equal(openOptions?.env?.ELECTRON_RUN_AS_NODE, undefined);
+  assert.equal(openOptions?.env?.PATH, "/usr/bin");
+
+  const events = [];
+  let apps = [{ pid: 42, port: 9560, address: "127.0.0.1", loopback: true }];
+  const host = createAntigravityHost({
+    snapshot: async () => apps,
+    waitForTargets: async () => [{ port: 9560 }],
+    sessionFactory: () => ({ async start() {}, async stop() {}, async applyConfig() {} }),
+    initialConfig: { revision: 1 },
+    logger: { info() {}, warn() {} },
+    setTimer: () => 0,
+    clearTimer() {},
+    sleepImpl: async () => {},
+    onAttached: (entry) => events.push(["attached", entry.pid, entry.port]),
+    onDetached: (entry) => events.push(["detached", entry.pid, entry.port])
+  });
+  await host.start();
+  await settle();
+  apps = [];
+  await host.poll();
+  await settle();
+  await host.stop();
+  assert.deepEqual(events, [["attached", 42, 9560], ["detached", 42, 9560]]);
+});

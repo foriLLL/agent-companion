@@ -505,11 +505,12 @@ test("CLI t3code [--restart] 参数解析与 openT3Code 温和重启流程", asy
     snapshot: async () => running,
     reservePort: async () => 9667,
     configStore: { loadV2: async () => ({ launch: { proxy: { enabled: true, port: 7890 } } }) },
-    execFileImpl: async (file, args) => {
-      execCalls.push({ file, args });
+    execFileImpl: async (file, args, options) => {
+      execCalls.push({ file, args, options });
       if (file === "/usr/bin/osascript") running = [];
       return { stdout: "", stderr: "" };
     },
+    env: { PATH: "/usr/bin", ELECTRON_RUN_AS_NODE: "1" },
     sleepImpl: async () => {}
   });
   assert.deepEqual(launched, { launched: true, port: 9667, restarted: true, proxyPort: 7890 });
@@ -517,6 +518,7 @@ test("CLI t3code [--restart] 参数解析与 openT3Code 温和重启流程", asy
   assert.equal(execCalls[1].file, "/usr/bin/open");
   assert.ok(execCalls[1].args.includes("--remote-debugging-port=9667"));
   assert.ok(execCalls[1].args.includes("--proxy-server=http://127.0.0.1:7890"));
+  assert.equal(execCalls[1].options?.env?.ELECTRON_RUN_AS_NODE, undefined);
 
   // Windows 路径同样优雅 CloseMainWindow + detached spawn
   let winRunning = [{ pid: 601, port: null, address: null, loopback: true, proxyPort: null }];
@@ -527,6 +529,7 @@ test("CLI t3code [--restart] 参数解析与 openT3Code 温和重启流程", asy
     appPath: "C:\\T3Code\\T3 Code.exe",
     snapshot: async () => winRunning,
     reservePort: async () => 9668,
+    env: { PATH: "C:\\Windows", ELECTRON_RUN_AS_NODE: "1" },
     execFileImpl: async () => { winRunning = []; return { stdout: "" }; },
     spawnImpl: (file, args, options) => {
       winSpawns.push({ file, args, options });
@@ -538,6 +541,7 @@ test("CLI t3code [--restart] 参数解析与 openT3Code 温和重启流程", asy
   });
   assert.deepEqual(winLaunched, { launched: true, port: 9668, restarted: true });
   assert.equal(winSpawns[0].file, "C:\\T3Code\\T3 Code.exe");
+  assert.equal(winSpawns[0].options?.env?.ELECTRON_RUN_AS_NODE, undefined);
 });
 
 test("createCardRuntime({ host: 't3-code' }) 按能力矩阵挂载 5 张内置卡", async () => {
