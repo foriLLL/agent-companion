@@ -546,5 +546,36 @@ test("errorPayload：只认白名单错误码；消息去掉路径与 SQL；候�
   ] });
   assert.equal(redactMessage("读取 C:\\Users\\me\\AppData\\x.db 失败"), "读取 <path> 失败");
   assert.equal(redactMessage("颜色 0-7，进度 1/2"), "颜色 0-7，进度 1/2", "单段斜杠不是路径");
-  assert.equal(errorPayload(Object.assign(new Error("坏了 /a/b/c"), { code: "SKILL_TARGET_UNSAFE" }), { codes: ["SKILL_TARGET_UNSAFE"] }).message, "坏了 <path>");
+  // 消息里有路径迹象时整条换成按错误码写死的安全模板（Stage 2 CR P1-17），不做局部替换。
+  assert.match(errorPayload(Object.assign(new Error("坏了 /a/b/c"), { code: "SKILL_TARGET_UNSAFE" }), { codes: ["SKILL_TARGET_UNSAFE"] }).message, /^Skill 目标目录不安全/);
+});
+
+test("errorPayload / redactMessage：含空格、引号、Windows 盘符与 UNC 的路径不会只挖掉一半（Stage 2 CR P1-17）", async () => {
+  const { errorPayload, redactMessage, containsSensitive } = await import("../src/commands/cli-errors.mjs");
+  const leaks = ["Foo", "Bar", "settings", "Program", "Files", "AppData", "share", "secret", "me"];
+  const messages = [
+    "读取 /Users/Foo Bar/settings.json 失败",
+    "读取 \"/Users/Foo Bar/My Documents/settings.json\" 失败",
+    "读取 'C:\\Program Files\\App\\settings.json' 失败",
+    "读取 C:\\Users\\me\\AppData\\Roaming\\x.db 失败",
+    "打不开 \\\\server\\share\\secret\\x.json",
+    "EACCES: permission denied, open '/Users/Foo Bar/.t3/userdata/settings.json'",
+    "file:///Users/Foo%20Bar/settings.json 损坏",
+    "~/Library/Application Support/x/settings.json 损坏"
+  ];
+  for (const message of messages) {
+    assert.equal(containsSensitive(message), true, message);
+    for (const code of ["FILE_LOCKED", "BOARD_CORRUPT", "LOCK_RELEASE_FAILED", "NOT_FOUND"]) {
+      const payload = errorPayload(Object.assign(new Error(message), { code }));
+      assert.equal(payload.code, code);
+      for (const word of leaks) assert.ok(!payload.message.includes(word), `${code}：${payload.message} 泄露 ${word}`);
+    }
+  }
+  // 候选项名字用局部替换：路径整段（含空格、引号里的空格）换成 <path>。
+  assert.equal(redactMessage("看 /Users/Foo Bar/settings.json 的问题"), "看 <path> 的问题");
+  assert.equal(redactMessage("看 \"C:\\Program Files\\App\\x.db\" 的问题"), "看 \"<path>\" 的问题");
+  assert.equal(redactMessage("看 C:\\Users\\me\\x.db 的问题"), "看 <path> 的问题");
+  // 没有路径迹象的消息原样保留（含单段斜杠）。
+  assert.equal(errorPayload(Object.assign(new Error("颜色必须是 0–7，进度 1/2"), { code: "INVALID_ARGUMENT" })).message, "颜色必须是 0–7，进度 1/2");
+  assert.equal(errorPayload(Object.assign(new Error("看板已更新到 revision 5，请重新读取后再修改"), { code: "REVISION_CONFLICT" })).message, "看板已更新到 revision 5，请重新读取后再修改");
 });

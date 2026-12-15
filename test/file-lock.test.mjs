@@ -274,3 +274,33 @@ test("释放 guard 条目：暂时性错误重试后成功；持续失败抛 LOC
   await assert.rejects(releaseRecoveryGuard(second, { fs: stuck.fs, releaseDelays: [1] }), { code: "LOCK_RELEASE_FAILED" });
   assert.equal((await readdir(guardPath)).length, 1);
 });
+
+// Stage 2 CR P1-15：guard 释放时身份复核（lstat）遇到 EBUSY 也纳入有限重试，用尽后包装为 LOCK_RELEASE_FAILED。
+test("释放 guard 条目：身份复核 lstat 报 EBUSY 时有限重试，恢复后照常释放；持续失败报 LOCK_RELEASE_FAILED", async (t) => {
+  const { guardPath } = await fixture(t);
+  const realFs = await import("node:fs/promises");
+  const lstatFlaky = (target, failures) => {
+    let left = failures;
+    let calls = 0;
+    return {
+      get calls() { return calls; },
+      fs: { ...realFs, lstat: async (path, ...rest) => {
+        if (path === target() && left > 0) { left -= 1; calls += 1; throw Object.assign(new Error("EBUSY"), { code: "EBUSY" }); }
+        return realFs.lstat(path, ...rest);
+      } }
+    };
+  };
+  const guard = await acquireRecoveryGuard(guardPath, { pid: 2101 });
+  const flaky = lstatFlaky(() => join(guardPath, guard.entry), 2);
+  await releaseRecoveryGuard(guard, { fs: flaky.fs, releaseDelays: [1, 1, 1] });
+  assert.equal(flaky.calls, 2, "lstat 的暂时性错误重试了");
+  await assert.rejects(stat(guardPath), { code: "ENOENT" }, "重试后释放成功");
+  const second = await acquireRecoveryGuard(guardPath, { pid: 2101 });
+  const stuck = lstatFlaky(() => join(guardPath, second.entry), 100);
+  await assert.rejects(releaseRecoveryGuard(second, { fs: stuck.fs, releaseDelays: [1, 1] }), (error) => {
+    assert.equal(error.code, "LOCK_RELEASE_FAILED");
+    assert.equal(error.cause.code, "EBUSY");
+    return true;
+  });
+  assert.equal(stuck.calls, 3, "有限次数：首次 + 2 次重试");
+});

@@ -69,7 +69,15 @@ function releaseError(path, cause) {
  */
 async function unlinkOwned(ctx, path, still) {
   for (let attempt = 0; ; attempt += 1) {
-    const current = await lstatOrNull(ctx, path);
+    // 身份复核（lstat）同样可能遇到暂时性错误（Windows 上文件正被杀毒 / 索引进程打开时报 EBUSY）：
+    // 与删除共用同一组有限重试，用尽后也包装成 LOCK_RELEASE_FAILED，不把原始错误直接抛给调用方。
+    let current;
+    try { current = await lstatOrNull(ctx, path); }
+    catch (error) {
+      if (!TRANSIENT_RELEASE_CODES.has(error?.code) || attempt >= ctx.releaseDelays.length) throw releaseError(path, error);
+      await delay(ctx.releaseDelays[attempt]);
+      continue;
+    }
     if (!current || !still(current)) return false;
     try {
       await ctx.fs.unlink(path);

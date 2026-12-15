@@ -111,7 +111,11 @@ function validateRecord(record, index) {
   if (typeof record.contentHash !== "string" || !SHA256.test(record.contentHash)) throw corruptManifest(`${where}.contentHash 无效`);
   if (record.version !== undefined && record.version !== null && typeof record.version !== "string") throw corruptManifest(`${where}.version 无效`);
   if (record.installedAt !== undefined && !Number.isSafeInteger(record.installedAt)) throw corruptManifest(`${where}.installedAt 无效`);
+  if (record.pendingCleanup !== undefined && (record.pendingCleanup !== true || record.owners.length !== 0)) throw corruptManifest(`${where}.pendingCleanup 无效`);
 }
+
+/** 清单里还有宿主在用的安装（待清理登记不算）：决定是否保留受管 CLI 入口、同步是否有事可做。 */
+const hasActiveInstalls = (manifest) => manifest.installs.some((record) => record.owners.length > 0);
 
 async function readManifest(path, { dataDir, platform }) {
   let text;
@@ -405,26 +409,50 @@ export function createSkillInstaller({
   }
 
   // 有安装时保持受管 CLI 入口为当前版本；用户改过或本来就有的同名文件不覆盖。
+  // 与 Skill 同一套回滚：入口写好后清单写不进去（例如 ENOSPC）时，入口恢复原样（新建的删掉、升级的写回旧版本），
+  // 内存里的清单也恢复——磁盘上不会留下没记账的入口，下次安装也就不会把它当成外来文件跳过。
   async function syncCliEntry(manifest, persist) {
-    if (manifest.installs.length === 0) return removeCliEntry(manifest, persist);
+    if (!hasActiveInstalls(manifest)) return removeCliEntry(manifest, persist);
     const state = await cliEntryStatus(manifest);
     const wanted = sha256(state.content);
     if (state.exists && (!state.recorded || state.hash !== state.recorded.hash)) return { path: entryPath, action: state.recorded ? "kept-modified" : "skipped-foreign", onPath: state.onPath };
     if (state.hash === wanted && state.recorded?.hash === wanted) return { path: entryPath, action: "unchanged", onPath: state.onPath };
+    const previousContent = state.exists ? await readFile(entryPath) : null;
+    const previousEntry = manifest.entry ? { ...manifest.entry } : null;
+    const binExisted = Boolean(await lstatOrNull(dirname(entryPath)));
     await writeAtomic(entryPath, state.content, 0o755);
     manifest.entry = { path: entryPath, hash: wanted };
-    await persist();
+    try { await persist(); }
+    catch (error) {
+      if (previousContent) await writeAtomic(entryPath, previousContent, 0o755).catch(() => {});
+      else {
+        await unlink(entryPath).catch(() => {});
+        if (!binExisted) await rmdir(dirname(entryPath)).catch(() => {});
+      }
+      if (previousEntry) manifest.entry = previousEntry;
+      else delete manifest.entry;
+      throw error;
+    }
     return { path: entryPath, action: state.exists ? "updated" : "installed", onPath: state.onPath };
   }
 
   async function removeCliEntry(manifest, persist) {
     if (!manifest.entry) return null;
     const state = await cliEntryStatus(manifest);
-    if (state.exists && state.hash === manifest.entry.hash) await unlink(entryPath).catch(() => {});
-    await rmdir(dirname(entryPath)).catch(() => {});
-    const action = state.exists && state.hash !== manifest.entry.hash ? "kept-modified" : "removed";
+    const ours = state.exists && state.hash === manifest.entry.hash;
+    const content = ours ? await readFile(entryPath) : null;
+    if (ours) await unlink(entryPath).catch(() => {});
+    const action = state.exists && !ours ? "kept-modified" : "removed";
+    const previousEntry = { ...manifest.entry };
     delete manifest.entry;
-    await persist();
+    try { await persist(); }
+    catch (error) {
+      // 清单还记着入口：把删掉的入口放回去，磁盘与清单一致。
+      if (content) await writeAtomic(entryPath, content, 0o755).catch(() => {});
+      manifest.entry = previousEntry;
+      throw error;
+    }
+    await rmdir(dirname(entryPath)).catch(() => {});
     return { path: entryPath, action, onPath: state.onPath };
   }
 
@@ -456,7 +484,7 @@ export function createSkillInstaller({
    */
   async function install({ hosts: hostIds, updateOnly = false } = {}) {
     // 同步只更新已登记的安装：还没有任何安装时直接返回，不碰数据目录。
-    if (updateOnly && (await load()).installs.length === 0) return { version, results: [], skipped: [] };
+    if (updateOnly && !hasActiveInstalls(await load())) return { version, results: [], skipped: [] };
     const [skills, { roots, skipped }] = await Promise.all([bundle(), plan(hostIds)]);
     return transaction(async (manifest, persist) => {
       const results = [];
@@ -470,7 +498,8 @@ export function createSkillInstaller({
           let action;
           let written = null;
           if (state === "foreign") action = "skipped-foreign";
-          else if (updateOnly && !record) action = "not-installed";
+          // 待清理登记（owners 为空）不是在用的安装：同步不替它写入。
+          else if (updateOnly && (!record || record.owners.length === 0)) action = "not-installed";
           else if (state === "modified") action = "kept-modified";
           else if (state === "installed") action = "unchanged";
           else {
@@ -482,10 +511,11 @@ export function createSkillInstaller({
             // 保留下来的外来同名文件不登记：清单只认我们实际写入的文件。
             const files = Object.fromEntries(skill.files.filter(({ name }) => !written.kept.includes(name)).map(({ name, hash }) => [name, hash]));
             const next = { skill: skill.name, path, owners, version, contentHash: skill.contentHash, files, installedAt: now() };
-            if (record) Object.assign(record, next);
+            if (record) { Object.assign(record, next); if (owners.length) delete record.pendingCleanup; }
             else manifest.installs.push(next);
           } else if (record && !["not-installed", "skipped-foreign"].includes(action)) {
             record.owners = owners;
+            if (owners.length) delete record.pendingCleanup;
           }
           // 每个目标完成后立即落盘：后面的目标失败也不会留下没记账的文件。清单本身写不进去（例如 ENOSPC）时，
           // 撤销这个目标本次写入的文件并把内存里的清单恢复原样，磁盘与清单仍严格一致。
@@ -506,7 +536,10 @@ export function createSkillInstaller({
 
   /**
    * 卸载：移除这些宿主的 owner；没有 owner 后只删除未被修改的、我们写入的文件（符号链接目录一律不删）。
-   * 删除前确认目录仍在受管根下、真实路径与祖先未被替换；不在任何受管根下的记录（清单被改成任意同名目录）只撤登记、不删文件。
+   * 删除前确认目录仍在受管根下、真实路径与祖先未被替换。
+   * 当前确认不了是受管目录的记录（Provider 已停用、上级被换成链接、清单被改成任意同名目录）：不删任何文件，
+   * 保留为待清理登记（owners 为空、pendingCleanup）——之后受管根恢复时再按同样的检查清理，不会丢掉原来的登记、
+   * 也不会让下次安装把我们写过的文件当成外来文件。目录已被换成别的东西（foreign）时才撤登记。
    */
   async function uninstall({ hosts: hostIds } = {}) {
     const selected = new Set(selectHosts(hostIds).map((host) => host.id));
@@ -516,7 +549,8 @@ export function createSkillInstaller({
       const results = [];
       const keep = [];
       for (const record of manifest.installs) {
-        if (!record.owners.some((owner) => selected.has(owner))) { keep.push(record); continue; }
+        const pending = record.pendingCleanup === true && record.owners.length === 0;
+        if (!pending && !record.owners.some((owner) => selected.has(owner))) { keep.push(record); continue; }
         const owners = record.owners.filter((owner) => !selected.has(owner));
         if (owners.length > 0) {
           keep.push({ ...record, owners });
@@ -524,8 +558,14 @@ export function createSkillInstaller({
           continue;
         }
         const where = await managedSkillDir(record.path, managedRoots);
-        if (where.kind === "unmanaged" || where.kind === "foreign") {
-          results.push({ skill: record.skill, path: record.path, action: `kept-${where.kind}` });
+        if (where.kind === "unmanaged") {
+          keep.push({ ...record, owners: [], pendingCleanup: true });
+          // 之前就挂着的待清理登记仍确认不了：安静保留，不重复报告。
+          if (!pending) results.push({ skill: record.skill, path: record.path, action: "kept-unmanaged" });
+          continue;
+        }
+        if (where.kind === "foreign") {
+          results.push({ skill: record.skill, path: record.path, action: "kept-foreign" });
           continue;
         }
         const state = where.kind === "missing" ? "missing" : await installState(record, skills.get(record.skill) ?? { contentHash: record.contentHash }, record.path);
@@ -538,7 +578,7 @@ export function createSkillInstaller({
       }
       manifest.installs = keep;
       await persist();
-      const cli = manifest.installs.length === 0 ? await removeCliEntry(manifest, persist) : null;
+      const cli = !hasActiveInstalls(manifest) ? await removeCliEntry(manifest, persist) : null;
       return { results, ...(cli ? { cli } : {}) };
     });
   }

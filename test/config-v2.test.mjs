@@ -340,7 +340,10 @@ test("配置监听：定时兜底只 stat，文件身份没变时不读取、不
   await new Promise((resolve) => setTimeout(resolve, 200));
   assert.equal(loads, 1, "文件没变：兜底轮询不读取");
   revision = 2;
-  await write(path, JSON.stringify({ changed: true }));
+  // 配置写入方都用原子替换（写临时文件再 rename）：兜底轮询不会看到写到一半的文件。
+  const { rename: move } = await import("node:fs/promises");
+  await write(`${path}.tmp`, JSON.stringify({ changed: true }));
+  await move(`${path}.tmp`, path);
   await new Promise((resolve) => setTimeout(resolve, 200));
   assert.equal(loads, 2, "文件身份变了才重新读取");
   assert.deepEqual(changes, [1, 2]);
@@ -373,4 +376,94 @@ test("配置监听：目录事件只报临时文件名（原子替换）时也�
   emit("change", "unrelated.json");
   await new Promise((resolve) => setTimeout(resolve, 50));
   assert.deepEqual(changes, [1, 2], "无关文件的事件只做 stat 复核，配置没变不重复应用");
+});
+
+// ---- Stage 2 CR P1-01 ----
+
+test("配置监听：读的过程中文件被原子替换（读前身份 A、读到 A、读后身份 B）时立即重读，应用与缓存的都是 B，之后兜底不会永久跳过", async () => {
+  const files = { current: { identity: "A", content: { revision: 1 } } };
+  let pendingSwap = null;
+  const statImpl = async () => ({ dev: 1, ino: files.current.identity === "A" ? 1 : 2, mtimeMs: files.current.identity === "A" ? 10 : 20, size: 5 });
+  const config = {
+    path: "/virtual/config-v2.json",
+    async loadV2() {
+      const content = files.current.content;
+      if (pendingSwap) { files.current = pendingSwap; pendingSwap = null; }
+      return content;
+    }
+  };
+  const changes = [];
+  const { mkdtemp, rm } = await import("node:fs/promises");
+  const { tmpdir } = await import("node:os");
+  const { join: joinPath } = await import("node:path");
+  const dir = await mkdtemp(joinPath(tmpdir(), "config-watch-race-"));
+  try {
+    config.path = joinPath(dir, "config-v2.json");
+    const watcher = await watchCompanionConfig({ config, statImpl, intervalMs: 60_000, watchImpl: () => ({ on() {}, unref() {}, close() {} }), onChange: async (next) => { changes.push(next.revision); } });
+    // 下一次读取的过程中文件换成 B。
+    pendingSwap = { identity: "B", content: { revision: 2 } };
+    await watcher.check();
+    assert.deepEqual(changes, [1, 2], "读到的是 A 但文件已经是 B：重读后应用 B");
+    // 兜底轮询（非强制）：身份就是 B，没有变化，不重复应用。
+    await watcher.check({ force: false });
+    assert.deepEqual(changes, [1, 2]);
+    files.current = { identity: "A", content: { revision: 3 } };
+    await watcher.check({ force: false });
+    assert.deepEqual(changes, [1, 2, 3], "身份变了的兜底复核照常读取");
+    await watcher.close();
+  } finally { await rm(dir, { recursive: true, force: true }); }
+});
+
+test("配置监听：读取进行中到达的非强制事件排队，结束后再复核一次，不会被吞掉", async (t) => {
+  const { mkdtemp, rm } = await import("node:fs/promises");
+  const { tmpdir } = await import("node:os");
+  const { join: joinPath } = await import("node:path");
+  const dir = await mkdtemp(joinPath(tmpdir(), "config-watch-queue-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  let identity = 1;
+  let revision = 1;
+  let gate = null;
+  const statImpl = async () => ({ dev: 1, ino: identity, mtimeMs: identity, size: 1 });
+  const config = { path: joinPath(dir, "config-v2.json"), async loadV2() { const value = { revision }; if (gate) await gate; return value; } };
+  const changes = [];
+  const watcher = await watchCompanionConfig({ config, statImpl, intervalMs: 60_000, watchImpl: () => ({ on() {}, unref() {}, close() {} }), onChange: async (next) => { changes.push(next.revision); } });
+  t.after(() => watcher.close());
+  let release;
+  gate = new Promise((resolve) => { release = resolve; });
+  const forced = watcher.check();
+  // 读取进行中：文件变了，只来了一个非强制（stat 复核）事件。
+  identity = 2;
+  revision = 2;
+  void watcher.check({ force: false });
+  gate = null;
+  release();
+  await forced;
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  assert.equal(changes.at(-1), 2, "排队的复核发现了变化并应用");
+});
+
+test("配置监听：同步创建目录监听失败时照常启动兜底轮询，并上报错误", async (t) => {
+  const { mkdtemp, rm, writeFile: write, rename: move } = await import("node:fs/promises");
+  const { tmpdir } = await import("node:os");
+  const { join: joinPath } = await import("node:path");
+  const dir = await mkdtemp(joinPath(tmpdir(), "config-watch-nowatch-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const path = joinPath(dir, "config-v2.json");
+  await write(path, "{}");
+  let revision = 1;
+  const errors = [];
+  const changes = [];
+  const config = { path, async loadV2() { return { revision }; } };
+  const watcher = await watchCompanionConfig({
+    config, intervalMs: 20, onError: (error) => errors.push(error.code),
+    watchImpl: () => { throw Object.assign(new Error("EMFILE"), { code: "EMFILE" }); },
+    onChange: async (next) => { changes.push(next.revision); }
+  });
+  t.after(() => watcher.close());
+  revision = 2;
+  await write(`${path}.tmp`, "{\"x\":1}");
+  await move(`${path}.tmp`, path);
+  await new Promise((resolve) => setTimeout(resolve, 150));
+  assert.deepEqual(changes, [1, 2], "没有目录监听也靠兜底轮询发现变化");
+  assert.deepEqual(errors, ["EMFILE"]);
 });

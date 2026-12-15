@@ -321,7 +321,8 @@ test("上级 skills/ 被换成指向共享副本的符号链接：卸载不删�
   const removed = await installer().uninstall({ hosts: ["codex"] });
   assert.deepEqual(removed.results.map(({ action }) => action), ["kept-unmanaged"]);
   assert.equal(await readFile(sharedFile, "utf8"), sharedText, "共享副本里内容相同的文件也不删");
-  assert.deepEqual(JSON.parse(await readFile(join(dataDir, "skills", "installed.json"), "utf8")).installs, []);
+  // 确认不了的目录保留为待清理登记（Stage 2 CR P1-16），不再直接丢掉登记。
+  assert.deepEqual(JSON.parse(await readFile(join(dataDir, "skills", "installed.json"), "utf8")).installs.map(({ owners, pendingCleanup }) => [owners, pendingCleanup]), [[[], true]]);
 
   // 清单被改成指向任意位置的同名目录（内容与我们装的完全一样）：不在任何受管根下，一律不删。
   await rm(skillsDir);
@@ -382,4 +383,60 @@ test("sync 遇到新版本新增、但用户已经放了同名文件：按外来
   assert.deepEqual((await installer({ bundleDir: v2 }).uninstall({ hosts: ["codex"] })).results.map(({ action }) => action), ["removed"]);
   assert.equal(await readFile(join(skillDir, "references", "notes.md"), "utf8"), "我自己的笔记", "卸载不删用户文件");
   await assert.rejects(stat(join(skillDir, "SKILL.md")), { code: "ENOENT" });
+});
+
+// ---- Stage 2 CR P1-16 ----
+
+test("受管 CLI 入口与 Skill 同一套回滚：入口写好后清单写不进去时入口被撤销，下次安装照常装上而不是当成外来文件跳过", { skip: process.platform === "win32" && "POSIX 入口脚本" }, async (t) => {
+  const { installer, dataDir } = await fixture(t, { env: { PATH: "/usr/bin:/bin" } });
+  const entry = join(dataDir, "bin", "agent-companion");
+  // 只让「登记入口」那一次持久化失败（Skill 本身的记账照常成功）。
+  let failed = false;
+  const failOnEntry = { beforePersist: ({ manifest }) => {
+    if (manifest.entry && !failed) { failed = true; throw Object.assign(new Error("磁盘满了"), { code: "ENOSPC" }); }
+  } };
+  await assert.rejects(installer({ testHooks: failOnEntry }).install({ hosts: ["codex"] }), { code: "ENOSPC" });
+  await assert.rejects(stat(entry), { code: "ENOENT" }, "没记账的入口被撤销");
+  await assert.rejects(stat(join(dataDir, "bin")), { code: "ENOENT" }, "新建的 bin/ 一起清理");
+  const manifest = JSON.parse(await readFile(join(dataDir, "skills", "installed.json"), "utf8"));
+  assert.equal(manifest.entry, undefined);
+  const again = await installer().install({ hosts: ["codex"] });
+  assert.equal(again.cli.action, "installed", "下次安装照常装上入口，不是 skipped-foreign");
+
+  // 卸载时入口删掉后清单写不进去：入口放回原处，清单仍记着它。
+  let failRemove = false;
+  const failOnRemove = { beforePersist: ({ manifest: next }) => {
+    if (!next.entry && next.installs.length === 0 && !failRemove) { failRemove = true; throw Object.assign(new Error("磁盘满了"), { code: "ENOSPC" }); }
+  } };
+  await assert.rejects(installer({ testHooks: failOnRemove }).uninstall({ hosts: ["codex"] }), { code: "ENOSPC" });
+  await stat(entry);
+  assert.ok(JSON.parse(await readFile(join(dataDir, "skills", "installed.json"), "utf8")).entry, "清单仍记着入口");
+  assert.equal((await installer().uninstall({ hosts: ["codex"] })).cli.action, "removed");
+});
+
+test("T3 Provider 停用后卸载：确认不了受管目录时不删文件、保留待清理登记；Provider 恢复后再卸载才清理", async (t) => {
+  const claudeHome = "claude-home";
+  const { installer, home, dataDir } = await fixture(t, { t3Providers: {
+    claude: { driver: "claudeAgent", enabled: true, usageAccess: "allowed", config: { homePath: `~/${claudeHome}` } }
+  } });
+  const settingsFile = join(home, ".t3", "userdata", "settings.json");
+  const installed = await installer().install({ hosts: ["t3-code"] });
+  assert.deepEqual(installed.results.map(({ action }) => action), ["installed"]);
+  const skillFile = join(home, claudeHome, "skills", "task-board", "SKILL.md");
+  const text = await readFile(skillFile, "utf8");
+  // Provider 停用：它的 Skill 目录不再在受管根里。
+  await writeFile(settingsFile, JSON.stringify({ providerInstances: { claude: { driver: "claudeAgent", enabled: false, usageAccess: "allowed", config: { homePath: `~/${claudeHome}` } } } }));
+  const removed = await installer().uninstall({ hosts: ["t3-code"] });
+  assert.deepEqual(removed.results.map(({ action }) => action), ["kept-unmanaged"]);
+  assert.equal(await readFile(skillFile, "utf8"), text, "确认不了是受管目录：一个文件也不删");
+  const manifestFile = join(dataDir, "skills", "installed.json");
+  const pending = JSON.parse(await readFile(manifestFile, "utf8")).installs;
+  assert.deepEqual(pending.map(({ owners, pendingCleanup }) => [owners, pendingCleanup]), [[[], true]], "登记保留为待清理");
+  assert.deepEqual((await installer().uninstall({ hosts: ["t3-code"] })).results, [], "仍确认不了时安静保留，不重复报告");
+  // Provider 恢复：同样的检查通过后清理掉，登记也随之撤销。
+  await writeFile(settingsFile, JSON.stringify({ providerInstances: { claude: { driver: "claudeAgent", enabled: true, usageAccess: "allowed", config: { homePath: `~/${claudeHome}` } } } }));
+  const cleaned = await installer().uninstall({ hosts: ["codex"] });
+  assert.deepEqual(cleaned.results.map(({ action }) => action), ["removed"]);
+  await assert.rejects(stat(skillFile), { code: "ENOENT" });
+  assert.deepEqual(JSON.parse(await readFile(manifestFile, "utf8")).installs, []);
 });
