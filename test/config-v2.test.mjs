@@ -345,3 +345,32 @@ test("配置监听：定时兜底只 stat，文件身份没变时不读取、不
   assert.equal(loads, 2, "文件身份变了才重新读取");
   assert.deepEqual(changes, [1, 2]);
 });
+
+test("配置监听：目录事件只报临时文件名（原子替换）时也能发现配置变化，靠 stat 复核而不是等兜底轮询", async (t) => {
+  const { mkdtemp, rm, writeFile: write, rename: move } = await import("node:fs/promises");
+  const { tmpdir } = await import("node:os");
+  const { join: joinPath } = await import("node:path");
+  const dir = await mkdtemp(joinPath(tmpdir(), "config-watch-tmpname-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const path = joinPath(dir, "config-v2.json");
+  await write(path, "{}");
+  let revision = 1;
+  let emit = null;
+  const config = { path, async loadV2() { return { revision }; } };
+  const changes = [];
+  const watcher = await watchCompanionConfig({
+    config, intervalMs: 60_000, debounceMs: 5,
+    watchImpl: (_dir, listener) => { emit = listener; return { on() {}, unref() {}, close() {} }; },
+    onChange: async (next) => { changes.push(next.revision); }
+  });
+  t.after(() => watcher.close());
+  revision = 2;
+  await write(joinPath(dir, ".config-v2.json.123.tmp"), "{\"next\":true}");
+  await move(joinPath(dir, ".config-v2.json.123.tmp"), path);
+  emit("rename", ".config-v2.json.123.tmp");
+  await new Promise((resolve) => setTimeout(resolve, 80));
+  assert.deepEqual(changes, [1, 2]);
+  emit("change", "unrelated.json");
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  assert.deepEqual(changes, [1, 2], "无关文件的事件只做 stat 复核，配置没变不重复应用");
+});

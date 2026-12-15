@@ -43,10 +43,13 @@ export async function watchCompanionConfig({ config = new CompanionConfig(), onC
     return running;
   };
   await mkdir(dirname(config.path), { recursive: true, mode: 0o700 });
+  // 目录里任何事件都做一次 stat 复核：原子替换在有的平台 / 运行时（如 Bun 编译版）只报临时文件名，
+  // 不能只认配置文件自己的名字；身份没变时不读取，代价只是一次 stat。点名配置文件的事件直接重新读取。
+  let forced = false;
   const watcher = watchImpl(dirname(config.path), (_event, filename) => {
-    if (filename && String(filename) !== basename(config.path)) return;
+    forced ||= !filename || String(filename) === basename(config.path);
     clearTimeout(timer);
-    timer = setTimeout(check, debounceMs);
+    timer = setTimeout(() => { const force = forced; forced = false; void check({ force }); }, debounceMs);
     timer.unref?.();
   });
   watcher.on("error", error => { void reportError(error); });
