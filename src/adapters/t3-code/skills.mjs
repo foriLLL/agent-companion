@@ -26,6 +26,11 @@ export async function resolveT3CodeSkillTargets({ home = homedir(), env = proces
     if (isCodexDriver(provider.driver)) {
       targets.push({ root: sharedAgentsSkillsDir({ home }), label: `T3 Code · ${provider.displayName ?? provider.id}（Codex Driver，~/.agents/skills）` });
     } else if (isClaudeDriver(provider.driver)) {
+      // 显式配置了但无效的 Home（空值、非字符串）：不知道是哪个配置目录，跳过而不是退回默认目录。
+      if (provider.home?.kind === "invalid") {
+        skipped.push({ provider: provider.id, driver: provider.driver, reason: "这个 Provider 配置的 Home 无效，未安装" });
+        continue;
+      }
       const configured = typeof provider.homePath === "string" && provider.homePath.trim() ? resolve(expandHome(provider.homePath.trim(), home)) : null;
       const fromEnv = env.CLAUDE_CONFIG_DIR && isAbsolute(env.CLAUDE_CONFIG_DIR) ? env.CLAUDE_CONFIG_DIR : null;
       targets.push({ root: join(configured ?? fromEnv ?? join(home, ".claude"), "skills"), label: `T3 Code · ${provider.displayName ?? provider.id}（Claude Driver）` });

@@ -7,17 +7,17 @@ import { defaultT3CodeDataDir } from "./sessions.mjs";
 const USAGE_ACCESS = new Set(["allowed", "denied"]);
 
 /**
- * Provider 实例自己配置的 Home（T3 Code 写在 `config.homePath`；兼容 `homePath` / `settings.homePath`）：
- * - 没有配置：`{ kind: "default" }`（使用该 Driver 的默认 Home）；
- * - 配置了非空字符串：`{ kind: "configured", value }`（是否为有效绝对路径由使用方判定，绝不悄悄退回默认 Home）；
- * - 配置了但不是非空字符串：`{ kind: "invalid" }`。
+ * Provider 实例自己配置的 Home（T3 Code 写在 `config.homePath`；兼容旧的 `homePath` / `settings.homePath`）。
+ * 严格区分「字段缺失」与「字段值无效」：
+ * - 按 config → 顶层 → settings 的顺序找第一个带 homePath 字段的位置；都没有：`{ kind: "default" }`（该 Driver 的默认 Home）；
+ * - 找到的字段是非空字符串：`{ kind: "configured", value }`（是否为有效绝对路径由使用方判定，绝不悄悄退回默认 Home）；
+ * - 找到的字段是 `""`、空白、`null` 或非字符串：立即 `{ kind: "invalid" }`——不再去看后面的旧字段，也不退回默认 Home。
  */
 function homeOf(entry) {
   const candidates = [entry.config, entry, entry.settings];
   for (const holder of candidates) {
     if (!holder || typeof holder !== "object" || !Object.hasOwn(holder, "homePath")) continue;
     const value = holder.homePath;
-    if (value === null || value === undefined || value === "") continue;
     return typeof value === "string" && value.trim() ? { kind: "configured", value: value.trim() } : { kind: "invalid" };
   }
   return { kind: "default" };

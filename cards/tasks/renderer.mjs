@@ -983,8 +983,15 @@ ${TRACE_STYLE}
   // item 是看板里被点的条目，液流从它的图标流向侧栏；键盘切换没有起点，只保留侧栏落点高亮。
   async function reveal(task, item = null) {
     if (!threads) return;
-    const id = idsOf(task).find((item) => threads.has(item)) ?? task.threadId;
-    const result = await threads.reveal(id, { source: item ? (item.querySelector(".state:not(:empty), .status") ?? item.querySelector(".name") ?? item) : null, projectId: task.projectId });
+    const ids = idsOf(task);
+    const id = ids.find((item) => threads.has(item)) ?? task.threadId;
+    // aliases：后台确认过的同一会话的其它写法（如 T3 本机环境的复合键）。侧栏折叠、目标行没渲染时 has() 都是 false，
+    // 宿主据此仍能直接导航，不退化为「找不到」。
+    const result = await threads.reveal(id, {
+      source: item ? (item.querySelector(".state:not(:empty), .status") ?? item.querySelector(".name") ?? item) : null,
+      projectId: task.projectId,
+      aliases: ids.filter((alias) => alias !== id)
+    });
     if (signal.aborted || result.ok) return;
     // 侧栏里找不到（例如会话不在当前列表中）时，交给 Codex 深链打开。
     try { await rpc("open", { threadId: task.threadId }); } catch (error) { fail(error); }

@@ -552,13 +552,26 @@ export function createT3CodeThreads({ document, onError } = {}) {
       syncObserver();
       if (rowAction && hoveredRow?.isConnected && hoveredId) updateHoverButtonState(hoverButton, hoveredId);
     },
-    async reveal(id) {
+    /**
+     * 跳到会话。aliases 是看板条目里后台确认过的同一线程的其它写法（本机环境的复合键 `${envId}:${threadId}`）：
+     * 裸线程 id 自己没有环境时，只从这些别名里取同一线程的环境来导航——侧栏折叠、目标行没渲染时照样无刷新跳转，
+     * 不退化为 missing；绝不从当前页面或其它行猜环境。
+     */
+    async reveal(id, { aliases = [] } = {}) {
       if (disposed || !isSafeSessionId(id)) return { ok: false, reason: "invalid" };
-      const target = parseCompositeKey(id);
+      let target = parseCompositeKey(id);
       if (!target) return { ok: false, reason: "invalid" };
+      if (!target.envId && Array.isArray(aliases)) {
+        for (const alias of aliases) {
+          if (alias === id || !isSafeSessionId(alias)) continue;
+          const parsed = parseCompositeKey(alias);
+          if (parsed?.envId && parsed.threadId === target.threadId) { target = parsed; break; }
+        }
+      }
+      const key = target.id;
       try {
-        if (currentId() !== id) {
-          const entry = rowIndex().get(id);
+        if (currentId() !== key) {
+          const entry = rowIndex().get(key) ?? rowIndex().get(id);
           // 只用会话键自己带的环境：裸线程 id 没有环境信息，只能点同样没有环境的那一行，绝不从当前页面或其它行猜环境。
           const targetPath = target.envId
             ? `/threads/${encodeURIComponent(target.envId)}/${encodeURIComponent(target.threadId)}`
@@ -572,11 +585,12 @@ export function createT3CodeThreads({ document, onError } = {}) {
           }
         }
         check();
-        if (marks.has(id)) { try { land(id); } catch (error) { try { onError?.(error); } catch {} } }
+        const landing = marks.has(key) ? key : marks.has(id) ? id : null;
+        if (landing) { try { land(landing); } catch (error) { try { onError?.(error); } catch {} } }
         return { ok: true };
       } catch (error) {
         // history 导航失败时兜底点击侧栏行（点击行容器本身，避免误触行内 Settle/Snooze 按钮）
-        const entry = rowIndex().get(id);
+        const entry = rowIndex().get(key) ?? rowIndex().get(id);
         if (entry?.row) {
           try {
             entry.row.click?.();

@@ -11,14 +11,35 @@ const expandHome = (path, home) => (path === "~" ? home : path.startsWith("~/") 
 const defaultCodexHome = (env, home) => (typeof env?.CODEX_HOME === "string" && isAbsolute(env.CODEX_HOME) ? resolve(env.CODEX_HOME) : join(home, ".codex"));
 
 /**
+ * Provider 的 Home 配置（严格区分字段缺失与字段值无效）：
+ * - 带 `home`（readT3ProviderSettings 的结果）：只认 default / 带非空字符串 value 的 configured，其余一律 invalid；
+ * - 只带 `homePath` 字段（旧调用方）：字段存在就必须是非空字符串，`""` / `null` / 非字符串 → invalid；
+ * - 两者都没有：default。
+ */
+function homeConfig(provider) {
+  if (provider.home !== undefined) {
+    const { kind, value } = provider.home ?? {};
+    if (kind === "default") return { kind: "default" };
+    if (kind === "configured" && typeof value === "string" && value.trim()) return { kind: "configured", value: value.trim() };
+    return { kind: "invalid" };
+  }
+  if (Object.hasOwn(provider, "homePath") && provider.homePath !== undefined) {
+    const value = provider.homePath;
+    return typeof value === "string" && value.trim() ? { kind: "configured", value: value.trim() } : { kind: "invalid" };
+  }
+  return { kind: "default" };
+}
+
+/**
  * Provider 实例 → 读取额度用的账号身份。只有 usageAccess 明确为 allowed、且 Home 能确认（没配置 = 默认 Home；
  * 配置了就必须是有效的绝对路径）时才给出 codexHome；其余返回不可用原因，调用方绝不启动 CLI。
+ * 显式配置了空的 Home（`""`、`null`）是无效配置，不是「没配置」：立即 unavailable，不退回默认 Home。
  */
 export function resolveT3QuotaIdentity(provider, { env = process.env, home = homedir() } = {}) {
   if (provider.usageAccess === "denied") return { state: "denied", message: "已在 T3 Code 里关闭这个 Provider 的额度读取" };
   if (provider.usageAccess !== "allowed") return { state: "unavailable", message: "T3 Code 没有确认允许读取这个 Provider 的额度" };
   if (!isCodexDriver(provider)) return { state: "unavailable", message: "这个 Provider 的额度来源还没有接入" };
-  const configured = provider.home ?? (provider.homePath ? { kind: "configured", value: provider.homePath } : { kind: "default" });
+  const configured = homeConfig(provider);
   if (configured.kind === "invalid") return { state: "unavailable", message: "这个 Provider 配置的 Home 无效，无法确认是哪个账号" };
   if (configured.kind === "default") return { codexHome: defaultCodexHome(env, home) };
   const expanded = expandHome(configured.value, home);
