@@ -1,7 +1,7 @@
 import { open, stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, isAbsolute, join } from "node:path";
-import { STALLED_AFTER_MS, endsWithQuestion, firstLine } from "../codex/sessions.mjs";
+import { STALLED_AFTER_MS, endsWithQuestion, firstLine } from "../shared/sessions/text.mjs";
 import { querySqlite } from "../../sqlite.mjs";
 
 export { querySqlite };

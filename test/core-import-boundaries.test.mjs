@@ -36,6 +36,23 @@ test("桌面共享层与 CDP 传输层不反向依赖组合入口 src/agent", ()
   assert.deepEqual(violations(files, (_file, target) => !target || !under(target, "src/agent")), []);
 });
 
+test("具体宿主适配器之间没有横向依赖：codex / antigravity / t3-code 只经 src/adapters/shared 共享代码", () => {
+  const concrete = ["codex", "antigravity", "t3-code"];
+  const offenders = [];
+  for (const host of concrete) {
+    const others = concrete.filter((other) => other !== host).map((other) => `src/adapters/${other}`);
+    offenders.push(...violations(sourceFiles(`src/adapters/${host}`), (_file, target) => !target || !others.some((dir) => under(target, dir))));
+  }
+  assert.deepEqual(offenders, []);
+  // 传递闭包同样不越界：从某个宿主出发只能经 shared 等公共模块，绕回另一个具体宿主也算横向依赖。
+  for (const host of concrete) {
+    const { files } = importGraph(sourceFiles(`src/adapters/${host}`).map(rel));
+    const reached = [...files].map(rel).filter((file) => concrete.some((other) => other !== host && file.startsWith(`src/adapters/${other}/`)));
+    assert.deepEqual(reached, [], `${host} 的导入闭包不得进入其它具体宿主`);
+  }
+  assert.ok(sourceFiles("src/adapters/shared/sessions").length > 0, "共享的会话辅助在 src/adapters/shared/sessions");
+});
+
 test("桌面监管器已移出 Core，旧的 Codex 专用入口不再存在", () => {
   for (const legacy of ["src/core/host-supervisor.mjs", "src/agent/adapter.mjs", "src/agent/antigravity-host.mjs", "src/agent/controller.mjs", "src/agent/codex-args.mjs"]) {
     assert.equal(existsSync(resolve(ROOT, legacy)), false, legacy);

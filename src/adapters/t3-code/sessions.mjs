@@ -4,7 +4,7 @@ import { homedir } from "node:os";
 import { basename, isAbsolute, join } from "node:path";
 import { isSafeSessionId } from "../../core/host-contract.mjs";
 import { querySqlite } from "../../sqlite.mjs";
-import { STALLED_AFTER_MS, endsWithQuestion, firstLine } from "../codex/sessions.mjs";
+import { STALLED_AFTER_MS, endsWithQuestion, firstLine } from "../shared/sessions/text.mjs";
 
 export { querySqlite };
 

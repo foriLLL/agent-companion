@@ -5,6 +5,10 @@ import { promisify } from "node:util";
 import zlib from "node:zlib";
 import { querySqlite } from "../../sqlite.mjs";
 import { applyPlanEvents, createPlanState, currentPlan, parsePlanEvents, planFromMessage } from "../../codex-plan.mjs";
+import { STALLED_AFTER_MS, endsWithQuestion, firstLine } from "../shared/sessions/text.mjs";
+
+// 旧调用方（src/codex-sessions.mjs 兼容入口、测试）仍从这里取这几个共享辅助。
+export { STALLED_AFTER_MS, endsWithQuestion, firstLine };
 
 const zstdDecompressAsync = typeof zlib.zstdDecompress === "function" ? promisify(zlib.zstdDecompress) : null;
 const ZSTD_FILE_LIMIT = 16 * 1024 * 1024;
@@ -22,7 +26,6 @@ const INDEX_FILE_LIMIT = 16 * 1024 * 1024;
 const STATE_FILE_LIMIT = 32 * 1024 * 1024;
 const CLIENT_PREFIX = "client-new-thread:";
 // 回合开始后长时间没有任何写入（进程退出、崩溃），不再当作进行中。
-export const STALLED_AFTER_MS = 15 * 60_000;
 const MISS_CACHE_MS = 60_000;
 const LIFECYCLE = { task_started: "running", task_complete: "idle", turn_aborted: "interrupted" };
 // turn_aborted 的 reason：interrupted 是用户自己点停止 / 按 Esc，replaced 是发了新消息顶掉正在跑的回合，
@@ -101,14 +104,6 @@ async function walk(directory, id, depth) {
   return null;
 }
 
-// 最后一个非空行（去掉收尾的标点装饰）以问号结束，视为在等用户回答。
-export function endsWithQuestion(text) {
-  if (typeof text !== "string") return false;
-  const line = text.trimEnd().split("\n").at(-1).replace(/[\s*_`'"’”」』)）\]】~～。.!！:：]+$/u, "");
-  return /[?？]$/u.test(line);
-}
-
-const LINE_LIMIT = 80;
 
 // request_user_input 参数里的第一个问题标题。
 function questionTitle(args) {
@@ -119,14 +114,6 @@ function questionTitle(args) {
   } catch {
     return null;
   }
-}
-
-// 取第一行有内容的文字，去掉 Markdown 记号并截短。
-export function firstLine(text, limit = LINE_LIMIT) {
-  if (typeof text !== "string") return null;
-  const line = text.split("\n").map((item) => item.replace(/\[([^\]]+)\]\([^)]*\)/g, "$1").replace(/[`*_#>]+/g, "").replace(/^\s*[-•]\s*/, "").trim()).find(Boolean);
-  if (!line) return null;
-  return line.length > limit ? `${line.slice(0, limit - 1)}…` : line;
 }
 
 // 问句收尾时取最后一个非空行作为问题，否则取第一行作为回复摘要。
