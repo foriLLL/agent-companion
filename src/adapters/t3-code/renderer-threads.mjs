@@ -119,6 +119,19 @@ export function createT3CodeThreads({ document, onError } = {}) {
     return found;
   }
 
+  // id → 侧栏行：一次同步调用（例如看板一次渲染里对每个任务的 has / title）共用同一次侧栏扫描，
+  // 不再对每个任务重复 rows()；下一个微任务作废，DOM 变化后自然重建。
+  let rowCache = null;
+  function rowIndex() {
+    if (!rowCache) {
+      const index = new Map();
+      for (const entry of rows()) if (!index.has(entry.id)) index.set(entry.id, entry);
+      rowCache = index;
+      queueMicrotask(() => { rowCache = null; });
+    }
+    return rowCache;
+  }
+
   function rowEntryFor(target) {
     const el = target?.nodeType === 1 ? target : target?.parentElement;
     if (!el) return null;
@@ -432,8 +445,8 @@ export function createT3CodeThreads({ document, onError } = {}) {
   }
 
   function land(id) {
-    const entry = rows().find((item) => item.id === id && item.row.hasAttribute(MARK));
-    if (!entry) return;
+    const entry = rowIndex().get(id);
+    if (!entry || !entry.row.hasAttribute(MARK)) return;
     entry.row.removeAttribute(LANDING);
     void entry.row.offsetWidth;
     entry.row.setAttribute(LANDING, "");
@@ -467,12 +480,12 @@ export function createT3CodeThreads({ document, onError } = {}) {
   };
 
   function resolveEnvId(id) {
-    const all = rows();
-    const row = all.find((item) => item.id === id);
+    const index = rowIndex();
+    const row = index.get(id);
     if (row?.envId) return row.envId;
     const fromPath = parseThreadRoute(window?.location?.pathname);
     if (fromPath?.envId) return fromPath.envId;
-    const anyRowEnv = all.find((item) => item.envId)?.envId;
+    const anyRowEnv = [...index.values()].find((item) => item.envId)?.envId;
     return lastEnvId || anyRowEnv || null;
   }
 
@@ -497,11 +510,11 @@ export function createT3CodeThreads({ document, onError } = {}) {
     has(id) {
       if (!isSafeSessionId(id)) return false;
       if (currentId() === id) return true;
-      return rows().some((item) => item.id === id);
+      return rowIndex().has(id);
     },
     title(id) {
       if (!isSafeSessionId(id)) return null;
-      const entry = rows().find((item) => item.id === id);
+      const entry = rowIndex().get(id);
       if (entry) {
         const label = rowTitleOf(entry.row);
         if (label) return label;
@@ -546,7 +559,7 @@ export function createT3CodeThreads({ document, onError } = {}) {
       if (disposed || !isSafeSessionId(id)) return { ok: false, reason: "invalid" };
       try {
         if (currentId() !== id) {
-          const entry = rows().find((item) => item.id === id);
+          const entry = rowIndex().get(id);
           const envId = resolveEnvId(id);
           const targetPath = envId
             ? `/threads/${encodeURIComponent(envId)}/${encodeURIComponent(id)}`
@@ -564,7 +577,7 @@ export function createT3CodeThreads({ document, onError } = {}) {
         return { ok: true };
       } catch (error) {
         // history 导航失败时兜底点击侧栏行（点击行容器本身，避免误触行内 Settle/Snooze 按钮）
-        const entry = rows().find((item) => item.id === id);
+        const entry = rowIndex().get(id);
         if (entry?.row) {
           try {
             entry.row.click?.();

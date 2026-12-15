@@ -297,6 +297,7 @@ export async function runAgent(options = {}) {
   let config;
   let watcher;
   let cardsTimer;
+  let cardsWatcher = null;
   let watchdog;
   let updater = null;
   let stateWriter = null;
@@ -362,16 +363,29 @@ export async function runAgent(options = {}) {
     return api;
   }
 
-  // 定期检查卡片目录：安装、卸载、更新卡片（或开发中重新打包）后几秒内生效，不用重启后台服务。
-  function scheduleCardsRefresh() {
-    if (stopped || !deps.cards) return;
-    cardsTimer = setTimer(async () => {
-      cardsTimer = null;
+  // 卡片目录：监听根目录（安装、卸载、更新卡片或开发中重新打包后不到一秒生效），另有 20 秒一次的低频兜底
+  // （监听不可用、事件丢失时），都只在目录指纹变化时才重新读取，不用重启后台服务。
+  let cardsRefreshing = null;
+  function refreshCards() {
+    cardsRefreshing ??= (async () => {
       try {
         if (await deps.cards.refresh()) logger.info?.(`[agent-companion] 卡片目录已更新：${deps.cards.list().map(({ id }) => id).join(", ")}`);
       } catch (error) { report(error); }
+    })().finally(() => { cardsRefreshing = null; });
+    return cardsRefreshing;
+  }
+  function scheduleCardsRefresh(delay = options.cardsRefreshMs ?? 20_000) {
+    if (stopped || !deps.cards) return;
+    clearTimer(cardsTimer);
+    cardsTimer = setTimer(async () => {
+      cardsTimer = null;
+      await refreshCards();
       scheduleCardsRefresh();
-    }, options.cardsRefreshMs ?? 3000);
+    }, delay);
+  }
+  function watchCards() {
+    if (!deps.cards || typeof deps.cards.watchRoots !== "function") return null;
+    return deps.cards.watchRoots(() => scheduleCardsRefresh(300));
   }
 
   function hostDriverOptions(hostAdapter) {
@@ -416,6 +430,8 @@ export async function runAgent(options = {}) {
     for (const signal of ["SIGTERM", "SIGINT"]) processRef.removeListener(signal, onSignal);
     if (watchParentStdin) processRef.stdin?.removeListener?.("end", onSignal);
     clearTimer(cardsTimer);
+    cardsWatcher?.close();
+    cardsWatcher = null;
     const updaterStopped = updater?.stop();
     stopping = (async () => {
       try {
@@ -511,6 +527,7 @@ export async function runAgent(options = {}) {
       await runtimes.add(hostAdapter.id, driver);
     }
     scheduleCardsRefresh();
+    cardsWatcher = watchCards();
     // 新版本启动（含自动更新后）把用户装过的 Agent Skill 跟到当前版本；不新增安装，失败只记日志。
     if (options.skillsSync !== false) void syncInstalledSkills({ home: deps.home, env: options.env, logger });
     return { running: true, stop, hosts: runtimes, platformFor, getAgentStatus: () => buildAgentStatus(), ...updateApi };

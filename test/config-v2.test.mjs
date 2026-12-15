@@ -322,3 +322,26 @@ test("升级新增的内置卡按 defaultOrder 插入，已有卡片相对顺序
   assert.deepEqual(config.order, ["proxy", "middle", "emby", "games", "orphan"]);
   assert.deepEqual(normalizeCompanionConfigV2({ version: 2 }, manifests).order, ["proxy", "games", "middle", "emby"]);
 });
+
+test("配置监听：定时兜底只 stat，文件身份没变时不读取、不解析；文件变了才重新读取", async (t) => {
+  const { mkdtemp, rm, writeFile: write } = await import("node:fs/promises");
+  const { tmpdir } = await import("node:os");
+  const { join: joinPath } = await import("node:path");
+  const dir = await mkdtemp(joinPath(tmpdir(), "config-watch-stat-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const path = joinPath(dir, "config-v2.json");
+  await write(path, "{}");
+  let loads = 0;
+  let revision = 1;
+  const config = { path, async loadV2() { loads += 1; return { revision }; } };
+  const changes = [];
+  const watcher = await watchCompanionConfig({ config, intervalMs: 20, debounceMs: 5, watchImpl: () => ({ on() {}, unref() {}, close() {} }), onChange: async (next) => { changes.push(next.revision); } });
+  t.after(() => watcher.close());
+  await new Promise((resolve) => setTimeout(resolve, 200));
+  assert.equal(loads, 1, "文件没变：兜底轮询不读取");
+  revision = 2;
+  await write(path, JSON.stringify({ changed: true }));
+  await new Promise((resolve) => setTimeout(resolve, 200));
+  assert.equal(loads, 2, "文件身份变了才重新读取");
+  assert.deepEqual(changes, [1, 2]);
+});

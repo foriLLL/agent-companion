@@ -293,3 +293,29 @@ test("休眠恢复：期间文件事件全部丢失、定时器停摆，恢复�
   const next = await waiting;
   assert.equal(next.tasks[0].name, "休眠期间写入");
 });
+
+// ---- Stage 2：stalled 按到期时间唤醒 ----
+
+import { STALLED_AFTER_MS } from "../src/core/board/contracts.mjs";
+import { createTaskBoardController } from "../src/core/board/controller.mjs";
+
+test("进行中的任务长时间没有写入：没有任何文件事件，watch 也按到期时间唤醒并返回 stalled", async (t) => {
+  const dataDir = await tempDir(t, "board-stall-");
+  const updatedAt = 1_000_000;
+  const started = Date.now();
+  // 当前时刻距离 stalled 只差 300ms（假时钟随真实时间推进）。
+  const now = () => updatedAt + STALLED_AFTER_MS - 300 + (Date.now() - started);
+  const source = {
+    async canonicalId(id) { return id; }, async aliases() { return []; }, async titles() { return new Map(); },
+    async status() { return { status: now() - updatedAt > STALLED_AFTER_MS ? "stalled" : "running", updatedAt, turnAt: updatedAt, activity: "思考中", summary: null }; },
+    async stamp() { return "same"; }, async fingerprint() { return "same"; }
+  };
+  const controller = createTaskBoardController({ hostInfo: { id: "codex", capabilities: { sessions: true } }, source, dataDir, isValidId: () => true, now, logger: { info() {}, warn() {} }, watchOptions: { sessionPollMs: 60_000, statIntervalMs: 60_000 } });
+  t.after(() => controller.dispose());
+  await controller.mutate({ type: "add", threadId: A });
+  const view = await controller.list();
+  assert.equal(view.tasks[0].status, "running");
+  const result = await controller.watch({ since: view.sig, waitMs: 10_000 });
+  assert.equal(result.tasks[0].status, "stalled");
+  assert.ok(Date.now() - started < 5_000, `到期后立即返回（${Date.now() - started}ms）`);
+});

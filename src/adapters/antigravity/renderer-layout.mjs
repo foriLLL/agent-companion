@@ -47,7 +47,9 @@ export function createAntigravityAdapter({ host, placement = "standalone-button"
   };
   // 弹层关闭时无需监听全页属性变化，避免流式输出期间频繁触发重检。
   const IDLE_MUTATION_OPTIONS = { childList: true, subtree: true };
-  const IDLE_CHECK_MS = 120;
+  // 弹层关闭、入口稳定时的重检节流；对话正文流式输出（对话容器内部的增删）最多每 SLOW_CHECK_MS 兜底一次。
+  const IDLE_CHECK_MS = 500;
+  const SLOW_CHECK_MS = 1000;
   const MOTION_BURST_MS = 450;
   const MOTION_SETTLE_MS = 240;
   const MAX_TRACK_MS = 2500;
@@ -1082,6 +1084,28 @@ export function createAntigravityAdapter({ host, placement = "standalone-button"
   };
 
   let observer = null;
+  // 布局同步统计（诊断与 bench-renderer 用）：次数、耗时与最近 200 次的 P95。
+  // 工厂保持自包含（冒烟按 toString 注入页面），不引入模块。
+  const layoutSamples = [];
+  const layoutTotals = { runs: 0, totalMs: 0, maxMs: 0 };
+  const measureLayout = (fn) => {
+    const startedAt = performance.now();
+    try { return fn(); } finally {
+      const elapsed = performance.now() - startedAt;
+      layoutTotals.runs += 1;
+      layoutTotals.totalMs += elapsed;
+      layoutTotals.maxMs = Math.max(layoutTotals.maxMs, elapsed);
+      layoutSamples.push(elapsed);
+      if (layoutSamples.length > 200) layoutSamples.shift();
+    }
+  };
+  const layoutSnapshot = () => {
+    const sorted = [...layoutSamples].sort((a, b) => a - b);
+    return {
+      ...layoutTotals, p95Ms: sorted.length ? sorted[Math.min(sorted.length - 1, Math.ceil(sorted.length * 0.95) - 1)] : 0,
+      samples: layoutSamples.map((value) => Math.round(value * 100) / 100)
+    };
+  };
   const observeDom = () => {
     if (disposed || !observer) return;
     observer.takeRecords();
@@ -1171,7 +1195,7 @@ export function createAntigravityAdapter({ host, placement = "standalone-button"
     if (disposed) return;
     lastEntryCheck = Date.now();
     let moved = false;
-    try { withObserverPaused(() => { ensureEntries(); syncRailLayer(); moved = position(); }); } catch (error) { reportError(error); }
+    try { measureLayout(() => withObserverPaused(() => { ensureEntries(); syncRailLayer(); moved = position(); })); } catch (error) { reportError(error); }
     if (moved && !rail.hidden) trackMotion(MOTION_SETTLE_MS, { extendHardStop: false });
   };
   const schedule = ({ immediate = false } = {}) => {
@@ -1269,11 +1293,26 @@ export function createAntigravityAdapter({ host, placement = "standalone-button"
     const node = record.target?.nodeType === 1 ? record.target : record.target?.parentElement;
     if (!node || isOwnNode(node)) return false;
     if (node.namespaceURI === "http://www.w3.org/2000/svg" || node.closest?.("[data-sidebar-row-id]")) return false;
-    if (!trackedPane || !trackedPane.isConnected) return true;
+    if (!trackedPane || !trackedPane.isConnected) {
+      // 卡片区关着时不跟踪对话区：正文对话容器（[data-cascade-id]）内部的流式输出同样不影响入口位置。
+      const pane = node.closest?.("[data-cascade-id]");
+      return !pane || pane === node;
+    }
     // 直接挂在对话容器下的消息流增删（childList）属于正文内容更新，不唤醒帧追踪；
     // 只有对话容器自身的属性变动，或对话容器之外节点（祖先链、左右侧栏、顶栏）的变动才唤醒帧追踪。
     if (node === trackedPane) return record.type === "attributes";
     return !trackedPane.contains(node);
+  };
+  // 低频兜底只防入口或对话区被整体替换却没被认出来：入口都还在、对话区（卡片区开着时）也还挂在文档里，
+  // 尺寸与位置变化由 ResizeObserver / resize 事件负责，不必重新测量（流式输出期间不强制同步布局）。
+  let slowTimer = 0;
+  const scheduleSlow = () => {
+    if (disposed || slowTimer) return;
+    slowTimer = window.setTimeout(() => {
+      slowTimer = 0;
+      if (hasStableEntry() && (rail.hidden || trackedPane?.isConnected)) return;
+      schedule();
+    }, SLOW_CHECK_MS);
   };
   observer = new MutationObserver((records) => {
     let external = false;
@@ -1281,13 +1320,15 @@ export function createAntigravityAdapter({ host, placement = "standalone-button"
     for (const record of records) {
       if (isOwnMutation(record)) continue;
       external = true;
-      if (open && !rail.hidden && isLayoutMutation(record)) {
+      if (isLayoutMutation(record)) {
         layoutChanged = true;
         break;
       }
     }
     if (!external) return;
-    if (layoutChanged) trackMotion(MOTION_BURST_MS);
+    // 只有对话容器内部的变动（流式输出）：不唤醒帧追踪，也不每帧重排，低频兜底一次即可。
+    if (!layoutChanged) { scheduleSlow(); return; }
+    if (open && !rail.hidden) trackMotion(MOTION_BURST_MS);
     schedule();
   });
   observeDom();
@@ -1349,14 +1390,17 @@ export function createAntigravityAdapter({ host, placement = "standalone-button"
       breakpoint: layoutBreakpoint,
       modalYielded,
       modalScrimFallback,
-      page: ROUTE_ID.test(window.location.pathname) ? "conversation" : "other"
+      page: ROUTE_ID.test(window.location.pathname) ? "conversation" : "other",
+      layoutStats: layoutSnapshot()
     }),
     dispose() {
       if (disposed) return;
       disposed = true;
       if (frame) window.cancelAnimationFrame(frame);
       if (throttleTimer) window.clearTimeout(throttleTimer);
+      if (slowTimer) window.clearTimeout(slowTimer);
       throttleTimer = 0;
+      slowTimer = 0;
       stopMotionTrack();
       trackedPane = null;
       layoutBreakpoint = null;

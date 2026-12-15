@@ -306,3 +306,26 @@ test("订阅驱动的看板：hub 用数据源订阅代替 400ms 轮询，空闲
   assert.notEqual(next.sig, view.sig);
   assert.ok(Date.now() - started < 4_000, "变化事件立即唤醒");
 });
+
+test("订阅的分级轮询：总 stat 速率不超过 totalRate，hot 文件优先、每个 hot 周期都检查；身份变化回调 onDirty", async (t) => {
+  const { createStatCache, watchFiles } = await import("../src/adapters/shared/sessions/file-watch.mjs");
+  const identities = new Map();
+  const stats = [];
+  const statCache = createStatCache({ statImpl: async (path) => { stats.push([performance.now(), path]); return { ino: 1, mtimeMs: identities.get(path) ?? 1, size: 1 }; } });
+  const paths = ["/hot", ...Array.from({ length: 60 }, (_, index) => `/cold-${index}`)];
+  const dirty = [];
+  const watcher = watchFiles({
+    paths, statCache, classify: (path) => (path === "/hot" ? "hot" : "cold"), watchImpl: () => { throw new Error("no watch"); },
+    tickMs: 20, hotMs: 20, coldMinMs: 200, totalRate: 150, debounceMs: 5, onDirty: (changed) => dirty.push(...changed)
+  });
+  t.after(() => watcher.dispose());
+  await new Promise((resolve) => setTimeout(resolve, 520));
+  const window = stats.filter(([at]) => at >= stats[0][0] + 100);
+  const seconds = (window.at(-1)[0] - window[0][0]) / 1000;
+  assert.ok(window.length / seconds <= 150 * 1.25, `总速率 ${Math.round(window.length / seconds)}/s`);
+  assert.ok(window.filter(([, path]) => path === "/hot").length >= (seconds * 1000) / 20 * 0.6, "hot 文件每个周期都检查");
+  assert.ok(new Set(stats.map(([, path]) => path)).size >= 40, "cold 文件轮流检查");
+  identities.set("/hot", 2);
+  await new Promise((resolve) => setTimeout(resolve, 80));
+  assert.deepEqual(dirty, ["/hot"]);
+});

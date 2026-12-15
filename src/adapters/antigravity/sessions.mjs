@@ -677,7 +677,15 @@ export class AntigravitySessions {
    * 一次读多个会话（SessionSource v2）：一条查询带回这些会话的摘要，transcript 按文件身份缓存；并发上限 4。
    * 条目为 `{ canonical, aliases, status, plan, projectId, title }`，单个会话失败时为 `{ error }`。
    */
-  async readMany(ids, { includePlan = true, signal } = {}) {
+  async readMany(ids, { includePlan = true, signal, fresh = true } = {}) {
+    // 显式读取重新 stat（订阅维护的身份可能晚一个轮询周期）；长轮询续订传 fresh: false 复用。
+    if (fresh) {
+      for (const path of [this.dbPath, `${this.dbPath}-wal`]) this.statCache.invalidate(path);
+      for (const id of ids) {
+        const key = String(id ?? "").toLowerCase();
+        if (CONVERSATION_ID.test(key)) { this.statCache.invalidate(this.transcriptPath(key)); this.statCache.invalidate(this.taskPath(key)); }
+      }
+    }
     await this.#load(ids);
     const results = await mapLimit(ids, READ_CONCURRENCY, async (id) => {
       signal?.throwIfAborted();
@@ -722,7 +730,7 @@ export class AntigravitySessions {
       paths: [...shared], statCache: this.statCache,
       // 摘要库随会话每一步更新（WAL 写入在 macOS 上没有事件）：库文件高频检查；transcript / task.md 只做低速兜底，
       // 库一变就让它们的身份失效，下一次读取重新 stat。
-      classify: (path) => (shared.has(path) ? "hot" : "cold"), coldRate: 4,
+      classify: (path) => (shared.has(path) ? "hot" : "cold"), coldRate: 6,
       ...this.watchOptions,
       onDirty: (paths) => {
         if (disposed) return;

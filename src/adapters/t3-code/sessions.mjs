@@ -1176,7 +1176,9 @@ export class T3CodeSessions {
    * 一次读多个会话（SessionSource v2）：状态与计划沿用按库版本合并的批量查询（同一轮只发一次 SQL）。
    * 条目为 `{ canonical, aliases, status, plan, projectId, title, environmentId }`；远端环境的会话带不可用原因。
    */
-  async readMany(ids, { includePlan = true, signal } = {}) {
+  async readMany(ids, { includePlan = true, signal, fresh = true } = {}) {
+    // 显式读取重新 stat 库文件（订阅维护的身份可能晚一个轮询周期）；长轮询续订传 fresh: false 复用。
+    if (fresh) for (const path of [this.dbPath, `${this.dbPath}-wal`]) this.statCache.invalidate(path);
     const { threads } = await this.loadIndex();
     const results = await Promise.all(ids.map(async (id) => {
       signal?.throwIfAborted();

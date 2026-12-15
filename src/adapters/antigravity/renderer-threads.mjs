@@ -287,7 +287,10 @@ export function createAntigravityThreads({ document, onError } = {}) {
     } catch (error) { try { onError?.(error); } catch {} }
   }
   const scheduleMarks = () => { if (!frame && !disposed) frame = window.requestAnimationFrame(applyMarks); };
-  // 有标记时才观察；回复输出期间正文区一直在变，只理会新增 / 移除了节点或会话 id 变了的记录，按帧合并。
+  // 有标记时才观察；回复输出期间正文区一直在变，只理会会话条目相关的记录（条目属性、条目内部变动、
+  // 新增 / 移除了条目或会话链接），按帧合并。正文区的流式输出不再每次唤醒一帧。
+  const ROW_SELECTOR = `[data-sidebar-row-id], [${ROW_ATTR}], a[href^="/c/"]`;
+  const touchesRows = (node) => node?.nodeType === 1 && Boolean(node.matches?.(ROW_SELECTOR) || node.querySelector?.(ROW_SELECTOR));
   function syncObserver() {
     const needed = !disposed && (marks.size > 0 || Boolean(rowAction));
     if (needed && !observer) {
@@ -295,7 +298,10 @@ export function createAntigravityThreads({ document, onError } = {}) {
         if (records.some((record) => {
           if (record.target?.hasAttribute?.(ACTION_MARK)) return false;
           if (record.type === "childList" && [...record.addedNodes, ...record.removedNodes].every((node) => node?.hasAttribute?.(ACTION_MARK))) return false;
-          return record.type === "attributes" || record.addedNodes.length || record.removedNodes.length;
+          if (record.type === "attributes") return true;
+          const target = record.target?.nodeType === 1 ? record.target : record.target?.parentElement;
+          if (target?.closest?.("[data-sidebar-row-id]")) return true;
+          return [...record.addedNodes].some(touchesRows) || [...record.removedNodes].some(touchesRows);
         })) scheduleMarks();
       });
       observer.observe(document.documentElement, { childList: true, subtree: true, attributes: true, attributeFilter: [ROW_ATTR, "href"] });

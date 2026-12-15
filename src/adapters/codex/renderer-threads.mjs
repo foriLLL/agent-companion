@@ -308,7 +308,16 @@ export function createCodexThreads({ document, onError } = {}) {
     } catch (error) { report(error); }
   }
   const schedule = () => { if (!frame && !disposed) frame = window.requestAnimationFrame(flush); };
-  // Codex 输出回复时正文区会持续变动；有侧栏容器时只处理落在侧栏里（或替换了侧栏）的变化。
+  // Codex 输出回复时正文区会持续变动：只处理会话条目相关的变化——条目属性（已按 attributeFilter 过滤）、
+  // 条目内部的变动、新增 / 移除了条目（含整块侧栏被替换）；有侧栏容器时还要求落在侧栏里（或替换了侧栏）。
+  const ROW_SELECTOR = `[${ATTR.row}]`;
+  const touchesRows = (node) => node?.nodeType === 1 && Boolean(node.matches?.(ROW_SELECTOR) || node.querySelector?.(ROW_SELECTOR));
+  const isRowMutation = (record) => {
+    if (record.type === "attributes") return true;
+    const target = record.target?.nodeType === 1 ? record.target : record.target?.parentElement;
+    if (target?.closest?.(ROW_SELECTOR)) return true;
+    return record.type === "childList" && ([...record.addedNodes].some(touchesRows) || [...record.removedNodes].some(touchesRows));
+  };
   function onMutations(records) {
     const external = records.filter((record) => {
       if (record.target?.hasAttribute?.(ACTION_MARK)) return false;
@@ -318,6 +327,7 @@ export function createCodexThreads({ document, onError } = {}) {
     if (!external.length) return;
     const sidebar = document.getElementById(SIDEBAR_ID);
     if (sidebar && !external.some((record) => sidebar.contains(record.target) || record.target.contains(sidebar))) return;
+    if (!external.some(isRowMutation)) return;
     schedule();
   }
 

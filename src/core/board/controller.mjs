@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import {
-  assertSessionSource, boardError, normalizeSessionSnapshot, normalizeSessionTrace, DEFAULT_TRACE_TURNS
+  assertSessionSource, boardError, normalizeSessionSnapshot, normalizeSessionTrace, DEFAULT_TRACE_TURNS, STALLED_AFTER_MS
 } from "./contracts.mjs";
 import { createSessionDiscovery } from "./discovery.mjs";
 import { dedupeByCanonical, needsHostArchive, orderTasks, pickColor, projectTask, viewSignature } from "./projection.mjs";
@@ -42,6 +42,9 @@ async function mapLimit(items, limit, run) {
 }
 
 const WATCH_LINGER_MS = 10_000;
+// 最早一个进行中任务转为 stalled 的时刻（留一点余量，免得刚好差几毫秒没到期）。
+const nextStallAt = (view) => view.tasks.reduce((earliest, task) => (task.status === "running" && Number.isFinite(task.updatedAt)
+  ? Math.min(earliest, task.updatedAt + STALLED_AFTER_MS + 1000) : earliest), Number.POSITIVE_INFINITY);
 const clamp = (value, min, max) => Math.min(Math.max(Number(value) || 0, min), max);
 
 export function createTaskBoardController({
@@ -137,10 +140,10 @@ export function createTaskBoardController({
     return { snapshot, canonical: entry.canonical ?? id };
   }
 
-  async function readSnapshots(records, signal) {
+  async function readSnapshots(records, signal, fresh) {
     if (typeof source.readMany === "function") {
       let many = null;
-      try { many = await source.readMany(records.map((record) => record.threadId), { includePlan: supportsPlan, signal }); }
+      try { many = await source.readMany(records.map((record) => record.threadId), { includePlan: supportsPlan, signal, fresh }); }
       catch (error) { if (signal?.aborted) throw error; many = new Map(); }
       return records.map((record) => snapshotFromEntry(record, many.get(record.threadId) ?? { error: { code: "SOURCE_UNAVAILABLE" } }));
     }
@@ -161,7 +164,8 @@ export function createTaskBoardController({
     const batched = typeof source.readMany === "function";
     const captureStamp = (options) => Promise.resolve().then(() => source.fingerprint(ids, options)).catch(() => undefined);
     let sessionsStamp = captureSessions && !archived && !batched ? await captureStamp() : undefined;
-    const results = await readSnapshots(records, signal);
+    // 长轮询续订（captureSessions）复用订阅维护的文件身份；显式读取（列表、详情、CLI）重新确认。
+    const results = await readSnapshots(records, signal, !captureSessions);
     if (captureSessions && !archived && batched) sessionsStamp = await captureStamp({ reuse: true });
     signal?.throwIfAborted();
     const { kept, duplicates } = dedupeByCanonical(records.map((record, index) => ({ ...record, index })), results.map((result) => result.canonical));
@@ -296,8 +300,10 @@ export function createTaskBoardController({
     const deadline = now() + clamp(waitMs, 0, WATCH_MAX_MS);
     let { view, marks } = await project({ signal, withMarks: true });
     while (view.sig === since && now() < deadline) {
-      const { changed } = await hub.wait({ waitMs: deadline - now(), signal, baseline: marks });
-      if (!changed) break;
+      // 进行中的任务长时间没有写入会转为 stalled：这种变化没有任何文件事件，按最早的到期时间唤醒重算。
+      const wake = Math.min(deadline, nextStallAt(view));
+      const { changed } = await hub.wait({ waitMs: wake - now(), signal, baseline: marks });
+      if (!changed && wake >= deadline) break;
       ({ view, marks } = await project({ signal, withMarks: true }));
     }
     signal?.throwIfAborted();

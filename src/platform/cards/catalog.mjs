@@ -1,3 +1,4 @@
+import { watch as fsWatch } from "node:fs";
 import { createHash } from "node:crypto";
 import { lstat, readdir, readFile, realpath, stat } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
@@ -179,6 +180,22 @@ export class CardCatalog {
     await this.load();
     await Promise.allSettled([...this.#listeners].map((listener) => Promise.resolve().then(() => listener(this))));
     return true;
+  }
+
+  /**
+   * 监听各卡片根目录（递归）：有变动时回调 onChange（调用方合并后 refresh）。
+   * 某个根目录监听不了（不存在、平台不支持递归）时跳过，调用方靠低频兜底。返回 { close }。
+   */
+  watchRoots(onChange, { watchImpl = fsWatch } = {}) {
+    const watchers = [];
+    for (const root of this.#roots) {
+      try {
+        const watcher = watchImpl(root.dir, { recursive: true, persistent: false }, () => { try { onChange(); } catch {} });
+        watcher.on?.("error", () => watcher.close?.());
+        watchers.push(watcher);
+      } catch {}
+    }
+    return { close() { for (const watcher of watchers.splice(0)) watcher.close?.(); } };
   }
 
   /** 订阅目录变化；返回取消订阅的函数。 */

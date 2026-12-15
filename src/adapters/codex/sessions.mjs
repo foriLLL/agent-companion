@@ -495,6 +495,8 @@ async function readJsonBindings(path) {
 
 // 每个会话文件的增量摘要缓存：覆盖全部活跃任务（看板上限 100），只按条数兜底淘汰最久未用的。
 const SUMMARY_CACHE_LIMIT = 512;
+// 最近这么久写过的会话按「温」档轮询（每秒），更久没动的轮流低速检查。
+const RECENT_MS = 15 * 60_000;
 // Trace 结果缓存（文件身份不变时直接返回）：按字节预算淘汰，避免大回合长期占内存。
 const TRACE_CACHE_BYTES = 4 * 1024 * 1024;
 // 一次读多个会话时的并发上限（禁止对 100 条任务同时发起尾读）。
@@ -927,10 +929,15 @@ export class CodexSessions {
   }
 
   /**
-   * 一次读多个会话（SessionSource v2）：共享同一次绑定读取，并发上限 4。返回 Map<id, 条目>；
+   * 一次读多个会话（SessionSource v2）：共享同一次绑定读取，并发上限 4。fresh（缺省）时重新 stat 涉及的文件。返回 Map<id, 条目>；
    * 条目为 `{ canonical, aliases, status, plan, projectId, title }`，单个会话读不到时为 `{ error }`（不影响其它会话）。
    */
-  async readMany(ids, { includePlan = true, signal } = {}) {
+  async readMany(ids, { includePlan = true, signal, fresh = true } = {}) {
+    // 显式读取（列表、CLI）重新 stat，不用订阅维护的身份（它可能晚一个轮询周期）；长轮询续订传 fresh: false 复用。
+    if (fresh) {
+      for (const path of [this.indexPath, ...this.statePaths]) this.statCache.invalidate(path);
+      for (const id of ids) { const path = this.paths.get(this.state.real.get(id) ?? id); if (path) this.statCache.invalidate(path); }
+    }
     // 绑定、会话名只读一次；每个会话只 stat 一次，状态与计划共用这次的身份。
     const [titles, { real, client, projects }] = await Promise.all([this.titles(), this.bindings()]);
     const results = await mapLimit(ids, READ_CONCURRENCY, async (id) => {
@@ -1019,8 +1026,9 @@ export class CodexSessions {
     const watcher = watchFiles({
       paths: [...shared],
       statCache: this.statCache,
-      // 会话名索引与全局状态（绑定、项目归属）每秒检查；进行中 / 等你处理的会话高频检查；空闲会话低速轮流检查。
-      classify: (path) => (shared.has(path) ? "warm" : this.#active(path) ? "hot" : "cold"),
+      // 进行中 / 等你处理的会话高频检查；会话名索引、全局状态（绑定、项目归属）与最近活跃过的会话每秒检查；
+      // 久未活动的会话用剩下的额度轮流检查。
+      classify: (path) => (this.#active(path) ? "hot" : shared.has(path) || this.#recent(path) ? "warm" : "cold"),
       ...this.watchOptions,
       onDirty: (paths) => {
         if (disposed) return;
@@ -1051,6 +1059,13 @@ export class CodexSessions {
       update: (next) => update(next),
       dispose() { disposed = true; watcher.dispose(); }
     };
+  }
+
+  // 最近 RECENT_MS 内写过的会话：用户最可能接着在这些会话里发起新回合（Codex 写 rollout 时一直开着文件，
+  // macOS 上收不到写入事件，只能靠轮询发现）。
+  #recent(path) {
+    const mtime = this.summaries.get(path)?.mtimeMs;
+    return Number.isFinite(mtime) && this.now() - mtime < RECENT_MS;
   }
 
   // 最近一次读到的回合状态：进行中、有未答复的提问都算活跃（Codex 写 rollout 时一直开着文件，macOS 上收不到写入事件）。

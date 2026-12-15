@@ -1,4 +1,5 @@
 import { createFloatingDrawerAdapter } from "../../renderer/shell/floating-drawer.mjs";
+import { createLayoutStats } from "../../renderer/shell/layout-stats.mjs";
 
 /**
  * T3 Code 渲染侧布局适配器：基于通用浮动抽屉底座（floating-drawer.mjs），
@@ -25,7 +26,8 @@ export function createT3CodeAdapter({
   const HEADER_SCOPE_SELECTOR = 'header[data-chat-header], header, [data-slot="header"], [role="banner"]';
   const MODAL_SELECTOR = '[aria-modal="true"], [role="alertdialog"], dialog[open], [data-radix-dialog-overlay], [data-base-ui-backdrop], [data-slot="dialog-overlay"]';
   const STREAMING_IGNORE_SELECTOR = '[data-workspace-area="conversation"], .messages-timeline-scroll, [data-timeline-row-kind], [data-slot="sidebar"]';
-  const DOM_SYNC_THROTTLE_MS = 180;
+  // 顶栏 / 侧栏结构变动的合并窗口：流式输出期间最多每 500ms 同步一次（正文区变动本身已被忽略）。
+  const DOM_SYNC_THROTTLE_MS = 500;
   const ICON = '<svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.15" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">'
     + '<rect x="2.25" y="2.25" width="4.75" height="4.75" rx="1.4"/><rect x="2.25" y="9" width="4.75" height="4.75" rx="1.4"/><rect x="9" y="9" width="4.75" height="4.75" rx="1.4"/>'
     + '<path d="M11.4 1.9c.2 1.55.8 2.15 2.35 2.35-1.55.2-2.15.8-2.35 2.35-.2-1.55-.8-2.15-2.35-2.35 1.55-.2 2.15-.8 2.35-2.35Z"/></svg>';
@@ -279,11 +281,14 @@ export function createT3CodeAdapter({
     resolveAnchor: () => ensureTopbarEntry()
   });
 
+  const layoutStats = createLayoutStats();
   const runSync = ({ theme = true, layout = true, modal = true } = {}) => {
     if (disposed) return;
-    if (theme) drawer.syncTheme();
-    if (layout) drawer.syncLayout();
-    if (modal) syncModalLayer();
+    layoutStats.measure(() => {
+      if (theme) drawer.syncTheme();
+      if (layout) drawer.syncLayout();
+      if (modal) syncModalLayer();
+    });
   };
 
   const scheduleSync = () => {
@@ -419,7 +424,8 @@ export function createT3CodeAdapter({
     isPlaced: () => drawer.isPlaced(),
     getDiagnostics: () => ({
       ...drawer.getDiagnostics(),
-      modalYielded
+      modalYielded,
+      layoutStats: layoutStats.snapshot()
     }),
     dispose() {
       if (disposed) return;

@@ -56,7 +56,26 @@ export function createCodexAdapter({ host, placement = "standalone-button", onVi
   let placementQueued = false;
   let placementFrame = 0;
   // 诊断：流式输出等高频 DOM 变化下放置逻辑的实际执行次数与累计耗时。
-  const placementStats = { runs: 0, totalMs: 0, maxMs: 0 };
+  // 布局同步统计（诊断与 bench-renderer 用）：次数、耗时与最近 200 次的 P95。
+  // 工厂保持自包含（冒烟按 toString 注入页面），不引入模块。
+  const placementStats = { runs: 0, totalMs: 0, maxMs: 0, samples: [] };
+  const recordPlacement = (elapsed) => {
+    placementStats.runs += 1;
+    placementStats.totalMs += elapsed;
+    placementStats.maxMs = Math.max(placementStats.maxMs, elapsed);
+    placementStats.samples.push(elapsed);
+    if (placementStats.samples.length > 200) placementStats.samples.shift();
+  };
+  const placementSnapshot = () => {
+    const sorted = [...placementStats.samples].sort((a, b) => a - b);
+    return {
+      runs: placementStats.runs, totalMs: placementStats.totalMs, maxMs: placementStats.maxMs,
+      p95Ms: sorted.length ? sorted[Math.min(sorted.length - 1, Math.ceil(sorted.length * 0.95) - 1)] : 0,
+      samples: placementStats.samples.map((value) => Math.round(value * 100) / 100)
+    };
+  };
+  // 与卡片放置无关的页面变动（对话正文流式输出等）最多这么久补一次位。
+  const SLOW_PLACEMENT_MS = 1000;
   let managedPopoverPanel = null;
   let managedPopoverPanelHeight = 0;
   let managedPopoverPanelStyles = null;
@@ -1426,7 +1445,46 @@ export function createCodexAdapter({ host, placement = "standalone-button", onVi
     });
   };
 
-  const observer = new MutationObserver(scheduleObservedPlacement);
+  // 与放置相关的变动才在下一帧补位：根节点 / body 自身、顶栏与弹层（header、dialog）、挂载列与原生面板及其祖先链、
+  // 新出现或消失的顶栏 / Summary 开关 / dialog。其余变动（主要是对话正文流式输出、编辑器输入）只做低频兜底，
+  // 最多每 SLOW_PLACEMENT_MS 补一次，流式输出不再每帧重排。
+  const PLACEMENT_SCOPE = "header,[role=dialog],[role=banner]";
+  const PLACEMENT_NODES = `${PLACEMENT_SCOPE},button[${SUMMARY_TOGGLE_ATTRIBUTE}]`;
+  const touchesPlacementNode = (node) => node.nodeType === 1 && Boolean(node.matches?.(PLACEMENT_NODES) || node.querySelector?.(PLACEMENT_NODES));
+  const isPlacementMutation = (record) => {
+    const target = record.target;
+    if (target === document.documentElement || target === document.body) return true;
+    if (target?.nodeType !== 1) return false;
+    if (target.closest?.(PLACEMENT_SCOPE)) return true;
+    for (const element of [...resizeObserved, inlineRail]) {
+      if (element && (!element.isConnected || element === target || target.contains(element))) return true;
+    }
+    if (record.type !== "childList") return false;
+    for (const node of record.addedNodes) if (touchesPlacementNode(node)) return true;
+    for (const node of record.removedNodes) if (touchesPlacementNode(node)) return true;
+    return false;
+  };
+  // 低频兜底只防「锚点被宿主整体替换却没有被认出来」：入口、卡片轨道、挂载列与原生面板、会话区都还挂在文档里时，
+  // 尺寸与位置变化由 ResizeObserver / resize 事件负责，不必重新测量几何（流式输出期间不强制同步布局）。
+  const placementIntact = () => {
+    if (placementMode === null || pageKind === null) return false;
+    const attached = (element) => !element || element.isConnected;
+    if (!host.isConnected || !attached(layoutObserved) || !resizeObserved.every((element) => element.isConnected)) return false;
+    if (usesStandalone()) return toolbarHost.isConnected || !companionButton.hidden;
+    return attached(inlineRail);
+  };
+  let slowPlacementTimer = null;
+  const scheduleSlowPlacement = () => {
+    if (disposed || slowPlacementTimer) return;
+    slowPlacementTimer = setTimeout(() => {
+      slowPlacementTimer = null;
+      if (!placementIntact()) scheduleObservedPlacement();
+    }, SLOW_PLACEMENT_MS);
+  };
+  const observer = new MutationObserver((records) => {
+    if (records.some(isPlacementMutation)) scheduleObservedPlacement();
+    else scheduleSlowPlacement();
+  });
 
   // MutationObserver 只看 DOM/属性变化：纯窗口 resize、原生面板因内容换行改高度
   // （无 mutation）时 rail 的 top/宽度会陈旧 → 卡片与原生面板之间重叠或空档。
@@ -1471,10 +1529,7 @@ export function createCodexAdapter({ host, placement = "standalone-button", onVi
         return false;
       }
     } finally {
-      const elapsed = performance.now() - startedAt;
-      placementStats.runs += 1;
-      placementStats.totalMs += elapsed;
-      placementStats.maxMs = Math.max(placementStats.maxMs, elapsed);
+      recordPlacement(performance.now() - startedAt);
       if (!disposed) {
         observer.takeRecords();
         observer.observe(document.documentElement, {
@@ -1544,11 +1599,12 @@ export function createCodexAdapter({ host, placement = "standalone-button", onVi
       // 宿主适配落在哪一级：entry 入口锚点，thread 会话区来源（hooks 具名钩子 / composer 按输入框），
       // room 当前让位方式（native / pad / clamp），roomFallbacks 实测不生效而降级的次数。
       // page 当前页面类型（conversation / dot / settings / other / unknown），只有会话页显示入口。
-      entry: entryAnchor, thread: threadSource, room: dockKind, roomFallbacks, page: pageKind, placementStats: { ...placementStats } }),
+      entry: entryAnchor, thread: threadSource, room: dockKind, roomFallbacks, page: pageKind, placementStats: placementSnapshot(), layoutStats: placementSnapshot() }),
     dispose() {
       if (disposed) return;
       disposed = true;
       clearTimeout(summaryUnlocatedTimer);
+      clearTimeout(slowPlacementTimer);
       if (placementFrame) window.cancelAnimationFrame?.(placementFrame);
       observer.disconnect();
       resizeObserver.disconnect();

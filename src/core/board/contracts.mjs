@@ -26,6 +26,8 @@ const TURN_STATUS_ALIASES = Object.freeze({
   stalled: "stalled"
 });
 
+// 进行中的回合这么久没有任何写入就算「长时间没有进展」（stalled）；三端数据源与控制面的唤醒时间共用这一个值。
+export const STALLED_AFTER_MS = 15 * 60_000;
 export const MAX_PLAN_STEPS = 50;
 export const MAX_PLAN_STEP_TEXT = 200;
 export const DEFAULT_TRACE_TURNS = 6;

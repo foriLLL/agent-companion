@@ -1,7 +1,7 @@
 // 三个宿主会话数据源共用的纯文本 / 时间辅助（不认识任何具体宿主）：具体适配器只经这里共享，互不引用。
 
 // 运行中的会话超过这么久没有任何进展，视为「长时间没有进展」（stalled）。
-export const STALLED_AFTER_MS = 15 * 60_000;
+export { STALLED_AFTER_MS } from "../../../core/board/contracts.mjs";
 
 const LINE_LIMIT = 80;
 
