@@ -11,7 +11,7 @@ import {
 } from "../../launcher.mjs";
 import { defaultWindowsCodexExecutable, findLinuxCodexProcesses, findWindowsProcesses } from "../../platform/processes.mjs";
 import { rpcError } from "../../platform/services/errors.mjs";
-import { createCodexUsageService } from "../../platform/usage/codex-usage.mjs";
+import { createCodexUsageService } from "../shared/providers/codex-usage.mjs";
 import { isCompanionDebugInstance, parseDebugArgs } from "../shared/desktop/debug-args.mjs";
 import { desktopSnapshot } from "../shared/desktop/snapshot.mjs";
 import { codexDescriptor, isCodexMainProcess } from "./descriptor.mjs";

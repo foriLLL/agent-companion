@@ -4,7 +4,7 @@ import { chmod, mkdtemp, mkdir, readFile, rm, writeFile } from "node:fs/promises
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import test from "node:test";
-import { codexCliCandidates, resolveCodexCli } from "../cards/usage/codex-usage.mjs";
+import { codexCliCandidates, resolveCodexCli } from "../src/adapters/shared/providers/codex-usage.mjs";
 import { buildNative } from "../scripts/build-native.mjs";
 import { ensureFfmpeg, ensureNativeHelper, ffmpegSummary } from "../scripts/prepare-source-install.mjs";
 import { resolveFfmpegPath } from "../src/platform/media/ffmpeg-path.mjs";

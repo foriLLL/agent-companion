@@ -1,3 +1,4 @@
+import { QUOTA_CACHE_MS, QUOTA_MIN_REFRESH_MS, quotaProvider } from "../../core/quota.mjs";
 import { antigravityDescriptor } from "./descriptor.mjs";
 
 /**
@@ -6,7 +7,7 @@ import { antigravityDescriptor } from "./descriptor.mjs";
  * 额度：调用 Hub 自己的 agentService.retrieveUserQuotaSummary——Hub 的「模型额度」面板用的就是它，
  * 鉴权由 Hub 自己的客户端处理，这里不读、不传任何 token。客户端对象从 React 根节点往下找
  * （带 retrieveUserQuotaSummary 方法的 props），找到后缓存；页面重载或调用失败时重找一次。
- * 输出在此处归一化为通用 NormalizedQuota（含 providers 分组），让额度卡片不写任何宿主分支。
+ * 输出在此处归一化为统一 QuotaSnapshot，让额度卡片不写任何宿主分支。
  */
 
 // Antigravity 的窗口写法：5h / weekly / daily，或 <数字><s|m|h|d>。
@@ -56,11 +57,10 @@ const seconds = (stamp) => {
 };
 
 /**
- * 将 Antigravity 原始额度响应归一化为统一 NormalizedQuota（providers 分组格式，短窗口在前）。
+ * 将 Antigravity 原始额度响应归一化为统一 QuotaSnapshot：每个模型分组一个 provider，窗口短的在前。
  */
 export function normalizeAntigravityQuota(result, { locale = "zh-CN", fetchedAt = Date.now() } = {}) {
   const response = result?.response ?? result ?? {};
-  const description = typeof response.description === "string" ? response.description : "";
   const groups = (Array.isArray(response.groups) ? response.groups : []).map((group) => ({
     name: typeof group?.displayName === "string" ? group.displayName : "",
     buckets: (Array.isArray(group?.buckets) ? group.buckets : []).map((bucket) => {
@@ -71,51 +71,49 @@ export function normalizeAntigravityQuota(result, { locale = "zh-CN", fetchedAt 
         name: typeof bucket?.displayName === "string" ? bucket.displayName : "",
         remaining: Number.isFinite(remaining) ? Math.min(1, Math.max(0, remaining)) : null,
         resetsAt: seconds(bucket?.resetTime),
-        description: typeof bucket?.description === "string" ? bucket.description : "",
         disabled: bucket?.disabled === true
       };
     })
   }));
   const providers = groups
     .filter((group) => group.buckets.length > 0)
-    .map((group) => ({
-      id: "antigravity",
-      icon: "antigravity",
+    .map((group, index) => quotaProvider({
+      id: `antigravity:${group.buckets[0].id.split(/[-_:]/)[0] || index}`,
+      iconKey: "antigravity",
       title: antigravityGroupLabel(group, locale),
-      plan: "",
-      items: byWindowLength(group.buckets, (bucket) => antigravityWindowSeconds(bucket.window)).map((bucket) => ({
+      state: "ok",
+      windows: byWindowLength(group.buckets.filter((bucket) => !bucket.disabled), (bucket) => antigravityWindowSeconds(bucket.window)).map((bucket) => ({
         label: antigravityWindowLabel(bucket.window, bucket.name, locale),
-        hint: bucket.description || bucket.name,
-        remaining: bucket.remaining === null ? null : Math.round(bucket.remaining * 100),
-        resetsAt: bucket.resetsAt,
-        disabled: bucket.disabled
+        remainingPercent: bucket.remaining === null ? null : bucket.remaining * 100,
+        resetsAtMs: bucket.resetsAt === null ? null : bucket.resetsAt * 1000
       }))
     }));
-  return {
-    ok: true,
-    fetchedAt,
-    plan: null,
-    credits: null,
-    limitReached: false,
-    limits: [],
-    providers,
-    description,
-    groups
-  };
+  return { fetchedAt, providers };
 }
 
-export function createAntigravityHostApi({ document } = {}) {
-  const MAX_FIBERS = 50_000;
+// 找 Hub 客户端的 Fiber 扫描：每次最多走这么多个节点，找不到时这段时间内不再重扫（页面改版时不反复全树遍历）。
+const MAX_FIBERS = 8_000;
+const MISS_RETRY_MS = 60_000;
+
+export function createAntigravityHostApi({ document, now = Date.now } = {}) {
   let service = null;
+  let missedAt = -Infinity;
+  // 额度读取节奏与后台一致：缓存 5 分钟，手动刷新至少间隔 60 秒，同一时刻只有一次读取。
+  let raw = null;
+  let fetchedAt = 0;
+  let attemptedAt = -Infinity;
+  let failure = null;
+  let inflight = null;
 
   function findService() {
+    if (now() - missedAt < MISS_RETRY_MS) return null;
     const roots = [document.getElementById("root"), document.body?.firstElementChild].filter(Boolean);
+    let steps = 0;
     for (const element of roots) {
       const key = Object.keys(element).find((name) => name.startsWith("__reactContainer$"));
       if (!key) continue;
       const seen = new Set();
       const stack = [element[key]];
-      let steps = 0;
       while (stack.length && steps < MAX_FIBERS) {
         const fiber = stack.pop();
         steps += 1;
@@ -131,13 +129,22 @@ export function createAntigravityHostApi({ document } = {}) {
         if (fiber.sibling) stack.push(fiber.sibling);
       }
     }
+    missedAt = now();
     return null;
   }
 
-  async function call(force, locale) {
+  async function call(force) {
     service ??= findService();
     if (!service) throw Object.assign(new Error("找不到 Antigravity 的额度接口（可能是 Antigravity 改版了）"), { code: "HOST_API_MISSING" });
-    return normalizeAntigravityQuota(await service.retrieveUserQuotaSummary(force === true), { locale });
+    try { return await service.retrieveUserQuotaSummary(force === true); }
+    catch (error) {
+      // 页面重载后旧客户端可能失效：重找一次再试。
+      service = null;
+      missedAt = -Infinity;
+      service = findService();
+      if (!service) throw error;
+      return service.retrieveUserQuotaSummary(force === true);
+    }
   }
 
   return Object.freeze({
@@ -145,15 +152,23 @@ export function createAntigravityHostApi({ document } = {}) {
     displayName: antigravityDescriptor.displayName,
     capabilities: antigravityDescriptor.capabilities,
     quotaTitle: antigravityDescriptor.quota?.title ?? null,
-    /** Antigravity 账号的额度（已归一化为 NormalizedQuota）：按模型分组，每组短窗口在前。force 时让 Antigravity 重新向服务端取。 */
+    /** Antigravity 账号的额度（QuotaSnapshot）：按模型分组，每组短窗口在前。force 时让 Antigravity 重新向服务端取（受最小间隔限制）。 */
     async quota({ force = false, locale = "zh-CN" } = {}) {
-      try { return await call(force, locale); }
-      catch (error) {
-        if (error?.code === "HOST_API_MISSING" || !service) throw error;
-        // 页面重载后旧客户端可能失效：重找一次再试。
-        service = null;
-        return call(force, locale);
+      const age = now() - attemptedAt;
+      if (!raw || age >= QUOTA_CACHE_MS || (force && age >= QUOTA_MIN_REFRESH_MS)) {
+        inflight ??= (async () => {
+          attemptedAt = now();
+          try { raw = await call(force && raw !== null); fetchedAt = now(); failure = null; }
+          catch (error) { failure = error; }
+        })().finally(() => { inflight = null; });
+        await inflight;
       }
+      if (!raw) throw failure;
+      return {
+        ...normalizeAntigravityQuota(raw, { locale, fetchedAt }),
+        nextRefreshAt: attemptedAt + QUOTA_MIN_REFRESH_MS,
+        ...(failure ? { stale: true } : {})
+      };
     }
   });
 }

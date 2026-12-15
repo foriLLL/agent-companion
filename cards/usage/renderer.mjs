@@ -1,4 +1,4 @@
-// 额度卡片：消费统一 NormalizedQuota（providers 分组或 limits 窗口），零宿主分支。
+// 额度卡片：消费统一 QuotaSnapshot（core/quota.mjs），零宿主分支。
 // 宿主适配器在页面提供 ctx.host.quota() 时优先读取页面侧额度，否则通过后台 RPC（status）读取。
 import { createTranslator } from "../../sdk/renderer.mjs";
 import { brandIconMarkup, normalizeBrand, providerBrand } from "./brand-icons.mjs";
@@ -104,44 +104,67 @@ function agoText(fetchedAt, now = Date.now(), locale = "zh-CN") {
   return minutes < 1 ? "刚刚更新" : minutes < 60 ? `${minutes} 分钟前更新` : `${Math.floor(minutes / 60)} 小时前更新`;
 }
 
-// 多 provider 宿主（如 Paseo：Codex / Claude / Antigravity 各一组）的一组窗口。
-// item.remaining 已是剩余百分比 0..100（或 null），resetsAt 为秒级时间戳，与 Codex 的 limits 同单位。
-function providerSection(provider) {
-  if (!provider || !Array.isArray(provider.items) || !provider.items.length) return null;
+// QuotaSnapshot 的一个 provider → 一组窗口。windowSeconds 给出时按语言生成窗口名（label 作为补充说明），
+// 否则直接用宿主给的 label。剩余百分比 0..100（或 null），重置时间转成秒（界面的时间函数按秒计）。
+function providerSection(provider, { titled, locale }) {
+  const windows = Array.isArray(provider?.windows) ? provider.windows : [];
+  if (!windows.length) return null;
   return {
-    title: typeof provider.title === "string" ? provider.title : "",
-    plan: typeof provider.plan === "string" ? provider.plan.trim() : "",
-    icon: normalizeBrand(provider.icon) || providerBrand(provider.id),
-    items: provider.items.map((item) => ({
-      label: String(item?.label ?? ""),
-      hint: typeof item?.hint === "string" ? item.hint : "",
-      remaining: Number.isFinite(item?.remaining) ? Math.round(Math.min(100, Math.max(0, item.remaining))) : null,
-      resetsAt: Number.isFinite(item?.resetsAt) ? item.resetsAt : null,
-      disabled: Boolean(item?.disabled)
-    }))
+    title: titled && typeof provider.title === "string" ? provider.title : "",
+    plan: titled && typeof provider.plan === "string" ? provider.plan.trim() : "",
+    icon: normalizeBrand(provider.iconKey) || providerBrand(provider.id),
+    items: byWindowLength(windows, (window) => window.windowSeconds).map((window) => {
+      const named = Number.isFinite(window?.windowSeconds) && window.windowSeconds > 0;
+      return {
+        label: named ? windowLabel(window.windowSeconds / 60, locale) : String(window?.label ?? ""),
+        hint: named && typeof window.label === "string" ? window.label : "",
+        remaining: Number.isFinite(window?.remainingPercent) ? Math.round(Math.min(100, Math.max(0, window.remainingPercent))) : null,
+        resetsAt: Number.isFinite(window?.resetsAtMs) ? window.resetsAtMs / 1000 : null,
+        disabled: false
+      };
+    })
   };
 }
 
-// 统一 NormalizedQuota 整理成若干分组，每组若干窗口（剩余百分比 0..100 或 null）：
-// - providers：多 provider 分组格式（宿主适配器归一化后输出）
-// - limits：单 provider 窗口格式
-export function usageSections(data, locale = "zh-CN") {
-  return sectionsOf(data ?? {}, locale);
+/**
+ * QuotaSnapshot → 界面数据：能读到的 provider 各成一组窗口；读不到的（unavailable / denied / error）各带一条原因。
+ * hostId：与宿主同名的 provider（例如 Codex 宿主自己的 Codex 额度）不再显示组标题。
+ */
+export function quotaView(snapshot, { hostId = null, locale = "zh-CN" } = {}) {
+  const providers = Array.isArray(snapshot?.providers) ? snapshot.providers : [];
+  const usable = providers.filter((provider) => provider?.state === "ok");
+  const failed = providers.filter((provider) => provider?.state !== "ok");
+  const titled = providers.length > 1 || usable.some((provider) => provider.id !== hostId);
+  const sections = usable.map((provider) => providerSection(provider, { titled, locale })).filter(Boolean);
+  const notes = failed.map((provider) => ({
+    text: [providers.length > 1 ? provider.title : "", provider.message || stateText(provider.state, locale)].filter(Boolean).join("："),
+    tone: provider.state === "error" ? "warn" : ""
+  }));
+  const single = usable.length === 1 && !titled ? usable[0] : null;
+  const ok = usable.length > 0 || (providers.length > 0 && failed.every((provider) => provider.state !== "error"));
+  return {
+    ok,
+    stale: snapshot?.stale === true,
+    error: ok ? (snapshot?.stale ? usable.map((provider) => provider.message).find(Boolean) ?? null : null) : notes.map((entry) => entry.text).join(" · ") || null,
+    fetchedAt: Number.isFinite(snapshot?.fetchedAt) ? snapshot.fetchedAt : null,
+    plan: single?.plan ?? null,
+    limitReached: usable.some((provider) => provider.limitReached === true),
+    credits: single && Number.isFinite(single.credits) ? single.credits : null,
+    notes: ok ? notes : [],
+    sections
+  };
 }
 
-function sectionsOf(data, locale = "zh-CN") {
-  const sections = [];
-  for (const provider of Array.isArray(data.providers) ? data.providers : []) {
-    const section = providerSection(provider);
-    if (section) sections.push(section);
-  }
-  if (data.limits?.length) {
-    sections.push({ title: "", items: byWindowLength(data.limits, (limit) => limit.windowMinutes).map((limit) => ({
-      label: windowLabel(limit.windowMinutes, locale), hint: limit.scope ?? "",
-      remaining: limit.usedPercent === null ? null : Math.round(100 - limit.usedPercent), resetsAt: limit.resetsAt, disabled: false
-    })) });
-  }
-  return sections;
+function stateText(state, locale) {
+  const en = locale === "en";
+  if (state === "denied") return en ? "Usage access is turned off" : "已关闭额度读取";
+  if (state === "unavailable") return en ? "No usage source available" : "暂时没有可读的额度来源";
+  return en ? "Failed to load usage" : "额度读取失败";
+}
+
+// 兼容旧调用：QuotaSnapshot 直接整理成分组。
+export function usageSections(snapshot, locale = "zh-CN", hostId = null) {
+  return quotaView(snapshot, { hostId, locale }).sections;
 }
 
 // 多分组或 3 个及以上窗口用紧凑两列细条省空间；1~2 个无分组窗口（如 Codex）用全宽横向细条。
@@ -155,7 +178,7 @@ export const shouldUseRings = shouldUseCompactGrid;
 // 连续失败时上一份已经是 ok:false + stale:true，仍要保持 stale，不能让旧的额度条看起来像是最新的。
 export function failedUsageData(previous, message, locale = "zh-CN") {
   return {
-    ...(previous ?? { limits: [] }),
+    ...(previous ?? { sections: [], notes: [] }),
     ok: false,
     stale: Boolean(previous?.ok || previous?.stale),
     error: message || (locale === "en" ? "Failed to load. Please retry." : "读取失败，请稍后重试")
@@ -275,7 +298,7 @@ export function mount({ root, rpc, effects, signal, host, setHeader, isVisible, 
     const now = Date.now();
     plan.textContent = data.plan ?? "";
     ago.textContent = data.fetchedAt && (data.ok || data.stale) ? agoText(data.fetchedAt, now, locale) : "";
-    const sections = sectionsOf(data, locale);
+    const sections = data.sections ?? [];
     const compact = shouldUseCompactGrid(sections);
     list.dataset.layout = compact ? "grid" : "bars";
     if (compact) {
@@ -361,11 +384,10 @@ export function mount({ root, rpc, effects, signal, host, setHeader, isVisible, 
     button.setAttribute("data-busy", "");
     pending = (async () => {
       try {
-        const next = useHostQuota
-          ? { ok: true, fetchedAt: Date.now(), plan: null, limits: [], credits: null, ...(await host.quota({ force, locale })) }
-          : await rpc("status", force ? { force: true } : {});
+        // 页面额度（宿主提供 ctx.host.quota）与后台额度（RPC status）都是 QuotaSnapshot。
+        const snapshot = useHostQuota ? await host.quota({ force, locale }) : await rpc("status", force ? { force: true } : {});
         if (signal.aborted) return;
-        data = next;
+        data = quotaView(snapshot, { hostId: host?.id ?? null, locale });
         render();
       } catch (error) {
         if (signal.aborted || SILENT_CODES.has(error?.code)) return;

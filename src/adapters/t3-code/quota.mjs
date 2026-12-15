@@ -1,55 +1,12 @@
 import { homedir } from "node:os";
-import {
-  CACHE_MS,
-  MIN_REFRESH_MS,
-  normalizeCodexRateLimits,
-  readCodexRateLimits,
-  resolveCodexCli
-} from "../../platform/usage/codex-usage.mjs";
-import { readT3EnabledProviders } from "./settings.mjs";
+import { isAbsolute, join, resolve } from "node:path";
+import { createQuotaCache, quotaProvider, unavailableQuota } from "../../core/quota.mjs";
+import { readCodexQuotaProvider, readCodexRateLimits, resolveCodexCli } from "../shared/providers/codex-usage.mjs";
+import { readT3ProviderSettings } from "./settings.mjs";
 
-export { CACHE_MS, MIN_REFRESH_MS };
-
-function formatWindowLabel(minutes) {
-  if (!Number.isFinite(minutes) || minutes <= 0) return "额度";
-  if (minutes === 300) return "5 小时";
-  if (minutes === 10_080) return "每周";
-  if (minutes >= 40_320 && minutes <= 44_640) return "每月";
-  if (minutes % 1440 === 0) return `${minutes / 1440} 天`;
-  if (minutes % 60 === 0) return `${minutes / 60} 小时`;
-  return `${minutes} 分钟`;
-}
-
-function isCodexDriver(provider) {
-  const driver = String(provider?.driver ?? provider?.id ?? "").toLowerCase();
-  return /^(codex|openai|chatgpt)(?:$|[-_:])/.test(driver);
-}
-
-/**
- * 将 Codex 原始 rate limits 转为统一 NormalizedQuota（含 providers 分组，供额度卡片零宿主分支渲染）。
- */
-export function normalizeT3CodexProvider(result, { id = "codex", title = "Codex" } = {}) {
-  const normalized = normalizeCodexRateLimits(result);
-  const items = normalized.limits.map((limit) => ({
-    label: formatWindowLabel(limit.windowMinutes),
-    hint: limit.scope ?? "",
-    remaining: limit.usedPercent === null ? null : Math.round(100 - limit.usedPercent),
-    resetsAt: limit.resetsAt,
-    disabled: false
-  }));
-  return {
-    provider: {
-      id,
-      icon: "openai",
-      title,
-      plan: normalized.plan ?? "",
-      items
-    },
-    plan: normalized.plan,
-    credits: normalized.credits,
-    limitReached: normalized.limitReached
-  };
-}
+const isCodexDriver = (provider) => /^(codex|openai|chatgpt)(?:$|[-_:])/i.test(String(provider?.driver ?? provider?.id ?? ""));
+const titleOf = (provider) => provider.displayName || provider.driver || provider.id;
+const expandHome = (path, home) => (path === "~" ? home : path.startsWith("~/") ? join(home, path.slice(2)) : path);
 
 async function resolveProxyPort({ inspectProxy, loadConfig }) {
   try {
@@ -64,10 +21,12 @@ async function resolveProxyPort({ inspectProxy, loadConfig }) {
 }
 
 /**
- * T3 Code 后台额度服务：
- * 1. 读取 ~/.t3/userdata/settings.json 获取已启用且允许读取额度的 Provider 配置；
- * 2. 若启用了 Codex（或尚未生成配置文件），复用本机 Codex CLI 额度源并跟随 T3 Code 的启动代理；
- * 3. 输出统一 NormalizedQuota（{ ok, fetchedAt, providers, notes, ... }），在缺少 CLI 或仅有其它 Provider 时平稳降级，不报错崩溃。
+ * T3 Code 后台额度服务（QuotaSnapshot）：只查询能确认身份、且允许读取额度的 Provider，按实情降级：
+ * - settings.json 不存在 → unavailable；读不了 / 损坏 → error；Provider 全部停用 → unavailable；
+ * - 关闭了额度读取的 Provider → denied；
+ * - Codex Driver：按实例的 CODEX_HOME（homePath，缺省为本机默认）分别读取，同一个 Home 的多个实例共用一次读取；
+ * - 其它 Driver 的额度来源没有接入 → unavailable。
+ * 任何情况下都不会把本机默认 Codex 账号的额度挂到没配置的实例上。读取节奏见 core/quota.mjs（5 分钟缓存、手动 ≥60 秒）。
  */
 export function createT3CodeQuotaService({
   app,
@@ -77,131 +36,66 @@ export function createT3CodeQuotaService({
   launchEnvironment = app?.launchEnvironment ?? ((_port, baseEnv) => ({ ...baseEnv })),
   readImpl = readCodexRateLimits,
   resolveCliImpl = resolveCodexCli,
-  readProvidersImpl = readT3EnabledProviders,
+  readSettingsImpl = readT3ProviderSettings,
   dataDir,
   home = homedir(),
   env = process.env,
   now = Date.now,
-  cacheMs = CACHE_MS,
-  minRefreshMs = MIN_REFRESH_MS
+  cacheMs,
+  minRefreshMs
 } = {}) {
-  let snapshot = null;
-  let inflight = null;
-  const lifecycle = new AbortController();
+  async function fetch({ signal }) {
+    const settings = await readSettingsImpl({ dataDir, home, env }).catch(() => ({ state: "error", providers: [] }));
+    if (settings.state === "missing") return unavailableQuota({ id: "t3-code", title: "T3 Code", message: "T3 Code 还没有生成 settings.json，暂时读不到 Provider 配置", now });
+    if (settings.state !== "ok") return unavailableQuota({ id: "t3-code", title: "T3 Code", state: "error", message: "读取 T3 Code 的 Provider 设置失败", now });
+    const enabled = settings.providers.filter((provider) => provider.enabled !== false);
+    if (!enabled.length) return unavailableQuota({ id: "t3-code", title: "T3 Code", message: "T3 Code 没有已启用的 Provider", now });
 
-  async function fetchSnapshot() {
-    const startedAt = now();
-    if (lifecycle.signal.aborted) {
-      return { ok: false, fetchedAt: startedAt, providers: [], code: "QUOTA_ABORTED", error: "读取已取消" };
-    }
-    const configuredProviders = await readProvidersImpl({ dataDir, home, env }).catch(() => []);
-    const codexEntries = configuredProviders.filter((entry) => isCodexDriver(entry) && entry.usageAccess !== "denied");
-    const shouldQueryCodex = configuredProviders.length === 0 || codexEntries.length > 0;
-    const otherNames = configuredProviders
-      .filter((entry) => !isCodexDriver(entry) && entry.usageAccess !== "denied")
-      .map((entry) => entry.displayName || entry.driver || entry.id);
-
+    const proxyPort = enabled.some((provider) => isCodexDriver(provider) && provider.usageAccess !== "denied")
+      ? await resolveProxyPort({ inspectProxy, loadConfig }) : null;
+    const baseEnv = proxyPort ? launchEnvironment(proxyPort, env) : { ...env };
+    // 同一个 CODEX_HOME 就是同一个账号：只读一次。
+    const reads = new Map();
     const providers = [];
-    const notes = [];
-    let plan = null;
-    let credits = null;
-    let limitReached = false;
-    let proxyPort = null;
-
-    if (shouldQueryCodex) {
-      const codexBin = resolveCliImpl({ env });
-      if (!codexBin) {
-        if (configuredProviders.length > 0 && otherNames.length > 0) {
-          notes.push({ text: "未检测到本机 Codex CLI，暂无法拉取 Codex 实时额度", tone: "warn" });
-        } else {
-          return {
-            ok: false,
-            fetchedAt: now(),
-            providers: [],
-            code: "CODEX_CLI_NOT_FOUND",
-            error: "没有找到 Codex 命令行，请先安装 Codex CLI / 桌面端"
-          };
-        }
-      } else {
-        try {
-          proxyPort = await resolveProxyPort({ inspectProxy, loadConfig });
-          if (lifecycle.signal.aborted) {
-            return { ok: false, fetchedAt: now(), providers: [], code: "QUOTA_ABORTED", error: "读取已取消" };
-          }
-          const childEnv = proxyPort ? launchEnvironment(proxyPort, env) : { ...env };
-          const result = await readImpl({ codexBin, env: childEnv, signal: lifecycle.signal });
-          const primaryCodex = codexEntries[0];
-          const normalized = normalizeT3CodexProvider(result, {
-            id: primaryCodex?.id || "codex",
-            title: primaryCodex?.displayName || "Codex"
-          });
-          if (normalized.provider.items.length > 0) providers.push(normalized.provider);
-          plan = normalized.plan;
-          credits = normalized.credits;
-          limitReached = normalized.limitReached;
-        } catch (error) {
-          if (otherNames.length === 0) {
-            return {
-              ok: false,
-              fetchedAt: now(),
-              providers: [],
-              code: error?.code ?? "T3_QUOTA_FAILED",
-              error: error?.message ?? String(error)
-            };
-          }
-          notes.push({ text: `Codex 额度读取失败：${error?.message ?? error}`, tone: "warn" });
-        }
+    for (const provider of enabled) {
+      if (provider.usageAccess === "denied") {
+        providers.push(quotaProvider({ id: provider.id, title: titleOf(provider), state: "denied", message: "已在 T3 Code 里关闭这个 Provider 的额度读取" }));
+        continue;
       }
+      if (!isCodexDriver(provider)) {
+        providers.push(quotaProvider({ id: provider.id, title: titleOf(provider), state: "unavailable", message: "这个 Provider 的额度来源还没有接入" }));
+        continue;
+      }
+      const configured = provider.homePath ? expandHome(provider.homePath, home) : null;
+      const codexHome = configured && isAbsolute(configured) ? resolve(configured) : null;
+      const key = codexHome ?? "";
+      if (!reads.has(key)) {
+        const childEnv = codexHome ? { ...baseEnv, CODEX_HOME: codexHome } : baseEnv;
+        reads.set(key, { ids: [], titles: [], pending: readCodexQuotaProvider({ env, childEnv, readImpl, resolveCliImpl, signal }) });
+      }
+      const read = reads.get(key);
+      read.ids.push(provider.id);
+      read.titles.push(titleOf(provider));
     }
-
-    if (providers.length === 0 && notes.length === 0) {
-      notes.push({
-        text: otherNames.length > 0
-          ? `已启用 ${otherNames.join(" / ")}，本机暂未接入实时额度窗口`
-          : "当前未检测到可读取额度的 Provider",
-        tone: ""
-      });
+    for (const read of reads.values()) {
+      const result = await read.pending;
+      providers.push({ ...result, id: read.ids.join("+"), title: read.titles.join(" / ") });
     }
-
-    return {
-      ok: true,
-      fetchedAt: now(),
-      proxyPort,
-      plan,
-      credits,
-      limitReached,
-      limits: [],
-      providers,
-      ...(notes.length ? { notes } : {})
-    };
+    return { fetchedAt: now(), providers };
   }
 
-  function refresh() {
-    inflight ??= fetchSnapshot().then((next) => {
-      snapshot = next.ok || !snapshot?.ok
-        ? next
-        : { ...snapshot, stale: true, error: next.error, code: next.code, failedAt: next.fetchedAt };
-      return snapshot;
-    }).finally(() => { inflight = null; });
-    return inflight;
-  }
-
+  const cache = createQuotaCache({ fetch, now, cacheMs, minRefreshMs });
   return {
     methods: {
       async status(params, context = {}) {
         if (params !== undefined && (params === null || typeof params !== "object" || Array.isArray(params))) {
           throw new TypeError("参数必须是对象");
         }
-        const force = params?.force === true;
-        const age = snapshot ? now() - (snapshot.failedAt ?? snapshot.fetchedAt) : Infinity;
-        const due = !snapshot || age >= cacheMs || (force && age >= minRefreshMs);
-        const result = due ? await refresh() : snapshot;
+        const result = await cache.read({ force: params?.force === true });
         if (context.signal?.aborted) throw context.signal.reason;
-        return { ...result, nextRefreshAt: (result.failedAt ?? result.fetchedAt) + minRefreshMs };
+        return result;
       }
     },
-    dispose() {
-      lifecycle.abort();
-    }
+    dispose() { cache.dispose(); }
   };
 }

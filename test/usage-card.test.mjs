@@ -3,10 +3,10 @@ import { buildCodexLaunchEnvironment } from "../src/launcher.mjs";
 import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
 import { PassThrough } from "node:stream";
-import { codexCliCandidates, normalizeCodexRateLimits, readCodexRateLimits, resolveCodexCli } from "../cards/usage/codex-usage.mjs";
+import { codexCliCandidates, normalizeCodexRateLimits, readCodexRateLimits, resolveCodexCli } from "../src/adapters/shared/providers/codex-usage.mjs";
 import { createService } from "../cards/usage/service.mjs";
 import { createCodexQuotaService, resolveCodexQuotaProxyPort as resolveProxyPort } from "../src/adapters/codex/index.mjs";
-import { barResetText, failedUsageData, remainingColor, remainingTone, resetText, shortResetText, shouldUseCompactGrid, shouldUseRings, usageSections, windowLabel } from "../cards/usage/renderer.mjs";
+import { barResetText, failedUsageData, quotaView, remainingColor, remainingTone, resetText, shortResetText, shouldUseCompactGrid, shouldUseRings, usageSections, windowLabel } from "../cards/usage/renderer.mjs";
 import { antigravityGroupLabel, antigravityWindowLabel, antigravityWindowSeconds, createAntigravityHostApi, normalizeAntigravityQuota } from "../src/adapters/antigravity/renderer-quota.mjs";
 
 // 假的 `codex app-server`：按行读 JSON-RPC 请求，按脚本回包，记录收到的方法。
@@ -95,7 +95,7 @@ test("中止信号：读取中中止立即结束子进程；已中止时不启�
   await new Promise((resolve) => setImmediate(resolve));
   service.dispose();
   assert.equal(signals[0].aborted, true, "dispose 结束正在运行的读取");
-  assert.equal((await pending).ok, false);
+  assert.equal((await pending).providers[0].state, "error");
   await service.methods.status({ force: true }, {});
   assert.equal(signals.length, 1, "dispose 后不再启动读取");
 });
@@ -153,9 +153,9 @@ test("服务缓存 5 分钟、手动刷新至少隔 1 分钟，并发请求只�
   const [first, second] = await Promise.all([status({}), status({})]);
   assert.equal(reads, 1);
   assert.deepEqual(first, second);
-  assert.equal(first.ok, true);
-  assert.equal(first.plan, "Pro");
-  assert.equal(first.proxyPort, 7890);
+  assert.deepEqual(first.providers.map(({ id, state, plan, windows }) => [id, state, plan, windows.length]), [["codex", "ok", "Pro", 2]]);
+  assert.deepEqual(first.providers[0].windows[0], { label: "", remainingPercent: 72, resetsAtMs: 1_800_000_000_000, windowSeconds: 18_000 });
+  assert.equal(first.nextRefreshAt, 1_000_000 + 60_000);
   assert.equal(envs[0].HTTPS_PROXY, "http://127.0.0.1:7890");
 
   clock += 30_000;
@@ -184,29 +184,32 @@ test("读取失败时保留上次成功的数据并标记 stale；从没成功�
   });
   const status = (params) => service.methods.status(params, { signal: new AbortController().signal });
   const failed = await status({});
-  assert.equal(failed.ok, false);
-  assert.match(failed.error, /network down/);
+  assert.equal(failed.providers[0].state, "error");
+  assert.match(failed.providers[0].message, /network down/);
 
   fail = false;
   clock += 61_000;
-  assert.equal((await status({ force: true })).ok, true);
+  assert.equal((await status({ force: true })).providers[0].state, "ok");
   fail = true;
   clock += 6 * 60_000;
   const stale = await status({});
-  assert.equal(stale.ok, true);
-  assert.equal(stale.stale, true);
-  assert.match(stale.error, /network down/);
-  assert.equal(stale.limits.length, 2);
+  assert.equal(stale.stale, true, "失败时保留上次成功的窗口并标记 stale");
+  assert.equal(stale.providers[0].state, "ok");
+  assert.match(stale.providers[0].message, /network down/);
+  assert.equal(stale.providers[0].windows.length, 2);
 
   const missing = createCodexQuotaService({ resolveCliImpl: () => null, inspectProxy: async () => ({}) });
-  assert.equal((await missing.methods.status({}, { signal: new AbortController().signal })).code, "CODEX_CLI_NOT_FOUND");
+  const unavailable = (await missing.methods.status({}, { signal: new AbortController().signal })).providers[0];
+  assert.deepEqual([unavailable.state, unavailable.windows], ["unavailable", []]);
+  assert.match(unavailable.message, /没有找到 Codex 命令行/);
 });
 
 test("额度卡片只经宿主额度服务读取：没有 api.quota 时返回不可用，绝不回退到别的宿主的 CLI", async () => {
   const signal = new AbortController().signal;
   const unavailable = createService({});
-  assert.deepEqual(await unavailable.methods.status({}, { signal }),
-    { ok: false, code: "QUOTA_UNAVAILABLE", error: "当前宿主没有可从后台读取的额度来源", limits: [] });
+  const snapshot = await unavailable.methods.status({}, { signal });
+  assert.deepEqual(snapshot.providers, [{ id: "quota", title: "", state: "unavailable", message: "当前宿主没有可从后台读取的额度来源", windows: [] }]);
+  assert.equal(quotaView(snapshot).sections.length, 0, "不伪造任何窗口");
   await assert.rejects(unavailable.methods.status([], { signal }), TypeError);
   const received = [];
   const delegated = createService({
@@ -221,16 +224,16 @@ test("额度卡片只经宿主额度服务读取：没有 api.quota 时返回不
 });
 
 test("界面连续读取失败时一直标记 stale，旧额度条不会看起来像是最新的", () => {
-  const fresh = { ok: true, fetchedAt: 1, limits: [{ id: "a" }] };
+  const fresh = { ok: true, fetchedAt: 1, sections: [{ title: "", items: [{ id: "a" }] }] };
   const once = failedUsageData(fresh, "bridge down");
-  assert.deepEqual([once.ok, once.stale, once.error, once.limits.length], [false, true, "bridge down", 1]);
+  assert.deepEqual([once.ok, once.stale, once.error, once.sections.length], [false, true, "bridge down", 1]);
   const twice = failedUsageData(once, "still down");
-  assert.deepEqual([twice.ok, twice.stale, twice.error, twice.limits.length], [false, true, "still down", 1]);
+  assert.deepEqual([twice.ok, twice.stale, twice.error, twice.sections.length], [false, true, "still down", 1]);
   // 从没成功过：没有旧数据可显示，不标记 stale。
   const never = failedUsageData(failedUsageData(null, ""), "again");
-  assert.deepEqual([never.ok, never.stale, never.limits], [false, false, []]);
+  assert.deepEqual([never.ok, never.stale, never.sections], [false, false, []]);
   assert.equal(failedUsageData(null, "").error, "读取失败，请稍后重试");
-  assert.equal(failedUsageData({ ok: false, code: "CODEX_CLI_NOT_FOUND", limits: [] }, "x").stale, false);
+  assert.equal(failedUsageData({ ok: false, sections: [] }, "x").stale, false);
 });
 
 test("界面文案：窗口名称、重置时间与剩余额度配色", () => {
@@ -281,33 +284,53 @@ test("Antigravity 宿主接口：经 Hub 自己的客户端读额度并整理成
       ] }] } };
     }
   };
-  const api = createAntigravityHostApi({ document: fakeHubDocument(service) });
+  let clock = 1_000_000;
+  const api = createAntigravityHostApi({ document: fakeHubDocument(service), now: () => clock });
   assert.equal(api.id, "antigravity");
   const quota = await api.quota({ force: true });
-  assert.deepEqual(calls, [true]);
-  assert.equal(quota.ok, true);
+  assert.deepEqual(calls, [false], "第一次读取不强制 Hub 重新拉取");
   assert.deepEqual(quota.providers, [{
-    id: "antigravity",
-    icon: "antigravity",
-    title: "Gemini 模型",
-    plan: "",
-    items: [
-      { label: "5 小时", hint: "5 hour", remaining: 95, resetsAt: 1_800_000_000, disabled: false },
-      { label: "每周", hint: "", remaining: null, resetsAt: null, disabled: false }
+    id: "antigravity:gemini", iconKey: "antigravity", title: "Gemini 模型", state: "ok",
+    windows: [
+      { label: "5 小时", remainingPercent: 95, resetsAtMs: 1_800_000_000_000 },
+      { label: "每周", remainingPercent: null, resetsAtMs: null }
     ]
   }]);
-  assert.deepEqual(quota.groups[0].buckets, [
-    { id: "gemini-5h", window: "5h", name: "5 hour", remaining: 0.95, resetsAt: 1_800_000_000, description: "", disabled: false },
-    { id: "gemini-weekly", window: "weekly", name: "", remaining: null, resetsAt: null, description: "", disabled: false }
-  ]);
+  assert.equal(quota.fetchedAt, 1_000_000);
   JSON.stringify(quota);
+  // 统一读取节奏：5 分钟内复用缓存；手动刷新至少间隔 60 秒。
+  clock += 30_000;
+  await api.quota({ force: true });
+  assert.deepEqual(calls, [false], "60 秒内的手动刷新直接用缓存");
+  clock += 31_000;
+  await api.quota({ force: true });
+  assert.deepEqual(calls, [false, true]);
+  clock += 4 * 60_000;
   await api.quota();
-  assert.deepEqual(calls, [true, false]);
+  assert.deepEqual(calls, [false, true], "5 分钟内不主动读取");
 });
 
-test("Antigravity 宿主接口：找不到客户端时报 HOST_API_MISSING", async () => {
+test("Antigravity 宿主接口：找不到客户端时报 HOST_API_MISSING；Fiber 扫描有上限，找不到时一段时间内不重扫", async () => {
   const api = createAntigravityHostApi({ document: { getElementById: () => ({}), body: null } });
   await assert.rejects(api.quota(), (error) => error.code === "HOST_API_MISSING");
+  // 一棵很长的 Fiber 链：最多走 8000 个节点；找不到后 60 秒内再次读取不重新遍历。
+  let visited = 0;
+  const chain = (depth) => {
+    let head = null;
+    for (let index = 0; index < depth; index += 1) head = { get memoizedProps() { visited += 1; return {}; }, child: head };
+    return head;
+  };
+  let clock = 0;
+  const big = createAntigravityHostApi({ document: { getElementById: () => ({ __reactContainer$x: chain(20_000) }), body: null }, now: () => clock });
+  await assert.rejects(big.quota(), { code: "HOST_API_MISSING" });
+  assert.ok(visited <= 8_000, `扫描节点数 ${visited}`);
+  const first = visited;
+  clock += 61_000;
+  await assert.rejects(big.quota(), { code: "HOST_API_MISSING" });
+  assert.equal(visited, first * 2, "缓存期满后才重试");
+  clock += 10_000;
+  await assert.rejects(big.quota({ force: true }), { code: "HOST_API_MISSING" });
+  assert.equal(visited, first * 2, "60 秒内不重新遍历");
 });
 
 test("圆环下的重置时间用短写法", () => {
@@ -343,32 +366,37 @@ test("额度展示方式：无分组且不超过两个窗口用全宽细条，�
   assert.equal(antigravityWindowLabel("custom", "Claude Opus Extended Context Window"), "Claude Opus Extended Context Window");
 });
 
-test("额度分组：Codex / Antigravity 原有数据形状不变；可选的 providers（多 provider 宿主）各成一组并排在前面", () => {
-  // Codex 单 provider：没有 providers 字段时与改动前完全一致（一组无标题，剩余 = 100 - 已用）。
-  const codex = { ok: true, limits: [{ windowMinutes: 300, usedPercent: 25, resetsAt: 1_800_000_000, scope: "primary" }, { windowMinutes: 10_080, usedPercent: null, resetsAt: null }] };
-  assert.deepEqual(usageSections(codex), [{ title: "", items: [
+test("QuotaSnapshot → 分组：宿主自己的 provider 不显示组标题；多 provider 各成一组；读不到的 provider 给出原因，不伪造窗口", () => {
+  const codex = { fetchedAt: 1, providers: [{ id: "codex", title: "Codex", iconKey: "openai", plan: "Pro", state: "ok", limitReached: false, windows: [
+    { label: "primary", remainingPercent: 75, resetsAtMs: 1_800_000_000_000, windowSeconds: 18_000 },
+    { label: "", remainingPercent: null, resetsAtMs: null, windowSeconds: 604_800 }
+  ] }] };
+  const view = quotaView(codex, { hostId: "codex" });
+  assert.deepEqual(view.sections, [{ title: "", plan: "", icon: "openai", items: [
     { label: "5 小时", hint: "primary", remaining: 75, resetsAt: 1_800_000_000, disabled: false },
     { label: "每周", hint: "", remaining: null, resetsAt: null, disabled: false }
   ] }]);
-  assert.deepEqual(usageSections({ ...codex, providers: [] }), usageSections(codex), "空 providers 不影响原有分组");
+  assert.deepEqual([view.ok, view.plan, view.limitReached], [true, "Pro", false]);
   assert.deepEqual(usageSections(null), []);
 
-  const multi = usageSections({
-    ...codex,
-    providers: [
-      { title: "Claude · Max", items: [{ label: "5h", hint: "5-hour", remaining: 120.4, resetsAt: 1_800_000_100 }, { label: "周", remaining: -3, resetsAt: "bad" }] },
-      { title: "Kimi", items: [] },
-      null,
-      { title: "Codex · Pro", items: [{ label: "5h", remaining: 33.6, resetsAt: null, disabled: 1 }] }
-    ]
-  });
-  assert.deepEqual(multi.map((section) => section.title), ["Claude · Max", "Codex · Pro", ""], "空 provider 与坏数据跳过，原有 limits 接在后面");
-  assert.deepEqual(multi[0].items, [
-    { label: "5h", hint: "5-hour", remaining: 100, resetsAt: 1_800_000_100, disabled: false },
+  const multi = quotaView({ fetchedAt: 1, providers: [
+    { id: "claude", title: "Claude", plan: " Max ", state: "ok", windows: [{ label: "5h", remainingPercent: 120.4, resetsAtMs: 1_800_000_100_000 }, { label: "周", remainingPercent: -3, resetsAtMs: "bad" }] },
+    { id: "kimi", title: "Kimi", state: "unavailable", message: "这个 Provider 的额度来源还没有接入", windows: [] },
+    { id: "codex-work", title: "Codex", state: "denied", windows: [] },
+    { id: "gemini", title: "Gemini", state: "error", message: "网络错误", windows: [] }
+  ] }, { hostId: "t3-code" });
+  assert.deepEqual(multi.sections.map((section) => [section.title, section.plan]), [["Claude", "Max"]]);
+  assert.deepEqual(multi.sections[0].items, [
+    { label: "5h", hint: "", remaining: 100, resetsAt: 1_800_000_100, disabled: false },
     { label: "周", hint: "", remaining: 0, resetsAt: null, disabled: false }
   ], "剩余百分比钳到 0..100，非数字重置时间置空");
-  assert.deepEqual(multi[1].items[0], { label: "5h", hint: "", remaining: 34, resetsAt: null, disabled: true });
-  assert.equal(shouldUseCompactGrid(multi), true, "多分组用紧凑两列");
+  assert.deepEqual(multi.notes, [
+    { text: "Kimi：这个 Provider 的额度来源还没有接入", tone: "" },
+    { text: "Codex：已关闭额度读取", tone: "" },
+    { text: "Gemini：网络错误", tone: "warn" }
+  ]);
+  const none = quotaView({ providers: [{ id: "t3-code", title: "T3 Code", state: "error", message: "读取 T3 Code 的 Provider 设置失败", windows: [] }] }, { hostId: "t3-code" });
+  assert.deepEqual([none.ok, none.error, none.sections], [false, "读取 T3 Code 的 Provider 设置失败", []]);
 });
 
 test("remainingColor 从绿经橙到红连续过渡，端点就是宿主的语义色", () => {
@@ -385,10 +413,10 @@ test("remainingColor 从绿经橙到红连续过渡，端点就是宿主的语�
 });
 
 test("多 provider 分组带套餐：plan 单独成字段（显示为灰色标签），不拼进标题", () => {
-  const [section] = usageSections({ providers: [{ title: "Claude (work)", plan: " Pro ", items: [{ label: "周", remaining: 80 }] }] });
+  const [section] = usageSections({ providers: [{ id: "claude-work", title: "Claude (work)", plan: " Pro ", state: "ok", windows: [{ label: "周", remainingPercent: 80 }] }] });
   assert.equal(section.title, "Claude (work)");
   assert.equal(section.plan, "Pro");
-  const [bare] = usageSections({ providers: [{ title: "Codex", items: [{ label: "30天", remaining: 100 }] }] });
+  const [bare] = usageSections({ providers: [{ id: "codex-x", title: "Codex", state: "ok", windows: [{ label: "30天", remainingPercent: 100 }] }] });
   assert.equal(bare.plan, "");
 });
 
@@ -396,13 +424,14 @@ test("分组标题的品牌图标：显式 icon 优先，否则按来源 id 推�
   const normalizedAgy = normalizeAntigravityQuota({
     groups: [{ displayName: "Gemini Models", buckets: [{ bucketId: "w", displayName: "Weekly", window: "weekly", remaining: { case: "remainingFraction", value: 0.5 }, resetTime: null }] }]
   });
+  const window = [{ label: "周", remainingPercent: 50 }];
   const sections = usageSections({ providers: [
-    { id: "codex-work", title: "Codex", items: [{ label: "30天", remaining: 100 }] },
-    { id: "claude-work", title: "Claude (work)", items: [{ label: "周", remaining: 80 }] },
-    { id: "antigravity", title: "Antigravity", items: [{ label: "周", remaining: 99 }] },
-    { id: "kimi", title: "Kimi", items: [{ label: "周", remaining: 50 }] },
-    { id: "kimi", icon: "claude", title: "X", items: [{ label: "周", remaining: 50 }] },
-    { id: "codex", icon: "<svg onload=alert(1)>", title: "Y", items: [{ label: "周", remaining: 50 }] },
+    { id: "codex-work", title: "Codex", state: "ok", windows: window },
+    { id: "claude-work", title: "Claude (work)", state: "ok", windows: window },
+    { id: "antigravity", title: "Antigravity", state: "ok", windows: window },
+    { id: "kimi", title: "Kimi", state: "ok", windows: window },
+    { id: "kimi", iconKey: "claude", title: "X", state: "ok", windows: window },
+    { id: "codex", iconKey: "<svg onload=alert(1)>", title: "Y", state: "ok", windows: window },
     ...normalizedAgy.providers
   ] });
   assert.deepEqual(sections.map((s) => s.icon), ["openai", "claude", "antigravity", "", "claude", "openai", "antigravity"]);
@@ -418,9 +447,9 @@ test("宿主原生数据也是左 5h 右 周：Antigravity 适配器归一化桶
   });
   const [agy] = usageSections(normalizedAgy);
   assert.deepEqual(agy.items.map((item) => item.remaining), [98, 99]);
-  const [codex] = usageSections({ limits: [
-    { id: "s", scope: null, windowMinutes: 10080, usedPercent: 40, resetsAt: null },
-    { id: "p", scope: null, windowMinutes: 300, usedPercent: 3, resetsAt: null }
-  ] });
+  const [codex] = usageSections({ providers: [{ id: "codex", title: "Codex", state: "ok", windows: [
+    { label: "", remainingPercent: 60, resetsAtMs: null, windowSeconds: 604_800 },
+    { label: "", remainingPercent: 97, resetsAtMs: null, windowSeconds: 18_000 }
+  ] }] });
   assert.deepEqual(codex.items.map((item) => item.remaining), [97, 60]);
 });

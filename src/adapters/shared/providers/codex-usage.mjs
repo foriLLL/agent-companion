@@ -1,10 +1,12 @@
+// Codex 额度 Provider（Codex 宿主后台、T3 Code 的 Codex Driver 共用）：
 // 通过官方 `codex app-server`（stdio JSON-RPC）读取本机 Codex 账号的用量额度（5 小时 / 每周窗口）。
 // 凭证始终留在 Codex 自己的 CODEX_HOME 里，由 Codex 负责刷新令牌；这里只拿百分比与重置时间。
 // 只调用 account/rateLimits/read，不调用会返回邮箱等身份信息的 account/read。
 import { spawn } from "node:child_process";
 import { existsSync, readdirSync, statSync } from "node:fs";
 import path from "node:path";
-import { searchPathCandidates } from "../paths.mjs";
+import { createQuotaCache, quotaProvider } from "../../../core/quota.mjs";
+import { searchPathCandidates } from "../../../platform/paths.mjs";
 
 const DEFAULT_TIMEOUT_MS = 45_000;
 
@@ -185,70 +187,71 @@ export function normalizeCodexRateLimits(result) {
   };
 }
 
-// 额度变化不快，上游请求按需发起：缓存 5 分钟，手动刷新至少间隔 1 分钟。
-export const CACHE_MS = 5 * 60_000;
-export const MIN_REFRESH_MS = 60_000;
+/**
+ * Codex 原始额度 → QuotaSnapshot 的一个 provider（窗口带 windowSeconds，界面按语言生成窗口名）。
+ * codexHome 不同就是不同账号：调用方按 provider 实例分别读取，不把一个账号的额度挂到另一个实例上。
+ */
+export function codexQuotaProvider(result, { id = "codex", title = "Codex" } = {}) {
+  const normalized = normalizeCodexRateLimits(result);
+  return quotaProvider({
+    id, title, iconKey: "openai", plan: normalized.plan, state: "ok",
+    limitReached: normalized.limitReached, credits: normalized.credits,
+    windows: normalized.limits.map((limit) => ({
+      label: limit.scope ?? "",
+      remainingPercent: limit.usedPercent === null ? null : 100 - limit.usedPercent,
+      resetsAtMs: Number.isFinite(limit.resetsAt) ? limit.resetsAt * 1000 : null,
+      windowSeconds: Number.isFinite(limit.windowMinutes) ? limit.windowMinutes * 60 : null
+    }))
+  });
+}
 
 /**
- * 读本机 Codex 额度的平台服务（Codex 注入版的卡片服务、T3 Code 额度适配与 Paseo 插件共用）：
- * 同一时刻只跑一个 codex app-server，结果缓存 cacheMs，手动刷新至少间隔 minRefreshMs。
- * childEnvironment(env) 决定 app-server 子进程的环境，返回 { env, proxyPort }；缺省原样继承当前进程环境、不设代理。
+ * 读一个 Codex 账号的额度：codexBin 找不到时 unavailable，读取失败时 error（带可读原因）。
+ * childEnv 是 app-server 子进程的环境（代理、CODEX_HOME 由调用方决定）。
+ */
+export async function readCodexQuotaProvider({ id = "codex", title = "Codex", env = process.env, childEnv = env, readImpl = readCodexRateLimits, resolveCliImpl = resolveCodexCli, signal } = {}) {
+  const codexBin = resolveCliImpl({ env });
+  if (!codexBin) return quotaProvider({ id, title, iconKey: "openai", state: "unavailable", message: "没有找到 Codex 命令行，请先安装 Codex 桌面端" });
+  try {
+    return codexQuotaProvider(await readImpl({ codexBin, env: childEnv, signal }), { id, title });
+  } catch (error) {
+    return quotaProvider({ id, title, iconKey: "openai", state: "error", message: error?.message ?? String(error) });
+  }
+}
+
+/**
+ * 读本机 Codex 额度的后台服务（Codex 宿主的 createQuotaService）：输出 QuotaSnapshot；
+ * 同一时刻只跑一个 codex app-server，缓存 5 分钟，手动刷新至少间隔 1 分钟（core/quota.mjs 的统一节奏）。
+ * childEnvironment(env) 决定 app-server 子进程的环境，返回 { env }；缺省原样继承当前进程环境、不设代理。
  */
 export function createCodexUsageService({
-  childEnvironment = async (env) => ({ env: { ...env }, proxyPort: null }),
+  childEnvironment = async (env) => ({ env: { ...env } }),
   readImpl = readCodexRateLimits,
   resolveCliImpl = resolveCodexCli,
   env = process.env,
   now = Date.now,
-  cacheMs = CACHE_MS,
-  minRefreshMs = MIN_REFRESH_MS
+  cacheMs,
+  minRefreshMs
 } = {}) {
-  let snapshot = null; // { ok, fetchedAt, ... }
-  let inflight = null;
-  // 服务的生命周期：dispose() 后不再启动 app-server，正在运行的立即结束。
-  const lifecycle = new AbortController();
-
-  async function fetchSnapshot() {
-    const startedAt = now();
-    try {
-      if (lifecycle.signal.aborted) return { ok: false, fetchedAt: startedAt, code: "CODEX_USAGE_ABORTED", error: "读取已取消" };
-      const codexBin = resolveCliImpl({ env });
-      if (!codexBin) return { ok: false, fetchedAt: startedAt, code: "CODEX_CLI_NOT_FOUND", error: "没有找到 Codex 命令行，请先安装 Codex 桌面端" };
-      const { env: childEnv, proxyPort = null } = await childEnvironment(env);
-      if (lifecycle.signal.aborted) return { ok: false, fetchedAt: now(), code: "CODEX_USAGE_ABORTED", error: "读取已取消" };
-      const result = await readImpl({ codexBin, env: childEnv, signal: lifecycle.signal });
-      return { ok: true, fetchedAt: now(), proxyPort, ...normalizeCodexRateLimits(result) };
-    } catch (error) {
-      return { ok: false, fetchedAt: now(), code: error?.code ?? "CODEX_USAGE_FAILED", error: error?.message ?? String(error) };
+  const cache = createQuotaCache({
+    now, cacheMs, minRefreshMs,
+    async fetch({ signal }) {
+      if (signal.aborted) return { fetchedAt: now(), providers: [quotaProvider({ id: "codex", title: "Codex", iconKey: "openai", state: "error", message: "读取已取消" })] };
+      const { env: childEnv } = await childEnvironment(env);
+      return { fetchedAt: now(), providers: [await readCodexQuotaProvider({ env, childEnv, readImpl, resolveCliImpl, signal })] };
     }
-  }
-
-  // 同一时刻只跑一个 app-server；多张卡片实例共享结果。某个调用方取消不影响这次读取。
-  function refresh() {
-    inflight ??= fetchSnapshot().then((next) => {
-      // 读取失败时保留上一次成功的数据，界面同时显示错误。
-      snapshot = next.ok || !snapshot?.ok ? next : { ...snapshot, stale: true, error: next.error, code: next.code, failedAt: next.fetchedAt };
-      return snapshot;
-    }).finally(() => { inflight = null; });
-    return inflight;
-  }
-
+  });
   return {
     methods: {
-      async status(params, context) {
+      async status(params, context = {}) {
         if (params !== undefined && (params === null || typeof params !== "object" || Array.isArray(params))) {
           throw new TypeError("参数必须是对象");
         }
-        const force = params?.force === true;
-        const age = snapshot ? now() - (snapshot.failedAt ?? snapshot.fetchedAt) : Infinity;
-        const due = !snapshot || age >= cacheMs || (force && age >= minRefreshMs);
-        const result = due ? await refresh() : snapshot;
+        const result = await cache.read({ force: params?.force === true });
         if (context.signal?.aborted) throw context.signal.reason;
-        return { ...result, nextRefreshAt: (result.failedAt ?? result.fetchedAt) + minRefreshMs };
+        return result;
       }
     },
-    dispose() {
-      lifecycle.abort();
-    }
+    dispose() { cache.dispose(); }
   };
 }

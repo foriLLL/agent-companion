@@ -470,7 +470,7 @@ test("settings-panel 消费统一 hostInfo 与 agent.hostStatus，零宿主名�
   panel.destroy();
 });
 
-test("usage 卡片不依赖 host.id === 'antigravity'，直接消费任意宿主的 ctx.host.quota() NormalizedQuota", async () => {
+test("usage 卡片不依赖 host.id === 'antigravity'，直接消费任意宿主的 ctx.host.quota() QuotaSnapshot", async () => {
   const doc = makeFakeDocument();
   const root = doc.createElement("div").attachShadow();
   const wrap = doc.createElement("div");
@@ -502,10 +502,9 @@ test("usage 卡片不依赖 host.id === 'antigravity'，直接消费任意宿主
       quotaTitle: { zh: "自定义额度", en: "Custom Quota" },
       async quota() {
         return {
-          ok: true,
           fetchedAt: Date.now(),
           providers: [
-            { id: "claude", title: "Claude", plan: "Max", items: [{ label: "5h", remaining: 82, resetsAt: null, disabled: false }] }
+            { id: "claude", title: "Claude", plan: "Max", state: "ok", windows: [{ label: "5h", remainingPercent: 82, resetsAtMs: null }] }
           ]
         };
       }
@@ -514,13 +513,16 @@ test("usage 卡片不依赖 host.id === 'antigravity'，直接消费任意宿主
     isVisible: () => true,
     locale: "zh-CN"
   });
-  await turn();
-  assert.equal(headers[0].title, "自定义额度");
-  assert.ok(sections.textContent.includes("Claude"));
-  assert.ok(sections.textContent.includes("82%"));
-  controller.abort();
-  await effects.dispose();
-  handle.dispose();
+  try {
+    await turn();
+    assert.equal(headers[0].title, "自定义额度");
+    assert.ok(sections.textContent.includes("Claude"));
+    assert.ok(sections.textContent.includes("82%"));
+  } finally {
+    controller.abort();
+    await effects.dispose();
+    handle.dispose();
+  }
 });
 
 test("通用浮动抽屉底座（floating-drawer.mjs）支持开关、可见性回调、诊断与清理", () => {

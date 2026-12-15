@@ -7,7 +7,6 @@ export { replaceFile } from "../src/core/fs/replace-file.mjs";
 export { withFileLock } from "../src/core/fs/file-lock.mjs";
 export { searchPathCandidates, isPathInside, companionDataDir, legacyCompanionDataDir, resolveHostStorageSuffix } from "../src/platform/paths.mjs";
 export { createSecretStore, SecretStoreError } from "../src/platform/secret-store.mjs";
-export {
-  CACHE_MS, MIN_REFRESH_MS, codexCliCandidates, resolveCodexCli, readCodexRateLimits,
-  planLabel, normalizeCodexRateLimits, createCodexUsageService
-} from "../src/platform/usage/codex-usage.mjs";
+// 额度的统一读取节奏（5 分钟缓存、手动刷新至少间隔 1 分钟）。具体额度来源由宿主适配器经 api.quota 提供，
+// SDK 不导出任何宿主（例如 Codex 命令行）的读取实现。
+export { QUOTA_CACHE_MS as CACHE_MS, QUOTA_MIN_REFRESH_MS as MIN_REFRESH_MS } from "../src/core/quota.mjs";

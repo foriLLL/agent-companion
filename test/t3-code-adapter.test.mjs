@@ -7,8 +7,7 @@ import test from "node:test";
 import { DatabaseSync } from "node:sqlite";
 import { createService as createUsageService } from "../cards/usage/service.mjs";
 import { boardPaths } from "../src/core/board/store.mjs";
-import { normalizeCodexRateLimits as reexportedNormalize } from "../cards/usage/codex-usage.mjs";
-import { normalizeCodexRateLimits as platformNormalize } from "../src/platform/usage/codex-usage.mjs";
+import * as sdkService from "../sdk/service.mjs";
 import { getHost, hasHost } from "../src/adapters/index.mjs";
 import { getRendererHost, hasRendererHost } from "../src/adapters/renderer.mjs";
 import { createT3CodeThreads } from "../src/adapters/t3-code/renderer-threads.mjs";
@@ -278,7 +277,9 @@ test("T3 Code 额度适配：读取非敏感 settings.json 并经统一 Normaliz
   assert.match(boardPaths({ dataDir: "/data", storageSuffix: codexHostApi.hostInfo.storageSuffix }).legacy, /[\\/]task-board\.json$/);
   assert.match(boardPaths({ dataDir: "/data", storageSuffix: codexHostApi.hostInfo.storageSuffix }).recent, /[\\/]task-recent\.json$/);
   assert.match(boardPaths({ dataDir: "/data", storageSuffix: hostApi.hostInfo.storageSuffix }).board, /task-board-t3-code\.v2\.json$/);
-  assert.equal(reexportedNormalize, platformNormalize, "cards/usage/codex-usage.mjs 应为平台层薄 re-export");
+  for (const name of ["readCodexRateLimits", "resolveCodexCli", "normalizeCodexRateLimits", "createCodexUsageService"]) {
+    assert.equal(sdkService[name], undefined, `通用 SDK 不再导出 Codex 命令行读取实现 ${name}`);
+  }
 
   // 通过 cards/usage/service.mjs 零硬编码桥接到 T3 Code 额度服务
   const sampleLimits = {
@@ -308,29 +309,42 @@ test("T3 Code 额度适配：读取非敏感 settings.json 并经统一 Normaliz
   t.after(() => service.dispose());
 
   const res = await service.methods.status({}, { signal: new AbortController().signal });
-  assert.equal(res.ok, true);
-  assert.equal(res.plan, "Pro");
-  assert.equal(res.providers.length, 1);
-  assert.equal(res.providers[0].id, "codex");
-  assert.equal(res.providers[0].icon, "openai");
-  assert.deepEqual(res.providers[0].items.map((i) => [i.label, i.remaining]), [["5 小时", 75], ["每周", 60]]);
+  // 每个已启用的 Provider 按实情给出：Codex 读到额度；Antigravity 没有接入额度来源；Claude 关闭了额度读取。
+  assert.deepEqual(res.providers.map(({ id, state }) => [id, state]), [["antigravity", "unavailable"], ["claudeAgent", "denied"], ["codex", "ok"]]);
+  const codex = res.providers.find((provider) => provider.id === "codex");
+  assert.deepEqual([codex.plan, codex.iconKey], ["Pro", "openai"]);
+  assert.deepEqual(codex.windows.map((window) => [window.windowSeconds, window.remainingPercent]), [[18_000, 75], [604_800, 60]]);
 
-  // 仅启用非 Codex Provider 时平稳降级，不报错
-  const noCodexDir = await makeTempDir(t, "t3-quota-nocodex-");
-  await writeFile(join(noCodexDir, "settings.json"), JSON.stringify({
-    providerInstances: {
-      antigravity: { driver: "antigravity", enabled: true, usageAccess: "allowed" }
-    }
-  }));
-  const fallbackService = createT3CodeQuotaService({
-    dataDir: noCodexDir,
-    resolveCliImpl: () => null
-  });
-  t.after(() => fallbackService.dispose());
-  const fallbackRes = await fallbackService.methods.status({}, {});
-  assert.equal(fallbackRes.ok, true);
-  assert.deepEqual(fallbackRes.providers, []);
-  assert.ok(fallbackRes.notes?.length > 0);
+  // 配置不存在、读取失败、全部停用：如实给出不可用 / 错误，绝不回退去读本机 Codex 命令行。
+  let cliReads = 0;
+  const strict = (dataDir) => createT3CodeQuotaService({ dataDir, resolveCliImpl: () => "/usr/local/bin/codex", readImpl: async () => { cliReads += 1; return sampleLimits; } });
+  const missingDir = await makeTempDir(t, "t3-quota-missing-");
+  const brokenDir = await makeTempDir(t, "t3-quota-broken-");
+  await writeFile(join(brokenDir, "settings.json"), "{broken");
+  const disabledDir = await makeTempDir(t, "t3-quota-disabled-");
+  await writeFile(join(disabledDir, "settings.json"), JSON.stringify({ providerInstances: { codex: { driver: "codex", enabled: false } } }));
+  for (const [dataDir, state, pattern] of [[missingDir, "unavailable", /settings\.json/], [brokenDir, "error", /读取 T3 Code/], [disabledDir, "unavailable", /没有已启用/]]) {
+    const quota = strict(dataDir);
+    t.after(() => quota.dispose());
+    const [provider] = (await quota.methods.status({}, {})).providers;
+    assert.equal(provider.state, state);
+    assert.match(provider.message, pattern);
+  }
+  assert.equal(cliReads, 0, "没有可确认身份的 Codex Provider 时不读本机 Codex 账号");
+
+  // 多个 Codex 实例：按各自的 CODEX_HOME 分别读取，同一个 Home 只读一次。
+  const multiDir = await makeTempDir(t, "t3-quota-multi-");
+  await writeFile(join(multiDir, "settings.json"), JSON.stringify({ providerInstances: {
+    work: { driver: "codex", displayName: "Codex 工作", homePath: "/tmp/codex-work" },
+    personal: { driver: "codex", displayName: "Codex 个人" },
+    mirror: { driver: "codex", displayName: "Codex 镜像", homePath: "/tmp/codex-work" }
+  } }));
+  const homes = [];
+  const multi = createT3CodeQuotaService({ dataDir: multiDir, env: { PATH: "/usr/bin" }, resolveCliImpl: () => "/usr/local/bin/codex", readImpl: async ({ env }) => { homes.push(env.CODEX_HOME ?? null); return sampleLimits; } });
+  t.after(() => multi.dispose());
+  const multiRes = await multi.methods.status({}, {});
+  assert.deepEqual(homes.sort(), [null, "/tmp/codex-work"].sort());
+  assert.deepEqual(multiRes.providers.map(({ id, title }) => [id, title]), [["work+mirror", "Codex 工作 / Codex 镜像"], ["personal", "Codex 个人"]]);
 });
 
 test("CLI t3code [--restart] 参数解析与 openT3Code 温和重启流程", async () => {
