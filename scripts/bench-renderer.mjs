@@ -3,7 +3,7 @@
 // （Renderer Core + 该宿主 Adapter，旧版检出则是单一平台 bundle）与真实的任务看板卡片，后台用页面内的假 RPC。
 // 度量：
 // - 正文流式输出（每 50ms 追加一段消息）导致的额外布局同步次数（卡片区打开 / 关闭两种状态），预算 ≤2 次/s；
-// - 单次布局同步耗时 P95：稳态（流式输出 + 窗口缩放 12 次）期间 Adapter 诊断 layoutStats 新增的样本，预算 ≤2ms
+// - 单次布局同步耗时 P95：稳态（流式输出 + 预热后的窗口缩放 12 次）期间 Adapter 诊断 layoutStats 新增的样本，预算 ≤2ms
 //   （窗口缩放本身必需的整页重排由探针先行强制并单独计时，不计入适配器；稳态没有任何同步时退回全程 P95）；
 // - 卡片区关闭时的连续 rAF：同一回调链在相邻帧里接连执行的最长长度，预算为 0 条链（≥3 帧算连续）；
 // - 关闭卡片后遗留的定时器、rAF、观察器与全局事件监听（相对挂载前的基线），预算 0；卡片 effects 的活动登记数，预算 0。
@@ -223,7 +223,11 @@ async function benchHost(connection, port, host) {
   await evaluate(`__benchProbe.stream(${STREAM_MS}, ${STREAM_INTERVAL_MS})`);
   await pause(1100);
   const openEnd = await diagnostics();
-  // 稳态下真正需要的布局同步：窗口宽度变化（每 250ms 一次，共 12 次），卡片区开着。
+  // 稳态下真正需要的布局同步：窗口宽度变化（每 250ms 一次，共 12 次），卡片区开着。先做 4 次不计入的预热（JIT、样式缓存）。
+  const resize = async (width) => { await connection.send("Emulation.setDeviceMetricsOverride", { width, height: 900, deviceScaleFactor: 1, mobile: false }); await pause(250); };
+  for (let step = 0; step < 4; step += 1) await resize(step % 2 ? 1280 : 1180);
+  await resize(1280);
+  const resizeStart = await diagnostics();
   for (let step = 0; step < RESIZE_STEPS; step += 1) {
     await connection.send("Emulation.setDeviceMetricsOverride", { width: 1280 - (step % 2 ? 0 : 96 + step * 8), height: 900, deviceScaleFactor: 1, mobile: false });
     await pause(250);
@@ -249,7 +253,7 @@ async function benchHost(connection, port, host) {
   const rate = (start, end) => (start && end ? Number(((end.runs - start.runs) / seconds).toFixed(2)) : null);
   // 稳态布局同步的耗时样本：流式输出（打开 + 关闭两段）与窗口缩放期间新增的样本（旧版没有样本时为空）。
   const phase = (start, end) => (start?.samples && end?.samples ? end.samples.slice(Math.max(0, end.samples.length - (end.runs - start.runs))) : []);
-  const steadySamples = [...phase(openStart, openEnd), ...phase(openEnd, resizeEnd), ...phase(hiddenStart, hiddenEnd)].sort((a, b) => a - b);
+  const steadySamples = [...phase(openStart, openEnd), ...phase(resizeStart, resizeEnd), ...phase(hiddenStart, hiddenEnd)].sort((a, b) => a - b);
   const steadyP95 = steadySamples.length ? steadySamples[Math.min(steadySamples.length - 1, Math.ceil(steadySamples.length * 0.95) - 1)] : null;
   return {
     host,

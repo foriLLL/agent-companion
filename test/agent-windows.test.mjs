@@ -22,12 +22,12 @@ import {
   uninstallWindowsAgent,
   windowsLocations
 } from "../src/agent/windows-service.mjs";
-import { querySqlite } from "../src/antigravity-sessions.mjs";
+import { querySqlite } from "../src/adapters/antigravity/sessions.mjs";
 import { promisify } from "node:util";
 import zlib from "node:zlib";
 import { stopCodex } from "../src/codex-control.mjs";
 import { createPlanHint, hasPlanTool, withPlanTool, withoutPlanTool } from "../src/codex-plan-hint.mjs";
-import { CodexSessions } from "../src/codex-sessions.mjs";
+import { CodexSessions } from "../src/adapters/codex/sessions.mjs";
 import { notifyDesktop, notifyWindows } from "../src/daemon.mjs";
 import { createUpdater } from "../src/updater.mjs";
 import { buildLocalHlsArguments, ffmpegStrategy } from "../src/platform/media/local-hls-session.mjs";

@@ -7,7 +7,7 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { CdpConnection } from "../src/transports/cdp/connection.mjs";
-import { CodexSessions, threadCreatedAt } from "../src/codex-sessions.mjs";
+import { CodexSessions, threadCreatedAt } from "../src/adapters/codex/sessions.mjs";
 import { createService } from "../cards/tasks/service.mjs";
 import { createTaskBoardController } from "../src/core/board/controller.mjs";
 import { codexDescriptor } from "../src/adapters/codex/descriptor.mjs";
@@ -121,7 +121,7 @@ try {
   await wait("card.querySelector('.progress-count')?.textContent === '1/3' && card.querySelector('.meta .label:not(.out)')?.textContent === '验证动态进度'");
   assert.match(await evaluate("card.querySelector('.progress').title"), /助手进度消息/);
   await appendFile(rollout, `${snapshot(3, "user")}\n`);
-  assert.equal((await service.methods.list({}, { signal: new AbortController().signal })).tasks[0].plan.done, 1);
+  assert.equal((await service.methods.list({}, { signal: new AbortController().signal })).tasks[0].plan.completed, 1);
   await appendFile(rollout, `${snapshot(2)}\n`);
   await wait("card.querySelector('.progress-count')?.textContent === '2/3'");
   const bounds = await evaluate("(() => { const bounds = card.querySelector('.name').getBoundingClientRect(); return { x: bounds.left + 20, y: bounds.top + bounds.height / 2 }; })()");

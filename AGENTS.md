@@ -140,7 +140,7 @@ Antigravity（预览，macOS / Windows）与 T3 Code 和 Codex 走同一条桌�
   `test/companion-config.test.mjs`、`test/config-v2.test.mjs`、`test/injector-rpc.test.mjs`、
   `test/service-registry.test.mjs`、`test/helpers/builtin-cards.mjs`），并给卡片补测试。
 
-## 宿主适配（`src/renderer/adapters/`）
+## 宿主适配（`src/adapters/<宿主>/renderer-*.mjs`）
 Codex 每次升级都可能改掉类名、data 属性、DOM 层级和打包方式。凡是依赖 Codex 页面结构的能力都按下面的规则写，
 否则升级一次坏一次：
 - **自有界面不依赖宿主**：入口（悬浮按钮）和抽屉都挂在自己的 Shadow DOM 里，任何锚点都找不到时仍然可用。
@@ -208,7 +208,7 @@ Codex 每次升级都可能改掉类名、data 属性、DOM 层级和打包方�
   新代码不要再写入它们。Formula 必须保留 `bin/codex-companion` 兼容入口：老 plist 写死了 `opt/codex-companion/bin/codex-companion`，
   formula 改名迁移后靠它拉起新版本，再由 `handoffLegacyAgent` 交接到新标签。批量替换名字时别把这些旧名字也替换掉
 - **Antigravity 数据**：会话状态读 `~/.gemini/antigravity/conversation_summaries.db` 的 `raw_summary`
-  （`exa.jetski_cortex_pb.CascadeTrajectorySummary`，`src/antigravity-sessions.mjs` 按字段号容错解码），
+  （`exa.jetski_cortex_pb.CascadeTrajectorySummary`，`src/adapters/antigravity/sessions.mjs` 按字段号容错解码），
   库是 WAL，Hub 运行中实时写入；没有 `-wal/-shm` 时只读打开会 CANTOPEN(14)，退回 `immutable=1`。
   不连语言服务器的 API（要从它的进程里取 CSRF token，等同于取凭证）。开发与测试不得连接用户正在运行的 Antigravity：
   agent 只在真实进程入口（`cli.mjs`）开启 Antigravity 宿主，测试一律用假进程快照

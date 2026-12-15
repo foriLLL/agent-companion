@@ -3,7 +3,7 @@ import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
-import { AntigravitySessions, decodeSummary, describeAntigravityTool, parseAntigravityTrace, querySqlite } from "../src/antigravity-sessions.mjs";
+import { AntigravitySessions, decodeSummary, describeAntigravityTool, parseAntigravityTrace, querySqlite } from "../src/adapters/antigravity/sessions.mjs";
 import { createSessionDiscovery } from "../src/core/board/discovery.mjs";
 import { boardPaths } from "../src/core/board/store.mjs";
 
@@ -235,7 +235,7 @@ test("看板文件按宿主分开，Codex 沿用原文件名（v1 原文件只�
 
 test("Antigravity 宿主的任务服务：不碰 Codex 计划提示，深链打开给出提示", async () => {
   const { createService } = await import("../cards/tasks/service.mjs");
-  const { AntigravitySessions: Sessions } = await import("../src/antigravity-sessions.mjs");
+  const { AntigravitySessions: Sessions } = await import("../src/adapters/antigravity/sessions.mjs");
   const { createCardApi, createHostApi } = await import("../src/platform/services/card-api.mjs");
   const { CARD_MANIFESTS } = await import("../src/card-registry.mjs");
   const dir = await mkdtemp(path.join(os.tmpdir(), "agy-tasks-"));

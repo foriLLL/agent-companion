@@ -3,7 +3,7 @@ import test from "node:test";
 import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { CodexSessions, isDesktopUserSession } from "../src/codex-sessions.mjs";
+import { CodexSessions, isDesktopUserSession } from "../src/adapters/codex/sessions.mjs";
 import { createSessionDiscovery } from "../src/core/board/discovery.mjs";
 import { MAX_ACTIVE_TASKS as MAX_TASKS, MAX_RECENT } from "../src/core/board/store.mjs";
 import { createTestBoard, createTestTasksService } from "./helpers/board.mjs";

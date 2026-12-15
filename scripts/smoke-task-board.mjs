@@ -64,7 +64,7 @@ try {
   await connection.send("Page.setDocumentContent", { frameId: frameTree.frame.id, html: "<!doctype html><html><body></body></html>" });
   await evaluate(`(async () => {
     const [{ createCodexThreads }, { mount }, { createEffects }, { createOverlayLayer }, { createAttentionLayer }] = await Promise.all([
-      import(${JSON.stringify(await moduleUrl("src/renderer/adapters/codex-threads.mjs"))}),
+      import(${JSON.stringify(await moduleUrl("src/adapters/codex/renderer-threads.mjs"))}),
       import(${JSON.stringify(await moduleUrl("cards/tasks/renderer.mjs"))}),
       import(${JSON.stringify(await moduleUrl("src/renderer/platform/effects.mjs"))}),
       import(${JSON.stringify(await moduleUrl("src/renderer/shell/overlay-layer.mjs"))}),

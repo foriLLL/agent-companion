@@ -1,9 +1,9 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { getRendererHost, listRendererHosts } from "../src/adapters/renderer.mjs";
-import { createCodexAdapter } from "../src/renderer/adapters/codex.mjs";
-import { createAntigravityAdapter } from "../src/renderer/adapters/antigravity.mjs";
-import { createAntigravityThreads } from "../src/renderer/adapters/antigravity-threads.mjs";
+import { createCodexAdapter } from "../src/adapters/codex/renderer-layout.mjs";
+import { createAntigravityAdapter } from "../src/adapters/antigravity/renderer-layout.mjs";
+import { createAntigravityThreads } from "../src/adapters/antigravity/renderer-threads.mjs";
 import { createT3CodeAdapter } from "../src/adapters/t3-code/renderer-layout.mjs";
 import { createT3CodeThreads } from "../src/adapters/t3-code/renderer-threads.mjs";
 

@@ -7,7 +7,7 @@ import http from "node:http";
 import { CdpConnection } from "../src/transports/cdp/connection.mjs";
 import { reserveLoopbackPort } from "../src/launcher.mjs";
 import { listCdpTargets } from "../src/transports/cdp/targets.mjs";
-import { createCodexAdapter } from "../src/renderer/adapters/codex.mjs";
+import { createCodexAdapter } from "../src/adapters/codex/renderer-layout.mjs";
 import { resolveSmokeChrome } from "./smoke-chrome-path.mjs";
 
 // 原生 Summary 布局函数的同构替身：函数体照抄原生，导出名故意打乱，验证适配器按行为而非导出名识别。

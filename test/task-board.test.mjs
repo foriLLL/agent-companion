@@ -3,7 +3,7 @@ import test from "node:test";
 import { appendFile, mkdir, mkdtemp, readFile, rm, stat, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { CodexSessions, parseTrace, STALLED_AFTER_MS, defaultCodexHome, endsWithQuestion, lastLifecycle, threadCreatedAt } from "../src/codex-sessions.mjs";
+import { CodexSessions, parseTrace, STALLED_AFTER_MS, defaultCodexHome, endsWithQuestion, lastLifecycle, threadCreatedAt } from "../src/adapters/codex/sessions.mjs";
 import { pickColor } from "../src/core/board/projection.mjs";
 import { createTestBoard, createTestTasksService } from "./helpers/board.mjs";
 import { retireLabel, undoRestoreOrder } from "../cards/tasks/renderer.mjs";

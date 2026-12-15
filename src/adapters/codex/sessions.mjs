@@ -8,7 +8,7 @@ import { applyPlanEvents, createPlanState, currentPlan, parsePlanEvents, planFro
 import { createStatCache, fileIdentity, walIdentity, watchFiles } from "../shared/sessions/file-watch.mjs";
 import { STALLED_AFTER_MS, endsWithQuestion, firstLine } from "../shared/sessions/text.mjs";
 
-// 旧调用方（src/codex-sessions.mjs 兼容入口、测试）仍从这里取这几个共享辅助。
+// 测试与 Codex 专用代码从这里取这几个共享辅助（实现都在 shared/sessions/text.mjs）。
 export { STALLED_AFTER_MS, endsWithQuestion, firstLine };
 
 const zstdDecompressAsync = typeof zlib.zstdDecompress === "function" ? promisify(zlib.zstdDecompress) : null;

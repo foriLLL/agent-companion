@@ -979,6 +979,7 @@ export function createAntigravityAdapter({ host, placement = "standalone-button"
   };
 
   let repositioning = false;
+  let lastTarget = null;
   const position = ({ observe = true } = {}) => {
     if (rail.hidden) {
       if (observe) syncLayoutObservation(null, null);
@@ -992,8 +993,9 @@ export function createAntigravityAdapter({ host, placement = "standalone-button"
     repositioning = true;
     try {
       // 检测原生 Overview 面板是否通过快捷键等外部途径刚被打开；若是则收起 Companion 避免重叠。
-      const overviewNow = isOverviewPanelVisible() || Boolean(findActiveOverviewToggle());
-      if (Date.now() >= closingOverviewUntil) {
+      // 帧追踪（observe: false）只跟随几何移动，不做这项查询：Overview 打开会触发 DOM 变动，由监听复核处理。
+      const overviewNow = observe ? isOverviewPanelVisible() || Boolean(findActiveOverviewToggle()) : nativeOverviewOpen;
+      if (observe && Date.now() >= closingOverviewUntil) {
         if (!nativeOverviewOpen && overviewNow) {
           nativeOverviewOpen = true;
           window.queueMicrotask(() => { if (!disposed && open) setOpen(false); });
@@ -1004,13 +1006,22 @@ export function createAntigravityAdapter({ host, placement = "standalone-button"
       const prevLeft = rail.style.left;
       const prevRight = rail.style.right;
       const prevTop = rail.style.top;
-      const target = (anchor?.isConnected && isAnchorVisible(anchor)) ? anchor : entries().find(isAnchorVisible) ?? null;
+      // 帧追踪期间沿用上一次确认过的入口（仍挂着就只量位置），不必每帧做遮挡命中测试。
+      const target = !observe && lastTarget?.isConnected ? lastTarget
+        : (anchor?.isConnected && isAnchorVisible(anchor)) ? anchor : entries().find(isAnchorVisible) ?? null;
+      lastTarget = target;
       const targetRect = target ? visibleRect(target) : null;
       const width = Math.min(PANEL_WIDTH, window.innerWidth - 16);
       // 卡片右边贴着对话区的右边框留 16px（rail 自身右内边距 10px，再让 6px），而不是跟着标题栏按钮：
       // 按钮离对话区右边框还有一段，跟着它右边会空出一大块。对话区取当前可见且未被全屏侧栏盖住的正文容器
       // （带 data-cascade-id、不在侧栏条目里）；没有可见对话区（如首页或侧栏全屏）时退到窗口右边。
-      const pane = findVisiblePane(Math.min(200, Math.floor(width * 0.6)));
+      // 帧追踪（observe: false）期间对话区通常不变：已跟踪的对话区还挂着且可见就只量它的位置，
+      // 不必每帧重新查询全部候选并做命中测试；监听复核（observe: true）照常完整查找。
+      const minWidth = Math.min(200, Math.floor(width * 0.6));
+      const trackedRect = !observe && trackedPane?.isConnected ? visibleRect(trackedPane) : null;
+      const pane = trackedRect && trackedRect.width >= minWidth
+        ? { node: trackedPane, rect: trackedRect, source: paneSource }
+        : findVisiblePane(minWidth);
       const paneRect = unclampedPaneRect(pane);
       paneSource = pane?.source ?? null;
       if (observe) syncLayoutObservation(pane?.node ?? null, target);

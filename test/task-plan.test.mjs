@@ -8,7 +8,7 @@ import { normalizeTaskPlan } from "../src/core/board/contracts.mjs";
 import { PLAN_HINT_BODY } from "../src/codex-plan-hint-text.mjs";
 import { PLAN_HINT_END, PLAN_HINT_START, PLAN_TOOL_MARKER, PLAN_TOOL_SNIPPET, createPlanHint, hasHint, hasPlanTool, userPlanTool, withHint,
   withPlanTool, withoutHint, withoutPlanTool } from "../src/codex-plan-hint.mjs";
-import { CodexSessions, threadCreatedAt } from "../src/codex-sessions.mjs";
+import { CodexSessions, threadCreatedAt } from "../src/adapters/codex/sessions.mjs";
 import { createService } from "../cards/tasks/service.mjs";
 import { createTestBoard, createTestTasksService } from "./helpers/board.mjs";
 import { ServiceRegistry } from "../src/platform/services/registry.mjs";

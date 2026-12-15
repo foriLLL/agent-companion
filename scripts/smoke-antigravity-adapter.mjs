@@ -7,8 +7,8 @@ import { spawn } from "node:child_process";
 import { CdpConnection } from "../src/transports/cdp/connection.mjs";
 import { reserveLoopbackPort } from "../src/launcher.mjs";
 import { listCdpTargets } from "../src/transports/cdp/targets.mjs";
-import { createAntigravityAdapter } from "../src/renderer/adapters/antigravity.mjs";
-import { createAntigravityThreads } from "../src/renderer/adapters/antigravity-threads.mjs";
+import { createAntigravityAdapter } from "../src/adapters/antigravity/renderer-layout.mjs";
+import { createAntigravityThreads } from "../src/adapters/antigravity/renderer-threads.mjs";
 import { resolveSmokeChrome } from "./smoke-chrome-path.mjs";
 
 const repoRoot = path.dirname(path.dirname(fileURLToPath(import.meta.url)));

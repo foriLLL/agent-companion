@@ -5,7 +5,7 @@ import { join, relative } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
-import { CodexSessions, threadCreatedAt } from "../src/codex-sessions.mjs";
+import { CodexSessions, threadCreatedAt } from "../src/adapters/codex/sessions.mjs";
 import { companionDataDir } from "../src/platform/paths.mjs";
 import { createTestBoard, createTestTasksService, tempDir } from "./helpers/board.mjs";
 

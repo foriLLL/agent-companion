@@ -1,6 +1,6 @@
 import { createCardRuntime } from "/src/renderer/runtime/card-runtime.mjs";
 import { createCardShell } from "/src/renderer/shell/card-shell.mjs";
-import { createCodexAdapter } from "/src/renderer/adapters/codex.mjs";
+import { createCodexAdapter } from "/src/adapters/codex/renderer-layout.mjs";
 import { createSettingsPanel } from "/src/renderer/shell/settings-panel.mjs";
 import { createRpcClient } from "/src/renderer/platform/rpc-client.mjs";
 import { CARD_MANIFESTS } from "/src/card-registry.mjs";

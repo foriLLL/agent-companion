@@ -1,7 +1,7 @@
 import { randomBytes } from "node:crypto";
 import { chmod, lstat, mkdir, readFile, realpath, stat, unlink, writeFile } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
-import { defaultCodexHome } from "./codex-sessions.mjs";
+import { defaultCodexHome } from "./adapters/codex/sessions.mjs";
 import { PLAN_HINT_START, PLAN_HINT_END, PLAN_HINT_BODY, PLAN_TOOL_MARKER, PLAN_TOOL_SNIPPET } from "./codex-plan-hint-text.mjs";
 import { replaceFile } from "./core/fs/replace-file.mjs";
 
