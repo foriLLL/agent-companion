@@ -138,6 +138,8 @@ Keep an eye on every running agent without clicking through conversations one by
 
 ### Watch While You Wait
 
+Use the controls at the top of the Hongguo player to choose a quality and connection. Playback starts with a direct connection. If the buffer runs dry, the player reconnects at the same position. Auto tries a lower bitrate when available. Manual quality stays fixed for that episode. Proxy sends only the video stream through the local HTTP proxy port in Companion settings. The next episode keeps the connection choice and resets quality to Auto.
+
 Long agent turns take minutes. When video is playing in **Hongguo** or **Emby** (even in fullscreen), Companion automatically pauses playback and shows an alert the moment a task on your board needs approval or input — click **去处理** (or press `⌥J`) to exit fullscreen and jump straight to that session.
 
 ![Watching video while an agent runs: task needs input, playback pauses with an alert and jumps straight to the session](assets/readme/demo-hongguo.gif)

@@ -10,6 +10,37 @@ function localHlsPlaylistUrl(playbackId) {
   return `${LOCAL_HLS_SYNTHETIC_ORIGIN}/hls/${encodeURIComponent(String(playbackId))}/index.m3u8`;
 }
 
+function isStreamUrl(value) {
+  return typeof value === "string" && /^https?:\/\//i.test(value) && URL.canParse(value);
+}
+
+// 清晰度编号只在这一集内有效。签名地址、备用地址和密钥始终留在后台。
+function streamInfo(stream, duration) {
+  const shortSide = Math.min(Number(stream.width), Number(stream.height));
+  const resolution = /^(\d{2,4})p$/i.exec(stream.definition)?.[1];
+  const height = Number(resolution) || (Number.isInteger(shortSide) && shortSide > 0 ? shortSide : null);
+  const bitrate = Number(stream.bitrate) || (duration > 0 && Math.round(Number(stream.size) * 8 / duration));
+  return { height, bitrate: Number.isFinite(bitrate) && bitrate > 0 ? bitrate : null };
+}
+
+function selectStream(source, { quality = source.quality, route = source.route, recover = false, startSeconds = 0 }) {
+  if ((quality !== "auto" && (!Number.isInteger(quality) || !source.streams[quality]))
+    || !["direct", "proxy"].includes(route) || typeof recover !== "boolean"
+    || !Number.isFinite(startSeconds) || startSeconds < 0
+    || (source.durationSeconds > 0 && startSeconds > source.durationSeconds)) {
+    throw new HongguoError("INVALID_ARGUMENT", "播放选项无效");
+  }
+  if (route === "proxy" && !source.proxyPort) {
+    throw new HongguoError("PROXY_UNAVAILABLE", "请先在 Companion 设置中配置本机代理端口");
+  }
+  // 切换线路时保留已经降到的档位。手动指定清晰度后只换连接，不再降档。
+  let index = quality === "auto" ? (source.quality === "auto" ? source.activeQuality : 0) : quality;
+  if (recover && quality === "auto") index = Math.min(index + 1, source.streams.length - 1);
+  const stream = source.streams[index];
+  const backup = recover && !source.backup && isStreamUrl(stream.backup_url);
+  return { ...source, quality, activeQuality: index, route, backup, stream, startSeconds };
+}
+
 const DEFAULT_FEED_PAGE_SIZE = 20;
 const MAX_FEED_PAGE_SIZE = 40;
 // 封面白名单容量：滚动与片单会累积大量封面地址；太小会让早先的封面在
@@ -98,6 +129,7 @@ export class HongguoService {
   #localHlsSessionFactory;
   #hlsProxy;
   #imageLoader;
+  #loadConfig;
   #logger;
   #disposed = false;
 
@@ -107,11 +139,13 @@ export class HongguoService {
     localHlsSessionFactory,
     ffmpegSessionFactory,
     hlsProxyFactory,
+    loadConfig,
     randomImpl = Math.random,
     imageLoader = new HongguoImageLoader(),
     logger = null
   } = {}) {
     this.#client = client;
+    this.#loadConfig = loadConfig;
     this.#listStorage = listStorage;
     this.#localHlsSessionFactory = localHlsSessionFactory
       ?? ffmpegSessionFactory
@@ -296,26 +330,36 @@ export class HongguoService {
     const playback = resolved?.playback;
     // 播放地址直接交给 FFmpeg 的 -i：只接受 http(s)，不让 file:、concat: 之类的协议进来。
     const streams = Array.isArray(playback?.streams)
-      ? playback.streams.filter((stream) => typeof stream?.url === "string" && /^https?:\/\//i.test(stream.url))
+      ? playback.streams.filter((stream) => isStreamUrl(stream?.url))
       : [];
     if (streams.length === 0) {
       throw new HongguoError("VIDEO_SOURCE_UNAVAILABLE", "红果没有返回这一集的播放地址", { retryable: true });
     }
-    // 优先选择最高的非 HLS/DASH 单文件流：直接喂 FFmpeg 最简单，也保留了它的
-    // 原生协商能力。降级到任意可用流，避免因招牌档位缺失而整集失败。
+    // 优先单文件流。没有码率时按文件大小估算，仍然缺失时用分辨率排序。
     const direct = streams.filter((stream) => !stream.hls && !stream.dash);
-    const chosen = (direct.length > 0 ? direct : streams)
-      .reduce((best, current) => (Number(current.bitrate) || 0) > (Number(best.bitrate) || 0) ? current : best);
+    const durationSeconds = playback.duration_seconds ?? null;
+    const ranked = (direct.length ? direct : streams).map(stream => ({ stream, info: streamInfo(stream, durationSeconds) }));
+    ranked.sort((a, b) => b.info.bitrate - a.info.bitrate || b.info.height - a.info.height);
     const contentKey = resolved?.contentKey?.key ?? null;
     if (playback.protected && !contentKey) {
       throw new HongguoError("CONTENT_KEY_UNAVAILABLE", "这一集是加密的，但没有取到内容密钥", { retryable: true });
     }
-    return { index, episodeId: String(target.id), stream: chosen, contentKey, durationSeconds: playback.duration_seconds ?? null };
+    let port;
+    try { port = (await this.#loadConfig?.())?.launch?.proxy?.port; } catch {}
+    signal?.throwIfAborted();
+    return {
+      index, episodeId: String(target.id), contentKey, durationSeconds,
+      streams: ranked.map(item => item.stream), qualities: ranked.map(item => item.info),
+      quality: "auto", activeQuality: 0, route: "direct",
+      proxyPort: Number.isInteger(port) && port > 0 && port <= 65535 ? port : null
+    };
   }
 
   #createLocalHlsSession(source) {
     return this.#localHlsSessionFactory({
-      inputUrl: source.stream.url,
+      inputUrl: source.backup ? source.stream.backup_url : source.stream.url,
+      inputProxyPort: source.route === "proxy" ? source.proxyPort : null,
+      initialStartTimeSeconds: source.startSeconds,
       decryptionKey: source.contentKey || null,
       // 描述来源编码，供 ffmpeg 策略决定音频复制与 VideoToolbox H.264 3s Closed GOP 输出。
       mediaSource: {
@@ -401,16 +445,19 @@ export class HongguoService {
       const image = await this.#imageLoader.load(url, { signal: context.signal });
       return encodeBytes(image.bytes, image.contentType, context.binaryResponse === true);
     }
-    if (method === "hongguo.playback.open") {
-      const seriesId = stringParam(params.dramaId, "短剧 ID");
+    if (method === "hongguo.playback.open" || method === "hongguo.playback.switch") {
+      const switching = method === "hongguo.playback.switch";
+      const playbackId = switching ? stringParam(params.playbackId, "播放会话") : randomUUID();
+      const previous = switching ? this.#session(playbackId, context) : null;
+      const seriesId = previous?.seriesId ?? stringParam(params.dramaId, "短剧 ID");
       const controller = new AbortController();
       this.#pendingPlayback.get(context.targetId)?.abort(new HongguoError("CANCELLED", "播放请求已被替换"));
       this.#pendingPlayback.set(context.targetId, controller);
       const signal = context.signal ? AbortSignal.any([context.signal, controller.signal]) : controller.signal;
       try {
-        const source = await this.#openPlayback({ seriesId, episode: params.episode }, signal);
+        const resolved = previous?.source ?? await this.#openPlayback({ seriesId, episode: params.episode }, signal);
+        const source = selectStream(resolved, params);
         signal.throwIfAborted();
-        const playbackId = randomUUID();
         const session = {
           targetId: context.targetId,
           seriesId,
@@ -423,6 +470,10 @@ export class HongguoService {
           session.localHlsSession = this.#createLocalHlsSession(source);
           session.hlsProxySession = await this.#registerLocalProxy(session.localHlsSession);
           signal.throwIfAborted();
+          // 切换期间可能已返回选集。沿用同一会话 ID，让迟到的 stop 也能释放新进程。
+          if (previous && this.#sessions.get(playbackId) !== previous) {
+            throw new HongguoError("CANCELLED", "播放会话已结束");
+          }
         } catch (error) {
           this.#destroySession(session);
           if (signal.aborted) throw signal.reason;
@@ -446,6 +497,12 @@ export class HongguoService {
           ...(hlsProxyUrl ? { hlsProxyUrl } : {}),
           dramaId: seriesId,
           episode: source.index,
+          quality: source.quality,
+          activeQuality: source.activeQuality,
+          qualities: source.qualities,
+          route: source.route,
+          proxyPort: source.proxyPort,
+          startSeconds: source.startSeconds,
           durationSeconds: source.durationSeconds
         };
       } finally {

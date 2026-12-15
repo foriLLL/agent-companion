@@ -5,6 +5,7 @@ import { HongguoError } from "../cards/hongguo/hongguo-sdk-client.mjs";
 import { ServiceRegistry } from "../src/platform/services/registry.mjs";
 import { createService as createHongguoService } from "../cards/hongguo/service.mjs";
 import { normalizePlaybackRate, playableEpisodeCount } from "../cards/hongguo/renderer.mjs";
+import { createStallMonitor } from "../cards/hongguo/playback.mjs";
 
 const HEIC = "https://p3-reading-sign.fqnovelpic.com/novel-pic/abc123~tplv-81nmtwyey9-superreso-aifit:400:0.heic?lk3s=1&x-signature=x";
 
@@ -52,10 +53,11 @@ function fakeListStorage(initial = []) {
   };
 }
 
-function createService({ sdk = fakeSdk(), sessions = [], list = [], imageLoader = { load: async () => ({ bytes: new Uint8Array([1, 2, 3]), contentType: "image/jpeg" }) } } = {}) {
+function createService({ sdk = fakeSdk(), sessions = [], list = [], loadConfig, imageLoader = { load: async () => ({ bytes: new Uint8Array([1, 2, 3]), contentType: "image/jpeg" }) } } = {}) {
   const created = [];
   const service = new HongguoService({
     client: sdk,
+    loadConfig,
     listStorage: fakeListStorage(list),
     randomImpl: () => 0.5,
     imageLoader,
@@ -196,6 +198,98 @@ test("季列表临时失败仍保留当前季选集并返回可重试错误", as
   assert.equal(detail.accessibleEpisodeCount, 3);
   assert.deepEqual(detail.seasons, []);
   assert.deepEqual(detail.seasonError, { message: "季列表暂不可用", retryable: true });
+});
+
+test("断流检测区分缓冲耗尽、暂停、拖动与已有可播数据，连续失败有上限", () => {
+  const monitor = createStallMonitor();
+  const starting = { paused: true, currentTime: 0, readyState: 0, buffered: { length: 0 } };
+  assert.equal(monitor.sample(starting, 0, true), false);
+  assert.equal(monitor.sample(starting, 12_000, true), true);
+  assert.equal(monitor.sample(starting, 12_001), false);
+  monitor.reset();
+  const video = {
+    paused: false, ended: false, seeking: false, currentTime: 39.12, readyState: 2,
+    buffered: { length: 1, start: () => 27, end: () => 39.16 }
+  };
+  assert.equal(monitor.sample(video, 0), false);
+  assert.equal(monitor.sample(video, 7999), false);
+  assert.equal(monitor.sample(video, 8000), true);
+  for (const state of [{ paused: true }, { ended: true }, { readyState: 4 }, { currentTime: 35 }]) {
+    assert.equal(monitor.sample({ ...video, ...state }, 30_000), false);
+    assert.equal(monitor.sample({ ...video, ...state }, 60_000), false);
+  }
+  video.seeking = true;
+  video.buffered.length = 0;
+  for (let i = 1; i < 5; i++) {
+    video.currentTime += 5;
+    assert.equal(monitor.sample(video, 60_000 + 10_000 * i), false);
+  }
+  assert.equal(monitor.sample(video, 101_000), false);
+  assert.equal(monitor.sample(video, 113_000), true, "目标位置长期没数据也能恢复");
+  for (let i = 0; i < 3; i++) assert.equal(monitor.tryReconnect(), true);
+  assert.equal(monitor.tryReconnect(), false);
+  video.seeking = false;
+  for (let i = 0; i <= 30; i++) {
+    video.currentTime += 0.5;
+    monitor.sample(video, 114_000 + i * 500);
+  }
+  assert.equal(monitor.tryReconnect(), true);
+});
+
+test("断流用同一集的低码率和备用地址，从原位置重建，手动选档后只换连接", async () => {
+  const sdk = fakeSdk();
+  const data = await sdk.resolvePlayback();
+  data.playback.streams[0].backup_url = "https://backup.invalid/360.mp4";
+  data.playback.streams[1].backup_url = "file:///invalid";
+  data.playback.streams.push({ hls: true, bitrate: 5000000, url: "https://cdn/live.m3u8" });
+  let resolutions = 0;
+  sdk.resolvePlayback = async () => { resolutions++; return data; };
+  const { service, created } = createService({ sdk, loadConfig: async () => ({ launch: { proxy: { port: 8123 } } }) });
+  const context = { targetId: "a" };
+  const initial = await service.handleRpc("hongguo.playback.open", { dramaId: "100", episode: 1 }, context);
+  assert.deepEqual(initial.qualities, [{ height: 720, bitrate: 1500000 }, { height: 360, bitrate: 500000 }]);
+  assert.equal(initial.quality, "auto");
+  assert.equal(initial.activeQuality, 0);
+  assert.equal(created[0].options.inputProxyPort, null);
+  const switchTo = params => service.handleRpc("hongguo.playback.switch", {
+    playbackId: initial.playbackId, startSeconds: 39.12, ...params
+  }, context);
+  const next = await switchTo({ recover: true });
+  assert.equal(next.activeQuality, 1);
+  assert.equal(next.startSeconds, 39.12);
+  assert.equal(created[1].options.inputUrl, "https://backup.invalid/360.mp4");
+  assert.equal(created[1].options.initialStartTimeSeconds, 39.12);
+  assert.equal(created[1].options.decryptionKey, "00112233");
+  assert.doesNotMatch(JSON.stringify([initial, next]), /cdn|backup|00112233/);
+  assert.equal(created[0].destroyed, true);
+  const proxy = await switchTo({ route: "proxy", proxyPort: 1111 });
+  assert.equal(proxy.activeQuality, 1);
+  assert.equal(created[2].options.inputProxyPort, 8123);
+  assert.equal(created[2].options.inputUrl, "https://cdn/360.mp4");
+  await switchTo({ quality: 0 });
+  const locked = await switchTo({ recover: true });
+  assert.equal(locked.quality, 0);
+  assert.equal(locked.activeQuality, 0);
+  assert.equal(created[4].options.inputUrl, "https://cdn/720.mp4");
+  assert.equal(created[4].options.inputProxyPort, 8123);
+  assert.equal(resolutions, 1);
+  await service.handleRpc("hongguo.playback.stop", { playbackId: initial.playbackId }, context);
+  assert.ok(created.every(s => s.destroyed));
+});
+
+test("拒绝跨窗口、错误档位和无效线路，保留当前会话", async () => {
+  const { service, created } = createService();
+  const context = { targetId: "a" };
+  const { playbackId } = await service.handleRpc("hongguo.playback.open", { dramaId: "100", episode: 1 }, context);
+  const change = (params, target = context) => service.handleRpc("hongguo.playback.switch", { playbackId, ...params }, target);
+  await assert.rejects(change({}, { targetId: "b" }), { code: "PLAYBACK_NOT_FOUND" });
+  await assert.rejects(change({ route: "proxy" }), { code: "PROXY_UNAVAILABLE" });
+  for (const params of [{ route: "http://host" }, { quality: -1 }, { quality: 2 }, { startSeconds: NaN },
+    { startSeconds: 121 }, { startSeconds: -1 }, { recover: 1 }]) {
+    await assert.rejects(change(params), { code: "INVALID_ARGUMENT" });
+  }
+  assert.equal(created.length, 1);
+  assert.equal(created[0].destroyed, false);
 });
 
 test("playback.open 选最高码率流并下传解密密钥", async () => {

@@ -143,6 +143,35 @@ test("RangeProxy 响应 HEAD/GET Range 请求并正确返回 206 与 416", async
   }
 });
 
+test("直连清除继承的代理，切换到本机代理仅作用于取流子进程", async () => {
+  const env = { PATH: "/tmp", http_proxy: "http://old", HTTPS_PROXY: "http://old", All_Proxy: "socks://old", no_proxy: "*" };
+  for (const inputProxyPort of [null, 8123, undefined]) {
+    const launched = Promise.withResolvers();
+    const session = new LocalHlsSession({
+      inputUrl: "https://cdn.invalid/video.mp4", inputProxyPort, env, durationSeconds: 90, initialStartTimeSeconds: 39.12,
+      mediaSource: { MediaStreams: [{ Type: "Video", Codec: "h264" }] },
+      ffmpegPathImpl: "/mock/ffmpeg",
+      spawnImpl(file, args, options) {
+        launched.resolve({ args, options });
+        return Object.assign(new EventEmitter(), { exitCode: null, signalCode: null, kill() {} });
+      }
+    });
+    try {
+      await session.readResource("index.m3u8");
+      const { args, options } = await launched.promise;
+      assert.equal(args[args.indexOf("-ss") + 1], "39.000");
+      assert.equal(args[args.indexOf("-start_number") + 1], "13");
+      assert.equal(args[args.indexOf("-output_ts_offset") + 1], "39.000");
+      assert.deepEqual(options.env, inputProxyPort === undefined ? undefined
+        : { PATH: "/tmp", ...(inputProxyPort && { http_proxy: "http://127.0.0.1:8123" }) });
+      assert.equal(env.http_proxy, "http://old");
+      assert.equal(env.no_proxy, "*");
+    } finally {
+      session.destroy();
+    }
+  }
+});
+
 test("LocalHlsSession mock spawn：虚拟清单预热、seek 重启、越界 404 与销毁清理", async () => {
   const spawned = [];
   const spawnImpl = (_cmd, args) => {

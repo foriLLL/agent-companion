@@ -1,5 +1,6 @@
 import { createHlsPlayer, createMediaScope, createMediaUi } from "../../sdk/renderer-media.mjs";
 import { createTranslator } from "../../sdk/renderer.mjs";
+import { attachPlayback } from "./playback.mjs";
 import { cardStyles } from "./styles.mjs";
 
 export const titles = Object.freeze({ en: "Hongguo" });
@@ -84,6 +85,7 @@ export function mount(ctx) {
     listExpanded: false,
     selectedDrama: null,
     playback: null,
+    playbackRoute: "direct",
     playbackRate: loadSavedPlaybackRate(),
     error: null,
     retryAction: null,
@@ -613,39 +615,33 @@ export function mount(ctx) {
     hongguoPlaybackStopping = false;
   };
 
-  const showHongguoError = (errorValue, returnView = "home", retryAction = null) => {
+  const showHongguoError = (errorValue, returnView = "home", retryAction = null, alternateRoute = null) => {
     if (isDisposed()) return;
     const error = toRpcError(errorValue);
     stopHongguoPlayback(true);
-    hongguoState.error = { code: error.code, message: error.message, retryable: error.retryable };
+    hongguoState.error = { code: error.code, message: error.message, retryable: error.retryable, alternateRoute };
     hongguoState.retryAction = typeof retryAction === "function" ? retryAction : null;
     hongguoState.errorReturnView = returnView;
     hongguoState.view = "error";
     renderHongguo();
   };
 
-  const configureHongguoHls = (video, playback, status) => {
-    listen(video, "canplay", () => { status.hidden = true; }, { once: true });
+  const configureHongguoHls = (video, playback, status, chrome) => {
     scope.release(() => hongguoHlsPlayer?.destroy?.());
-    hongguoHlsPlayer = hlsPlayer.attachHlsPlayer(video, {
-      proxyUrl: playback.hlsProxyUrl || null,
-      sourceUrl: playback.hlsUrl,
-      isLocalFmp4: true,
-      rpcMethod: "hongguo.playback.hls.fetch",
-      playbackId: playback.playbackId,
-      isStopping: () => hongguoPlaybackStopping,
-      onManifestParsed: () => {
-        if (isDisposed() || hongguoState.playback !== playback) return;
-        void video.play().catch(() => {});
-      },
-      onFailure: (errorObject) => {
-        if (hongguoState.playback) hongguoState.playback.lastError = errorObject.message;
+    hongguoHlsPlayer = attachPlayback({
+      scope, ui, hlsPlayer, video, playback, status, chrome,
+      onRoute: route => { hongguoState.playbackRoute = route; },
+      onFailure: (errorObject, startSeconds, canSwitchRoute) => {
+        if (hongguoState.playback !== playback) return;
+        playback.lastError = errorObject.message;
         const drama = hongguoState.selectedDrama;
         const episode = Number(hongguoState.playback?.episode);
+        const alternative = playback.route === "proxy" ? "direct" : playback.proxyPort ? "proxy" : null;
         showHongguoError(
           errorObject,
           "detail",
-          drama?.id && episode > 0 ? () => beginHongguoPlayback(drama, episode) : null
+          drama?.id && episode > 0 ? () => beginHongguoPlayback(drama, episode, startSeconds) : null,
+          canSwitchRoute ? alternative : null
         );
       }
     });
@@ -696,8 +692,8 @@ export function mount(ctx) {
     });
     chrome.append(back, makeElement("span", "hg-playback-title", playback.title || t("正在播放", "Now playing")));
     chrome.append(makeFullscreenButton(view, "hg-icon-button hg-playback-fullscreen"));
-    const status = makeElement("div", "hg-playback-status");
-    status.append(makeElement("div", "hg-spinner"), makeElement("span", "", t("正在连接视频源…", "Connecting to stream…")));
+    const status = makeElement("div", "hg-playback-status", t("正在连接视频源…", "Connecting to stream…"));
+    status.setAttribute("role", "status");
     const autoplay = makeElement("div", "hg-autoplay");
     autoplay.hidden = true;
     autoplay.setAttribute("role", "dialog");
@@ -822,7 +818,7 @@ export function mount(ctx) {
           if (isDisposed() || hongguoState.playback !== playback) return;
           void video.play().catch(() => {});
         } else {
-          configureHongguoHls(video, playback, status);
+          configureHongguoHls(video, playback, status, chrome);
           applySavedPlaybackRate();
         }
       } catch (errorValue) {
@@ -844,9 +840,11 @@ export function mount(ctx) {
     view.dataset.view = "error";
     const sourceUnavailable = ["VIDEO_SOURCE_UNAVAILABLE", "HONGGUO_UNAVAILABLE", "CONTENT_KEY_UNAVAILABLE"].includes(hongguoState.error?.code);
     const ffmpegMissing = hongguoState.error?.code === "FFMPEG_UNAVAILABLE";
+    const alternateRoute = hongguoState.error?.alternateRoute;
     view.append(
       makeElement("div", "hg-error-title", ffmpegMissing
         ? t("缺少本机 FFmpeg", "FFmpeg not found")
+        : alternateRoute ? t("当前线路播放失败", "Playback failed on this connection")
         : sourceUnavailable ? t("该短剧线路暂不可用", "Stream unavailable") : t("短剧内容暂时不可用", "Content unavailable")),
       makeElement("div", "hg-muted", hongguoState.error?.message || t("请稍后重试", "Please try again later"))
     );
@@ -866,6 +864,17 @@ export function mount(ctx) {
         ? "detail" : hongguoState.errorReturnView === "search" ? "search" : "home";
       renderHongguo();
     });
+    if (alternateRoute && !retry.hidden) {
+      const change = makeElement("button", "hg-button primary", alternateRoute === "proxy"
+        ? t("用代理重试", "Retry via proxy") : t("用直连重试", "Retry directly"));
+      change.type = "button";
+      retry.classList.remove("primary");
+      listen(change, "click", () => {
+        hongguoState.playbackRoute = alternateRoute;
+        retry.click();
+      });
+      actions.append(change);
+    }
     actions.append(retry, back);
     view.append(actions);
     return view;
@@ -1243,7 +1252,7 @@ export function mount(ctx) {
     }
   };
 
-  const beginHongguoPlayback = async (drama, episode) => {
+  const beginHongguoPlayback = async (drama, episode, startSeconds = 0) => {
     if (!drama?.id) {
       showHongguoError(rpcError("DRAMA_NOT_SELECTED", t("请先选择一部短剧", "Select a drama first")), "home");
       return;
@@ -1254,7 +1263,9 @@ export function mount(ctx) {
     renderHongguo();
     const request = requestRpc("hongguo.playback.open", {
       dramaId: drama.id,
-      episode
+      episode,
+      route: hongguoState.playbackRoute,
+      startSeconds
     }, { timeoutMs: 30_000 });
     hongguoPlaybackRequest = request;
     try {
@@ -1271,7 +1282,7 @@ export function mount(ctx) {
     } catch (errorValue) {
       if (isDisposed() || hongguoPlaybackRequest !== request) return;
       hongguoPlaybackRequest = null;
-      showHongguoError(errorValue, "detail", () => beginHongguoPlayback(drama, episode));
+      showHongguoError(errorValue, "detail", () => beginHongguoPlayback(drama, episode, startSeconds));
     }
   };
 
@@ -1327,6 +1338,9 @@ export function mount(ctx) {
       error: hongguoState.error?.message || null,
       diagnostics: hongguoState.playback ? {
         streamMode: hongguoState.playback.streamMode || (hongguoState.playback.externalSource ? "external" : null),
+        quality: hongguoState.playback.quality ?? null,
+        activeQuality: hongguoState.playback.qualities?.[hongguoState.playback.activeQuality] ?? null,
+        route: hongguoState.playback.route ?? null,
         lastError: hongguoState.playback.lastError || null,
         readyState: hongguoApp.querySelector(".hg-video")?.readyState ?? 0,
         videoWidth: hongguoApp.querySelector(".hg-video")?.videoWidth ?? 0

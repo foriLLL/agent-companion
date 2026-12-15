@@ -211,7 +211,7 @@ export const cardStyles = `
         .hg-spinner { width: 22px; height: 22px; border: 1.8px solid var(--cc-bar-track, rgba(127,127,127,.2)); border-top-color: currentColor; border-radius: 50%; animation: hg-spin .8s linear infinite; }
         @keyframes hg-spin { to { transform: rotate(360deg); } }
         .hg-error-title { color: var(--cc-card-fg, currentColor); font-size: 12.5px; font-weight: 600; }
-        .hg-error-actions { display: flex; gap: 8px; }
+        .hg-error-actions { display: flex; flex-wrap: wrap; justify-content: center; gap: 8px; }
         .hg-detail-hero { position: relative; display: flex; gap: 10px; padding: 10px 13px; }
         .hg-detail-hero::after { content: ""; position: absolute; right: 13px; bottom: 0; left: 13px; height: 1px; background: var(--cc-card-border, rgba(26,28,31,.09)); }
         .hg-detail-poster { position: relative; width: 56px; height: 78px; display: grid; flex: 0 0 auto; place-items: center; overflow: hidden; border: 1px solid var(--cc-card-border, rgba(127,127,127,.12)); border-radius: 8px; color: rgba(255,255,255,.72); background: linear-gradient(150deg, #353944, #1c1e24); font-size: 10px; }
@@ -223,15 +223,49 @@ export const cardStyles = `
         .hg-episode-grid { display: grid; grid-template-columns: repeat(5, minmax(0,1fr)); gap: 6px; padding: 10px 13px 13px; }
         .hg-episode { height: 30px; padding: 0; border: 1px solid var(--cc-card-border, rgba(127,127,127,.12)); border-radius: 7px; background: transparent; font-size: 11px; font-variant-numeric: tabular-nums; }
         .hg-episode.locked, .hg-episode.locked:hover { cursor: not-allowed; opacity: .38; background: transparent; }
-        .hg-playback { position: relative; width: 100%; height: 100%; overflow: hidden; outline: none; background: #000; }
+        .hg-playback { position: relative; container-type: size; width: 100%; height: 100%; overflow: hidden; outline: none; background: #000; }
         .hg-video { display: block; width: 100%; height: 100%; object-fit: contain; background: #000; }
-        .hg-playback-chrome { position: absolute; z-index: 3; top: 0; right: 0; left: 0; display: flex; align-items: center; gap: 8px; padding: 9px; color: #fff; background: linear-gradient(rgba(0,0,0,.72), transparent); opacity: 0; pointer-events: none; transition: opacity 120ms ease-out; }
+        .hg-playback-chrome { position: absolute; z-index: 3; top: 0; right: 0; left: 0; display: flex; align-items: center; gap: 5px; padding: 8px; color: #fff; background: linear-gradient(rgba(0,0,0,.72), transparent); opacity: 0; pointer-events: none; transition: opacity 120ms ease-out; }
         .hg-playback:hover .hg-playback-chrome, .hg-playback:focus .hg-playback-chrome, .hg-playback:focus-within .hg-playback-chrome { opacity: 1; pointer-events: auto; }
         /* 暂停时常显：JS 同步的 data-paused（不用 :has()/:paused，见 emby 侧注释） */
         .hg-playback[data-paused="true"] .hg-playback-chrome { opacity: 1; pointer-events: auto; }
-        .hg-playback-back { color: #fff; background: rgba(0,0,0,.46); backdrop-filter: blur(8px); }
-        .hg-playback-title { min-width: 0; overflow: hidden; font-size: 12px; text-overflow: ellipsis; white-space: nowrap; }
-        .hg-playback-status { position: absolute; z-index: 2; inset: 0; display: grid; place-items: center; align-content: center; gap: 10px; padding: 24px; color: rgba(255,255,255,.82); background: rgba(0,0,0,.32); font-size: 11px; text-align: center; }
+        .hg-playback-chrome .hg-icon-button { color: #fff; background: rgba(0,0,0,.46); backdrop-filter: blur(8px); }
+        .hg-playback-chrome .hg-icon-button:hover { background: rgba(76,76,76,.9); }
+        .hg-playback-title { flex: 1; min-width: 0; overflow: hidden; font-size: 12px; text-overflow: ellipsis; white-space: nowrap; }
+        .hg-stream-toggle svg { width: 16px; height: 16px; }
+        .hg-stream-toggle[aria-expanded="true"] { background: rgb(255 255 255 / 18%); }
+        .hg-stream-summary { display: none; }
+        @container (min-width: 420px) {
+          .hg-stream-toggle { display: flex; align-items: center; gap: 7px; width: auto; padding: 0 6px; }
+          .hg-stream-summary { display: block; color: rgb(255 255 255 / 85%); font-size: 11px; }
+        }
+        .hg-stream-menu {
+          position: absolute; top: 38px; right: 10px; width: min(176px, 100% - 20px);
+          max-height: calc(100cqh - 50px); overflow-y: auto; overscroll-behavior: contain; scrollbar-width: thin;
+          padding: 5px; border-radius: 12px; background: rgb(29 29 32 / 94%); backdrop-filter: blur(18px);
+          box-shadow: inset 0 0 0 1px rgb(255 255 255 / 10%), 0 6px 24px rgb(0 0 0 / 32%);
+          font-size: 12px; font-variant-numeric: tabular-nums;
+        }
+        .hg-stream-group + .hg-stream-group { margin-top: 4px; border-top: 1px solid rgb(255 255 255 / 10%); }
+        .hg-stream-heading { padding: 6px 9px 3px; color: rgb(255 255 255 / 60%); font-size: 10.5px; }
+        .hg-stream-option {
+          display: flex; align-items: center; gap: 6px; width: 100%; min-height: 29px; padding: 4px 9px;
+          border: 0; border-radius: 7px; color: #f7f7f8; background: transparent; text-align: left; cursor: pointer;
+        }
+        .hg-stream-option:enabled:hover, .hg-stream-option:focus-visible { background: rgb(255 255 255 / 10%); outline: none; }
+        .hg-stream-option:disabled { opacity: .5; cursor: default; }
+        .hg-stream-detail { font-size: 11px; color: rgb(255 255 255 / 56%); }
+        .hg-stream-option svg {
+          flex: none; width: 15px; height: 15px; margin-left: auto; visibility: hidden;
+          fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round;
+        }
+        .hg-stream-option[aria-checked="true"] svg { visibility: visible; }
+        /* 中间留给浏览器原生缓冲指示，取流状态单独显示在它下方。 */
+        .hg-playback-status {
+          position: absolute; z-index: 2; top: calc(50% + 48px); align-self: center;
+          pointer-events: none; padding: 5px 10px; border-radius: 7px; background: rgb(0 0 0 / 56%);
+          color: rgb(255 255 255 / 86%); font-size: 11px; text-align: center;
+        }
         .hg-playback-status[hidden] { display: none; }
         .hg-autoplay {
           position: absolute;
@@ -262,10 +296,10 @@ export const cardStyles = `
           display: none;
         }
         /* 鼠标静止 2.5s 后隐藏画面上的控件；全屏下连光标一起隐藏（对齐原生 controls）。 */
-        .hg-playback:fullscreen[data-mouse-idle="true"] {
+        .hg-playback:fullscreen[data-mouse-idle="true"]:not(:has(.hg-stream-menu:not([hidden]))) {
           cursor: none;
         }
-        .hg-playback:fullscreen[data-mouse-idle="true"] .hg-playback-chrome {
+        .hg-playback:fullscreen[data-mouse-idle="true"]:not(:has(.hg-stream-menu:not([hidden]))) .hg-playback-chrome {
           opacity: 0;
           pointer-events: none;
         }

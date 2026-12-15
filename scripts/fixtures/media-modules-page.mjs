@@ -25,6 +25,9 @@ const requested = new Map();
 const hongguoSearches = new Map();
 let pendingHongguoPlayback = null;
 let holdHongguoPlayback = false;
+let stallHongguo = false;
+let failHongguoInit = false;
+let hgPlayback;
 let holdHongguoDetail = false;
 let failHongguoDetail = false;
 const pendingHongguoDetails = new Map();
@@ -92,15 +95,32 @@ async function handle(method, params) {
   }
   if (method === "hongguo.playback.open") {
     if (holdHongguoPlayback) return new Promise(resolve => { pendingHongguoPlayback = resolve; });
-    return {
+    return hgPlayback = {
       playbackId: "hg-play",
       episode: params.episode,
+      qualities: [{ height: 1080, bitrate: 2400000 }, { height: 720, bitrate: 900000 }],
+      quality: "auto", activeQuality: 0, route: params.route, proxyPort: 7890,
+      startSeconds: params.startSeconds,
       streamMode: "local-hls",
       hlsUrl: "https://agent-companion.local/hls/hg-play/index.m3u8"
     };
   }
+  if (method === "hongguo.playback.switch") {
+    const quality = params.quality ?? hgPlayback.quality;
+    stallHongguo = false;
+    return hgPlayback = {
+      ...hgPlayback, quality, route: params.route ?? hgPlayback.route, startSeconds: params.startSeconds,
+      activeQuality: quality === "auto" ? (params.recover ? 1 : 0) : quality
+    };
+  }
   if (method.endsWith("playback.hls.fetch")) {
     const resource = String(params.resource || "");
+    if (method === "hongguo.playback.hls.fetch" && failHongguoInit && resource === "init.mp4") {
+      throw Object.assign(new Error("模拟首片失败"), { code: "FFMPEG_FAILED" });
+    }
+    if (method === "hongguo.playback.hls.fetch" && stallHongguo && resource === "seg_1.m4s") {
+      return new Promise(() => {});
+    }
     const payload = fixture.localHls?.[resource];
     if (!payload) throw Object.assign(new Error(`未知资源 ${resource}`), { code: "HLS_SEGMENT_OUT_OF_RANGE" });
     return resource.endsWith(".m3u8")
@@ -227,6 +247,52 @@ async function run() {
   await wait(() => hgContext.root.querySelector("video")?.readyState >= 2, "第二季第一集首帧");
   hgContext.root.querySelector("video").pause();
   assert(calls.some(call => call.method === "hongguo.playback.open" && call.params.dramaId === secondSeason.id), "切换季后使用新季 ID 播放");
+  const pausedVideo = hgContext.root.querySelector("video");
+  pausedVideo.currentTime = 3.5;
+  pausedVideo.playbackRate = 1.5;
+  await wait(() => !pausedVideo.seeking && pausedVideo.readyState >= 3, "红果暂停后定位");
+  const toggle = hgContext.root.querySelector(".hg-stream-toggle");
+  const menu = hgContext.root.querySelector(".hg-stream-menu");
+  hgContext.host.style.width = "287px";
+  const playerBox = pausedVideo.getBoundingClientRect();
+  assert(menu.hidden && toggle.clientWidth === 24 && !hgContext.root.querySelector(".hg-playback-chrome select")
+    && hgContext.root.querySelector(".hg-playback-chrome").clientHeight <= 42, "窄屏只保留一行标题与图标");
+  toggle.click();
+  const menuBox = menu.getBoundingClientRect();
+  assert(!menu.hidden && menuBox.left >= playerBox.left && menuBox.right <= playerBox.right
+    && menuBox.bottom <= playerBox.bottom && menu.querySelectorAll('[aria-checked="true"]').length === 2,
+    "画质与线路共用菜单，两个分组各自勾选且不溢出");
+  const press = key => hgContext.root.activeElement.dispatchEvent(new KeyboardEvent("keydown", { bubbles: true, key }));
+  press("ArrowDown");
+  assert(hgContext.root.activeElement.dataset.quality === "0", "方向键移动焦点");
+  press("Escape");
+  assert(menu.hidden && hgContext.root.activeElement === toggle && hg.api.getState().playing, "Escape 仅关闭菜单");
+  toggle.click();
+  hgContext.root.querySelector(".hg-playback-back").focus();
+  assert(menu.hidden, "焦点移出自动关闭菜单");
+  toggle.click();
+  pausedVideo.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true }));
+  assert(menu.hidden, "点视频区域收起菜单");
+  hgContext.host.style.width = "360px";
+  const selectStream = async (key, value) => {
+    toggle.click();
+    const input = menu.querySelector(`[data-${key}="${value}"]`);
+    const before = pausedVideo.currentSrc;
+    assert(input && !input.disabled, key + " 可用");
+    input.click();
+    assert(menu.hidden, "选择后收起菜单");
+    await wait(() => pausedVideo.currentSrc && pausedVideo.currentSrc !== before && !pausedVideo.seeking
+      && pausedVideo.readyState >= 3, key + " 切换完成");
+    assert(pausedVideo.paused && Math.abs(pausedVideo.currentTime - 3.5) < .1 && pausedVideo.playbackRate === 1.5,
+      key + " 保留暂停、进度和倍速");
+    assert(input.getAttribute("aria-checked") === "true", "切换后更新勾选");
+  };
+  await selectStream("quality", "1");
+  await selectStream("route", "proxy");
+  assert(hg.api.getState().diagnostics.activeQuality.height === 720
+    && hg.api.getState().diagnostics.route === "proxy", "换线路不改变手动清晰度");
+  await selectStream("route", "direct");
+  pausedVideo.playbackRate = 1;
   hgContext.root.querySelector('[aria-label="返回选集"]').click();
   hgContext.root.querySelector('[aria-label="返回"]').click();
   assert(hg.api.getState().view === "search" && hgContext.root.querySelectorAll(".hg-result").length === 2, "切换季与播放后返回原搜索结果");
@@ -262,10 +328,17 @@ async function run() {
   assert(hg.api.getState().view === "detail" && !hg.api.getState().playing
     && calls.filter(call => call.method === "hongguo.playback.hls.fetch").length === beforeCancelledFetch, "红果取消的迟到播放不复活视图或启动本地 HLS");
   holdHongguoPlayback = false;
+  stallHongguo = true;
   await hg.api.playEpisode(1);
   await wait(() => hgContext.root.querySelector("video")?.readyState >= 2, "红果本地 HLS 首帧");
   const hgVideo = hgContext.root.querySelector("video");
+  await wait(() => hgVideo.currentTime > 2.8 && hgVideo.readyState < 3, "红果第二片断流");
+  await wait(() => hgVideo.currentTime > 3.2, "红果重连后越过卡点");
   hgVideo.pause();
+  const recovered = calls.filter(call => call.method === "hongguo.playback.switch" && call.params.recover);
+  assert(recovered.length === 1 && Math.abs(recovered[0].params.startSeconds - 3) < .2
+    && hgContext.root.querySelector('[data-quality="auto"]').textContent.includes("720p"),
+    "断流只重连一次，自动降低码率并从卡点续播");
   assert(hg.api.getState().diagnostics.streamMode === "local-hls", "红果使用统一本地 HLS 播放管线");
   hgContext.host.hidden = true;
   hg.visibilityChanged({ visible: false, reason: "inline-collapse" });
@@ -292,6 +365,19 @@ async function run() {
     hgContext.root.querySelector("video")?.dispatchEvent(new Event("error"));
   }
   assert(hg.api.getState().view === "error", "红果恢复预算耗尽后展示独立错误页");
+
+  failHongguoInit = true;
+  await hg.api.playEpisode(1);
+  await wait(() => hg.api.getState().view === "error", "首片失败后停止重连");
+  const alternative = hgContext.root.querySelector(".hg-error-actions .primary");
+  assert(hgContext.root.textContent.includes("模拟首片失败") && alternative.textContent === "用代理重试",
+    "首片失败保留后台原因，允许切换线路");
+  failHongguoInit = false;
+  alternative.click();
+  await wait(() => hgContext.root.querySelector("video")?.readyState >= 2, "经代理重试首帧");
+  assert(hg.api.getState().diagnostics.route === "proxy" && !hgContext.root.querySelector(".hg-playback-status .hg-spinner"),
+    "换线路重试且不叠加第二个转圈");
+  hg.api.clearVideo();
 
   hongguoHomeMode = "fail";
   const failedHomeContext = context("hongguo");

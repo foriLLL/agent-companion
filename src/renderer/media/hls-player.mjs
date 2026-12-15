@@ -240,6 +240,7 @@ export function createHlsPlayer(scope, ui) {
     rpcMethod = "resource.load",
     buildRpcParams = null,
     playbackId = null,
+    failFastCodes = [],
     isStopping = () => false,
     onManifestParsed = () => {},
     onDiagnostics = () => {},
@@ -421,11 +422,13 @@ export function createHlsPlayer(scope, ui) {
 
           // 本地代理或 RPC 报告了重试无用的配置问题（如缺 libplacebo / FFmpeg 不可用）：
           // 立刻终止 hls.js 内部重试并把原始可读原因直接呈给用户，不回退、不覆盖成笼统文案。
-          if (backendError && TERMINAL_BACKEND_CODES.has(backendError.code)) {
+          // 调用方能重建取流会话时，直接交给它处理已失败的进程，避免反复请求同一份失败的 init。
+          const terminal = TERMINAL_BACKEND_CODES.has(backendError?.code);
+          if (backendError && (terminal || failFastCodes.includes(backendError.code))) {
             diagnostics.lastError = backendError.code || data.details || "HLS_FATAL";
             emitDiagnostics();
             try { hls.stopLoad?.(); } catch {}
-            onFailure(rpcError(backendError.code || "HLS_FATAL", backendError.message, false));
+            onFailure(rpcError(backendError.code || "HLS_FATAL", backendError.message, !terminal));
             return;
           }
 

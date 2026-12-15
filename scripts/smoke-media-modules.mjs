@@ -76,6 +76,8 @@ try {
   assert.ok(target, "独立 Chromium target 启动");
   cdp = new CdpConnection(target.webSocketDebuggerUrl, { timeoutMs: 60000 });
   await cdp.connect();
+  // 无头窗口未激活时 Chromium 会更新 activeElement 却不派发 focusout，菜单失焦场景需要前台语义。
+  await cdp.send("Emulation.setFocusEmulationEnabled", { enabled: true });
   // 与注入链路相同：页面请求 .invalid 媒体地址，由 CDP 拦截改写到登记过的本机端口。
   registerMediaInterceptPort(server.address().port);
   assert.equal((await attachMediaIntercept(cdp)).active, true, "CDP 媒体拦截启用");

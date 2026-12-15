@@ -518,6 +518,21 @@ function parseProducedSegments(playlistText) {
   return indices;
 }
 
+// 只改变取流子进程的网络出口。FFmpeg 的 HTTP 和 HTTPS 都读取小写 http_proxy。
+// undefined 保持原有继承行为，null 显式直连，端口只允许本机 HTTP 代理。
+function inputEnvironment(env, port) {
+  if (port === undefined) return undefined;
+  const childEnv = { ...env };
+  for (const key of Object.keys(childEnv)) {
+    if (/^(?:https?|all|no)_proxy$/i.test(key)) delete childEnv[key];
+  }
+  if (port !== null) {
+    if (!Number.isInteger(port) || port < 1 || port > 65535) throw new TypeError("代理端口无效");
+    childEnv.http_proxy = `http://127.0.0.1:${port}`;
+  }
+  return childEnv;
+}
+
 // 按需动态 VOD fMP4-HLS 会话（Jellyfin / Stremio 范式）：
 // - 已知片长时立刻生成完整虚拟 VOD .m3u8（原生进度条秒出总时长，字幕时间戳天然对齐）；
 // - FFmpeg 强制 3s Closed GOP 输出独立 fMP4 分片（init.mp4 + seg_N.m4s），temp_file 原子落盘；
@@ -528,6 +543,7 @@ export class LocalHlsSession {
     readRange = null,
     openRangeStream = null,
     inputUrl = null,
+    inputProxyPort = undefined,
     decryptionKey = null,
     mediaSource,
     durationSeconds = null,
@@ -566,6 +582,7 @@ export class LocalHlsSession {
     this.subtitleTrack = subtitleTrack;
     this.subtitleData = subtitleData;
     this.directInputUrl = inputUrl;
+    this.inputEnv = inputUrl ? inputEnvironment(env, inputProxyPort) : undefined;
     this.decryptionKey = decryptionKey || null;
     this.maxHeight = maxHeight;
     this.segmentSeconds = Number.isFinite(Number(segmentSeconds)) && Number(segmentSeconds) > 0
@@ -851,6 +868,7 @@ export class LocalHlsSession {
 
     const child = this.spawnImpl(this.ffmpegPath, args, {
       cwd: runDir,
+      ...(this.inputEnv && { env: this.inputEnv }),
       stdio: ["ignore", "ignore", "pipe"],
       windowsHide: true
     });
