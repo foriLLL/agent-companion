@@ -541,10 +541,12 @@ test("errorPayload：只认白名单错误码；消息去掉路径与 SQL；候�
       { threadId: T2, name: "看 /Users/x/secret/repo 的问题", archived: true }
     ]
   }));
+  // 候选项名字里有路径迹象：整个字段隐藏（带空格的路径在哪里结束无从判断，局部替换可能漏掉后半段，Stage 2 终审 P1-17）。
   assert.deepEqual(ambiguous, { code: "AMBIGUOUS_TASK", message: "匹配到 2 个任务", revision: 3, candidates: [
-    { threadId: T1, name: "a", archived: false }, { threadId: T2, name: "看 <path> 的问题", archived: true }
+    { threadId: T1, name: "a", archived: false }, { threadId: T2, name: "<redacted>", archived: true }
   ] });
-  assert.equal(redactMessage("读取 C:\\Users\\me\\AppData\\x.db 失败"), "读取 <path> 失败");
+  // 没有成对符号括起来的路径：从路径开头起到末尾全部去掉。
+  assert.equal(redactMessage("读取 C:\\Users\\me\\AppData\\x.db 失败"), "读取 <path>");
   assert.equal(redactMessage("颜色 0-7，进度 1/2"), "颜色 0-7，进度 1/2", "单段斜杠不是路径");
   // 消息里有路径迹象时整条换成按错误码写死的安全模板（Stage 2 CR P1-17），不做局部替换。
   assert.match(errorPayload(Object.assign(new Error("坏了 /a/b/c"), { code: "SKILL_TARGET_UNSAFE" }), { codes: ["SKILL_TARGET_UNSAFE"] }).message, /^Skill 目标目录不安全/);
@@ -571,10 +573,10 @@ test("errorPayload / redactMessage：含空格、引号、Windows 盘符与 UNC 
       for (const word of leaks) assert.ok(!payload.message.includes(word), `${code}：${payload.message} 泄露 ${word}`);
     }
   }
-  // 候选项名字用局部替换：路径整段（含空格、引号里的空格）换成 <path>。
-  assert.equal(redactMessage("看 /Users/Foo Bar/settings.json 的问题"), "看 <path> 的问题");
+  // redactMessage：成对符号括起来的路径整段（含空格）换成 <path>；其余路径从开头起到末尾全部去掉，绝不留下后半段。
+  assert.equal(redactMessage("看 /Users/Foo Bar/settings.json 的问题"), "看 <path>");
   assert.equal(redactMessage("看 \"C:\\Program Files\\App\\x.db\" 的问题"), "看 \"<path>\" 的问题");
-  assert.equal(redactMessage("看 C:\\Users\\me\\x.db 的问题"), "看 <path> 的问题");
+  assert.equal(redactMessage("看 C:\\Users\\me\\x.db 的问题"), "看 <path>");
   // 没有路径迹象的消息原样保留（含单段斜杠）。
   assert.equal(errorPayload(Object.assign(new Error("颜色必须是 0–7，进度 1/2"), { code: "INVALID_ARGUMENT" })).message, "颜色必须是 0–7，进度 1/2");
   assert.equal(errorPayload(Object.assign(new Error("看板已更新到 revision 5，请重新读取后再修改"), { code: "REVISION_CONFLICT" })).message, "看板已更新到 revision 5，请重新读取后再修改");

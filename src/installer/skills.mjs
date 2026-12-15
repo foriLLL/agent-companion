@@ -35,6 +35,12 @@ export const CLI_ENTRY_NAME = "agent-companion";
 const sha256 = (data) => createHash("sha256").update(data).digest("hex");
 const corruptManifest = (reason) => Object.assign(new Error(`Skill 安装清单无法识别（${reason}），已拒绝改写`), { code: "SKILLS_MANIFEST_CORRUPT" });
 const unsafeTarget = (path, reason) => Object.assign(new Error(`Skill 目标 ${path} ${reason}，已拒绝写入`), { code: "SKILL_TARGET_UNSAFE", path });
+// 受管 CLI 入口删不掉 / 撤不回（EBUSY、EPERM …）：受管登记保留，显式报告（消息不含路径，原因放在 cause / reason）。
+const entryFailure = (error, cause = error) => Object.assign(new Error("受管 CLI 入口没能删除或恢复，登记已保留"), {
+  code: "SKILL_ENTRY_FAILED", reason: typeof error?.code === "string" ? error.code : null, cause
+});
+// 文件已经不在：删除的目的已经达到。
+const unlinkIfPresent = (path) => unlink(path).catch((error) => { if (error?.code !== "ENOENT") throw error; });
 
 export function skillsManifestPath(dataDir) {
   return join(dataDir, "skills", "installed.json");
@@ -424,10 +430,17 @@ export function createSkillInstaller({
     manifest.entry = { path: entryPath, hash: wanted };
     try { await persist(); }
     catch (error) {
-      if (previousContent) await writeAtomic(entryPath, previousContent, 0o755).catch(() => {});
-      else {
-        await unlink(entryPath).catch(() => {});
-        if (!binExisted) await rmdir(dirname(entryPath)).catch(() => {});
+      try {
+        if (previousContent) await writeAtomic(entryPath, previousContent, 0o755);
+        else {
+          await unlinkIfPresent(entryPath);
+          // bin/ 里还有别的文件（ENOTEMPTY）时留着目录，不影响一致性。
+          if (!binExisted) await rmdir(dirname(entryPath)).catch(() => {});
+        }
+      } catch (rollbackError) {
+        // 入口撤不回去：磁盘上是这次写的新入口，内存里的清单保留新的受管登记（事务收尾时再尝试落盘），
+        // 绝不让它变成没记账、下次被当成外来文件跳过的入口；显式报告失败。
+        throw entryFailure(rollbackError, error);
       }
       if (previousEntry) manifest.entry = previousEntry;
       else delete manifest.entry;
@@ -441,15 +454,23 @@ export function createSkillInstaller({
     const state = await cliEntryStatus(manifest);
     const ours = state.exists && state.hash === manifest.entry.hash;
     const content = ours ? await readFile(entryPath) : null;
-    if (ours) await unlink(entryPath).catch(() => {});
+    // 删不掉（EBUSY、EPERM …）：入口还在磁盘上，受管登记原样保留（之后卸载 / 安装时再处理），显式报告失败。
+    if (ours) {
+      try { await unlinkIfPresent(entryPath); }
+      catch (error) { throw entryFailure(error); }
+    }
     const action = state.exists && !ours ? "kept-modified" : "removed";
     const previousEntry = { ...manifest.entry };
     delete manifest.entry;
     try { await persist(); }
     catch (error) {
-      // 清单还记着入口：把删掉的入口放回去，磁盘与清单一致。
-      if (content) await writeAtomic(entryPath, content, 0o755).catch(() => {});
+      // 清单还记着入口：把删掉的入口放回去，磁盘与清单一致。放不回去时登记仍保留（下次安装按「入口缺失」重新生成，
+      // 卸载按「已删除」撤登记），并显式报告。
       manifest.entry = previousEntry;
+      if (content) {
+        try { await writeAtomic(entryPath, content, 0o755); }
+        catch (restoreError) { throw entryFailure(restoreError, error); }
+      }
       throw error;
     }
     await rmdir(dirname(entryPath)).catch(() => {});

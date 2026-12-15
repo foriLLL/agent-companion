@@ -440,3 +440,59 @@ test("T3 Provider 停用后卸载：确认不了受管目录时不删文件、�
   await assert.rejects(stat(skillFile), { code: "ENOENT" });
   assert.deepEqual(JSON.parse(await readFile(manifestFile, "utf8")).installs, []);
 });
+
+// ---- Stage 2 终审 P1-16：入口删不掉 / 撤不回时不吞错 ----
+
+async function withUnlinkFailure(t, shouldFail) {
+  const { createRequire, syncBuiltinESMExports } = await import("node:module");
+  const fsp = createRequire(import.meta.url)("node:fs/promises");
+  const original = fsp.unlink;
+  fsp.unlink = function patched(path, ...rest) {
+    if (shouldFail(String(path))) return Promise.reject(Object.assign(new Error(`EBUSY: resource busy or locked, unlink '${path}'`), { code: "EBUSY", path: String(path) }));
+    return original.call(this, path, ...rest);
+  };
+  syncBuiltinESMExports();
+  t.after(() => { fsp.unlink = original; syncBuiltinESMExports(); });
+}
+
+test("卸载最后一个安装时 CLI 入口删不掉（EBUSY）：受管登记保留，显式报 SKILL_ENTRY_FAILED；之后照常删除", { skip: process.platform === "win32" && "POSIX 入口脚本" }, async (t) => {
+  const { installer, dataDir } = await fixture(t, { env: { PATH: "/usr/bin:/bin" } });
+  const entry = join(dataDir, "bin", "agent-companion");
+  await installer().install({ hosts: ["codex"] });
+  let busy = true;
+  await withUnlinkFailure(t, (path) => busy && path === entry);
+  await assert.rejects(installer().uninstall({ hosts: ["codex"] }), (error) => error.code === "SKILL_ENTRY_FAILED" && error.reason === "EBUSY");
+  await stat(entry);
+  const manifest = JSON.parse(await readFile(join(dataDir, "skills", "installed.json"), "utf8"));
+  assert.ok(manifest.entry, "入口还在：受管登记保留，不会变成没记账的外来文件");
+  assert.deepEqual(manifest.installs, [], "Skill 本身的卸载照常记账");
+  busy = false;
+  const retried = await installer().uninstall({ hosts: ["codex"] });
+  assert.equal(retried.cli.action, "removed", "占用解除后再卸载照常删除");
+  await assert.rejects(stat(entry), { code: "ENOENT" });
+});
+
+test("安装时入口写好、清单写不进去、入口又撤不回去：内存里保留新的受管登记并显式报错，不吞掉回滚失败", { skip: process.platform === "win32" && "POSIX 入口脚本" }, async (t) => {
+  const { installer, dataDir } = await fixture(t, { env: { PATH: "/usr/bin:/bin" } });
+  const entry = join(dataDir, "bin", "agent-companion");
+  let failures = 0;
+  const failOnce = { beforePersist: ({ manifest }) => {
+    if (manifest.entry && failures === 0) { failures += 1; throw Object.assign(new Error("磁盘满了"), { code: "ENOSPC" }); }
+  } };
+  await withUnlinkFailure(t, (path) => path === entry);
+  await assert.rejects(installer({ testHooks: failOnce }).install({ hosts: ["codex"] }), { code: "SKILL_ENTRY_FAILED" });
+  await stat(entry);
+  // 事务收尾时再落盘一次（这次成功）：磁盘上的入口有登记，下次不会被当成外来文件跳过。
+  const manifest = JSON.parse(await readFile(join(dataDir, "skills", "installed.json"), "utf8"));
+  assert.ok(manifest.entry, "撤不回的入口仍有受管登记");
+  assert.equal((await installer().sync()).cli.action, "unchanged");
+});
+
+test("skills 命令：SKILL_ENTRY_FAILED 用写死的安全模板输出，不带路径", async () => {
+  const { errorPayload } = await import("../src/commands/cli-errors.mjs");
+  const error = Object.assign(new Error("受管 CLI 入口没能删除或恢复，登记已保留"), { code: "SKILL_ENTRY_FAILED", reason: "EBUSY", cause: new Error("EBUSY /Users/Foo Bar/x") });
+  const payload = errorPayload(error, { codes: ["SKILL_ENTRY_FAILED"] });
+  assert.equal(payload.code, "SKILL_ENTRY_FAILED");
+  assert.match(payload.message, /^受管 CLI 入口没能删除或恢复/);
+  assert.ok(!payload.message.includes("/"));
+});
