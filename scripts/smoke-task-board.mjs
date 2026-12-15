@@ -144,7 +144,8 @@ try {
 
     // 内存版看板服务，语义与 cards/tasks/service.mjs 一致。
     globalThis.rpcCalls = [];
-    let revision = 0, tasks = [];
+    let revision = 0, tasks = [], undoSerial = 0;
+    const trash = new Map();
     const statusOf = globalThis.statusOf = { [ids.a24]: 'running', [ids.bHidden]: 'asking', [ids.s1]: 'interrupted' };
     const ageOf = { [ids.a24]: 40e3, [ids.bHidden]: 2 * 3600e3, [ids.s1]: 3 * 86400e3, [ids.a10]: 25 * 60e3 };
     const started = Date.now();
@@ -155,19 +156,30 @@ try {
     // 长轮询：sig 没变就挂起，变了（或超时）再返回。
     let wake = null;
     globalThis.bump = () => { wake?.(); };
-    const view = () => ({ revision, tasks: tasks.map((task) => {
+    // 视图字段与 TaskBoardController 一致：结构化 activity、TaskPlan、hostStatus 与看板归档分开（archivePending）。
+    const view = () => ({ revision, tasks: tasks.filter((task) => !task.archivedAt).map((task) => {
       const updatedAt = started - (ageOf[task.threadId] ?? 6 * 60e3);
       const status = statusOf[task.threadId] ?? 'idle';
-      return { ...task, name: task.customName ?? task.suggestedName ?? '未命名会话', status, updatedAt, turnAt: updatedAt, unread: status !== 'running' && updatedAt > task.seenAt,
-        activity: status === 'running' ? activityOf[task.threadId] ?? '思考中' : null, summary: summaryOf[task.threadId] ?? null, plan: planOf[task.threadId] ?? null };
-    }), sig: String(revision) + ':' + JSON.stringify(activityOf) + JSON.stringify(planOf) + JSON.stringify(statusOf) + tasks.map((task) => task.seenAt).join() });
+      const label = activityOf[task.threadId] ?? '思考中';
+      return { ...task, name: task.customName ?? task.suggestedName ?? '未命名会话', status, hostStatus: status, updatedAt, turnAt: updatedAt,
+        unread: status !== 'running' && updatedAt > task.seenAt, archived: false, archivePending: status === 'archived' && !task.keepArchived,
+        activity: status === 'running' ? { kind: label === '思考中' ? 'thinking' : 'tool', label } : null,
+        summary: summaryOf[task.threadId] ?? null, plan: planOf[task.threadId] ? { source: 'tool', ...planOf[task.threadId] } : null };
+    }), archivedCount: tasks.filter((task) => task.archivedAt).length,
+    sig: String(revision) + ':' + JSON.stringify(activityOf) + JSON.stringify(planOf) + JSON.stringify(statusOf) + tasks.map((task) => task.seenAt).join() });
     const pick = () => { const used = new Array(8).fill(0); for (const task of tasks) used[task.color] += 1; return used.indexOf(Math.min(...used)); };
     const methods = {
       list: () => view(),
       add: ({ threadId, title, projectId, seenAt }) => { if (!tasks.some((task) => task.threadId === threadId)) { tasks = [{ threadId, suggestedName: title, customName: null, color: pick(), projectId: projectId ?? null, addedAt: Date.now(), seenAt: seenAt ?? Date.now() }, ...tasks]; revision += 1; } return view(); },
       rename: ({ threadId, name }) => { const task = tasks.find((item) => item.threadId === threadId); task.customName = name; revision += 1; return view(); },
-      remove: ({ threadId }) => { const index = tasks.findIndex((task) => task.threadId === threadId); const removed = { task: tasks[index], index }; tasks = tasks.toSpliced(index, 1); revision += 1; return { ...view(), removed }; },
-      restore: ({ task, index }) => { tasks = tasks.toSpliced(index, 0, task); revision += 1; return view(); },
+      remove: ({ threadId }) => { const index = tasks.findIndex((task) => task.threadId === threadId); const token = 'undo' + (++undoSerial); const removed = { task: tasks[index], index, token };
+        trash.set(token, removed); tasks = tasks.toSpliced(index, 1); revision += 1; return { ...view(), removed }; },
+      restore: ({ token }) => { const { task, index } = trash.get(token); trash.delete(token); tasks = tasks.toSpliced(index, 0, task); revision += 1; return view(); },
+      // 归档策略：宿主已归档的任务移进看板归档（可恢复），撤销时 unarchive 放回并记下 keepArchived。
+      reconcile: () => { const archived = tasks.filter((task) => !task.archivedAt && !task.keepArchived && statusOf[task.threadId] === 'archived').map((task) => task.threadId);
+        for (const task of tasks) if (archived.includes(task.threadId)) task.archivedAt = Date.now();
+        if (archived.length) revision += 1; return { ...view(), archived }; },
+      unarchive: ({ threadId }) => { const task = tasks.find((item) => item.threadId === threadId); task.archivedAt = null; task.keepArchived = true; revision += 1; return view(); },
       recolor: ({ threadId, color }) => { tasks.find((task) => task.threadId === threadId).color = color; revision += 1; return view(); },
       seen: ({ threadId, at }) => { const task = tasks.find((item) => item.threadId === threadId); if (task.seenAt < at) { task.seenAt = at; revision += 1; } return view(); },
       open: () => ({ opened: true }),
@@ -204,8 +216,8 @@ try {
         // 计划：第 1 步在上一个回合做完，第 2 步跨回合，第 3 步正在做。
         const summary = planOf[threadId];
         const timings = [[t2 + 5 * s, t2 + 60 * s], [t2 + 60 * s, t3 + 20 * s], [t3 + 20 * s, null], [null, null]];
-        const plan = summary ? { createdAt: t2 + 5 * s, updatedAt: t3 + 20 * s, explanation: '样式已改完，正在跑冒烟确认',
-          steps: summary.steps.map((step, index) => ({ ...step, start: timings[index][0], end: timings[index][1] })) } : null;
+        const plan = summary ? { ...summary, source: 'tool', startedAt: t2 + 5 * s, updatedAt: t3 + 20 * s, explanation: '样式已改完，正在跑冒烟确认',
+          steps: summary.steps.map((step, index) => ({ ...step, ...(timings[index][0] ? { startedAt: timings[index][0] } : {}), ...(timings[index][1] ? { endedAt: timings[index][1] } : {}) })) } : null;
         const data = { threadId, model: 'gpt-5.6-sol', contextWindow: 258400, turns, updatedAt: now, plan };
         return { ...data, sig: 'trace-' + threadId + (globalThis.traceRevision ?? ''), now };
       },
@@ -464,13 +476,13 @@ try {
   // 没列计划：计划区退回本回合的进度说明。
   assert.deepEqual(await evaluate(`[...card.querySelectorAll('.plan[data-inferred] .plan-text')].map((node) => node.textContent)`),
     ["先跑一遍冒烟，看看现在的状态", "冒烟脚本在跑，等结果出来再决定改哪里"], "没列计划时按进度说明推断");
-  // Codex 列了计划：条目第二行换成正在做的那一步，下面一条按步分格的进度条。
-  await evaluate(`planOf[ids.a24] = { total: 4, done: 2, active: 2, steps: [
+  // Codex 列了计划：条目第二行在当前活动后面接上正在做的那一步（两者互不遮挡），下面一条按步分格的进度条。
+  await evaluate(`planOf[ids.a24] = { total: 4, completed: 2, active: 2, steps: [
     { text: '梳理现有看板卡片结构', status: 'completed' }, { text: '改条目样式与配色', status: 'completed' },
     { text: '跑冒烟并截图确认', status: 'in_progress' }, { text: '整理改动说明', status: 'pending' }] }; bump()`);
   await waitFor(`${task("a24")}.querySelector('.progress-count')?.textContent === '2/4'`, "条目显示计划进度");
   assert.deepEqual(await evaluate(`[...${task("a24")}.querySelectorAll('.progress-bar i')].map((cell) => cell.dataset.status)`), ["completed", "completed", "in_progress", "pending"]);
-  await waitFor(`${task("a24")}.querySelector('.meta .label:not(.out)')?.textContent === '跑冒烟并截图确认'`, "第二行显示正在做的那一步");
+  await waitFor(`${task("a24")}.querySelector('.meta .label:not(.out)')?.textContent.endsWith(' · 跑冒烟并截图确认')`, "第二行同时显示当前活动与正在做的那一步");
   assert.equal(await evaluate(`(() => { const row = ${task("a24")}; return row.querySelector('.progress').offsetLeft - row.querySelector('.name').offsetLeft; })()`), 0, "进度条与标题左对齐");
   await screenshot("task-board-6-plan-row.png");
   await pointAt(`${task("a24")}.querySelector('.name')`);

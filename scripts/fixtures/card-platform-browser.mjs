@@ -559,7 +559,7 @@ export async function settingsLayout() {
     const tasks = { ...config.cards.tasks, ...tasksPatch, settings: { ...config.cards.tasks.settings, ...tasksPatch.settings } };
     config = { ...config, ...params.patch, revision: config.revision + 1, cards: { ...config.cards, ...params.patch.cards, tasks } };
     return { config };
-  }, cardSettings: [{ id: "tasks", title: "任务看板", settings: tasksSettings }] });
+  }, cardSettings: [{ id: "tasks", title: "任务看板", settings: tasksSettings }], host: requireRendererHost("codex").descriptor });
   shadow.append(panel.element);
   try {
     await panel.open();
@@ -668,7 +668,7 @@ export async function settingsBundle() {
   try {
     (0, eval)(RENDERER_SOURCE);
     const renderer = globalThis.__AGENT_COMPANION_RENDERER__;
-    const result = renderer.bootstrap({ config, artifactHash: RENDERER_ARTIFACT_HASH, version: "fixture" });
+    const result = renderer.bootstrap({ config, host: "codex", artifactHash: RENDERER_ARTIFACT_HASH, version: "fixture" });
     equal(result.status, "cards-disabled", "bundle disabled 状态");
     const bridge = globalThis.__AGENT_COMPANION__;
     bridge.setOpen(true);
@@ -683,7 +683,7 @@ export async function settingsBundle() {
     await until(() => root.querySelector(".cc-settings").getAttribute("aria-busy") === "false", "bundle 设置读取");
     equal(sent.map(item => item.method), ["companion.update.status", "companion.settings.get", "companion.agent.status", "companion.update.status"], "bundle 平台 RPC");
     assert(sent.every(item => item.cardId === "companion" && Number.isInteger(item.generation)), "bundle 平台 scope");
-    equal(renderer.bootstrap({ config: { ...config, revision: 4 }, artifactHash: RENDERER_ARTIFACT_HASH }).status, "already-mounted", "重复 bundle 不重建入口");
+    equal(renderer.bootstrap({ config: { ...config, revision: 4 }, host: "codex", artifactHash: RENDERER_ARTIFACT_HASH }).status, "already-mounted", "重复 bundle 不重建入口");
     assert(globalThis.__AGENT_COMPANION__ === bridge, "重复注入替换了 runtime");
     return { artifact: RENDERER_ARTIFACT_HASH.slice(0, 16), disabledMount: true, scopedRpc: sent.length, reusedRuntime: true };
   } finally {

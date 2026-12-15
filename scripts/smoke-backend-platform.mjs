@@ -168,8 +168,9 @@ try {
   verify(cardsRootMatches, `编译后端从可执行文件同级的 cards/ 发现内置卡片${cardsRootMatches ? "" : `（实际：${ready.cardsRoot}）`}`);
   verify(JSON.stringify(ready.cards) === JSON.stringify(catalog.list().map(({ id, source }) => ({ id, source }))) && ready.cardProblems.length === 0,
     "编译后端读到全部内置卡片与用户卡片");
-  verify(JSON.stringify(ready.services) === JSON.stringify(catalog.list().filter(({ source, service }) => source === "builtin" && service).map(({ id }) => id).concat(FIXTURE_ID).sort()),
-    "内置卡片的后台服务从磁盘 import 并登记，启用的用户卡片随之登记");
+  verify(JSON.stringify(ready.importable) === JSON.stringify(catalog.list().filter(({ source, service }) => source === "builtin" && service).map(({ id }) => id).sort()),
+    "内置卡片的后台服务都能从磁盘 import");
+  verify(JSON.stringify(ready.services) === JSON.stringify([FIXTURE_ID]), "后台服务与有效启用集合对称：只登记启用的卡片（内置卡片关闭时不登记）");
   verify(ready.serviceScopes === 0, "仅启用静态夹具卡，媒体服务没有请求 scope");
   await evaluate("globalThis.__AGENT_COMPANION__.setOpen(true)");
   await wait(() => evaluate('Boolean(__find("#agent-companion-root")?.shadowRoot.querySelector("[data-card=fixture-static] .content")?.shadowRoot.querySelector(".fixture-static"))'), "fixture mount");

@@ -44,13 +44,20 @@ await cards.load();
 const { injector, service } = await createInjectionRuntime(Number(portValue), { host: "codex", configStore: store, logger, cards });
 await injector.start();
 const services = () => cards.list().map(({ id }) => id).filter((id) => service.registry.has(id)).sort();
+// 内置卡片的后台服务模块都能从可执行文件同级的 cards/ import（是否登记取决于是否启用）。
+const importable = [];
+for (const card of cards.list().filter((entry) => entry.source === "builtin" && entry.service)) {
+  const module = await cards.importService(card.id);
+  if (typeof module?.createService === "function") importable.push(card.id);
+}
 const watcher = await watchCompanionConfig({
   config: store,
   onChange(next) { counters.watchUpdates += 1; injector.setConfig({ config: next }); },
   onError(error) { errors.push(`watch: ${error.message}`); },
 });
 output({ event: "ready", counters, config: injector.config, compiled: typeof Bun !== "undefined", serviceScopes: service.registry.scopes.size,
-  cardsRoot: cards.roots[0].dir, cards: cards.list().map(({ id, source }) => ({ id, source })), cardProblems: cards.problems, services: services() });
+  cardsRoot: cards.roots[0].dir, cards: cards.list().map(({ id, source }) => ({ id, source })), cardProblems: cards.problems, services: services(),
+  importable: importable.sort() });
 const input = createInterface({ input: process.stdin });
 let stopped = false;
 async function shutdown() {
