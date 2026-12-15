@@ -2,7 +2,7 @@ import { chmod, mkdir, readFile, unlink, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { randomUUID } from "node:crypto";
-import { companionDataDir, replaceFile } from "../../sdk/service.mjs";
+import { companionDataDir, replaceFile, resolveHostStorageSuffix } from "../../sdk/service.mjs";
 
 const FILE_LIMIT = 1024 * 1024;
 // 默认会话 id 形状：支持 UUID 以及含 `:` / `%` / `_` / `.` 的长子代理线程 ID，拒绝空白与路径穿越。
@@ -18,23 +18,13 @@ export const MAX_RECENT = 100;
 export const NAME_LIMIT = 120;
 export const COLOR_COUNT = 8;
 
-// 每个宿主一份看板：主宿主由 descriptor 提供空后缀沿用原文件名，其它宿主使用 `-<hostId>`。
-function resolveHostSuffix(hostOrSuffix) {
-  if (!hostOrSuffix) return "";
-  if (typeof hostOrSuffix === "object") {
-    if (typeof hostOrSuffix.storageSuffix === "string") return hostOrSuffix.storageSuffix;
-    return hostOrSuffix.id ? `-${hostOrSuffix.id}` : "";
-  }
-  const value = String(hostOrSuffix);
-  return value.startsWith("-") ? value : `-${value}`;
-}
-
+// 每个宿主一份看板：优先读取宿主描述符提供的 storageSuffix，兼容旧字符串调用方。
 export function defaultTaskBoardPath(home = homedir(), host = "") {
-  return join(companionDataDir(home), `task-board${resolveHostSuffix(host)}.json`);
+  return join(companionDataDir(home), `task-board${resolveHostStorageSuffix(host)}.json`);
 }
 
 export function defaultTaskRecentPath(home = homedir(), host = "") {
-  return join(companionDataDir(home), `task-recent${resolveHostSuffix(host)}.json`);
+  return join(companionDataDir(home), `task-recent${resolveHostStorageSuffix(host)}.json`);
 }
 
 // 数据目录下 0600 原子写：先写同目录临时文件再替换，失败时删掉临时文件。

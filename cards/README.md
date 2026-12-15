@@ -86,7 +86,8 @@ manifest：
 | `lifecycle` | `hidden`: `retain`（收起时保留）\| `suspend`（收起时暂停经 `ctx.effects` 登记的计时器）；`start`: `immediate` \| `first-visible` |
 | `state` | 存档范围 `scope`: `target`（每个窗口）\| `session` \| `global`（页面只读，只能由后台服务写）；`version`（正整数） |
 | `capabilities` | 用到的平台能力：`storage`、`rpc`、`threads`、`overlay`、`attention`、`host` |
-| `hosts` | 可选：只在某些宿主出现（`codex`、`antigravity`），缺省为全部 |
+| `hosts` | 可选：只在某些宿主出现（如 `codex`、`antigravity`、`t3-code` 等合法宿主 id），缺省为全部 |
+| `requires` | 可选：卡片依赖的宿主能力列表（如 `sessions`、`quota`、`proxyLaunch`、`placement`、`planHint`、`autoRelaunch`、`sidebarThreads`、`deepLinkOpen`），宿主不具备其中任一能力时自动过滤 |
 
 未知字段会被拒绝。界面 `ctx`、存档、设置项与 RPC 的完整约定见仓库 [AGENTS.md](../AGENTS.md) 的「新增卡片」一节。
 
@@ -128,11 +129,14 @@ npm 依赖一起打成一个 IIFE；平台注入时用自己的函数接住 `__c
 |---|---|
 | `apiVersion` | 平台接口版本 |
 | `card` | `id`、`version`、卡片目录 `dir`、本卡专用的数据目录 `dataDir`（`card-data/<id>`，`cards remove --purge` 时删除） |
-| `host` / `logger` | 当前宿主 id（`codex` / `antigravity`）；日志 |
+| `host` / `logger` | 当前宿主 id 字符串（如 `codex` / `antigravity` / `t3-code`，保持 API v1 兼容）；日志 |
+| `hostInfo` | 当前宿主描述符对象：`{ id, displayName, capabilities, storageSuffix }`，新卡片推荐读取该字段做能力判断 |
 | `config.load()` | 读取完整配置（只读） |
-| `sessions` | 宿主的会话数据源（任务看板用） |
-| `codex` | 本机 Codex 的集成：代理检测、带代理的子进程环境、全局指令里的计划提示 |
-| `app` | 当前宿主应用控制：`inspectProxy()` 检测代理启动状态、`restartWithProxy({ proxyPort? })` 开启全局「通过代理启动」并正常退出重开宿主（破坏性操作，仅正常退出不强杀） |
+| `sessions` | 宿主的会话数据源（需宿主支持 `sessions` 能力，任务看板用） |
+| `planHint` | 宿主计划提示写入接口（需宿主支持 `planHint` 能力）：`create(options)` |
+| `quota` | 宿主额度服务工厂（需宿主支持 `quota` 能力）：`create(options)` |
+| `codex` | 仅在 Codex 宿主下保留的 v1 兼容层：代理检测、带代理的子进程环境、全局指令里的计划提示（新卡片请优先使用 `app` / `planHint`） |
+| `app` | 当前宿主应用控制（需宿主支持 `proxyLaunch` 能力）：`inspectProxy()`、`restartWithProxy({ proxyPort? })`、`launchEnvironment(proxyPort, env)`（破坏性操作仅正常退出，绝不强杀） |
 | `media.interceptor` | CDP 媒体拦截的端口登记表（播放类卡片用） |
 
 服务由后台进程从卡片目录直接 import，只能引入自己目录里的文件和 `node:` 内置模块；需要 npm 依赖时自己先打包成

@@ -5,5 +5,9 @@
 export { rpcError } from "../src/platform/services/errors.mjs";
 export { replaceFile } from "../src/platform/replace-file.mjs";
 export { withFileLock } from "../src/platform/file-lock.mjs";
-export { searchPathCandidates, isPathInside, companionDataDir, legacyCompanionDataDir } from "../src/platform/paths.mjs";
+export { searchPathCandidates, isPathInside, companionDataDir, legacyCompanionDataDir, resolveHostStorageSuffix } from "../src/platform/paths.mjs";
 export { createSecretStore, SecretStoreError } from "../src/platform/secret-store.mjs";
+export {
+  CACHE_MS, MIN_REFRESH_MS, codexCliCandidates, resolveCodexCli, readCodexRateLimits,
+  planLabel, normalizeCodexRateLimits, createCodexUsageService
+} from "../src/platform/usage/codex-usage.mjs";

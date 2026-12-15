@@ -25,17 +25,20 @@ function rejectParams(params) {
 
 /**
  * 当前宿主应用是否经本机代理启动，以及一键以代理重启。
- * 宿主展示名、代理检测与重启都由平台提供（api.host.displayName / api.app）：平台只正常退出宿主，绝不强杀。
+ * 宿主展示名、代理检测与重启都由平台提供（api.hostInfo.displayName / api.app）：平台只正常退出宿主，绝不强杀。
  */
 export function createService({
-  host = null, app, config,
+  host = null, hostInfo = null, app, config,
   inspectProxy = app?.inspectProxy ?? (async () => ({ supported: false })),
   restartWithProxy = app?.restartWithProxy ?? (async () => ({ accepted: false, reason: "unsupported" })),
   loadConfig = config?.load ?? (async () => null),
   probePortImpl = probeLoopbackPort
 } = {}) {
-  const appName = (typeof host === "object" && typeof host?.displayName === "string" && host.displayName)
-    ? host.displayName
+  const info = (hostInfo && typeof hostInfo === "object")
+    ? hostInfo
+    : (typeof host === "object" && host !== null ? host : null);
+  const appName = (typeof info?.displayName === "string" && info.displayName)
+    ? info.displayName
     : "宿主应用";
   return {
     methods: {

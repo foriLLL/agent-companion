@@ -1,4 +1,4 @@
-import { CACHE_MS, MIN_REFRESH_MS, createCodexUsageService, readCodexRateLimits, resolveCodexCli } from "./codex-usage.mjs";
+import { CACHE_MS, MIN_REFRESH_MS, createCodexUsageService, readCodexRateLimits, resolveCodexCli } from "../../sdk/service.mjs";
 
 // Codex 注入版的额度卡片服务。读取与缓存在 codex-usage.mjs（Paseo 插件的共享核心直接用那一层），
 // 这里只加 Codex 版特有的一步：app-server 的请求和 Codex 走同一个出口。

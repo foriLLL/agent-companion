@@ -38,23 +38,27 @@ function wantAutoAdd(config) {
 }
 
 // 宿主能力全部来自平台注入的 api（零宿主名硬编码）：
-// - api.host：{ id, displayName, capabilities, storageSuffix }
+// - api.host：宿主 ID 字符串（v1 兼容）
+// - api.hostInfo：{ id, displayName, capabilities, storageSuffix }
 // - api.sessions：当前宿主的会话数据源（source）、校验函数（isValidId）、打开会话（open）与新会话发现（listRecentUserSessions）
 // - api.planHint：宿主支持 planHint 能力时提供 { create() }
 // 其余参数供测试替换。看板文件按宿主分开，各宿主的任务互不相混。
 export function createService({
-  host = null, sessions, planHint = null, logger = console,
+  host = null, hostInfo = null, sessions, planHint = null, logger = console,
   sessionSource = sessions?.source,
   codexSessions = sessionSource,
   isValidId = typeof sessions?.isValidId === "function" ? sessions.isValidId : isSafeSessionId,
-  taskBoard = new TaskBoardStorage({ path: defaultTaskBoardPath(undefined, host), isValidId }),
-  recentStorage = new TaskRecentStorage({ path: defaultTaskRecentPath(undefined, host), isValidId }),
+  taskBoard = new TaskBoardStorage({ path: defaultTaskBoardPath(undefined, hostInfo ?? host), isValidId }),
+  recentStorage = new TaskRecentStorage({ path: defaultTaskRecentPath(undefined, hostInfo ?? host), isValidId }),
   openThread = sessions?.open ?? unsupportedOpen, autoAddIntervalMs
 } = {}) {
   const source = codexSessions;
   if (!source) throw new TypeError("任务看板需要平台提供会话数据源（api.sessions）");
-  const supportsPlanHint = typeof host === "object" && host !== null
-    ? host.capabilities?.planHint === true
+  const info = (hostInfo && typeof hostInfo === "object")
+    ? hostInfo
+    : (typeof host === "object" && host !== null ? host : null);
+  const supportsPlanHint = info
+    ? info.capabilities?.planHint === true
     : Boolean(planHint);
   let hint = typeof planHint?.set === "function" ? planHint : null;
   let hintApplied = null;

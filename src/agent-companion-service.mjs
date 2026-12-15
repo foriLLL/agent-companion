@@ -69,7 +69,7 @@ export class AgentCompanionService {
         capabilities: hostDescriptor.capabilities,
         ...(hostDescriptor.planHint ? { planHint: hostDescriptor.planHint } : {})
       })
-      : (typeof hostApi?.host === "object" ? hostApi.host : Object.freeze({ id: host, displayName: host, capabilities: Object.freeze({}) }));
+      : (hostApi?.hostInfo ?? (typeof hostApi?.host === "object" ? hostApi.host : Object.freeze({ id: host, displayName: host, capabilities: Object.freeze({}) })));
     this.configStore = configStore;
     this.platform = platform;
     this.logger = logger;

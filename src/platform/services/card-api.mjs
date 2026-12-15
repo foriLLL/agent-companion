@@ -14,10 +14,13 @@ async function unsupportedOpen(displayName) {
 
 /**
  * 一个宿主会话共享的平台能力，按宿主注册表与能力矩阵门控提供，未知宿主直接抛 UNKNOWN_HOST（不再静默回退）：
- * - host：{ id, displayName, capabilities, storageSuffix }
+ * - host：宿主 ID 字符串（兼容 CARD_API_VERSION = 1 及第三方卡片 `api.host === "codex"` 判断）
+ * - hostInfo：{ id, displayName, capabilities, storageSuffix }
  * - sessions（需 capabilities.sessions 或显式 sessionsFactory）：source、isValidId(id)、open(id)、listRecentUserSessions(options)
  * - planHint（需 capabilities.planHint）：{ create(options) }
+ * - quota（需 capabilities.quota）：{ create(options) }
  * - app（需 capabilities.proxyLaunch 或显式 control）：inspectProxy()、restartWithProxy(options)、launchEnvironment(proxyPort, env)
+ * - codex（仅在 Codex 宿主下保留的 v1 兼容层）：inspectProxy、launchEnvironment、createPlanHint
  * - media.interceptor：CDP 媒体拦截端口登记表
  */
 export function createHostApi({
@@ -64,6 +67,14 @@ export function createHostApi({
     ? (proxyPort, env) => adapter.launchEnvironment(proxyPort, env)
     : (_proxyPort, env) => ({ ...(env ?? process.env) });
 
+  const codex = adapter.id === "codex"
+    ? Object.freeze({
+      inspectProxy: inspectDefaultProxy,
+      launchEnvironment,
+      ...(typeof adapter.createPlanHint === "function" ? { createPlanHint: (options) => adapter.createPlanHint(options) } : {})
+    })
+    : undefined;
+
   const media = Object.freeze({
     interceptor: Object.freeze({ register: registerMediaInterceptPort, toUrl: toMediaInterceptUrl })
   });
@@ -85,10 +96,12 @@ export function createHostApi({
   }
 
   return Object.freeze({
-    host: hostInfo,
+    host: adapter.id,
+    hostInfo,
     ...(sessions ? { sessions } : {}),
     ...(planHint ? { planHint } : {}),
     ...(quota ? { quota } : {}),
+    ...(codex ? { codex } : {}),
     ...(app ? { app } : {}),
     media
   });
@@ -97,12 +110,18 @@ export function createHostApi({
 /**
  * 某张卡片的后台服务拿到的运行时接口：createService(api)。
  * - apiVersion、card（id、version、包目录 dir、本卡专用数据目录 dataDir）；
- * - host：{ id, displayName, capabilities, storageSuffix }；logger；config.load()：读取完整配置（只读）；
- * - 按宿主能力门控的 sessions / planHint / app 与 media。
+ * - host：宿主 ID 字符串（v1 兼容）；hostInfo：{ id, displayName, capabilities, storageSuffix }；
+ * - logger；config.load()：读取完整配置（只读）；
+ * - 按宿主能力门控的 sessions / planHint / quota / app / codex（仅 Codex 宿主兼容层）与 media。
  * extras 只用于测试替换内部引擎，不属于公开接口。
  */
 export function createCardApi({ manifest, packageDir = null, hostApi = createHostApi(), logger = console, loadConfig, dataRoot, extras = {} }) {
   const id = manifest.id;
+  const hostId = typeof hostApi.host === "string"
+    ? hostApi.host
+    : (hostApi.hostInfo?.id ?? hostApi.host?.id ?? "codex");
+  const hostInfo = hostApi.hostInfo
+    ?? (typeof hostApi.host === "object" && hostApi.host !== null ? hostApi.host : undefined);
   return Object.freeze({
     ...extras,
     apiVersion: CARD_API_VERSION,
@@ -110,12 +129,14 @@ export function createCardApi({ manifest, packageDir = null, hostApi = createHos
       id, version: manifest.version ?? null, dir: packageDir,
       dataDir: join(dataRoot ?? companionDataDir(), "card-data", id)
     }),
-    host: hostApi.host,
+    host: hostId,
+    ...(hostInfo ? { hostInfo } : {}),
     logger,
     config: Object.freeze({ load: typeof loadConfig === "function" ? () => loadConfig() : async () => null }),
     ...(hostApi.sessions ? { sessions: hostApi.sessions } : {}),
     ...(hostApi.planHint ? { planHint: hostApi.planHint } : {}),
     ...(hostApi.quota ? { quota: hostApi.quota } : {}),
+    ...(hostApi.codex ? { codex: hostApi.codex } : {}),
     ...(hostApi.app ? { app: hostApi.app } : {}),
     media: hostApi.media
   });

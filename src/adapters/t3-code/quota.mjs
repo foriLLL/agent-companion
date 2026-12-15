@@ -7,7 +7,7 @@ import {
   normalizeCodexRateLimits,
   readCodexRateLimits,
   resolveCodexCli
-} from "../../../cards/usage/codex-usage.mjs";
+} from "../../platform/usage/codex-usage.mjs";
 import { defaultT3CodeDataDir } from "./sessions.mjs";
 
 export { CACHE_MS, MIN_REFRESH_MS };

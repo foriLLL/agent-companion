@@ -219,6 +219,7 @@ test("sqlite 只读打不开 WAL 库时退回 immutable 快照读", async () => 
 
 test("看板文件按宿主分开，Codex 沿用原文件名", () => {
   assert.match(defaultTaskBoardPath("/home/me"), /task-board\.json$/);
+  assert.match(defaultTaskBoardPath("/home/me", "codex"), /task-board\.json$/);
   assert.match(defaultTaskBoardPath("/home/me", "antigravity"), /task-board-antigravity\.json$/);
   assert.match(defaultTaskRecentPath("/home/me", "antigravity"), /task-recent-antigravity\.json$/);
 });
@@ -232,10 +233,12 @@ test("Antigravity 宿主的任务服务：不碰 Codex 计划提示，深链打�
     const { createHostApi } = await import("../src/platform/services/card-api.mjs");
     const hostApi = createHostApi({ host: "antigravity", sessionsFactory: () => new Sessions({ dataDir: dir, query: async () => [] }) });
     assert.ok(hostApi.sessions.source instanceof Sessions);
+    assert.equal(hostApi.host, "antigravity");
     assert.equal(hostApi.planHint, undefined, "Antigravity 不具备 planHint 能力");
     let hintCalls = 0;
     const service = createService({
       host: hostApi.host,
+      hostInfo: hostApi.hostInfo,
       taskBoard: new TaskBoardStorage({ path: path.join(dir, "board.json") }),
       recentStorage: new TaskRecentStorage({ path: path.join(dir, "recent.json") }),
       codexSessions: new Sessions({ dataDir: dir, query: async () => [] }),
@@ -248,7 +251,7 @@ test("Antigravity 宿主的任务服务：不碰 Codex 计划提示，深链打�
     assert.equal(added.tasks[0].status, "missing");
     service.dispose();
     // 平台按宿主提供数据源与打开方式：Antigravity 宿主拿到 AntigravitySessions，打开会话给出提示。
-    const fallback = createService({ host: hostApi.host, sessions: hostApi.sessions, taskBoard: new TaskBoardStorage({ path: path.join(dir, "b2.json") }), recentStorage: new TaskRecentStorage({ path: path.join(dir, "r2.json") }) });
+    const fallback = createService({ host: hostApi.host, hostInfo: hostApi.hostInfo, sessions: hostApi.sessions, taskBoard: new TaskBoardStorage({ path: path.join(dir, "b2.json") }), recentStorage: new TaskRecentStorage({ path: path.join(dir, "r2.json") }) });
     await assert.rejects(fallback.methods.open({ threadId: ID }, {}), (error) => error.code === "UNSUPPORTED");
     fallback.dispose();
   } finally { await rm(dir, { recursive: true, force: true }); }

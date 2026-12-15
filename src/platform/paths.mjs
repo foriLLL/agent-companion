@@ -47,3 +47,16 @@ export function searchPathCandidates(names, { platform = process.platform, env =
     .filter(Boolean)
     .flatMap((directory) => names.map((name) => paths.join(directory, name)));
 }
+
+// 解析宿主持久化文件名后缀：优先读取宿主描述符的 storageSuffix；
+// 兼容直接传宿主 ID 字符串的调用方（主宿主 "codex" 返回 "" 沿用默认文件名，其余返回 "-<hostId>"）。
+export function resolveHostStorageSuffix(hostOrSuffix) {
+  if (!hostOrSuffix) return "";
+  if (typeof hostOrSuffix === "object") {
+    if (typeof hostOrSuffix.storageSuffix === "string") return hostOrSuffix.storageSuffix;
+    return hostOrSuffix.id && hostOrSuffix.id !== "codex" ? `-${hostOrSuffix.id}` : "";
+  }
+  const value = String(hostOrSuffix);
+  if (value === "codex") return "";
+  return value.startsWith("-") ? value : `-${value}`;
+}
