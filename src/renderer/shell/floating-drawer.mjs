@@ -117,14 +117,20 @@ export function createFloatingDrawerAdapter({
     const font = custom.font || window.getComputedStyle(document.body)?.fontFamily || "system-ui, -apple-system, sans-serif";
     const radius = custom.radius || "14px";
     const shadow = custom.shadow || `0 0 0 1px ${border}`;
+    const cardSurface = custom.cardSurface || `color-mix(in srgb, ${bg} ${dark ? "94%" : "92%"}, transparent)`;
+    const railSurface = custom.surface || bg;
     if (surface) host.dataset.surface = surface;
     setHostVar("--hg-panel-bg", bg);
     setHostVar("--hg-panel-color", fg);
     setHostVar("--hg-panel-radius", radius);
     setHostVar("--hg-panel-shadow", shadow);
+    setHostVar("--hg-header-bg", "transparent");
+    setHostVar("--hg-header-color", muted);
+    setHostVar("--hg-divider", border);
     setHostVar("--hg-font-family", font);
+    setHostVar("--hg-card-bg", cardSurface);
     setHostVar("--cc-card-bg", bg);
-    setHostVar("--cc-card-surface", `color-mix(in srgb, ${bg} ${dark ? "94%" : "92%"}, transparent)`);
+    setHostVar("--cc-card-surface", cardSurface);
     setHostVar("--cc-card-fg", fg);
     setHostVar("--cc-card-fg-muted", muted);
     setHostVar("--cc-card-border", border);
@@ -133,8 +139,16 @@ export function createFloatingDrawerAdapter({
     setHostVar("--cc-card-shadow", shadow);
     setHostVar("--cc-card-font", font);
     setHostVar("--cc-card-gap", surface === "unified" ? "0px" : "12px");
-    setHostVar("color-scheme", dark ? "dark" : "light");
-    backdrop.style.setProperty("--hg-rail-bg", `color-mix(in srgb, ${bg} ${dark ? "54%" : "48%"}, transparent)`);
+    if (custom.variables && typeof custom.variables === "object") {
+      for (const [name, value] of Object.entries(custom.variables)) {
+        if (typeof value === "string" && value) setHostVar(name, value);
+      }
+    }
+    const scheme = dark ? "dark" : "light";
+    setHostVar("color-scheme", scheme);
+    if (rail.style.colorScheme !== scheme) rail.style.colorScheme = scheme;
+    if (floating.style.colorScheme !== scheme) floating.style.colorScheme = scheme;
+    backdrop.style.setProperty("--hg-rail-bg", `color-mix(in srgb, ${railSurface} ${dark ? "54%" : "48%"}, transparent)`);
     for (const name of ["--hg-panel-bg", "--hg-panel-color", "--hg-panel-radius", "--hg-panel-shadow"]) {
       rail.style.setProperty(name, host.style.getPropertyValue(name));
       floating.style.setProperty(name, host.style.getPropertyValue(name));
@@ -191,6 +205,9 @@ export function createFloatingDrawerAdapter({
   return {
     setOpen,
     isOpen: () => open,
+    syncTheme,
+    syncLayout,
+    elements: Object.freeze({ rail, backdrop, floating }),
     setPlacement(next) {
       placement = next ?? placement;
       syncLayout();

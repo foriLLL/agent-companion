@@ -6,6 +6,9 @@ import { createAntigravityThreads } from "./antigravity/renderer-threads.mjs";
 import { codexDescriptor } from "./codex/descriptor.mjs";
 import { createCodexAdapter } from "./codex/renderer-layout.mjs";
 import { createCodexThreads } from "./codex/renderer-threads.mjs";
+import { t3CodeDescriptor } from "./t3-code/descriptor.mjs";
+import { createT3CodeAdapter } from "./t3-code/renderer-layout.mjs";
+import { createT3CodeThreads } from "./t3-code/renderer-threads.mjs";
 
 /**
  * 渲染端宿主注册表（纯浏览器安全，不含任何 node:* 依赖）。
@@ -83,4 +86,10 @@ registerRendererHost({
   adapterFactory: createAntigravityAdapter,
   threadsFactory: createAntigravityThreads,
   hostApiFactory: createAntigravityHostApi
+});
+
+registerRendererHost({
+  descriptor: t3CodeDescriptor,
+  adapterFactory: createT3CodeAdapter,
+  threadsFactory: createT3CodeThreads
 });

@@ -591,21 +591,37 @@ export async function runAgent(options = {}) {
           ? customFactory(commonOptions)
           : hostAdapter.id === "antigravity"
             ? createAntigravityHost(commonOptions)
-            : createHostSupervisor({
-              hostAdapter,
-              fallbackSnapshot: hostConfig.snapshot ?? hostAdapter.createFallbackSnapshot?.({
-                executable: hostAdapter.resolveExecutable?.({ env: options.env, platform: deps.hostPlatform }),
-                execFileImpl: options.execFileImpl,
-                platform: deps.hostPlatform
-              }),
-              sessionFactory: hostConfig.sessionFactory ?? options.sessionFactory ?? createCodexSession,
-              buildSessionOptions: (entry, currentConfig) => ({
-                port: entry.port, host: hostAdapter.id, configStore: deps.configStore, logger,
-                platform: hostPlatformApi, initialConfig: currentConfig, processRef: {},
-                ...(deps.cards ? { cards: deps.cards } : {})
-              }),
-              ...commonOptions
-            });
+            : (() => {
+              const targetAppPath = hostConfig.appPath ?? hostAdapter.resolveAppPath?.({ env: options.env, platform: deps.hostPlatform });
+              const bridge = hostConfig.nativeBridge !== undefined
+                ? hostConfig.nativeBridge
+                : (!hostConfig.snapshot && hostAdapter.capabilities?.autoRelaunch && (deps.hostPlatform === "darwin" || deps.hostPlatform === "win32") && deps.helperPath && targetAppPath)
+                  ? createNativeBridge({
+                    helperPath: deps.helperPath,
+                    appPath: targetAppPath,
+                    execFileImpl: options.execFileImpl,
+                    spawnImpl: options.spawnImpl,
+                    platform: deps.hostPlatform
+                  })
+                  : null;
+              return createHostSupervisor({
+                hostAdapter,
+                nativeBridge: bridge,
+                useController: Boolean(bridge),
+                fallbackSnapshot: hostConfig.snapshot ?? hostAdapter.createFallbackSnapshot?.({
+                  executable: hostAdapter.resolveExecutable?.({ appPath: targetAppPath, env: options.env, platform: deps.hostPlatform }),
+                  execFileImpl: options.execFileImpl,
+                  platform: deps.hostPlatform
+                }),
+                sessionFactory: hostConfig.sessionFactory ?? options.sessionFactory ?? createCodexSession,
+                buildSessionOptions: (entry, currentConfig) => ({
+                  port: entry.port, host: hostAdapter.id, configStore: deps.configStore, logger,
+                  platform: hostPlatformApi, initialConfig: currentConfig, processRef: {},
+                  ...(deps.cards ? { cards: deps.cards } : {})
+                }),
+                ...commonOptions
+              });
+            })();
         secondaryHosts.set(hostAdapter.id, supervisor);
         await supervisor.start();
       } catch (error) {

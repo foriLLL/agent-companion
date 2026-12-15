@@ -1,0 +1,92 @@
+import { execFile, spawn } from "node:child_process";
+import { setTimeout as sleep } from "node:timers/promises";
+import { promisify } from "node:util";
+import {
+  buildT3CodeLaunchArgs,
+  createT3CodeSnapshot,
+  resolveT3CodeAppPath,
+  resolveT3CodeExecutable
+} from "../adapters/t3-code/index.mjs";
+import { buildCodexLaunchEnvironment, buildProxyLaunchEnv, configuredProxyPort, reserveLoopbackPort } from "../launcher.mjs";
+
+const execFileAsync = promisify(execFile);
+
+const WINDOWS_GRACEFUL_CLOSE_SCRIPT = [
+  "$targetPid = [int]$env:AGENT_COMPANION_CLOSE_PID",
+  "$proc = Get-Process -Id $targetPid -ErrorAction SilentlyContinue",
+  "if ($proc) { [void]$proc.CloseMainWindow() }"
+].join("; ");
+
+/**
+ * 以本机随机调试端口打开 T3 Code，后台服务看到后自动注入卡片。
+ * - 已经带本机调试端口在运行：什么都不做；
+ * - 在运行但没带端口（或端口开在非本机地址）：默认不动，restart 时先正常退出（绝不强杀）再打开；
+ * - 设置里开了「通过代理启动」时同样带上本机代理：--proxy-server 与 HTTP(S)_PROXY。
+ */
+export async function openT3Code({
+  restart = false,
+  appPath,
+  executable,
+  snapshot,
+  reservePort = reserveLoopbackPort,
+  configStore = null,
+  execFileImpl = execFileAsync,
+  spawnImpl = spawn,
+  sleepImpl = (ms) => sleep(ms),
+  quitTimeoutMs = 20_000,
+  pollMs = 300,
+  platform = process.platform,
+  env = process.env,
+  logger = console
+} = {}) {
+  if (platform !== "darwin" && platform !== "win32") {
+    throw Object.assign(new Error("目前只支持 macOS 和 Windows 版 T3 Code"), { code: "UNSUPPORTED" });
+  }
+  const targetApp = appPath ?? resolveT3CodeAppPath({ env, platform });
+  const targetExecutable = executable ?? resolveT3CodeExecutable({ appPath: targetApp, env, platform });
+  const readSnapshot = snapshot ?? createT3CodeSnapshot({ executable: targetExecutable, execFileImpl, platform });
+
+  const apps = await readSnapshot();
+  const ready = apps.find((app) => app.port !== null && app.loopback);
+  if (ready) return { launched: false, reason: "already-running", pid: ready.pid, port: ready.port };
+  if (apps.length) {
+    if (!restart) return { launched: false, reason: "needs-restart", pid: apps[0].pid };
+    if (platform === "win32") {
+      for (const app of apps) {
+        await execFileImpl("powershell.exe", [
+          "-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", WINDOWS_GRACEFUL_CLOSE_SCRIPT
+        ], {
+          timeout: 10_000,
+          windowsHide: true,
+          env: { ...env, AGENT_COMPANION_CLOSE_PID: String(app.pid) }
+        });
+      }
+    } else {
+      await execFileImpl("/usr/bin/osascript", ["-e", "on run argv\ntell application (item 1 of argv) to quit\nend run", targetApp], { timeout: 10_000 });
+    }
+    const deadline = Date.now() + quitTimeoutMs;
+    while ((await readSnapshot()).length) {
+      if (Date.now() >= deadline) throw Object.assign(new Error("T3 Code 没有退出，请手动退出后再试"), { code: "QUIT_TIMEOUT" });
+      await sleepImpl(pollMs);
+    }
+  }
+  let proxyPort = null;
+  if (configStore) {
+    try { proxyPort = configuredProxyPort(await configStore.loadV2()); }
+    catch (error) { logger?.warn?.(`[agent-companion] 读取代理配置失败，按直连启动 T3 Code：${error?.message ?? error}`); }
+  }
+  const port = await reservePort();
+  const launchArgs = buildT3CodeLaunchArgs(port, proxyPort);
+  if (platform === "win32") {
+    const child = spawnImpl(targetApp, launchArgs, {
+      detached: true,
+      stdio: "ignore",
+      env: buildCodexLaunchEnvironment(proxyPort, env)
+    });
+    child.unref?.();
+  } else {
+    const envArgs = proxyPort === null ? [] : Object.entries(buildProxyLaunchEnv(proxyPort).env).flatMap(([key, value]) => ["--env", `${key}=${value}`]);
+    await execFileImpl("/usr/bin/open", ["-a", targetApp, ...envArgs, "--args", ...launchArgs], { timeout: 10_000 });
+  }
+  return { launched: true, port, restarted: apps.length > 0, ...(proxyPort === null ? {} : { proxyPort }) };
+}
