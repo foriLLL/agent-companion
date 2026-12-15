@@ -261,7 +261,8 @@ test("T3CodeDescriptor 进程过滤与快照：精确排除内嵌 server 子进�
     platform: "darwin",
     execFileImpl: async () => ({ stdout: psOutput, stderr: "" })
   });
-  assert.deepEqual(await snap(), [{ pid: 100, port: 9555, address: "127.0.0.1", loopback: true, proxyPort: 7890 }]);
+  assert.deepEqual((await snap()).instances, [{ pid: 100, key: "100:9555", launchedAt: null, finishedLaunching: true, arguments: null,
+    debugPort: 9555, debugAddress: "127.0.0.1", loopback: true, proxyPort: 7890 }]);
 
   // 路径解析兼容 Nightly / 正式版 / 环境变量覆盖
   assert.equal(resolveT3CodeAppPath({ env: {}, platform: "darwin", exists: (p) => p === DEFAULT_T3_CODE_NIGHTLY_APP }), DEFAULT_T3_CODE_NIGHTLY_APP);

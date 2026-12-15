@@ -8,6 +8,9 @@ import { promisify } from "node:util";
 import { posixOnlyTest as test } from "./helpers/platform.mjs";
 import { getAgentStatus } from "../src/agent/main.mjs";
 import { parseArgs, signAppAdHoc, TARGETS } from "../scripts/build-app.mjs";
+import { codexHostAdapter } from "../src/adapters/codex/index.mjs";
+import { desktopHostStatus } from "../src/adapters/shared/desktop/host-supervisor.mjs";
+import { toDesktopSnapshot } from "../src/adapters/shared/desktop/snapshot.mjs";
 
 const exec = promisify(execFile);
 const root = fileURLToPath(new URL("../", import.meta.url));
@@ -56,7 +59,10 @@ test("Swift 状态解码、路径选择与注册生命周期使用假依赖验�
   t.after(() => rm(temporary, { recursive: true, force: true }));
   const plain = { pid: 42, key: "42:1000", arguments: [] };
   const ours = { ...plain, arguments: ["--remote-debugging-address=127.0.0.1", "--remote-debugging-port=51234", "--proxy-server=http://127.0.0.1:7890"] };
-  const status = overrides => getAgentStatus({ available: true, pid: 24, config: { agent: { autoRelaunch: true } }, nativeHelper: "ok", ...overrides });
+  const status = ({ snapshot, attachment = null, lastEvent = null, available = true, ...overrides }) => getAgentStatus({
+    available, pid: 24, config: { agent: { autoRelaunch: true } }, nativeHelper: "ok", ...overrides,
+    hosts: { codex: desktopHostStatus({ hostAdapter: codexHostAdapter, snapshot: toDesktopSnapshot(snapshot), attachment, available, lastEvent }) }
+  });
   const fixtures = [
     status({ available: false, snapshot: { apps: [] } }),
     status({ snapshot: { apps: [ours] }, attachment: { key: ours.key, port: 51234 }, lastEvent: { event: "attached", at: 1234 } }),

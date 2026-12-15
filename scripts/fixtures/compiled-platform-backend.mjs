@@ -1,6 +1,6 @@
 // 由 smoke-backend-platform 复制到临时目录并将导入根替换为源码快照。
 import { createInterface } from "node:readline";
-import { createEmbyRuntime } from "__SOURCE_ROOT__/src/cli.mjs";
+import { createInjectionRuntime } from "__SOURCE_ROOT__/src/cli.mjs";
 import { CompanionConfig } from "__SOURCE_ROOT__/src/companion-config.mjs";
 import { watchCompanionConfig } from "__SOURCE_ROOT__/src/platform/config/watcher.mjs";
 import { CardCatalog } from "__SOURCE_ROOT__/src/platform/cards/catalog.mjs";
@@ -41,7 +41,7 @@ const store = new CompanionConfig({ path: configPath });
 // 与常驻 agent 相同的卡片目录：缺省位置（编译后为可执行文件同级的 cards/）+ 用户卡片目录。
 const cards = new CardCatalog({ logger });
 await cards.load();
-const { injector, service } = await createEmbyRuntime(Number(portValue), { configStore: store, logger, cards });
+const { injector, service } = await createInjectionRuntime(Number(portValue), { host: "codex", configStore: store, logger, cards });
 await injector.start();
 const services = () => cards.list().map(({ id }) => id).filter((id) => service.registry.has(id)).sort();
 const watcher = await watchCompanionConfig({

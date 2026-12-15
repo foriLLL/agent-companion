@@ -6,7 +6,8 @@ import { join } from "node:path";
 import { findLinuxCodexProcesses, parseLinuxStartTicks } from "../src/platform/processes.mjs";
 import { buildDesktopOverride, buildSystemdUnit, DESKTOP_MARKER, linuxLocations, SYSTEMD_UNIT } from "../src/agent/linux-service.mjs";
 import { installAgent, launcherProgramArguments, uninstallAgent } from "../src/agent/launch-agent.mjs";
-import { createPollingSnapshot, getAgentStatus } from "../src/agent/main.mjs";
+import { createCodexPollingSnapshot as createPollingSnapshot } from "../src/adapters/codex/index.mjs";
+import { getAgentStatus } from "../src/agent/main.mjs";
 import { openCodex } from "../src/agent/open-codex.mjs";
 import { parseArgs } from "../src/cli.mjs";
 import { notifyDesktop } from "../src/daemon.mjs";
@@ -70,8 +71,8 @@ test("/proc：只认主进程，argv 原样保留，启动时间来自 btime + s
 
   const poll = createPollingSnapshot({ executable: EXE, platform: "linux", now: () => 5, findLinuxImpl: (executable) => findLinuxCodexProcesses(executable, fs) });
   const result = await poll();
-  assert.equal(result.apps[0].finishedLaunching, true);
-  assert.equal(result.now, 5);
+  assert.equal(result.instances[0].finishedLaunching, true);
+  assert.equal(result.observedAt, 5);
 });
 
 test("桌面入口覆盖：只替换每个 Exec 的程序，保留 %U、协议与动作参数，去掉 DBusActivatable", () => {

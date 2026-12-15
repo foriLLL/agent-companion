@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { filterCodexTargets, isCodexAppTarget } from "../src/targets.mjs";
+import { filterAntigravityTargets, isAntigravityHubTarget } from "../src/adapters/antigravity/descriptor.mjs";
+import { filterCodexTargets, isCodexAppTarget } from "../src/adapters/codex/descriptor.mjs";
+import { cdpTargetSpec, hostTargets, waitForHostTargets } from "../src/transports/cdp/targets.mjs";
 
 test("只选择带本机调试地址的 app:// 页面 target", () => {
   const targets = filterCodexTargets([
@@ -27,7 +29,6 @@ test("识别 Codex 辅助 app renderer，但不把它当作主界面", () => {
 });
 
 test("Antigravity 只认本机 http(s) 带端口的 Hub 页面", async () => {
-  const { filterAntigravityTargets, hostTargets, isAntigravityHubTarget } = await import("../src/targets.mjs");
   const ws = (id) => `ws://127.0.0.1:9339/devtools/page/${id}`;
   const targets = filterAntigravityTargets([
     { id: "hub", type: "page", url: "https://127.0.0.1:53121/c/5f13e99e-f461-4309-9796-ce99e2b141ef", webSocketDebuggerUrl: ws("hub") },
@@ -40,17 +41,19 @@ test("Antigravity 只认本机 http(s) 带端口的 Hub 页面", async () => {
   ]);
   assert.deepEqual(targets.map((target) => target.id), ["hub", "hub-http"]);
   assert.equal(isAntigravityHubTarget({ type: "page", url: "not a url", webSocketDebuggerUrl: ws("x") }), false);
-  assert.equal(hostTargets().id, "codex");
+  assert.equal(hostTargets("codex").id, "codex");
   assert.equal(hostTargets("antigravity").name, "Antigravity");
   assert.throws(() => hostTargets("vscode"), /未知宿主/);
+  assert.throws(() => hostTargets(), { code: "UNKNOWN_HOST" });
+  // 不提供 CDP 目标匹配的宿主不能走 CDP 传输。
+  assert.throws(() => cdpTargetSpec({ id: "headless", displayName: "Headless" }), { code: "UNSUPPORTED" });
 });
 
 test("等待 target 时按宿主筛选", async () => {
-  const { waitForCodexTargets } = await import("../src/targets.mjs");
   const listTargets = async () => [
     { id: "codex", type: "page", url: "app://-/index.html", webSocketDebuggerUrl: "ws://127.0.0.1:1/devtools/page/codex" },
     { id: "hub", type: "page", url: "https://127.0.0.1:53121/", webSocketDebuggerUrl: "ws://127.0.0.1:1/devtools/page/hub" }
   ];
-  assert.deepEqual((await waitForCodexTargets(1, { listTargets })).map((target) => target.id), ["codex"]);
-  assert.deepEqual((await waitForCodexTargets(1, { listTargets, host: "antigravity" })).map((target) => target.id), ["hub"]);
+  assert.deepEqual((await waitForHostTargets(1, { listTargets, host: "codex" })).map((target) => target.id), ["codex"]);
+  assert.deepEqual((await waitForHostTargets(1, { listTargets, host: "antigravity" })).map((target) => target.id), ["hub"]);
 });

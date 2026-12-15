@@ -8,7 +8,7 @@ import { TaskBoardStorage, TaskRecentStorage, isSafeSessionId } from "../cards/t
 import { mount as mountUsageCard } from "../cards/usage/renderer.mjs";
 import { getHost, registerHost, unregisterHost } from "../src/adapters/index.mjs";
 import { registerRendererHost, unregisterRendererHost } from "../src/adapters/renderer.mjs";
-import { createHostSupervisor } from "../src/core/host-supervisor.mjs";
+import { createHostSupervisor } from "../src/adapters/shared/desktop/host-supervisor.mjs";
 import { validateHostDescriptor } from "../src/core/host-contract.mjs";
 import { CardCatalog } from "../src/platform/cards/catalog.mjs";
 import { matchesHost, validateManifest } from "../src/platform/registry/manifest.mjs";
@@ -187,7 +187,7 @@ test("manifest.requires 校验、任意合法 hosts ID 与按宿主能力过滤"
     isAppTarget: () => true,
     filterMainTargets: (list) => list
   });
-  registerHost({ ...t3Descriptor, descriptor: t3Descriptor });
+  registerHost({ ...t3Descriptor, descriptor: t3Descriptor, createSessions: () => ({}) });
   t.after(() => unregisterHost("t3-code-test"));
 
   const catalog = new CardCatalog({ roots: [{ dir, source: "builtin" }], logger: { warn() {} } });

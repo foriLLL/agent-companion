@@ -6,12 +6,12 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
-import { CdpConnection } from "../src/cdp-connection.mjs";
+import { CdpConnection } from "../src/transports/cdp/connection.mjs";
 import { CodexSessions, threadCreatedAt } from "../src/codex-sessions.mjs";
 import { createService } from "../cards/tasks/service.mjs";
 import { TaskBoardStorage } from "../cards/tasks/task-board-storage.mjs";
 import { reserveLoopbackPort } from "../src/launcher.mjs";
-import { listCdpTargets } from "../src/targets.mjs";
+import { listCdpTargets } from "../src/transports/cdp/targets.mjs";
 
 const run = promisify(execFile);
 const root = dirname(dirname(fileURLToPath(import.meta.url)));

@@ -8,7 +8,7 @@ import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { buildNative } from "./build-native.mjs";
 import { runWindowsNativeSmoke } from "./smoke-native-windows.mjs";
-import { createNativeBridge } from "../src/agent/native-bridge.mjs";
+import { createNativeBridge } from "../src/adapters/shared/desktop/native-bridge.mjs";
 
 const execFileAsync = promisify(execFile);
 const repoRoot = fileURLToPath(new URL("../", import.meta.url));

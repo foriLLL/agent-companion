@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { createEmbyRuntime, createRuntimeShutdown } from "../src/cli.mjs";
+import { createInjectionRuntime, createRuntimeShutdown } from "../src/cli.mjs";
 
 test("CLI 把本地 HLS prelude 和统一 RPC Service 交给 Injector", async () => {
   const service = { handleRpc() {} };
@@ -11,7 +11,8 @@ test("CLI 把本地 HLS prelude 和统一 RPC Service 交给 Injector", async ()
     }
   }
 
-  const runtime = await createEmbyRuntime(56837, {
+  const runtime = await createInjectionRuntime(56837, {
+    host: "codex",
     InjectorClass: FakeInjector,
     loadRuntimeSource: async () => "/* local hls */",
     loadConfig: async () => ({ enabled: true, placement: "standalone", cards: {} }),
@@ -22,7 +23,8 @@ test("CLI 把本地 HLS prelude 和统一 RPC Service 交给 Injector", async ()
   assert.equal(constructorArgs.port, 56837);
   assert.equal(constructorArgs.options.rpcHandler, service);
   assert.equal(constructorArgs.options.runtimePrelude, "/* local hls */");
-  assert.equal(runtime.embyService, service);
+  assert.equal(runtime.service, service);
+  assert.equal(constructorArgs.options.host, "codex");
   assert.equal(runtime.runtimePrelude, "/* local hls */");
 });
 
@@ -30,7 +32,7 @@ test("常驻关闭先等待 Emby 会话停止，再停止 Injector，且可重�
   const calls = [];
   const processRef = { exitCode: 0 };
   const shutdown = createRuntimeShutdown({
-    embyService: {
+    service: {
       async dispose() {
         calls.push("dispose:start");
         await Promise.resolve();
@@ -59,7 +61,7 @@ test("Emby dispose 失败时仍停止 Injector，并通过 exitCode 报错", asy
   const calls = [];
   const processRef = { exitCode: 0 };
   const shutdown = createRuntimeShutdown({
-    embyService: {
+    service: {
       async dispose() {
         calls.push("dispose");
         throw new Error("stop failed");

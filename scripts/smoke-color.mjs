@@ -10,11 +10,11 @@ import { join } from "node:path";
 import { EmbyService, mapEmbyItem, mapMediaSourceOptions, mapSubtitleStreams } from "../cards/emby/emby-service.mjs";
 import { EmbyClient } from "../cards/emby/emby-client.mjs";
 import { EmbyStorage } from "../cards/emby/emby-storage.mjs";
-import { CdpConnection } from "../src/cdp-connection.mjs";
+import { CdpConnection } from "../src/transports/cdp/connection.mjs";
 import { CdpRpcBridge } from "../src/rpc-bridge.mjs";
 import { buildInjectionSource } from "../src/injection.mjs";
 import { reserveLoopbackPort } from "../src/launcher.mjs";
-import { listCdpTargets } from "../src/targets.mjs";
+import { listCdpTargets } from "../src/transports/cdp/targets.mjs";
 import { extractSubtitleWindow } from "../src/platform/media/subtitle-loader.mjs";
 
 const [itemId, ordinalArg = "0", subtitleIndexArg] = process.argv.slice(2);

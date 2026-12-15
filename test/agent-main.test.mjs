@@ -3,7 +3,8 @@ import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
 import { mkdir, readFile, stat, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
-import { acquireAgentLock, AGENT_VERSION, createPollingSnapshot, defaultAgentLockPath, getAgentStatus, readAgentStatus, resolveCodexAppPath, runAgent } from "../src/agent/main.mjs";
+import { createCodexPollingSnapshot as createPollingSnapshot, resolveCodexAppPath } from "../src/adapters/codex/index.mjs";
+import { acquireAgentLock, AGENT_VERSION, defaultAgentLockPath, getAgentStatus, readAgentStatus, runAgent } from "../src/agent/main.mjs";
 import { app, clock, configStore, fakeLockSpawn, flush, logger, nativeBridge, ours, snapshot, stateStore, temporary } from "./helpers/agent.mjs";
 import { assertMode } from "./helpers/permissions.mjs";
 
@@ -80,7 +81,7 @@ test("配置热更新先应用 session，然后改变 autoRelaunch；RPC 重启�
   await flush();
   assert.equal(f.bridge.calls.filter(call => call[0] === "quit").length, 1);
   assert.equal(f.runtimeState.value.lastEvent.event, "quit-refused");
-  assert.deepEqual(await f.instance.requestHostRestart({ reason: "settings" }), { accepted: true });
+  assert.deepEqual(await f.instance.platformFor("codex").requestHostRestart({ reason: "settings" }), { accepted: true });
   await f.timer.advance(300);
   assert.equal(f.bridge.calls.filter(call => call[0] === "quit").at(-1)[1].mode, "user");
 });
@@ -90,12 +91,12 @@ test("pendingLaunch 在 300ms 后主动 snapshot，未完成启动不退出", as
   waiting.finishedLaunching = false;
   const bridge = nativeBridge(snapshot([waiting]));
   const f = await fixture(t, { nativeBridge: bridge });
-  assert.equal(f.instance.controller.pendingLaunch, true);
+  assert.equal(f.instance.hosts.get("codex").controller.pendingLaunch, true);
   assert.ok(f.timer.delays().includes(300));
   bridge.value = snapshot([app()], f.timer.now() + 300);
   await f.timer.advance(300);
   assert.equal(bridge.calls.filter(call => call[0] === "quit").length, 1);
-  assert.equal(f.instance.controller.pendingLaunch, false);
+  assert.equal(f.instance.hosts.get("codex").controller.pendingLaunch, false);
 });
 
 test("助手缺失时每两秒轮询，只 attach ours，不退出/启动普通或 foreign-debug 实例", async t => {
@@ -116,7 +117,7 @@ test("助手缺失时每两秒轮询，只 attach ours，不退出/启动普通�
   await f.timer.advance(2000);
   assert.equal(f.sessions[0].stopped, true);
   assert.equal(f.runtimeState.value.lastEvent.event, "foreign-debug");
-  assert.deepEqual(await f.instance.requestHostRestart({}), { accepted: false, reason: "native-helper-missing" });
+  assert.deepEqual(await f.instance.platformFor("codex").requestHostRestart({}), { accepted: false, reason: "native-helper-missing" });
   assert.equal(f.bridge.calls.length, 0);
 });
 
@@ -190,8 +191,9 @@ test("状态返回 C4 完整形状及 package 版本；离线 status 验证锁�
   const runtimeState = stateStore({ agentPid: 700, startedAt: 1, codexKey: target.key, port: 51234, lastEvent: { event: "reopened", at: 2 } });
   const options = { home, hostPlatform: "darwin", nativeBridge: nativeBridge(snapshot([target])), helperPath: "/fake/helper", configStore: config, runtimeState, isAlive: () => true };
   const actual = await readAgentStatus(options);
-  assert.deepEqual(actual, { available: true, version: AGENT_VERSION, pid: 700, autoRelaunch: true,
-    codex: { running: true, pid: 42, attached: true, port: 51234, proxyPort: 7890 }, lastEvent: { event: "reopened", at: 2 }, nativeHelper: "ok" });
+  assert.deepEqual(actual, { available: true, version: AGENT_VERSION, pid: 700, autoRelaunch: true, nativeHelper: "ok",
+    hosts: { codex: { id: "codex", displayName: "Codex", running: true, pid: 42, attached: true, port: 51234, proxyPort: 7890, lastEvent: { event: "reopened", at: 2 } } },
+    codex: { running: true, pid: 42, attached: true, port: 51234, proxyPort: 7890 }, lastEvent: { event: "reopened", at: 2 } });
   assert.equal((await readAgentStatus({ ...options, isAlive: () => false })).codex.attached, false);
   assert.equal(getAgentStatus({ available: false }).pid, null);
   assert.equal((await readAgentStatus({ ...options, isAlive: () => false })).available, false);
@@ -205,9 +207,10 @@ test("fallback 通过假 ps 核实可执行路径/启动时间，模糊 argv 不
     return { stdout: `42 Wed Oct 28 12:00:00 2026 ${executable} --remote-debugging-address=127.0.0.1 --remote-debugging-port=51234\n43 Wed Oct 28 12:00:01 2026 ${executable} --title='ambiguous value'\n44 Wed Oct 28 12:00:01 2026 ${executable}-helper\n` };
   } });
   const result = await poll();
-  assert.equal(result.apps.length, 2);
-  assert.equal(result.apps[0].key, `42:${Date.parse("Wed Oct 28 12:00:00 2026")}`);
-  assert.equal(result.apps[1].arguments, null);
+  assert.equal(result.instances.length, 2);
+  assert.equal(result.instances[0].key, `42:${Date.parse("Wed Oct 28 12:00:00 2026")}`);
+  assert.equal(result.instances[1].arguments, null);
+  assert.equal(result.observedAt, 1000);
   assert.equal(result.inputIdleMs, 0);
   assert.equal(calls[0][0], "/bin/ps");
   assert.equal(calls[0][2].env.LC_ALL, "C", "lstart 按 C locale 输出，中文系统下也能解析");
@@ -345,15 +348,16 @@ test("Antigravity 宿主只在显式开启时启动：拿到初始配置、跟�
   const created = [];
   const factory = options => {
     const host = { options, started: 0, stopped: 0, configs: [], async start() { host.started += 1; }, async stop() { host.stopped += 1; },
-      async applyConfig(next) { host.configs.push(next); }, isMediaPlaying: async () => false };
+      async applyConfig(next) { host.configs.push(next); }, isMediaPlaying: async () => false,
+      getStatus: () => ({ id: "antigravity", displayName: "Antigravity", attached: false, pid: null, port: null, proxyPort: null, lastEvent: null }) };
     created.push(host);
     return host;
   };
-  const off = await fixture(t, { antigravityHostFactory: factory });
+  const off = await fixture(t, { hostFactories: { antigravity: factory } });
   assert.equal(created.length, 0, "默认不开");
   await off.instance.stop();
 
-  const f = await fixture(t, { antigravity: { intervalMs: 5000 }, antigravityHostFactory: factory });
+  const f = await fixture(t, { hosts: { antigravity: { intervalMs: 5000 } }, hostFactories: { antigravity: factory } });
   assert.equal(created.length, 1);
   const [host] = created;
   assert.equal(host.started, 1);
@@ -426,18 +430,19 @@ test("以代理重启：拒绝时不改写配置；接受后持久化开启并�
   };
   const agyCreated = [];
   const f = await fixture(t, {
-    nativeBridge: bridge, configStore: baseConfig, antigravity: {},
-    antigravityHostFactory: (options) => {
+    nativeBridge: bridge, configStore: baseConfig, hosts: { antigravity: {} },
+    hostFactories: { antigravity: (options) => {
       const host = {
         options, canRestart: true, proxyPort: 7895, attachment: { pid: 88, port: 9339 }, lastEvent: { event: "reopened", at: 1 },
         restarts: [],
         async start() {}, async stop() {}, async applyConfig() {}, isMediaPlaying: async () => false,
         async inspectProxy() { return { supported: true, running: true, proxyPort: null }; },
-        async requestRestart(params) { host.restarts.push(params); return host.nextResult ?? { accepted: true }; }
+        async requestRestart(params) { host.restarts.push(params); return host.nextResult ?? { accepted: true }; },
+        getStatus: () => ({ id: "antigravity", displayName: "Antigravity", attached: true, pid: 88, port: 9339, proxyPort: 7895, lastEvent: host.lastEvent })
       };
       agyCreated.push(host);
       return host;
-    }
+    } }
   });
   // 让 Codex attach 以拿到注入给 session 的 platform 对象。
   bridge.watches[0].onSnapshot(snapshot([ours()], f.timer.now()));

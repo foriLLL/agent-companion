@@ -3,9 +3,9 @@ import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { spawn } from "node:child_process";
-import { CdpConnection } from "../src/cdp-connection.mjs";
+import { CdpConnection } from "../src/transports/cdp/connection.mjs";
 import { reserveLoopbackPort } from "../src/launcher.mjs";
-import { listCdpTargets } from "../src/targets.mjs";
+import { listCdpTargets } from "../src/transports/cdp/targets.mjs";
 
 // 任务看板冒烟：独立临时 Chrome profile + 模拟的 Codex 侧栏，验证定位、自动展开、滚动、
 // 指向动画、颜色标记、点击打开与 Option+Tab 切换。不访问用户 Codex 的 CDP 端口、配置或会话数据。

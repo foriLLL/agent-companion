@@ -1,9 +1,15 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { ANTIGRAVITY_NOTIFICATIONS, createAntigravityHost, createAntigravitySnapshot, isAntigravityDebugInstance, parseAntigravityDebugArgs, resolveAntigravityAppPath } from "../src/agent/antigravity-host.mjs";
+import { ANTIGRAVITY_NOTIFICATIONS } from "../src/adapters/antigravity/descriptor.mjs";
+import { antigravityHostAdapter, createAntigravitySnapshot, isAntigravityDebugInstance, parseAntigravityDebugArgs, resolveAntigravityAppPath } from "../src/adapters/antigravity/index.mjs";
+import { createDesktopHostDriver } from "../src/adapters/shared/desktop/host-driver.mjs";
 import { openAntigravity } from "../src/agent/open-antigravity.mjs";
 import { parseArgs, runCli } from "../src/cli.mjs";
 import { app, clock, flush, nativeBridge, snapshot } from "./helpers/agent.mjs";
+
+// Antigravity 走通用桌面驱动：宿主差异只来自适配器。
+const idleSession = () => ({ async start() {}, async stop() {}, async applyConfig() {} });
+const createAntigravityHost = (options) => createDesktopHostDriver({ hostAdapter: antigravityHostAdapter, sessionFactory: idleSession, ...options });
 
 const EXE = "/Applications/Antigravity.app/Contents/MacOS/Antigravity";
 
@@ -25,7 +31,10 @@ test("进程快照只认主进程，不含 Helper 与语言服务器", async () 
     `  104 ${EXE}Other`
   ].join("\n");
   const snapshot = createAntigravitySnapshot({ execFileImpl: async () => ({ stdout }), platform: "darwin" });
-  assert.deepEqual(await snapshot(), [{ pid: 101, port: 9339, address: "127.0.0.1", loopback: true, proxyPort: null }]);
+  const value = await snapshot();
+  assert.deepEqual(value.instances, [{ pid: 101, key: "101:9339", launchedAt: null, finishedLaunching: true, arguments: null,
+    debugPort: 9339, debugAddress: "127.0.0.1", loopback: true, proxyPort: null }]);
+  assert.equal(Number.isFinite(value.observedAt), true);
 });
 
 function harness(initialApps) {
@@ -56,7 +65,7 @@ test("带本机调试端口的 Antigravity：接上、配置下发、换端口�
   assert.equal(sessions[0].options.host, "antigravity");
   assert.equal(sessions[0].options.port, 9339);
   assert.deepEqual(sessions[0].options.initialConfig, { revision: 1 });
-  assert.deepEqual(host.attachment, { pid: 1, port: 9339 });
+  assert.deepEqual(host.attachment, { pid: 1, port: 9339, key: "1:9339" });
   assert.equal(await host.isMediaPlaying(), true);
   await host.applyConfig({ revision: 2 });
   assert.deepEqual(sessions[0].configs, [{ revision: 2 }]);
@@ -106,7 +115,7 @@ test("连接失败按退避重试，停止后不再重试", async () => {
   for (let index = 0; index < 5; index += 1) await settle();
   assert.equal(attempts, 3);
   assert.deepEqual(sleeps, [10, 20]);
-  assert.deepEqual(host.attachment, { pid: 1, port: 9339 });
+  assert.deepEqual(host.attachment, { pid: 1, port: 9339, key: "1:9339" });
   await host.stop();
 });
 
@@ -222,7 +231,7 @@ test("原生助手模式：刚打开且未带调试参数的 Antigravity 自动�
   assert.equal(sessions.length, 1);
   assert.equal(sessions[0].options.host, "antigravity");
   assert.equal(sessions[0].options.port, 9555);
-  assert.deepEqual(host.attachment, { pid: 101, port: 9555 });
+  assert.deepEqual(host.attachment, { pid: 101, port: 9555, key: reopened.key });
 
   await host.stop();
   assert.equal(bridge.watches[0].closed, true);
@@ -295,7 +304,7 @@ test("原生助手模式：已在运行的基线旧实例只提醒不退出；�
   await flush();
   assert.equal(sessions.length, 1);
   assert.equal(sessions[0].options.port, 9444);
-  assert.deepEqual(host.attachment, { pid: 44, port: 9444 });
+  assert.deepEqual(host.attachment, { pid: 44, port: 9444, key: `44:${timer.now()}` });
 
   // watch 异常退出后退避重试，stop 彻底清理。
   bridge.watches[0].onExit(new Error("watch failed"));

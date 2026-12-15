@@ -5,13 +5,14 @@ import { homedir } from "node:os";
 import { basename, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
-import { createPlanHint } from "../codex-plan-hint.mjs";
-import { defaultCodexHome } from "../codex-sessions.mjs";
-import { CodexInjector } from "../injector.mjs";
-import { createAgentAdapter } from "./adapter.mjs";
-import { createAgentDependencies, readAgentStatus, runAgent } from "./main.mjs";
-import { isCompanionDebugInstance, parseCodexDebugArgs } from "./codex-args.mjs";
-import { resolveNativeHelperPath, resolveWindowsRunnerPath } from "./native-bridge.mjs";
+import { defaultHostId, listHosts, requireHost } from "../adapters/index.mjs";
+import { launchDesktopHost } from "../adapters/shared/desktop/host-supervisor.mjs";
+import { resolveNativeHelperPath, resolveWindowsRunnerPath } from "../adapters/shared/desktop/native-bridge.mjs";
+import { toDesktopSnapshot } from "../adapters/shared/desktop/snapshot.mjs";
+import { readHostState } from "../core/runtime-state.mjs";
+import { decodeLegacyRuntimeState } from "../platform/legacy-runtime-state.mjs";
+import { CdpInjector } from "../transports/cdp/injector.mjs";
+import { createAgentDependencies, hostEnabled, readAgentStatus, runAgent } from "./main.mjs";
 import { installLinuxAgent, uninstallLinuxAgent } from "./linux-service.mjs";
 import { installWindowsAgent, uninstallWindowsAgent } from "./windows-service.mjs";
 
@@ -231,36 +232,47 @@ export async function uninstallAgent(options = {}) {
     const legacyRemoved = await removeLegacyAgent(options);
     removed = { label, ...(legacyRemoved ? { legacyRemoved: LEGACY_AGENT_LABEL } : {}) };
   }
+  // 逐个已启用宿主核对：仍是同一个、只监听本机的 Companion 调试实例时才连上去撤下卡片。
   let unmounted = false;
   let unmountError;
-  if (state?.port) {
+  const decoded = decodeLegacyRuntimeState(state ?? {});
+  for (const hostAdapter of listHosts().filter((adapter) => hostEnabled(options, adapter))) {
+    const hostState = readHostState(decoded, hostAdapter.id);
+    if (!hostState.port) continue;
     let injector;
     try {
-      const snapshot = await (deps.nativeBridge ? deps.nativeBridge.snapshot() : deps.fallbackSnapshot());
-      const app = snapshot.apps.find(app => state.codexKey ? app.key === state.codexKey : app.pid === state.codexPid);
-      const parsed = parseCodexDebugArgs(app?.arguments);
-      if (app && isCompanionDebugInstance(parsed) && parsed.debugPort === state.port) {
-        injector = (options.injectorFactory ?? (port => new CodexInjector(port)))(state.port);
+      const { nativeBridge, fallbackSnapshot } = deps.desktopFor(hostAdapter);
+      const raw = await (nativeBridge ? nativeBridge.snapshot() : fallbackSnapshot?.());
+      const { instances } = toDesktopSnapshot(raw, { parseArgs: hostAdapter.parseDebugArgs });
+      const app = instances.find(entry => hostState.key ? entry.key === hostState.key : entry.pid === hostState.pid);
+      const parsed = { known: Boolean(app?.arguments), debugPort: app?.debugPort ?? null, debugAddress: app?.debugAddress ?? null };
+      if (app && hostAdapter.isDebugInstance?.(parsed) && parsed.debugPort === hostState.port) {
+        injector = (options.injectorFactory ?? ((port, { host }) => new CdpInjector(port, { host })))(hostState.port, { host: hostAdapter.id });
         await injector.injectOnce("unmount");
         unmounted = true;
       }
     } catch (error) { unmountError = String(error.message ?? error); }
     finally { injector?.stop(); }
   }
-  // 撤掉「长任务先列计划」写进 Codex 指令文件的提示；只动带 Companion 标记的那一段，失败不影响卸载。
+  // 撤掉「长任务先列计划」写进宿主指令文件的提示；只动带 Companion 标记的那一段，失败不影响卸载。
   let planHintRemoved = false;
-  try {
-    const codexHome = defaultCodexHome({ env: options.env ?? (options.home ? {} : process.env), home: options.home ?? homedir() });
-    planHintRemoved = await (options.planHint ?? createPlanHint({ codexHome })).set(false);
-  } catch {}
+  const hintEnv = options.env ?? (options.home ? {} : process.env);
+  const hints = options.planHint ? [options.planHint]
+    : listHosts().filter((adapter) => adapter.capabilities.planHint).map((adapter) => adapter.createPlanHint({ home: options.home ?? homedir(), env: hintEnv }));
+  for (const hint of hints) {
+    try { planHintRemoved = (await hint.set(false)) || planHintRemoved; } catch {}
+  }
   return { uninstalled: true, ...removed, unmounted, ...(unmountError ? { unmountError } : {}), ...(planHintRemoved ? { planHintRemoved } : {}) };
 }
 
-export async function restartCodex(options = {}) {
+// 正常重启一个桌面宿主（`agent restart-codex`，缺省为注册表的默认宿主）：恰好一个实例时温和退出、等它退出，再带调试端口打开。
+export async function restartHost(options = {}) {
   const deps = createAgentDependencies(options);
-  if (!deps.nativeBridge) return { stopped: false, launched: false, reason: "native-helper-missing" };
+  const hostAdapter = requireHost(options.host ?? defaultHostId());
+  const { nativeBridge } = deps.desktopFor(hostAdapter);
+  if (!nativeBridge) return { stopped: false, launched: false, reason: "native-helper-missing" };
   const config = await deps.configStore.loadV2({ strict: true });
-  const adapter = createAgentAdapter({ ...options, ...deps, initialConfig: config });
+  const readSnapshot = async () => toDesktopSnapshot(await nativeBridge.snapshot(), { parseArgs: hostAdapter.parseDebugArgs });
   const now = options.now ?? Date.now;
   const setTimer = options.setTimeoutImpl ?? setTimeout;
   const clearTimer = options.clearTimeoutImpl ?? clearTimeout;
@@ -268,28 +280,29 @@ export async function restartCodex(options = {}) {
   let stopped = false;
   let timer;
   try {
-    const snapshot = await adapter.snapshot();
-    if (snapshot.apps.length > 1) return { stopped, launched: false, reason: "multiple-instances" };
-    const app = snapshot.apps[0];
+    const snapshot = await readSnapshot();
+    if (snapshot.instances.length > 1) return { stopped, launched: false, reason: "multiple-instances" };
+    const app = snapshot.instances[0];
     if (app) {
-      const quit = await adapter.quit({ pid: app.pid, key: app.key, mode: "user" });
+      const quit = await nativeBridge.quit({ pid: app.pid, key: app.key, mode: "user" });
       if (!quit.accepted) return { stopped, launched: false, reason: quit.reason ?? "quit-refused" };
       const timeoutMs = Math.min(options.quitTimeoutMs ?? 10_000, 10_000);
       const deadline = now() + timeoutMs;
       const timeout = new Promise((_, reject) => {
-        timer = setTimer(() => reject(Object.assign(new Error("等待 Codex 退出超时"), { code: "quit-timeout" })), timeoutMs);
+        timer = setTimer(() => reject(Object.assign(new Error(`等待 ${hostAdapter.displayName} 退出超时`), { code: "quit-timeout" })), timeoutMs);
       });
       while (true) {
         if (now() >= deadline) return { stopped, launched: false, reason: "quit-timeout" };
         await Promise.race([sleep(Math.min(200, deadline - now())), timeout]);
-        const next = await Promise.race([adapter.snapshot(), timeout]);
+        const next = await Promise.race([readSnapshot(), timeout]);
         if (now() >= deadline) return { stopped, launched: false, reason: "quit-timeout" };
-        if (next.apps.some(entry => entry.key !== app.key)) return { stopped, launched: false, reason: "another-instance" };
-        if (!next.apps.length) { stopped = true; break; }
+        if (next.instances.some(entry => entry.key !== app.key)) return { stopped, launched: false, reason: "another-instance" };
+        if (!next.instances.length) { stopped = true; break; }
       }
       clearTimer(timer);
     }
-    return { stopped, ...await adapter.launch({ hidden: false }) };
+    return { stopped, ...await launchDesktopHost({ hostAdapter, nativeBridge, config, hidden: false,
+      ...(options.reservePort ? { reservePort: options.reservePort } : {}) }) };
   } catch (error) { return { stopped, launched: false, reason: error.code ?? "restart-failed", message: error.message }; }
   finally { clearTimer(timer); }
 }
@@ -300,7 +313,7 @@ export async function runAgentCommand(subcommand, options = {}) {
     if (await (options.handoffImpl ?? handoffLegacyAgent)(options)) return { running: false, reason: "handed-off" };
     return runAgent(options);
   }
-  const commands = { install: installAgent, uninstall: uninstallAgent, status: readAgentStatus, "restart-codex": restartCodex };
+  const commands = { install: installAgent, uninstall: uninstallAgent, status: readAgentStatus, "restart-codex": restartHost };
   if (!commands[subcommand]) throw new Error(`未知 agent 命令：${subcommand}`);
   const result = await commands[subcommand](options);
   (options.output ?? console.log)(JSON.stringify(result));

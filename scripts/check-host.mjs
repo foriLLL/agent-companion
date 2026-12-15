@@ -3,9 +3,10 @@ import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { cardsArtifact } from "../src/agent/session.mjs";
-import { CdpConnection } from "../src/cdp-connection.mjs";
+import { CdpConnection } from "../src/transports/cdp/connection.mjs";
 import { CardCatalog, defaultCardRoots } from "../src/platform/cards/catalog.mjs";
-import { filterCodexTargets, listCdpTargets } from "../src/targets.mjs";
+import { filterCodexTargets } from "../src/adapters/codex/descriptor.mjs";
+import { listCdpTargets } from "../src/transports/cdp/targets.mjs";
 
 // Codex 宿主适配自检：Codex 升级后运行 `npm run check:host`，看 Companion 的每项适配落在哪一级。
 // 只读：只对正在运行的 Codex 页面执行查询表达式，不改动页面，也不启动 / 退出 / 显示 Codex。

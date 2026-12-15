@@ -5,9 +5,9 @@ import { tmpdir } from "node:os";
 import { dirname, join, resolve, sep } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { spawn } from "node:child_process";
-import { CdpConnection } from "../src/cdp-connection.mjs";
+import { CdpConnection } from "../src/transports/cdp/connection.mjs";
 import { reserveLoopbackPort } from "../src/launcher.mjs";
-import { listCdpTargets } from "../src/targets.mjs";
+import { listCdpTargets } from "../src/transports/cdp/targets.mjs";
 import { resolveSmokeChrome } from "./smoke-chrome-path.mjs";
 
 // --repo 支持从独立 QA worktree 验证待集成实现，不复制或改写其模块。

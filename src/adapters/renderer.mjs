@@ -1,4 +1,5 @@
-import { createHostRegistry, validateHostDescriptor } from "../core/host-contract.mjs";
+import { RENDERER_CAPABILITY_IMPLEMENTATIONS } from "../core/capabilities.mjs";
+import { assertCapabilityImplementations, createHostRegistry, validateHostDescriptor } from "../core/host-contract.mjs";
 import { antigravityDescriptor } from "./antigravity/descriptor.mjs";
 import { createAntigravityAdapter } from "./antigravity/renderer-layout.mjs";
 import { createAntigravityHostApi } from "./antigravity/renderer-quota.mjs";
@@ -29,6 +30,12 @@ function validateRendererEntry(entry) {
   const descriptor = validateHostDescriptor(entry.descriptor);
   if (typeof entry.adapterFactory !== "function") {
     throw new TypeError(`宿主 ${descriptor.id} 缺少 adapterFactory`);
+  }
+  assertCapabilityImplementations(descriptor, entry, RENDERER_CAPABILITY_IMPLEMENTATIONS);
+  if (descriptor.capabilities.quota && descriptor.quota?.source === "host" && typeof entry.hostApiFactory !== "function") {
+    throw Object.assign(new TypeError(`宿主 ${descriptor.id} 声明了页面额度但缺少 hostApiFactory`), {
+      code: "CAPABILITY_NOT_IMPLEMENTED", hostId: descriptor.id, missing: ["quota.hostApiFactory"]
+    });
   }
   const threadsFactory = typeof entry.threadsFactory === "function" ? entry.threadsFactory : null;
   const hostApiFactory = typeof entry.hostApiFactory === "function"

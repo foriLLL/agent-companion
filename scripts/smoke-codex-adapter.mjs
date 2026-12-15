@@ -4,9 +4,9 @@ import os from "node:os";
 import path from "node:path";
 import { spawn } from "node:child_process";
 import http from "node:http";
-import { CdpConnection } from "../src/cdp-connection.mjs";
+import { CdpConnection } from "../src/transports/cdp/connection.mjs";
 import { reserveLoopbackPort } from "../src/launcher.mjs";
-import { listCdpTargets } from "../src/targets.mjs";
+import { listCdpTargets } from "../src/transports/cdp/targets.mjs";
 import { createCodexAdapter } from "../src/renderer/adapters/codex.mjs";
 import { resolveSmokeChrome } from "./smoke-chrome-path.mjs";
 

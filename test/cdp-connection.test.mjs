@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { CdpConnection, assertLoopbackWebSocketUrl } from "../src/cdp-connection.mjs";
+import { CdpConnection, assertLoopbackWebSocketUrl } from "../src/transports/cdp/connection.mjs";
 
 const originalWebSocket = globalThis.WebSocket;
 

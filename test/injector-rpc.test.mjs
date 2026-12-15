@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { CodexInjector } from "../src/injector.mjs";
+import { CdpInjector } from "../src/transports/cdp/injector.mjs";
 import { RPC_BINDING_NAME } from "../src/rpc-bridge.mjs";
 import { createInjectionArtifact } from "../src/injection.mjs";
 import { CARD_MANIFESTS } from "../src/card-registry.mjs";
@@ -146,7 +146,7 @@ test.after(() => {
 test("mount 只在主 renderer 注入 Runtime binding", async () => {
   cdpTargets = [mainTarget];
   AutoReplyWebSocket.instances = [];
-  const injector = new CodexInjector(9222, {
+  const injector = new CdpInjector(9222, { host: "codex",
     rpcHandler: async () => ({ ok: true })
   });
 
@@ -170,7 +170,7 @@ test("常驻 mount 在当前文档和新文档中都先加载本地 runtime prel
   cdpTargets = [mainTarget];
   AutoReplyWebSocket.instances = [];
   const prelude = "globalThis.__localHlsLoaded = true;";
-  const injector = new CodexInjector(9222, {
+  const injector = new CdpInjector(9222, { host: "codex",
     rpcHandler: async () => ({ ok: true }),
     runtimePrelude: prelude,
     logger: { info() {}, warn() {} }
@@ -191,7 +191,7 @@ test("常驻 mount 在当前文档和新文档中都先加载本地 runtime prel
 test("重叠扫描不会为同一 target 重复注入或泄漏连接", async () => {
   cdpTargets = [mainTarget];
   AutoReplyWebSocket.instances = [];
-  const injector = new CodexInjector(9222, {
+  const injector = new CdpInjector(9222, { host: "codex",
     rpcHandler: async () => ({ ok: true }),
     logger: { info() {}, warn() {} }
   });
@@ -213,7 +213,7 @@ test("重叠扫描不会为同一 target 重复注入或泄漏连接", async () 
 test("stop() 之后触发的扫描不会重新建立会话", async () => {
   cdpTargets = [mainTarget];
   AutoReplyWebSocket.instances = [];
-  const injector = new CodexInjector(9222, {
+  const injector = new CdpInjector(9222, { host: "codex",
     rpcHandler: async () => ({ ok: true }),
     logger: { info() {}, warn() {} }
   });
@@ -229,7 +229,7 @@ test("stop() 之后触发的扫描不会重新建立会话", async () => {
 test("辅助 renderer 只执行 unmount 清理，不注册 RPC binding", async () => {
   cdpTargets = [mainTarget, auxiliaryTarget];
   AutoReplyWebSocket.instances = [];
-  const injector = new CodexInjector(9222, {
+  const injector = new CdpInjector(9222, { host: "codex",
     rpcHandler: async () => ({ ok: true })
   });
 
@@ -244,7 +244,7 @@ test("辅助 renderer 只执行 unmount 清理，不注册 RPC binding", async (
 test("unmount 不创建无接收方的 RPC binding", async () => {
   cdpTargets = [mainTarget];
   AutoReplyWebSocket.instances = [];
-  const injector = new CodexInjector(9222);
+  const injector = new CdpInjector(9222, { host: "codex" });
 
   await injector.injectOnce("unmount");
   const methods = AutoReplyWebSocket.instances[0].calls.map(({ method }) => method);
@@ -256,7 +256,7 @@ test("enabled=false 时仍挂载新页面的设置入口，已有 runtime 通过
   AutoReplyWebSocket.instances = [];
 
   // 总开关关闭启动：照常建立 RPC 与挂载入口，runtime 负责只移除业务卡片。
-  const disabledInjector = new CodexInjector(9222, {
+  const disabledInjector = new CdpInjector(9222, { host: "codex",
     rpcHandler: async () => ({ ok: true }),
     enabled: false,
     logger: { info() {}, warn() {} }
@@ -277,7 +277,7 @@ test("enabled=false 时仍挂载新页面的设置入口，已有 runtime 通过
   cdpTargets = [mainTarget];
 
   // 已经建立的 runtime 保留，由 applyConfig 停用卡片。
-  const injector = new CodexInjector(9222, {
+  const injector = new CdpInjector(9222, { host: "codex",
     rpcHandler: async () => ({ ok: true }),
     logger: { info() {}, warn() {} }
   });
@@ -302,7 +302,7 @@ test("unmount 和辅助 renderer 清理都不执行 HLS runtime prelude", async 
   cdpTargets = [mainTarget, auxiliaryTarget];
   AutoReplyWebSocket.instances = [];
   const prelude = "globalThis.__mustNotRunDuringUnmount = true;";
-  const injector = new CodexInjector(9222, { runtimePrelude: prelude });
+  const injector = new CdpInjector(9222, { host: "codex", runtimePrelude: prelude });
 
   await injector.injectOnce("unmount");
 
@@ -313,12 +313,10 @@ test("unmount 和辅助 renderer 清理都不执行 HLS runtime prelude", async 
   }
 });
 
-test("Injector 拒绝冲突的 service 配置", () => {
-  assert.throws(() => new CodexInjector(9222, {
-    rpcHandler: async () => {},
-    embyService: { handleRpc() {} }
-  }), /不能同时配置/);
-  assert.throws(() => new CodexInjector(9222, { runtimePrelude: null }), /必须是字符串/);
+test("Injector 拒绝无效的运行时前导与未知 / 缺省宿主", () => {
+  assert.throws(() => new CdpInjector(9222, { host: "codex", runtimePrelude: null }), /必须是字符串/);
+  assert.throws(() => new CdpInjector(9222, {}), { code: "UNKNOWN_HOST" });
+  assert.throws(() => new CdpInjector(9222, { host: "vscode" }), { code: "UNKNOWN_HOST" });
 });
 
 const mountCalls = (socket) => socket.calls.filter(({ method, params }) => method === "Runtime.evaluate" && params.expression.includes('"action":"mount"'));
@@ -328,7 +326,7 @@ const quietLogger = { info() {}, warn() {}, debug() {} };
 async function runningInjector(t, options = {}) {
   cdpTargets = [mainTarget];
   AutoReplyWebSocket.instances = [];
-  const injector = new CodexInjector(9222, { logger: quietLogger, artifact: BUILTIN_ARTIFACT, ...options });
+  const injector = new CdpInjector(9222, { host: "codex", logger: quietLogger, artifact: BUILTIN_ARTIFACT, ...options });
   t.after(() => injector.stop());
   await injector.start();
   return { injector, socket: AutoReplyWebSocket.instances.at(-1) };
@@ -437,7 +435,7 @@ test("停用后导航脚本也携带 enabled=false，重载不会重新启用卡
 
 test("legacy getter/setter 兼容，配置与 getter 不共享可变 settings", () => {
   const settings = { nested: { value: 1 } };
-  const injector = new CodexInjector(9222, { cards: { emby: false }, cardOrder: ["emby"], artifact: BUILTIN_ARTIFACT });
+  const injector = new CdpInjector(9222, { host: "codex", cards: { emby: false }, cardOrder: ["emby"], artifact: BUILTIN_ARTIFACT });
   assert.equal(injector.cards.emby, false);
   assert.deepEqual(injector.cardOrder, ["proxy", "usage", "tasks", "hongguo", "emby"]);
   injector.setConfig({ cards: { emby: { settings } } });
@@ -464,7 +462,7 @@ test("共享配置归一化支持新 registry 默认值，并过滤损坏输入"
 });
 
 test("拒绝旧 revision，避免运行时无法接受的陈旧配置反复推送", () => {
-  const injector = new CodexInjector(9222, { config: { revision: 4, cards: { emby: { enabled: false, settings: {} } } } });
+  const injector = new CdpInjector(9222, { host: "codex", config: { revision: 4, cards: { emby: { enabled: false, settings: {} } } } });
   assert.equal(injector.setConfig({ config: { revision: 3, cards: { emby: true } } }), false);
   assert.equal(injector.config.revision, 4);
   assert.equal(injector.cards.emby, false);
@@ -485,7 +483,7 @@ test("CDP 重连重新登记导航脚本并撤销已知旧注册", async (t) => 
 test("stop 在首次异步注入期间发生时不会登记泄漏会话", async (t) => {
   cdpTargets = [mainTarget];
   AutoReplyWebSocket.instances = [];
-  const injector = new CodexInjector(9222, { logger: quietLogger });
+  const injector = new CdpInjector(9222, { host: "codex", logger: quietLogger });
   t.after(() => { AutoReplyWebSocket.onSend = null; injector.stop(); });
   AutoReplyWebSocket.onSend = ({ method, params }) => {
     if (method === "Runtime.evaluate" && params.expression.includes('"action":"mount"')) injector.stop();
@@ -504,7 +502,7 @@ test("start 在 CDP 就绪前取消，不会创建扫描定时器或连接", asy
     if (signal.aborted) reject(signal.reason);
     else signal.addEventListener("abort", () => reject(signal.reason), { once: true });
   });
-  const injector = new CodexInjector(51234, { logger: quietLogger });
+  const injector = new CdpInjector(51234, { host: "codex", logger: quietLogger });
   t.after(() => { globalThis.fetch = previousFetch; globalThis.setInterval = previousInterval; injector.stop(); });
   const pending = assert.rejects(injector.start({ signal: abort.signal }), { name: "AbortError" });
   injector.stop();
@@ -519,7 +517,7 @@ test("start 在首次扫描中 stop，不会复活定时器", async t => {
   globalThis.setInterval = () => { intervals += 1; return 1; };
   cdpTargets = [mainTarget];
   AutoReplyWebSocket.instances = [];
-  const injector = new CodexInjector(51234, { logger: quietLogger });
+  const injector = new CdpInjector(51234, { host: "codex", logger: quietLogger });
   t.after(() => { globalThis.setInterval = previousInterval; AutoReplyWebSocket.onSend = null; injector.stop(); });
   AutoReplyWebSocket.onSend = ({ method, params }) => {
     if (method === "Runtime.evaluate" && params.expression.includes('"action":"mount"')) injector.stop();
@@ -544,7 +542,7 @@ async function steppedInjector(t, options = {}) {
   AutoReplyWebSocket.instances = [];
   const clock = manualClock();
   const events = [];
-  const injector = new CodexInjector(9222, { logger: quietLogger, now: clock.now,
+  const injector = new CdpInjector(9222, { host: "codex", logger: quietLogger, now: clock.now,
     onEvent: (event, details) => events.push({ event, ...details }), ...options });
   t.after(() => injector.stop());
   await injector.scanNow();

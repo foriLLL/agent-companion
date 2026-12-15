@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { isCompanionDebugInstance, parseCodexDebugArgs } from "../src/agent/codex-args.mjs";
+import { isCompanionDebugInstance, parseDebugArgs as parseCodexDebugArgs } from "../src/adapters/shared/desktop/debug-args.mjs";
 
 test("C2 参数：同时支持等号、空格与混合写法", () => {
   for (const args of [

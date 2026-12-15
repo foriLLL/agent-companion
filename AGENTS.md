@@ -7,7 +7,7 @@ Agent Companion — 在 Codex 桌面端（macOS、Windows；Linux 预览）中�
 Linux 不自动重开：用户级 `chatgpt.desktop` 覆盖菜单入口（`open-codex` 带调试参数启动），
 systemd 用户服务常驻发现并注入；主进程 cmdline 被 Chromium setproctitle 改写成空格拼接的一行。
 官方插件（MCP Apps）链路已彻底放弃并删除，不要再加回来。
-Antigravity（预览，macOS / Windows）是第二个宿主：后台 agent 里的 `antigravity-host.mjs` 经原生助手监听 Antigravity 启动，
+Antigravity（预览，macOS / Windows）与 T3 Code 和 Codex 走同一条桌面宿主链路：后台 agent 按适配器经原生助手监听宿主启动，
 刚打开且未带调试参数（含后台启动与自动更新重启）的实例在安全条件下被温和退出、以 loopback 随机端口重开并注入，
 用户也可以随时用 `agent-companion antigravity [--restart]` 带调试端口打开；注入、卡片平台、设置页与 Codex 共用，
 按 `host` 区分页面适配器、会话定位与任务看板的数据源。
@@ -19,11 +19,18 @@ Antigravity（预览，macOS / Windows）是第二个宿主：后台 agent 里�
 - 依赖本地精确锁定，无 CDN：hls.js、undici、openhongguo；FFmpeg 由用户自行安装
 
 ## 目录结构
-- `src/agent/` — 无感注入 agent：`controller.mjs` 状态机（纯逻辑）、`adapter.mjs`
-  平台动作、`session.mjs` 注入会话、`main.mjs` 常驻运行时与单实例锁、
-  `launch-agent.mjs` 安装/卸载/状态/重启命令、`native-bridge.mjs` 原生助手封装、
+- `src/core/` — 纯平台底座，只依赖自身与 `node:` 内置模块（`test/core-import-boundaries.test.mjs` 检查）：
+  `capabilities.mjs` 能力词汇与能力↔实现一致性、`host-contract.mjs` 宿主描述符与注册表、
+  `host-runtime.mjs` `Map<hostId, HostRuntime>` 生命周期编排、`runtime-state.mjs` 按 `hosts[hostId]` 隔离的运行状态与串行写入器
+- `src/adapters/` — 宿主适配器（`index.mjs` Node 注册表、`renderer.mjs` 渲染端注册表、`codex/` `antigravity/` `t3-code/`），
+  `shared/desktop/` 是三个桌面宿主共用的进程层：`snapshot.mjs` 统一 `DesktopSnapshot`、`controller.mjs` 自动重开状态机、
+  `host-supervisor.mjs` 监管器、`host-driver.mjs` 按适配器字段（`desktop.*`）组装的 HostDriver、`native-bridge.mjs` 原生助手、
+  `debug-args.mjs` Chromium 调试参数解析
+- `src/transports/cdp/` — CDP 传输：`targets.mjs` 目标发现、`connection.mjs` WebSocket 连接、`injector.mjs` 注入器（`CdpInjector`）
+- `src/agent/` — 组合入口：`main.mjs` 常驻运行时与单实例锁（按注册表遍历已启用宿主，没有主宿主分支）、`session.mjs` 注入会话
+  （`createHostSession`）、`launch-agent.mjs` 安装/卸载/状态/重启命令、
   `linux-service.mjs` systemd 用户服务与菜单入口覆盖、`open-codex.mjs` Linux 菜单入口启动器、
-  `antigravity-host.mjs` 发现并接上带调试端口的 Antigravity、`open-antigravity.mjs` 带端口打开 Antigravity
+  `open-antigravity.mjs` / `open-t3-code.mjs` 带端口打开对应宿主
 - `packaging/mac-app/Native/` — macOS 原生助手源码；`packaging/win-app/Native/` — Windows 原生助手（`companion-native.exe`）与无窗口后台守护壳（`agent-runner.exe`）源码；`scripts/smoke-native.mjs` 只对 dummy app 冒烟
 - `src/platform/` — 平台差异集中处：`paths.mjs` 数据目录/PATH 查找/路径包含判断、
   `processes.mjs` Linux `/proc` 与 Windows 进程发现、
@@ -36,7 +43,8 @@ Antigravity（预览，macOS / Windows）是第二个宿主：后台 agent 里�
   proxy、tasks、usage；`sdk/` 是卡片可引入的公共库（媒体管线等），随卡片一起打包
 - `src/` — 共用核心逻辑。入口 `cli.mjs`；`injection.mjs` 组装注入产物（平台 bundle + 启用卡片的 `renderer.js`）；
   `src/platform/media/` 媒体层（`hls-proxy.mjs` 是 Emby HLS 的 127.0.0.1 本地代理）；
-  `daemon.mjs` 看门狗；`cdp-connection.mjs`、`rpc-bridge.mjs` 通信层
+  `daemon.mjs` 看门狗；`rpc-bridge.mjs` 页面 RPC 通道；`runtime-state.mjs` 运行时状态文件，
+  旧版顶层字段的解码与镜像只在 `src/platform/legacy-runtime-state.mjs`
 - `test/` — `*.test.mjs`，Node 内置 test runner
 - `scripts/` — 构建 (`build-app.mjs`、`build-linux.mjs`、`build-native.mjs`、`package-cards.mjs`、`prepare-installer.mjs`)、生成 (`generate-renderer.mjs`)、
   探测 (`probe-emby.mjs`)、冒烟 (`smoke-*.mjs`)
@@ -119,7 +127,7 @@ Codex 每次升级都可能改掉类名、data 属性、DOM 层级和打包方�
   新增一种宿主结构或后备方式时，在 `scripts/smoke-codex-adapter.mjs` 里加对应夹具（含「钩子全无」的场景）。
 - 与原生 Summary 完全一致（判档阈值、平移量、动画）只在最高一级保证；后备级只保证不压住对话、
   入口不丢、关闭后原样恢复。
-- **按宿主区分**：`src/targets.mjs` 的 `HOST_TARGETS` 决定注入哪些页面，`card-runtime.mjs` 的 `HOST_FACTORIES`
+- **按宿主区分**：宿主描述符上的 `isAppTarget` / `filterMainTargets` 决定 CDP 注入哪些页面（`src/transports/cdp/targets.mjs`），`card-runtime.mjs` 的 `HOST_FACTORIES`
   决定页面适配器与会话定位（`antigravity.mjs` / `antigravity-threads.mjs`），任务服务按 `host` 依赖选数据源
   （`CodexSessions` / `AntigravitySessions`，接口相同）和看板文件。只对某个宿主有意义的卡片在 manifest 里写 `hosts`。
   Antigravity 的锚点先认 `[data-testid="toggle-overview-panel"]`，找不到（如新建会话页）再退到右上角标题栏最右侧的原生图标按钮（`titlebar-trailing`），都找不到时退到右上角自有悬浮按钮（避开右下角发送按钮）；

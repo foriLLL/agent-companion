@@ -7,7 +7,7 @@ import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { buildNative, findWindowsCsc } from "./build-native.mjs";
-import { createNativeBridge } from "../src/agent/native-bridge.mjs";
+import { createNativeBridge } from "../src/adapters/shared/desktop/native-bridge.mjs";
 
 const execFileAsync = promisify(execFile);
 const repoRoot = fileURLToPath(new URL("../", import.meta.url));

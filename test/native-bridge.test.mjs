@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { PassThrough } from "node:stream";
 import { posixOnlyTest as test } from "./helpers/platform.mjs";
-import { createNativeBridge, resolveNativeHelperPath } from "../src/agent/native-bridge.mjs";
+import { createNativeBridge, resolveNativeHelperPath } from "../src/adapters/shared/desktop/native-bridge.mjs";
 import { buildNative } from "../scripts/build-native.mjs";
 import { assertSafeSmokeApp } from "../scripts/smoke-native.mjs";
 

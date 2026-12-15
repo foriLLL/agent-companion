@@ -1,41 +1,39 @@
 import { AgentCompanionService } from "../agent-companion-service.mjs";
-import { CodexInjector } from "../injector.mjs";
-import { createInjectionArtifact } from "../injection.mjs";
 import { CompanionConfig } from "../companion-config.mjs";
-import { DEFAULT_CODEX_EXECUTABLE, detectCodexProxy } from "../launcher.mjs";
+import { createInjectionArtifact } from "../injection.mjs";
+import { CdpInjector } from "../transports/cdp/injector.mjs";
 
 // 卡片目录 → 这个宿主的注入产物：平台 + 宿主里全部卡片的 manifest 与界面代码。
-export function cardsArtifact(cards, host = "codex") {
+export function cardsArtifact(cards, host) {
   const manifests = cards.manifests(host);
   return createInjectionArtifact({ manifests, renderers: manifests.map(({ id }) => cards.renderer(id)).filter(Boolean) });
 }
 
+// 一个宿主页面连接的运行时：平台与卡片服务（AgentCompanionService）+ CDP 注入器。
 // cards：卡片目录（platform/cards/catalog.mjs 的 CardCatalog），常驻 agent 与一次性命令都传入；
-// 不传时只有平台、没有卡片（测试）。
-export async function createEmbyRuntime(port, {
-  InjectorClass = CodexInjector,
+// 不传时只有平台、没有卡片（测试）。宿主差异（注入哪些页面、卡片区怎么摆、会话数据源）全部来自 host 对应的适配器。
+export async function createInjectionRuntime(port, {
+  InjectorClass = CdpInjector,
   loadRuntimeSource = async () => "",
   configStore = new CompanionConfig(),
-  executable = DEFAULT_CODEX_EXECUTABLE,
   platform,
-  // 宿主：codex 或 antigravity，决定注入哪些页面、卡片区怎么摆、任务看板读哪里的会话。
-  host = "codex",
+  host,
   cards = null,
   serviceFactory = ({ logger, configStore, platform, host, cards }) => new AgentCompanionService({
-    logger, configStore, platform, host, ...(cards ? { cards } : { modules: {} }),
-    inspectCodexProxy: () => detectCodexProxy({ executable, cdpPort: port })
+    logger, configStore, platform, host, ...(cards ? { cards } : { modules: {} })
   }),
   loadConfig = () => configStore.loadV2(),
   logger = console,
   onEvent
 } = {}) {
+  if (typeof host !== "string" || !host) throw new TypeError("注入运行时需要宿主 id");
   const [runtimePrelude, config] = await Promise.all([loadRuntimeSource(), loadConfig()]);
   const service = serviceFactory({ logger, configStore, platform, host, cards });
   await service.syncCards?.(config);
   const injector = new InjectorClass(port, {
     rpcHandler: service,
     runtimePrelude,
-    ...(host === "codex" ? {} : { host }),
+    host,
     ...(cards ? { artifact: cardsArtifact(cards, host) } : {}),
     config,
     cards: config.cards,
@@ -51,12 +49,12 @@ export async function createEmbyRuntime(port, {
     catch (error) { logger.warn?.(`[agent-companion] 同步卡片服务失败：${error.message ?? error}`); }
     injector.setArtifact?.(cardsArtifact(cards, host));
   }) ?? (() => {});
-  return { injector, service, embyService: service, runtimePrelude, config, unsubscribeCards };
+  return { injector, service, runtimePrelude, config, unsubscribeCards };
 }
 
 export function createRuntimeShutdown({
   injector,
-  embyService,
+  service,
   logger = console,
   processRef = process
 }) {
@@ -66,7 +64,7 @@ export function createRuntimeShutdown({
     shutdownPromise = (async () => {
       let failure = null;
       try {
-        await embyService.dispose();
+        await service.dispose();
       } catch (error) {
         failure = error;
       }
@@ -91,10 +89,10 @@ export function createRuntimeShutdown({
   };
 }
 
-// 会话拥有 injector / service 的生命周期；配置监听与进程退出由调用方管理。
-export function createCodexSession({
-  port, configStore = new CompanionConfig(), executable = DEFAULT_CODEX_EXECUTABLE,
-  logger = console, platform, initialConfig, runtimeFactory = createEmbyRuntime,
+// 宿主注入会话：拥有 injector / service 的生命周期；配置监听与进程退出由调用方管理。
+export function createHostSession({
+  port, configStore = new CompanionConfig(),
+  logger = console, platform, initialConfig, runtimeFactory = createInjectionRuntime,
   processRef = process, ...runtimeOptions
 } = {}) {
   const abort = new AbortController();
@@ -106,7 +104,7 @@ export function createCodexSession({
   let started = false;
   let applying = Promise.resolve();
   const shutdown = () => runtime && (runtime.shutdown ??= (runtime.unsubscribeCards?.(), createRuntimeShutdown({
-    injector: runtime.injector, embyService: runtime.embyService ?? runtime.service, logger, processRef
+    injector: runtime.injector, service: runtime.service, logger, processRef
   })));
 
   function applyConfig(next) {
@@ -114,7 +112,7 @@ export function createCodexSession({
     if (!runtime || stopped) return Promise.resolve();
     const operation = applying.then(async () => {
       if (stopped) return;
-      try { await (runtime.service ?? runtime.embyService).applyConfig(next); }
+      try { await runtime.service.applyConfig(next); }
       finally { if (!stopped) runtime.injector.setConfig({ config: next }); }
     });
     applying = operation.catch(() => {});
@@ -127,7 +125,7 @@ export function createCodexSession({
     starting = (async () => {
       try {
         runtime = await runtimeFactory(port, {
-          ...runtimeOptions, configStore, executable, logger, platform,
+          ...runtimeOptions, configStore, logger, platform,
           ...(latestConfig ? { loadConfig: async () => latestConfig } : {})
         });
         abort.signal.throwIfAborted();

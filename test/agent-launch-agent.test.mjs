@@ -4,7 +4,7 @@ import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { access, mkdir, readFile, stat, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
-import { agentProgramArguments, AGENT_PATH, installAgent, uninstallAgent, restartCodex } from "../src/agent/launch-agent.mjs";
+import { agentProgramArguments, AGENT_PATH, installAgent, uninstallAgent, restartHost } from "../src/agent/launch-agent.mjs";
 import { runCli, parseArgs } from "../src/cli.mjs";
 import { defaultAgentLockPath } from "../src/agent/main.mjs";
 import { app, clock, configStore, nativeBridge, ours, snapshot, stateStore, temporary } from "./helpers/agent.mjs";
@@ -147,7 +147,7 @@ function restartOptions(bridge) {
 test("restart-codex 恰好一个实例时 quit(user) → 等待退出 → launch(hidden:false)", async () => {
   const bridge = nativeBridge(snapshot([app()]));
   bridge.quit = async options => { bridge.calls.push(["quit", options]); bridge.value = snapshot(); return { accepted: true }; };
-  const result = await restartCodex(restartOptions(bridge));
+  const result = await restartHost(restartOptions(bridge));
   assert.equal(result.launched, true);
   assert.equal(result.stopped, true);
   assert.deepEqual(bridge.calls.map(call => call[0]), ["snapshot", "quit", "snapshot", "launch"]);
@@ -158,15 +158,15 @@ test("restart-codex 恰好一个实例时 quit(user) → 等待退出 → launch
 
 test("restart-codex 未运行直接启动，多实例/quit 拒绝/助手缺失不启动", async () => {
   const empty = nativeBridge(snapshot());
-  assert.equal((await restartCodex(restartOptions(empty))).launched, true);
+  assert.equal((await restartHost(restartOptions(empty))).launched, true);
   assert.deepEqual(empty.calls.map(call => call[0]), ["snapshot", "launch"]);
   const multiple = nativeBridge(snapshot([app(), app(43)]));
-  assert.equal((await restartCodex(restartOptions(multiple))).reason, "multiple-instances");
+  assert.equal((await restartHost(restartOptions(multiple))).reason, "multiple-instances");
   assert.deepEqual(multiple.calls.map(call => call[0]), ["snapshot"]);
   const refused = nativeBridge(snapshot([app()]));
-  assert.equal((await restartCodex(restartOptions(refused))).reason, "fake-refused");
+  assert.equal((await restartHost(restartOptions(refused))).reason, "fake-refused");
   assert.deepEqual(refused.calls.map(call => call[0]), ["snapshot", "quit"]);
-  assert.equal((await restartCodex({ helperPath: null, env: {} })).reason, "native-helper-missing");
+  assert.equal((await restartHost({ helperPath: null, env: {} })).reason, "native-helper-missing");
 });
 
 test("restart-codex 等待退出不超过十秒，新实例出现即取消", async () => {
@@ -175,7 +175,7 @@ test("restart-codex 等待退出不超过十秒，新实例出现即取消", asy
     bridge.quit = async () => { if (replacement) bridge.value = snapshot([app(43)]); return { accepted: true }; };
     const options = restartOptions(bridge);
     const started = options.now();
-    const result = await restartCodex({ ...options, quitTimeoutMs: 30_000 });
+    const result = await restartHost({ ...options, quitTimeoutMs: 30_000 });
     assert.equal(result.reason, replacement ? "another-instance" : "quit-timeout");
     assert.ok(options.now() - started <= 10_000);
     assert.equal(bridge.calls.some(call => call[0] === "launch"), false);
@@ -186,7 +186,7 @@ test("restart-codex 卡住的 snapshot 也受十秒超时约束", async () => {
   const bridge = nativeBridge(snapshot([app()]));
   const timer = clock();
   bridge.quit = async () => { bridge.snapshot = () => new Promise(() => {}); return { accepted: true }; };
-  const operation = restartCodex({ ...restartOptions(bridge), now: timer.now, setTimeoutImpl: timer.setTimeoutImpl,
+  const operation = restartHost({ ...restartOptions(bridge), now: timer.now, setTimeoutImpl: timer.setTimeoutImpl,
     clearTimeoutImpl: timer.clearTimeoutImpl, sleepImpl: async () => {} });
   await timer.advance(10_000);
   assert.equal((await operation).reason, "quit-timeout");

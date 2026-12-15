@@ -1,7 +1,6 @@
 import { execFile } from "node:child_process";
 import { resolve } from "node:path";
 import { promisify } from "node:util";
-import { isCompanionDebugInstance, parseCodexDebugArgs } from "../../agent/codex-args.mjs";
 import {
   DEFAULT_CODEX_EXECUTABLE,
   buildCodexLaunchArgs,
@@ -12,9 +11,12 @@ import {
 } from "../../launcher.mjs";
 import { defaultWindowsCodexExecutable, findLinuxCodexProcesses, findWindowsProcesses } from "../../platform/processes.mjs";
 import { rpcError } from "../../platform/services/errors.mjs";
+import { createCodexUsageService } from "../../platform/usage/codex-usage.mjs";
+import { isCompanionDebugInstance, parseDebugArgs } from "../shared/desktop/debug-args.mjs";
+import { desktopSnapshot } from "../shared/desktop/snapshot.mjs";
 import { codexDescriptor, isCodexMainProcess } from "./descriptor.mjs";
 import { createPlanHint } from "./plan-hint.mjs";
-import { CodexSessions } from "./sessions.mjs";
+import { CodexSessions, defaultCodexHome } from "./sessions.mjs";
 
 const execFileAsync = promisify(execFile);
 
@@ -47,22 +49,19 @@ export async function openCodexThread(id, { platform = process.platform, execFil
   throw rpcError("UNSUPPORTED", "此系统暂不支持从看板打开会话");
 }
 
+// 没有原生助手时的进程快照（DesktopSnapshot）：不判断前台与输入，只用于识别与 attach。
 export function createCodexPollingSnapshot({
   executable = DEFAULT_CODEX_EXECUTABLE, execFileImpl = execFileAsync, now = Date.now,
   platform = process.platform, findLinuxImpl = findLinuxCodexProcesses, findWindowsImpl = findWindowsProcesses
 } = {}) {
+  const instance = ({ pid, key, launchedAt, arguments: args }) => ({
+    pid, key, launchedAt, finishedLaunching: true, arguments: Array.isArray(args) ? args : null
+  });
   if (platform === "linux") {
-    // Linux 没有原生助手：不判断前台与输入，只用于识别与 attach，不自动重开。
-    return async () => ({
-      apps: (await findLinuxImpl(executable)).map((app) => ({ ...app, finishedLaunching: true })),
-      frontmostPid: 0, inputStamp: "0:0:0:0:0", inputIdleMs: 0, now: now()
-    });
+    return async () => desktopSnapshot((await findLinuxImpl(executable)).map(instance), { observedAt: now() });
   }
   if (platform === "win32") {
-    return async () => ({
-      apps: (await findWindowsImpl(executable, { execFileImpl })).map((app) => ({ ...app, finishedLaunching: true })),
-      frontmostPid: 0, inputStamp: "0:0:0:0:0", inputIdleMs: 0, now: now()
-    });
+    return async () => desktopSnapshot((await findWindowsImpl(executable, { execFileImpl })).map(instance), { observedAt: now() });
   }
   return async () => {
     // lstart 按 locale 输出（中文系统是「四 11月/26 …」），固定 C locale 才能按英文格式解析。
@@ -83,24 +82,53 @@ export function createCodexPollingSnapshot({
       const args = /["'\\]/.test(suffix) ? null : suffix ? suffix.split(/\s+/) : [];
       apps.push({ pid, key: `${pid}:${launchedAt}`, launchedAt, finishedLaunching: true, arguments: args });
     }
-    return { apps, frontmostPid: 0, inputStamp: "0:0:0:0:0", inputIdleMs: 0, now: now() };
+    return desktopSnapshot(apps, { observedAt: now() });
   };
+}
+
+// Codex 额度：经 Codex CLI 的 app-server 读取；子进程跟随正在运行的 Codex 的启动代理，其次用「通过代理启动」的端口。
+export function createCodexQuotaService({ inspectProxy, loadConfig, launchEnvironment, ...options } = {}) {
+  return createCodexUsageService({
+    ...options,
+    async childEnvironment(baseEnv) {
+      let proxyPort = null;
+      try { proxyPort = (await inspectProxy?.())?.proxyPort ?? null; } catch {}
+      if (!proxyPort) {
+        try {
+          const proxy = (await loadConfig?.())?.launch?.proxy;
+          if (proxy?.enabled && proxy.port) proxyPort = proxy.port;
+        } catch {}
+      }
+      return { env: proxyPort ? launchEnvironment(proxyPort, baseEnv) : { ...baseEnv }, proxyPort };
+    }
+  });
 }
 
 export const codexHostAdapter = Object.freeze({
   ...codexDescriptor,
   descriptor: codexDescriptor,
   enabledByDefault: true,
-  isPrimary: true,
+  desktop: Object.freeze({
+    pollIntervalMs: 2000,
+    targetTimeoutMs: 2000,
+    retryMs: 300,
+    maxRetryMs: 5000,
+    // 没有原生助手时仍由状态机识别实例：只接管 Companion 自己启动的实例，普通实例只记录。
+    controlWithoutHelper: true,
+    // Linux 不自动重开，卡片只在经应用菜单打开时加载：提示用户从菜单重开。
+    notifyWhenManual: (platform) => platform === "linux",
+    autoStart: () => true
+  }),
   createSessions: (options) => new CodexSessions(options),
+  createQuotaService: (options) => createCodexQuotaService(options),
   openThread: openCodexThread,
-  createPlanHint,
+  createPlanHint: ({ home, env, codexHome } = {}) => createPlanHint({ codexHome: codexHome ?? defaultCodexHome({ env, home }) }),
   resolveAppPath: resolveCodexAppPath,
   resolveExecutable: resolveCodexExecutable,
   buildLaunchArgs: buildCodexLaunchArgs,
   buildLaunchEnv: (proxyPort) => buildProxyLaunchEnv(proxyPort),
   launchEnvironment: (proxyPort, env) => buildCodexLaunchEnvironment(proxyPort, env),
-  parseDebugArgs: parseCodexDebugArgs,
+  parseDebugArgs,
   isDebugInstance: isCompanionDebugInstance,
   createFallbackSnapshot: createCodexPollingSnapshot,
   inspectProxy: (options) => detectCodexProxy(options)

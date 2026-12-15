@@ -1,8 +1,10 @@
 import { setTimeout as sleep } from "node:timers/promises";
-import { AgentController } from "../agent/controller.mjs";
-import { notifyDesktop } from "../daemon.mjs";
-import { configuredProxyPort, reserveLoopbackPort } from "../launcher.mjs";
-import { waitForHostTargets } from "../targets.mjs";
+import { notifyDesktop } from "../../../daemon.mjs";
+import { configuredProxyPort, reserveLoopbackPort } from "../../../launcher.mjs";
+import { waitForHostTargets } from "../../../transports/cdp/targets.mjs";
+import { AgentController } from "./controller.mjs";
+import { parseDebugArgs } from "./debug-args.mjs";
+import { toDesktopSnapshot } from "./snapshot.mjs";
 
 const NOTIFICATION_COOLDOWN_MS = Object.freeze({ reopening: 15_000, "reopening-background": 15_000 });
 const DEFAULT_NOTIFICATION_COOLDOWN_MS = 600_000;
@@ -153,9 +155,46 @@ export function createHostConnector({
 }
 
 /**
- * 通用宿主监管器（HostSupervisor）：
+ * 经原生助手以本机随机调试端口启动宿主。proxyPort 由「以代理重启」显式给出时优先于配置：
+ * 刚写入的配置可能还没经 watcher 送到这里。
+ */
+export async function launchDesktopHost({
+  hostAdapter, nativeBridge, config, proxyPort, reservePort = reserveLoopbackPort, isStopped = () => false, ...options
+}) {
+  if (!nativeBridge) return { launched: false, reason: "native-helper-missing" };
+  const port = await reservePort();
+  if (isStopped()) return { launched: false, reason: "stopped" };
+  const effectiveProxyPort = proxyPort !== undefined ? proxyPort : configuredProxyPort(config);
+  const envSpec = typeof hostAdapter.buildLaunchEnv === "function" ? hostAdapter.buildLaunchEnv(effectiveProxyPort) : {};
+  return nativeBridge.launch({ ...options, args: hostAdapter.buildLaunchArgs(port, effectiveProxyPort), ...envSpec });
+}
+
+/**
+ * 桌面宿主状态摘要（纯函数）：按 DesktopSnapshot 与当前连接判断宿主是否在运行、是否已接上 Companion 自己的调试端口。
+ * 常驻 agent 的实时状态与 `agent status` 的离线状态共用这一份判断。
+ */
+export function desktopHostStatus({ hostAdapter, snapshot = null, attachment = null, available = true, lastEvent = null }) {
+  const instances = snapshot?.instances ?? [];
+  const app = instances.find((entry) => entry.key === attachment?.key) ?? instances[0];
+  const parsed = { known: Boolean(app?.arguments), debugPort: app?.debugPort ?? null, debugAddress: app?.debugAddress ?? null, proxyPort: app?.proxyPort ?? null };
+  const isOurs = typeof hostAdapter.isDebugInstance === "function" ? hostAdapter.isDebugInstance(parsed) : true;
+  return {
+    id: hostAdapter.id,
+    displayName: hostAdapter.displayName ?? hostAdapter.id,
+    running: instances.length > 0,
+    pid: app?.pid ?? null,
+    attached: Boolean(available && attachment && app?.key === attachment.key && isOurs && parsed.debugPort === attachment.port),
+    port: parsed.debugPort,
+    proxyPort: parsed.proxyPort,
+    lastEvent: lastEvent ? { ...lastEvent } : null
+  };
+}
+
+/**
+ * 通用桌面宿主监管器（HostSupervisor）：
  * 统一任意注册宿主的 native watch / 轮询降级 / 退避重连 / 状态机驱动 / 会话 attach-detach /
  * 代理状态检测 / 温和重启 / 通知限频与状态汇报逻辑，不含任何宿主名硬编码。
+ * 原生助手与轮询快照一律先归一为 DesktopSnapshot。
  */
 export function createHostSupervisor({
   hostAdapter,
@@ -200,6 +239,11 @@ export function createHostSupervisor({
   const displayName = hostAdapter.displayName ?? hostId;
   const logPrefix = `[agent-companion] ${displayName}`;
   const log = (message) => logger.warn?.(`${logPrefix}：${message}`);
+  const parseArgs = typeof hostAdapter.parseDebugArgs === "function" ? hostAdapter.parseDebugArgs : parseDebugArgs;
+  const readSnapshot = async () => toDesktopSnapshot(
+    await (nativeBridge ? nativeBridge.snapshot() : fallbackSnapshot()),
+    { parseArgs, now }
+  );
 
   let config = initialConfig;
   let running = false;
@@ -257,20 +301,15 @@ export function createHostSupervisor({
 
   const controllerAdapter = {
     async snapshot() {
-      const value = await (nativeBridge ? nativeBridge.snapshot() : fallbackSnapshot());
-      if (running && (!latestSnapshot || value.now >= latestSnapshot.now)) latestSnapshot = value;
+      const value = await readSnapshot();
+      if (running && (!latestSnapshot || value.observedAt >= latestSnapshot.observedAt)) latestSnapshot = value;
       return value;
     },
     quit: (options) => (nativeBridge ? nativeBridge.quit(options) : Promise.resolve({ accepted: false, reason: "native-helper-missing" })),
     show: (options) => (nativeBridge ? nativeBridge.show(options) : Promise.resolve({ shown: false })),
-    async launch({ proxyPort: requestedProxyPort, ...options } = {}) {
+    async launch(options = {}) {
       if (!nativeBridge || !running) return { launched: false, reason: !running ? "stopped" : "native-helper-missing" };
-      const port = await reservePort();
-      if (!running) return { launched: false, reason: "stopped" };
-      const proxyPort = requestedProxyPort !== undefined ? requestedProxyPort : configuredProxyPort(config);
-      const args = hostAdapter.buildLaunchArgs(port, proxyPort);
-      const envSpec = typeof hostAdapter.buildLaunchEnv === "function" ? hostAdapter.buildLaunchEnv(proxyPort) : {};
-      return nativeBridge.launch({ ...options, args, ...envSpec });
+      return launchDesktopHost({ ...options, hostAdapter, nativeBridge, config, reservePort, isStopped: () => !running });
     },
     attach: ({ pid, key, port }) => { void connector.attach({ pid, key, port }); },
     detach: ({ key, reason } = {}) => connector.detach({ key, reason }),
@@ -300,6 +339,7 @@ export function createHostSupervisor({
     lastAttemptAt,
     autoRelaunch: autoRelaunch ?? (() => Boolean(nativeBridge && config?.agent?.autoRelaunch === true)),
     notifyWhenManual,
+    parseArgs,
     ...(typeof hostAdapter.isDebugInstance === "function" ? { isOurs: hostAdapter.isDebugInstance } : {}),
     ...(freshWindowMs !== undefined ? { freshWindowMs } : {}),
     ...(cooldownMs !== undefined ? { cooldownMs } : {}),
@@ -307,9 +347,10 @@ export function createHostSupervisor({
     ...(quitTimeoutMs !== undefined ? { quitTimeoutMs } : {})
   }) : null;
 
-  async function acceptSnapshot(value) {
+  async function acceptSnapshot(raw) {
     if (!running || !controller) return;
-    if (latestSnapshot && value.now < latestSnapshot.now) return;
+    const value = toDesktopSnapshot(raw, { parseArgs, now });
+    if (latestSnapshot && value.observedAt < latestSnapshot.observedAt) return;
     latestSnapshot = value;
     await controller.handleSnapshot(value);
     if (running && controller.pendingLaunch && !pendingTimer) {
@@ -319,19 +360,19 @@ export function createHostSupervisor({
 
   async function pollOnce() {
     if (controller) {
-      const value = await (nativeBridge ? nativeBridge.snapshot() : fallbackSnapshot());
-      await acceptSnapshot(value);
+      await acceptSnapshot(await readSnapshot());
       return;
     }
     if (typeof fallbackSnapshot !== "function") return;
-    const apps = await fallbackSnapshot();
-    const app = apps.find((entry) => entry.port !== null && entry.loopback);
-    for (const entry of apps) {
-      if (entry.port === null || entry.loopback || warnedNonLoopback.has(entry.pid)) continue;
+    const value = await readSnapshot();
+    latestSnapshot = value;
+    const app = value.instances.find((entry) => entry.debugPort !== null && entry.loopback);
+    for (const entry of value.instances) {
+      if (entry.debugPort === null || entry.loopback || warnedNonLoopback.has(entry.pid)) continue;
       warnedNonLoopback.add(entry.pid);
-      log(`调试端口监听在 ${entry.address}，不是本机地址，已跳过`);
+      log(`调试端口监听在 ${entry.debugAddress}，不是本机地址，已跳过`);
     }
-    if (app) await connector.attach(app);
+    if (app) await connector.attach({ pid: app.pid, key: app.key, port: app.debugPort, proxyPort: app.proxyPort });
     else await connector.detach({ reason: "app-exit" });
   }
 
@@ -387,56 +428,26 @@ export function createHostSupervisor({
   function attachedProxyPort() {
     const attachment = connector.attachment;
     if (!attachment) return null;
-    if (!nativeBridge && !controller) return attachment.proxyPort;
-    const app = latestSnapshot?.apps?.find((entry) => entry.key === attachment.key);
-    return app && typeof hostAdapter.parseDebugArgs === "function" ? hostAdapter.parseDebugArgs(app.arguments).proxyPort : null;
+    if (!controller) return attachment.proxyPort;
+    return latestSnapshot?.instances.find((entry) => entry.key === attachment.key)?.proxyPort ?? null;
   }
 
   async function inspectProxy() {
     if (!hostAdapter.capabilities?.proxyLaunch) return { supported: false, running: null, proxyPort: null };
     if (hostPlatform !== "darwin" && hostPlatform !== "win32") return { supported: false, running: null, proxyPort: null };
-    if (nativeBridge) {
-      const apps = (await nativeBridge.snapshot())?.apps ?? [];
-      const attachment = connector.attachment;
-      const app = apps.find((entry) => entry.key === attachment?.key) ?? apps[0];
-      const proxyPort = app && typeof hostAdapter.parseDebugArgs === "function" ? hostAdapter.parseDebugArgs(app.arguments).proxyPort : null;
-      return { supported: true, running: apps.length > 0, proxyPort };
-    }
-    if (typeof fallbackSnapshot === "function") {
-      const result = await fallbackSnapshot();
-      const apps = Array.isArray(result) ? result : (result?.apps ?? []);
-      const currentEntry = connector.current;
-      const app = apps.find((entry) => (currentEntry?.key && entry.key === currentEntry.key) || (currentEntry?.pid && entry.pid === currentEntry.pid))
-        ?? apps.find((entry) => entry.port !== null && entry.loopback)
-        ?? apps[0];
-      const proxyPort = app
-        ? (app.proxyPort !== undefined ? app.proxyPort : (typeof hostAdapter.parseDebugArgs === "function" ? hostAdapter.parseDebugArgs(app.arguments).proxyPort : null))
-        : null;
-      return { supported: true, running: apps.length > 0, proxyPort };
-    }
-    return { supported: false, running: null, proxyPort: null };
+    if (!nativeBridge && typeof fallbackSnapshot !== "function") return { supported: false, running: null, proxyPort: null };
+    const { instances } = await readSnapshot();
+    const current = connector.current;
+    const app = instances.find((entry) => (current?.key && entry.key === current.key) || (current?.pid && entry.pid === current.pid))
+      ?? instances.find((entry) => entry.debugPort !== null && entry.loopback)
+      ?? instances[0];
+    return { supported: true, running: instances.length > 0, proxyPort: app?.proxyPort ?? null };
   }
 
   function getStatus({ available = true } = {}) {
     const attachment = connector.attachment;
     if (controller && latestSnapshot) {
-      const apps = latestSnapshot.apps ?? [];
-      const app = apps.find((entry) => entry.key === attachment?.key) ?? apps[0];
-      const parsed = typeof hostAdapter.parseDebugArgs === "function"
-        ? hostAdapter.parseDebugArgs(app?.arguments)
-        : { debugPort: attachment?.port ?? null, proxyPort: null };
-      const isOurs = typeof hostAdapter.isDebugInstance === "function" ? hostAdapter.isDebugInstance(parsed) : true;
-      const attached = Boolean(available && attachment && app?.key === attachment.key && isOurs && parsed.debugPort === attachment.port);
-      return {
-        id: hostId,
-        displayName,
-        running: apps.length > 0,
-        pid: app?.pid ?? null,
-        attached,
-        port: parsed.debugPort ?? null,
-        proxyPort: parsed.proxyPort ?? null,
-        lastEvent: lastEvent ? { ...lastEvent } : null
-      };
+      return desktopHostStatus({ hostAdapter: { ...hostAdapter, displayName }, snapshot: latestSnapshot, attachment, available, lastEvent });
     }
     return {
       id: hostId,
@@ -459,9 +470,12 @@ export function createHostSupervisor({
     },
     get proxyPort() { return attachedProxyPort(); },
     get canRestart() { return Boolean(nativeBridge && controller); },
+    get hasNativeHelper() { return Boolean(nativeBridge); },
     get lastEvent() { return lastEvent ? { ...lastEvent } : null; },
     get controller() { return controller; },
     get snapshotValue() { return latestSnapshot; },
+    // 会话自愈等运行期事件经同一条记录链路落到最近事件。
+    record: (event, details) => controllerAdapter.record(event, details),
     requestRestart(params = {}) {
       if (!nativeBridge || !controller) return Promise.resolve({ accepted: false, reason: "native-helper-missing" });
       if (!running) return Promise.resolve({ accepted: false, reason: "stopped" });

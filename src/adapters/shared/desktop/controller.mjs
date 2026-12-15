@@ -1,10 +1,14 @@
-import { isCompanionDebugInstance, parseCodexDebugArgs } from "./codex-args.mjs";
+import { isCompanionDebugInstance, parseDebugArgs } from "./debug-args.mjs";
+import { toDesktopSnapshot } from "./snapshot.mjs";
+
+// 桌面宿主自动重开状态机（纯逻辑）：只处理 DesktopSnapshot，平台动作全部经构造参数里的 adapter 完成；
+// 启动参数解析（parseArgs）与实例归属判断（isOurs）由宿主适配器提供。
 
 const STOPPED = Symbol("stopped");
 
 function classify(snapshot, isOurs = isCompanionDebugInstance) {
-  return snapshot.apps.map((app) => {
-    const parsed = parseCodexDebugArgs(app.arguments);
+  return snapshot.instances.map((app) => {
+    const parsed = { known: app.arguments !== null, debugPort: app.debugPort, debugAddress: app.debugAddress, proxyPort: app.proxyPort };
     // 非法或缺值的调试端口标志也不能当作普通实例退出。
     const hasDebugFlag = parsed.known && app.arguments.some((arg) =>
       arg === "--remote-debugging-port" || arg.startsWith("--remote-debugging-port="));
@@ -19,6 +23,7 @@ export class AgentController {
   #now;
   #sleep;
   #isOurs;
+  #parseArgs;
   #autoRelaunch;
   #notifyWhenManual;
   #freshWindowMs;
@@ -44,12 +49,13 @@ export class AgentController {
   constructor({ adapter, now = Date.now, sleep, lastAttemptAt = 0, seenKeys = [],
     freshWindowMs = 30000, cooldownMs = 120000, stableAttachMs = 30000, quitTimeoutMs = 10000,
     userRestartMinIntervalMs = 10000, autoRelaunch = () => true, notifyWhenManual = false,
-    isOurs = isCompanionDebugInstance }) {
+    isOurs = isCompanionDebugInstance, parseArgs = parseDebugArgs }) {
     if (typeof sleep !== "function") throw new TypeError("必须注入 sleep");
     this.#adapter = adapter;
     this.#now = now;
     this.#sleep = sleep;
     this.#isOurs = isOurs;
+    this.#parseArgs = parseArgs;
     this.#autoRelaunch = autoRelaunch;
     // 不能自动重开的平台（Linux）仍提示用户手动重开；macOS 关闭自动重开时保持安静。
     this.#notifyWhenManual = notifyWhenManual;
@@ -84,8 +90,9 @@ export class AgentController {
     this.#queued = null;
   }
 
-  handleSnapshot(snapshot) {
+  handleSnapshot(raw) {
     if (this.#stopped) return Promise.resolve();
+    const snapshot = this.#normalize(raw);
     if (this.#work) {
       this.#queued = snapshot;
       return this.#work;
@@ -122,6 +129,14 @@ export class AgentController {
     return result;
   }
 
+  #normalize(raw) {
+    return toDesktopSnapshot(raw, { parseArgs: this.#parseArgs, now: this.#now });
+  }
+
+  async #snapshot() {
+    return this.#normalize(await this.#call("snapshot"));
+  }
+
   async #pause(ms) {
     if (this.#stopped) throw STOPPED;
     await this.#sleep(ms);
@@ -145,7 +160,7 @@ export class AgentController {
 
   #trimSeen() {
     if (this.#seen.size <= 256) return;
-    this.#seen = new Set(this.#currentSnapshot.apps.map((app) => app.key));
+    this.#seen = new Set(this.#currentSnapshot.instances.map((app) => app.key));
     for (const key of this.#reported.keys()) {
       if (!this.#seen.has(key)) this.#reported.delete(key);
     }
@@ -198,11 +213,11 @@ export class AgentController {
   }
 
   #latestSnapshot(snapshot) {
-    return this.#queued && this.#queued.now >= snapshot.now ? this.#queued : snapshot;
+    return this.#queued && this.#queued.observedAt >= snapshot.observedAt ? this.#queued : snapshot;
   }
 
   #fresh(app, snapshot) {
-    const age = snapshot.now - app.launchedAt;
+    const age = snapshot.observedAt - app.launchedAt;
     return Number.isFinite(age) && age >= 0 && age <= this.#freshWindowMs;
   }
 
@@ -217,7 +232,7 @@ export class AgentController {
   async #processSnapshot(snapshot) {
     if (this.#stopped) return;
     // 退出轮询可能已看到更新的事实，不能再用排队的旧快照恢复过期会话。
-    if (this.#currentSnapshot && snapshot.now < this.#currentSnapshot.now) return;
+    if (this.#currentSnapshot && snapshot.observedAt < this.#currentSnapshot.observedAt) return;
     this.#pendingLaunch = false;
     const apps = classify(snapshot, this.#isOurs);
     const baseline = !this.#hasBaseline;
@@ -274,18 +289,18 @@ export class AgentController {
     while (this.#now() < deadline) {
       await this.#pause(Math.min(200, deadline - this.#now()));
       if (this.#now() >= deadline) break;
-      const snapshot = await Promise.race([this.#call("snapshot"), timeout]);
+      const snapshot = await Promise.race([this.#snapshot(), timeout]);
       if (!snapshot || this.#now() >= deadline) break;
       const apps = await this.#observe(snapshot);
       if (this.#now() >= deadline) break;
       const latest = this.#latestSnapshot(snapshot);
-      if ([...apps, ...latest.apps].some((entry) => entry.key !== app.key)) {
-        const seen = [...apps, ...latest.apps].map((entry) => entry.key);
+      if ([...apps, ...latest.instances].some((entry) => entry.key !== app.key)) {
+        const seen = [...apps, ...latest.instances].map((entry) => entry.key);
         for (const key of seen) this.#seen.add(key);
         await this.#record("another-instance", { processKey: app.key, processKeys: seen, mode });
         return null;
       }
-      if (apps.length === 0 && latest.apps.length === 0) return snapshot;
+      if (apps.length === 0 && latest.instances.length === 0) return snapshot;
     }
     await this.#record("quit-timeout", { processKey: app.key, mode });
     if (mode === "fresh") await this.#call("notify", "needs-restart", { processKey: app.key });
@@ -335,11 +350,11 @@ export class AgentController {
     } catch {}
     if (!await this.#waitForExit(app, "fresh")) return;
     await this.#pause(250);
-    const snapshot = await this.#call("snapshot");
+    const snapshot = await this.#snapshot();
     const apps = await this.#observe(snapshot);
     const latest = this.#latestSnapshot(snapshot);
-    if (apps.length || latest.apps.length) {
-      const seen = [...apps, ...latest.apps].map((entry) => entry.key);
+    if (apps.length || latest.instances.length) {
+      const seen = [...apps, ...latest.instances].map((entry) => entry.key);
       for (const key of seen) this.#seen.add(key);
       await this.#record("reopen-canceled", { processKey: app.key, processKeys: seen });
       return;
@@ -365,7 +380,7 @@ export class AgentController {
     const response = new Promise((resolve) => { reply = resolve; });
     this.#start(async () => {
       try {
-        const snapshot = await this.#call("snapshot");
+        const snapshot = await this.#snapshot();
         const apps = await this.#observe(snapshot);
         const app = apps[0];
         const refusal = apps.length !== 1 ? (apps.length ? "multiple-instances" : "not-running")
@@ -380,7 +395,7 @@ export class AgentController {
         this.#lastUserRestartAt = this.#now();
         reply({ accepted: true });
         await this.#pause(300);
-        const current = await this.#call("snapshot");
+        const current = await this.#snapshot();
         await this.#observe(current);
         if (!this.#canQuit(app, current, "user")) {
           await this.#record("user-restart-refused", { processKey: app.key, reason: "instance-changed" });

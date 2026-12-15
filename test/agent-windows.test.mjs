@@ -8,19 +8,12 @@ import { codexCliCandidates, resolveCodexCli } from "../cards/usage/codex-usage.
 import { buildNative } from "../scripts/build-native.mjs";
 import { ensureFfmpeg, ensureNativeHelper, ffmpegSummary } from "../scripts/prepare-source-install.mjs";
 import { resolveFfmpegPath } from "../src/platform/media/ffmpeg-path.mjs";
-import {
-  createAntigravityHost,
-  createAntigravitySnapshot,
-  resolveAntigravityAppPath
-} from "../src/agent/antigravity-host.mjs";
+import { antigravityHostAdapter, createAntigravitySnapshot, resolveAntigravityAppPath } from "../src/adapters/antigravity/index.mjs";
+import { codexHostAdapter, createCodexPollingSnapshot as createPollingSnapshot, resolveCodexAppPath } from "../src/adapters/codex/index.mjs";
+import { createDesktopHostDriver } from "../src/adapters/shared/desktop/host-driver.mjs";
 import { installAgent, uninstallAgent } from "../src/agent/launch-agent.mjs";
-import {
-  acquireAgentLock,
-  createAgentDependencies,
-  createPollingSnapshot,
-  resolveCodexAppPath
-} from "../src/agent/main.mjs";
-import { createNativeBridge, resolveNativeHelperPath, resolveWindowsRunnerPath } from "../src/agent/native-bridge.mjs";
+import { acquireAgentLock, createAgentDependencies } from "../src/agent/main.mjs";
+import { createNativeBridge, resolveNativeHelperPath, resolveWindowsRunnerPath } from "../src/adapters/shared/desktop/native-bridge.mjs";
 import { openAntigravity } from "../src/agent/open-antigravity.mjs";
 import {
   WINDOWS_TASK_NAME,
@@ -337,7 +330,7 @@ test("Windows 宿主依赖、Antigravity inspectProxy、codex-usage 发现与会
   const helper = await touch(join(root, "dist", "native", "win32-x64", "companion-native.exe"));
   const deps = createAgentDependencies({ hostPlatform: "win32", home: root, cwd: root, arch: "x64", env: {}, cards: false });
   assert.equal(deps.helperPath, helper);
-  assert.ok(deps.nativeBridge);
+  assert.ok(deps.desktopFor(codexHostAdapter).nativeBridge);
 
   const winSnap = createPollingSnapshot({
     executable: "C:\\chatgpt-desktop.exe",
@@ -346,8 +339,8 @@ test("Windows 宿主依赖、Antigravity inspectProxy、codex-usage 发现与会
     findWindowsImpl: async () => [{ pid: 9, key: "9:100", launchedAt: 100, command: "ChatGPT.exe", arguments: [] }]
   });
   assert.deepEqual(await winSnap(), {
-    apps: [{ pid: 9, key: "9:100", launchedAt: 100, command: "ChatGPT.exe", arguments: [], finishedLaunching: true }],
-    frontmostPid: 0, inputStamp: "0:0:0:0:0", inputIdleMs: 0, now: 999
+    instances: [{ pid: 9, key: "9:100", launchedAt: 100, finishedLaunching: true, arguments: [] }],
+    frontmostPid: 0, inputIdleMs: 0, observedAt: 999
   });
 
   const agSnap = createAntigravitySnapshot({
@@ -355,9 +348,11 @@ test("Windows 宿主依赖、Antigravity inspectProxy、codex-usage 发现与会
     executable: "C:\\AGY\\Antigravity.exe",
     findWindowsImpl: async () => [{ pid: 55, arguments: ["--remote-debugging-port=9555", "--proxy-server=http://127.0.0.1:7890"] }]
   });
-  assert.deepEqual(await agSnap(), [{ pid: 55, port: 9555, address: null, loopback: true, proxyPort: 7890 }]);
+  assert.deepEqual((await agSnap()).instances, [{ pid: 55, key: "55:9555", launchedAt: null, finishedLaunching: true, arguments: null,
+    debugPort: 9555, debugAddress: null, loopback: true, proxyPort: 7890 }]);
 
-  const agHost = createAntigravityHost({
+  const agHost = createDesktopHostDriver({
+    hostAdapter: antigravityHostAdapter, sessionFactory: () => ({ async start() {}, async stop() {}, async applyConfig() {} }),
     snapshot: agSnap, hostPlatform: "win32", logger: { info() {}, warn() {} }, setTimer: () => 0, clearTimer() {}
   });
   assert.deepEqual(await agHost.inspectProxy(), { supported: true, running: true, proxyPort: 7890 });

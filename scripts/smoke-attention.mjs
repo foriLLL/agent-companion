@@ -4,9 +4,9 @@ import os from "node:os";
 import path from "node:path";
 import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
-import { CdpConnection } from "../src/cdp-connection.mjs";
+import { CdpConnection } from "../src/transports/cdp/connection.mjs";
 import { reserveLoopbackPort } from "../src/launcher.mjs";
-import { listCdpTargets } from "../src/targets.mjs";
+import { listCdpTargets } from "../src/transports/cdp/targets.mjs";
 import { resolveSmokeChrome } from "./smoke-chrome-path.mjs";
 
 // 平台提醒层冒烟：独立临时 Chrome profile，卡片 ShadowRoot 里放真实播放的 <video>，验证

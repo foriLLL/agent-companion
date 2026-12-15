@@ -17,9 +17,9 @@ const { CompanionConfig } = await import(pathToFileURL(path.join(repoRoot, "src/
 const { packageBuiltinCards } = await import(pathToFileURL(path.join(repoRoot, "scripts/package-cards.mjs")));
 const { buildCardRenderer } = await import(pathToFileURL(path.join(repoRoot, "src/platform/cards/build.mjs")));
 const { CardCatalog } = await import(pathToFileURL(path.join(repoRoot, "src/platform/cards/catalog.mjs")));
-const { CdpConnection } = await import(pathToFileURL(path.join(repoRoot, "src/cdp-connection.mjs")));
+const { CdpConnection } = await import(pathToFileURL(path.join(repoRoot, "src/transports/cdp/connection.mjs")));
 const { reserveLoopbackPort } = await import(pathToFileURL(path.join(repoRoot, "src/launcher.mjs")));
-const { listCdpTargets } = await import(pathToFileURL(path.join(repoRoot, "src/targets.mjs")));
+const { listCdpTargets } = await import(pathToFileURL(path.join(repoRoot, "src/transports/cdp/targets.mjs")));
 const FIXTURE_ID = "fixture-static";
 let CARD_MANIFESTS;
 const temporary = await mkdtemp(path.join(tmpdir(), "companion-backend-platform-"));

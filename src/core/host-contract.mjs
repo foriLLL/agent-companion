@@ -1,7 +1,9 @@
-import { HOST_ID_PATTERN, normalizeCapabilities } from "./capabilities.mjs";
+import { HOST_ID_PATTERN, missingCapabilityImplementations, normalizeCapabilities } from "./capabilities.mjs";
 
 /**
  * 统一宿主契约校验与通用注册表工厂（纯逻辑，浏览器与 Node 共用，不含任何宿主名硬编码）。
+ * 描述符只保存数据与纯函数：CDP 目标匹配（isAppTarget / filterMainTargets）、进程识别（isMainProcess）
+ * 都是可选的传输 / 桌面层附加信息，由使用它们的传输层自行要求，Core 不强制。
  */
 
 export const DEFAULT_SESSION_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_.:%-]{7,511}$/;
@@ -60,16 +62,12 @@ export function validateHostDescriptor(input) {
   if (typeof input.displayName !== "string" || input.displayName.trim().length === 0) {
     throw new TypeError(`宿主 ${input.id} 缺少有效的 displayName`);
   }
-  if (typeof input.isAppTarget !== "function") {
-    throw new TypeError(`宿主 ${input.id} 缺少 isAppTarget(target)`);
-  }
-  if (typeof input.filterMainTargets !== "function") {
-    throw new TypeError(`宿主 ${input.id} 缺少 filterMainTargets(targets)`);
+  for (const name of ["isAppTarget", "filterMainTargets", "isMainProcess"]) {
+    if (input[name] !== undefined && typeof input[name] !== "function") {
+      throw new TypeError(`宿主 ${input.id} 的 ${name} 必须是函数`);
+    }
   }
   const capabilities = normalizeCapabilities(input.capabilities);
-  const isMainProcess = typeof input.isMainProcess === "function"
-    ? input.isMainProcess
-    : (command, executable) => Boolean(executable) && (command === executable || command.startsWith(`${executable} `));
   const isValidSessionId = typeof input.isValidSessionId === "function" ? input.isValidSessionId : isSafeSessionId;
   const storageSuffix = typeof input.storageSuffix === "string" ? input.storageSuffix : `-${input.id}`;
   const planHint = normalizePlanHintMeta(input.planHint);
@@ -85,9 +83,9 @@ export function validateHostDescriptor(input) {
     id: input.id,
     displayName: input.displayName.trim(),
     capabilities,
-    isAppTarget: input.isAppTarget,
-    filterMainTargets: input.filterMainTargets,
-    isMainProcess,
+    ...(input.isAppTarget ? { isAppTarget: input.isAppTarget } : {}),
+    ...(input.filterMainTargets ? { filterMainTargets: input.filterMainTargets } : {}),
+    ...(input.isMainProcess ? { isMainProcess: input.isMainProcess } : {}),
     isValidSessionId,
     storageSuffix,
     ...(planHint ? { planHint } : {}),
@@ -95,6 +93,18 @@ export function validateHostDescriptor(input) {
     notifications,
     linuxNotifications
   });
+}
+
+/**
+ * 能力声明与实现一致性：声明了能力却缺少对应实现时抛 CAPABILITY_NOT_IMPLEMENTED（注册时直接失败，不留空能力）。
+ */
+export function assertCapabilityImplementations(descriptor, implementation, requirements) {
+  const missing = missingCapabilityImplementations(descriptor.capabilities, implementation, requirements);
+  if (missing.length > 0) {
+    throw Object.assign(new TypeError(`宿主 ${descriptor.id} 声明了能力但缺少实现：${missing.join(", ")}`), {
+      code: "CAPABILITY_NOT_IMPLEMENTED", hostId: descriptor.id, missing
+    });
+  }
 }
 
 /**

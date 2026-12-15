@@ -2,24 +2,25 @@
 
 import { access } from "node:fs/promises";
 import { pathToFileURL } from "node:url";
-import { CodexInjector } from "./injector.mjs";
 import {
   DEFAULT_CODEX_EXECUTABLE,
   findRunningCodex,
   launchCodex,
   reserveLoopbackPort
 } from "./launcher.mjs";
-import { listCdpTargets } from "./targets.mjs";
+import { defaultHostId, listHosts } from "./adapters/index.mjs";
+import { CdpInjector } from "./transports/cdp/injector.mjs";
+import { listCdpTargets } from "./transports/cdp/targets.mjs";
 import { RuntimeState, pidIsAlive } from "./runtime-state.mjs";
 import { CardCatalog } from "./platform/cards/catalog.mjs";
 import { CARDS_HELP, runCardsCommand } from "./cards-command.mjs";
 import { watchCompanionConfig } from "./platform/config/watcher.mjs";
 import { CompanionConfig } from "./companion-config.mjs";
 import { startCodexWatchdog } from "./daemon.mjs";
-import { createCodexSession, createEmbyRuntime } from "./agent/session.mjs";
+import { createHostSession, createInjectionRuntime } from "./agent/session.mjs";
 import { runAgentCommand } from "./agent/launch-agent.mjs";
 import { migrateLegacyDataDir, normalizeLegacyEnv } from "./platform/legacy-names.mjs";
-export { createEmbyRuntime, createRuntimeShutdown } from "./agent/session.mjs";
+export { createInjectionRuntime, createRuntimeShutdown } from "./agent/session.mjs";
 
 function printHelp() {
   console.log(`
@@ -305,24 +306,24 @@ export async function runCli(argv = process.argv.slice(2), dependencies = {}) {
   }
 
   if (options.command === "unmount") {
-    const injector = new CodexInjector(port);
+    const injector = new CdpInjector(port, { host: defaultHostId() });
     const results = await injector.injectOnce("unmount");
     console.log(`[agent-companion] 已移除 ${results.length} 个 renderer 中的注入卡片`);
     return;
   }
 
   if (options.command === "inject" || options.once) {
-    const { injector, embyService } = await createEmbyRuntime(port, { configStore: companionConfig, executable: options.executable, cards: await loadCards() });
+    const { injector, service } = await createInjectionRuntime(port, { host: defaultHostId(), configStore: companionConfig, cards: await loadCards() });
     try {
       const results = await injector.injectOnce("mount");
       console.log(`[agent-companion] 已向 ${results.length} 个 renderer 注入卡片`);
     } finally {
-      await embyService.dispose();
+      await service.dispose();
     }
     return;
   }
 
-  const session = createCodexSession({ port, configStore: companionConfig, executable: options.executable, cards: await loadCards() });
+  const session = createHostSession({ port, host: defaultHostId(), configStore: companionConfig, cards: await loadCards() });
   const shutdown = signal => session.stop(signal);
   try {
     await session.start();
@@ -399,9 +400,9 @@ if (import.meta.main ?? (process.argv[1] && import.meta.url === pathToFileURL(pr
       (error) => console.error(`[agent-companion] 旧数据目录迁移失败，继续使用新目录：${error.message}`))
     .then(() => runCli(process.argv.slice(2), {
       mainThreadWatchdog: process.env.AGENT_COMPANION_WATCHDOG !== "0",
-      // 后台服务顺带接管带调试端口启动的 Antigravity 与 T3 Code（macOS 与 Windows）。
-      antigravity: (process.platform === "darwin" || process.platform === "win32") && process.env.AGENT_COMPANION_ANTIGRAVITY !== "0",
-      "t3-code": (process.platform === "darwin" || process.platform === "win32") && process.env.AGENT_COMPANION_T3_CODE !== "0"
+      // 真实进程入口按各宿主适配器自己的启用策略决定后台服务接管哪些宿主（测试与其它入口只开缺省宿主）。
+      hosts: Object.fromEntries(listHosts().map((adapter) => [adapter.id,
+        adapter.desktop?.autoStart?.({ platform: process.platform, env: process.env }) ?? adapter.enabledByDefault === true]))
     })).catch((error) => {
     console.error(JSON.stringify({ error: { code: error.code ?? "CLI_ERROR", message: error.message, ...(error.revision === undefined ? {} : { revision: error.revision }) } }));
     process.exitCode = 1;

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { AgentController } from "../src/agent/controller.mjs";
+import { AgentController } from "../src/adapters/shared/desktop/controller.mjs";
 
 function deferred() {
   let resolve;

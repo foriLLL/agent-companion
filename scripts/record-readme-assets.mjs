@@ -5,12 +5,12 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
-import { CdpConnection } from "../src/cdp-connection.mjs";
+import { CdpConnection } from "../src/transports/cdp/connection.mjs";
 import { buildInjectionSource, createInjectionArtifact } from "../src/injection.mjs";
 import { reserveLoopbackPort } from "../src/launcher.mjs";
 import { CardCatalog, builtinCardsDir } from "../src/platform/cards/catalog.mjs";
 import { resolveFfmpegPath } from "../src/platform/media/ffmpeg-path.mjs";
-import { listCdpTargets } from "../src/targets.mjs";
+import { listCdpTargets } from "../src/transports/cdp/targets.mjs";
 
 const execFileAsync = promisify(execFile);
 const ROOT = path.dirname(path.dirname(fileURLToPath(import.meta.url)));

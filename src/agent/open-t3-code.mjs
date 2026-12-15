@@ -8,6 +8,7 @@ import {
   resolveT3CodeExecutable
 } from "../adapters/t3-code/index.mjs";
 import { buildCodexLaunchEnvironment, buildProxyLaunchEnv, configuredProxyPort, reserveLoopbackPort, sanitizeElectronLaunchEnv } from "../launcher.mjs";
+import { toDesktopSnapshot } from "../adapters/shared/desktop/snapshot.mjs";
 
 const execFileAsync = promisify(execFile);
 
@@ -46,9 +47,10 @@ export async function openT3Code({
   const targetExecutable = executable ?? resolveT3CodeExecutable({ appPath: targetApp, env, platform });
   const readSnapshot = snapshot ?? createT3CodeSnapshot({ executable: targetExecutable, execFileImpl, platform });
 
-  const apps = await readSnapshot();
-  const ready = apps.find((app) => app.port !== null && app.loopback);
-  if (ready) return { launched: false, reason: "already-running", pid: ready.pid, port: ready.port };
+  const instances = async () => toDesktopSnapshot(await readSnapshot()).instances;
+  const apps = await instances();
+  const ready = apps.find((app) => app.debugPort !== null && app.loopback);
+  if (ready) return { launched: false, reason: "already-running", pid: ready.pid, port: ready.debugPort };
   if (apps.length) {
     if (!restart) return { launched: false, reason: "needs-restart", pid: apps[0].pid };
     if (platform === "win32") {
@@ -65,7 +67,7 @@ export async function openT3Code({
       await execFileImpl("/usr/bin/osascript", ["-e", "on run argv\ntell application (item 1 of argv) to quit\nend run", targetApp], { timeout: 10_000 });
     }
     const deadline = Date.now() + quitTimeoutMs;
-    while ((await readSnapshot()).length) {
+    while ((await instances()).length) {
       if (Date.now() >= deadline) throw Object.assign(new Error("T3 Code 没有退出，请手动退出后再试"), { code: "QUIT_TIMEOUT" });
       await sleepImpl(pollMs);
     }

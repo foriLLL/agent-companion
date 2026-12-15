@@ -2,22 +2,21 @@ import { spawn, execFile } from "node:child_process";
 import { constants as fsConstants } from "node:fs";
 import { mkdir, open, readFile, stat, unlink, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { dirname, join } from "node:path";
 import { promisify } from "node:util";
 import packageInfo from "../../package.json" with { type: "json" };
-import { listHosts, requireHost } from "../adapters/index.mjs";
-import { createCodexPollingSnapshot, resolveCodexAppPath as resolveCodexAppPathImpl } from "../adapters/codex/index.mjs";
-import { createHostSupervisor } from "../core/host-supervisor.mjs";
+import { defaultHostId, listHosts } from "../adapters/index.mjs";
+import { createDesktopHostDriver } from "../adapters/shared/desktop/host-driver.mjs";
+import { desktopHostStatus } from "../adapters/shared/desktop/host-supervisor.mjs";
+import { createNativeBridge, resolveNativeHelperPath } from "../adapters/shared/desktop/native-bridge.mjs";
+import { toDesktopSnapshot } from "../adapters/shared/desktop/snapshot.mjs";
+import { createHostRuntimes } from "../core/host-runtime.mjs";
+import { clearHostAttachments, createRuntimeStateWriter, mergeHandledKeys, readHostState } from "../core/runtime-state.mjs";
 import { CompanionConfig, defaultCompanionConfigPath } from "../companion-config.mjs";
-import { DEFAULT_CODEX_EXECUTABLE, defaultCodexExecutable } from "../launcher.mjs";
-import { RuntimeState, defaultRuntimeStatePath, pidIsAlive, readHostState } from "../runtime-state.mjs";
+import { RuntimeState, defaultRuntimeStatePath, pidIsAlive } from "../runtime-state.mjs";
 import { watchCompanionConfig } from "../platform/config/watcher.mjs";
-import { AgentController } from "./controller.mjs";
-import { isCompanionDebugInstance, parseCodexDebugArgs } from "./codex-args.mjs";
-import { createNativeBridge, resolveNativeHelperPath } from "./native-bridge.mjs";
-import { createAgentAdapter } from "./adapter.mjs";
-import { createAntigravityHost } from "./antigravity-host.mjs";
-import { createCodexSession } from "./session.mjs";
+import { decodeLegacyRuntimeState, legacyAgentStatusFields, legacyRuntimeStateCodec } from "../platform/legacy-runtime-state.mjs";
+import { createHostSession } from "./session.mjs";
 import { createAgentFileLogger } from "./logger.mjs";
 import { startMainThreadWatchdog } from "./watchdog.mjs";
 import { companionDataDir } from "../platform/paths.mjs";
@@ -28,10 +27,6 @@ import { CardCatalog, defaultCardRoots } from "../platform/cards/catalog.mjs";
 const execFileAsync = promisify(execFile);
 export const AGENT_VERSION = packageInfo.version;
 export const defaultAgentLockPath = (home = homedir()) => join(companionDataDir(home), "agent.lock");
-
-export function resolveCodexAppPath(options = {}) {
-  return resolveCodexAppPathImpl(options);
-}
 
 // Windows 没有 lockf：用共享模式为 0 的独占句柄（UV_FS_O_EXLOCK）占住 <锁>.held。持有进程无论正常退出、
 // 被结束还是随注销 / 重启消失，句柄都由系统收回。不能只凭锁记录里的 PID 判断：Windows 的 PID 复用很快，
@@ -178,8 +173,17 @@ export async function acquireAgentLock({
   } catch (error) { await file.close().catch(() => {}); throw error; }
 }
 
-export function createPollingSnapshot(options = {}) {
-  return createCodexPollingSnapshot({ execFileImpl: execFileAsync, ...options });
+// 0.7 之前只有一个宿主，调用方把桌面依赖直接写在顶层参数里：只归注册表里的默认宿主所有。
+const LEGACY_DESKTOP_OPTIONS = Object.freeze({ nativeBridge: "nativeBridge", fallbackSnapshot: "snapshot", appPath: "appPath", executable: "executable" });
+
+function isPlainObject(value) {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+/** 宿主是否在本次运行中启用：显式给出 `hosts[hostId]` 时以它为准，否则看适配器的 enabledByDefault。 */
+export function hostEnabled(options, hostAdapter) {
+  const option = options.hosts?.[hostAdapter.id];
+  return option !== undefined ? Boolean(option) : hostAdapter.enabledByDefault === true;
 }
 
 export function createAgentDependencies(options = {}) {
@@ -187,62 +191,92 @@ export function createAgentDependencies(options = {}) {
   const env = options.env ?? process.env;
   // options.platform 是给页面的 RPC 平台对象，宿主操作系统单独用 hostPlatform。
   const platform = options.hostPlatform ?? process.platform;
-  const appPath = options.appPath ?? resolveCodexAppPath({ env, platform });
-  const executable = options.executable ?? (platform === "linux"
-    ? resolve(env.AGENT_COMPANION_CODEX_EXECUTABLE || defaultCodexExecutable("linux"))
-    : platform === "win32"
-      ? appPath
-      : `${appPath}/Contents/MacOS/${DEFAULT_CODEX_EXECUTABLE.split("/").at(-1)}`);
   // 原生助手存在于 macOS 与 Windows，Linux 不自动查找。
   const helperPath = options.helperPath !== undefined ? options.helperPath
     : (platform !== "darwin" && platform !== "win32") ? null
     : resolveNativeHelperPath({ env, execPath: options.execPath, cwd: options.cwd, arch: options.arch, platform });
-  const nativeBridge = options.nativeBridge ?? (helperPath ? createNativeBridge({
-    helperPath, appPath, execFileImpl: options.execFileImpl, spawnImpl: options.spawnImpl, platform
-  }) : null);
   // 卡片目录：内置卡片 + 数据目录下用户安装的卡片。cards: false 表示不加载任何卡片（测试）。
   const cards = options.cards === false ? null : options.cards ?? new CardCatalog({
     roots: defaultCardRoots({ env, dataDir: companionDataDir(home, { platform, env }) }), logger: options.logger ?? console
   });
+  const fallbackHostId = defaultHostId();
+
+  /** 某个宿主的显式参数（`hosts[hostId]` 对象），默认宿主另外继承旧的顶层桌面参数。 */
+  function hostOptions(hostId) {
+    const explicit = isPlainObject(options.hosts?.[hostId]) ? options.hosts[hostId] : {};
+    if (hostId !== fallbackHostId) return { ...explicit };
+    const legacy = {};
+    for (const [from, to] of Object.entries(LEGACY_DESKTOP_OPTIONS)) if (options[from] !== undefined) legacy[to] = options[from];
+    return { ...legacy, ...explicit };
+  }
+
+  /** 解析宿主的桌面依赖：应用路径、可执行文件、原生助手与无助手时的进程快照。 */
+  function desktopFor(hostAdapter) {
+    const overrides = hostOptions(hostAdapter.id);
+    const appPath = overrides.appPath ?? hostAdapter.resolveAppPath?.({ env, platform });
+    const executable = overrides.executable ?? hostAdapter.resolveExecutable?.({ appPath, env, platform });
+    const nativeBridge = overrides.nativeBridge !== undefined ? overrides.nativeBridge
+      : (!overrides.snapshot && helperPath && appPath && hostAdapter.capabilities?.autoRelaunch && (platform === "darwin" || platform === "win32"))
+        ? createNativeBridge({ helperPath, appPath, execFileImpl: options.execFileImpl, spawnImpl: options.spawnImpl, platform })
+        : null;
+    const fallbackSnapshot = overrides.snapshot ?? hostAdapter.createFallbackSnapshot?.({
+      executable, execFileImpl: options.execFileImpl ?? execFileAsync, platform, ...(options.now ? { now: options.now } : {})
+    }) ?? null;
+    return { appPath, executable, nativeBridge, fallbackSnapshot };
+  }
+
   return {
-    home, hostPlatform: platform, executable, helperPath, nativeBridge, cards,
+    home, env, hostPlatform: platform, helperPath, cards, hostOptions, desktopFor,
     lockPath: options.lockPath ?? defaultAgentLockPath(home),
     configStore: options.configStore ?? new CompanionConfig({
       path: options.configPath ?? env.AGENT_COMPANION_CONFIG_PATH ?? defaultCompanionConfigPath(home), execFileImpl: options.execFileImpl
     }),
-    runtimeState: options.runtimeState ?? new RuntimeState({ path: options.runtimePath ?? defaultRuntimeStatePath(home) }),
-    fallbackSnapshot: options.fallbackSnapshot ?? createPollingSnapshot({ executable, execFileImpl: options.execFileImpl, now: options.now, platform })
+    runtimeState: options.runtimeState ?? new RuntimeState({ path: options.runtimePath ?? defaultRuntimeStatePath(home) })
   };
 }
 
+// 整体状态：hosts 是每个运行中宿主的状态；forHostId 给出时另带 hostStatus（页面所在宿主）。
 // Linux 不自动重开，卡片只在经应用菜单打开时加载：状态带 reopen: "menu" 供设置页改提示。
-export function getAgentStatus({ available = true, pid = process.pid, config, snapshot, attachment, lastEvent = null, nativeHelper = "missing",
-  hostPlatform = process.platform } = {}) {
+export function getAgentStatus({ available = true, pid = process.pid, config, hosts = {}, nativeHelper = "missing",
+  hostPlatform = process.platform, forHostId = null } = {}) {
   const linux = hostPlatform === "linux";
-  const apps = snapshot?.apps ?? [];
-  const app = apps.find(app => app.key === attachment?.key) ?? apps[0];
-  const parsed = parseCodexDebugArgs(app?.arguments);
-  const attached = Boolean(available && attachment && app?.key === attachment.key
-    && isCompanionDebugInstance(parsed) && parsed.debugPort === attachment.port);
-  return { available, version: AGENT_VERSION, pid: available ? pid : null, autoRelaunch: !linux && config?.agent?.autoRelaunch === true,
-    codex: { running: apps.length > 0, pid: app?.pid ?? null, attached, port: parsed.debugPort, proxyPort: parsed.proxyPort },
-    lastEvent, nativeHelper, ...(linux ? { reopen: "menu" } : {}) };
+  return {
+    available, version: AGENT_VERSION, pid: available ? pid : null, autoRelaunch: !linux && config?.agent?.autoRelaunch === true,
+    nativeHelper, ...(linux ? { reopen: "menu" } : {}),
+    hosts,
+    ...(forHostId ? { hostStatus: hosts[forHostId] ?? null } : {}),
+    ...legacyAgentStatusFields(hosts)
+  };
 }
 
+// 离线状态（`agent status`）：按锁文件与运行时状态判断 agent 是否在运行，按各宿主当前进程判断是否仍接着同一实例。
 export async function readAgentStatus(options = {}) {
   const deps = createAgentDependencies(options);
-  const [config, state, snapshot, rawLock] = await Promise.all([
+  const adapters = listHosts().filter((hostAdapter) => hostEnabled(options, hostAdapter));
+  const desktops = adapters.map((hostAdapter) => ({ hostAdapter, desktop: deps.desktopFor(hostAdapter) }));
+  const [config, rawState, rawLock, snapshots] = await Promise.all([
     deps.configStore.loadV2(), deps.runtimeState.load(),
-    deps.nativeBridge ? deps.nativeBridge.snapshot() : deps.fallbackSnapshot(),
-    readFile(deps.lockPath, "utf8").catch(error => { if (error.code === "ENOENT") return ""; throw error; })
+    readFile(deps.lockPath, "utf8").catch(error => { if (error.code === "ENOENT") return ""; throw error; }),
+    Promise.all(desktops.map(async ({ hostAdapter, desktop }) => {
+      const read = desktop.nativeBridge ? () => desktop.nativeBridge.snapshot() : desktop.fallbackSnapshot;
+      return read ? toDesktopSnapshot(await read(), { parseArgs: hostAdapter.parseDebugArgs }) : null;
+    }))
   ]);
+  const state = decodeLegacyRuntimeState(rawState ?? {});
   let owner;
   try { owner = JSON.parse(rawLock); } catch {}
-  const available = Boolean(owner?.pid && owner.pid === state?.agentPid && owner.startedAt === state?.startedAt
+  const available = Boolean(owner?.pid && owner.pid === state.agentPid && owner.startedAt === state.startedAt
     && (options.isAlive ?? pidIsAlive)(owner.pid));
-  return getAgentStatus({ available, pid: owner?.pid, config, snapshot,
-    attachment: state?.codexKey ? { key: state.codexKey, port: state.port } : null,
-    lastEvent: state?.lastEvent ?? null, nativeHelper: deps.nativeBridge ? "ok" : "missing", hostPlatform: deps.hostPlatform });
+  const hosts = {};
+  desktops.forEach(({ hostAdapter }, index) => {
+    const hostState = readHostState(state, hostAdapter.id);
+    hosts[hostAdapter.id] = desktopHostStatus({
+      hostAdapter, snapshot: snapshots[index], available, lastEvent: hostState.lastEvent,
+      attachment: hostState.key ? { key: hostState.key, port: hostState.port } : null
+    });
+  });
+  return getAgentStatus({ available, pid: owner?.pid, config, hosts,
+    nativeHelper: desktops.some(({ desktop }) => desktop.nativeBridge) ? "ok" : "missing", hostPlatform: deps.hostPlatform });
 }
 
 export async function runAgent(options = {}) {
@@ -259,24 +293,15 @@ export async function runAgent(options = {}) {
 
   let stopped = false;
   let stopping;
-  let controller;
-  let adapter;
   let config;
   let watcher;
-  let nativeWatch;
-  let watchHealthy = false;
-  let watchGeneration = 0;
-  let pollTimer;
   let cardsTimer;
-  let pendingTimer;
-  let retryTimer;
-  let retryMs = 1000;
-  let polling;
   let watchdog;
   let updater = null;
-  // 按已注册宿主 id 编排的非主宿主监管器（例如 antigravity，以及未来接入的其它桌面宿主）。
-  const secondaryHosts = new Map();
-  const waits = new Map();
+  let stateWriter = null;
+  // 每个已启用宿主一份运行时，按注册表遍历创建；没有主宿主，也没有按宿主名的分支。
+  const runtimes = createHostRuntimes({ logger: { warn: (message) => logger.warn?.(message) } });
+  const platforms = new Map();
   const report = error => logger.warn?.(`[agent-companion] agent：${error.message ?? error}`);
   // 「以代理重启」：先请求宿主重启，接受后再把「通过代理启动」与实际使用的端口持久化；拒绝时不改动配置。
   // 端口优先沿用调用方刚刚探测通过的端口（消除探测与读取之间的竞态），并显式交给 launch。
@@ -305,104 +330,35 @@ export async function runAgent(options = {}) {
     return result;
   }
 
-  function secondaryHostStatus(hostId, supervisor) {
-    if (!supervisor) return null;
-    if (typeof supervisor.getStatus === "function") return supervisor.getStatus({ available: !stopped });
-    return {
-      id: hostId,
-      attached: Boolean(supervisor.attachment),
-      port: supervisor.attachment?.port ?? null,
-      proxyPort: supervisor.proxyPort ?? null,
-      lastEvent: supervisor.lastEvent ?? null
-    };
-  }
-
-  function buildAgentStatus(forHostId = "codex") {
-    const base = getAgentStatus({
-      available: !stopped, pid: processRef.pid, config,
-      snapshot: adapter.snapshotValue, attachment: adapter.attachment, lastEvent: adapter.state.lastEvent,
-      nativeHelper: deps.nativeBridge ? "ok" : "missing", hostPlatform: deps.hostPlatform
+  function buildAgentStatus(forHostId = null) {
+    const hostIds = runtimes.ids();
+    return getAgentStatus({
+      available: !stopped, pid: processRef.pid, config, hosts: runtimes.statuses({ available: !stopped }),
+      nativeHelper: hostIds.some((id) => runtimes.get(id)?.hasNativeHelper) ? "ok" : "missing",
+      hostPlatform: deps.hostPlatform, forHostId
     });
-    const hosts = { codex: { id: "codex", ...base.codex, lastEvent: base.lastEvent } };
-    const extras = {};
-    for (const [hostId, supervisor] of secondaryHosts) {
-      const hostStatus = secondaryHostStatus(hostId, supervisor);
-      hosts[hostId] = hostStatus;
-      extras[hostId] = {
-        attached: hostStatus.attached,
-        port: hostStatus.port,
-        proxyPort: hostStatus.proxyPort,
-        lastEvent: hostStatus.lastEvent
-      };
-    }
-    return {
-      ...base,
-      ...extras,
-      hosts,
-      hostStatus: hosts[forHostId] ?? hosts.codex
-    };
   }
 
-  // 每个宿主会话拿到自己的平台对象：重启、代理检测与状态摘要都作用于这个宿主。
-  const platform = {
-    getAgentStatus: () => buildAgentStatus("codex"),
-    canRestartHost: () => Boolean(deps.nativeBridge),
-    requestHostRestart: params => deps.nativeBridge ? controller.requestUserRestart(params)
-      : Promise.resolve({ accepted: false, reason: "native-helper-missing" }),
-    restartHostWithProxy: options => restartWithProxy(platform, options),
+  const updateApi = {
     getUpdateStatus: () => updater?.status() ?? null,
     checkForUpdates: () => updater ? updater.check({ manual: true }) : null,
     applyUpdate: () => updater ? updater.apply() : null,
     acknowledgeUpdate: () => updater ? updater.acknowledge() : null
   };
 
-  function createSecondaryPlatform(hostId) {
-    const hostPlatformApi = {
-      ...platform,
+  // 每个宿主会话拿到自己的平台对象：重启、代理检测与状态摘要都作用于这个宿主。
+  function platformFor(hostId) {
+    if (platforms.has(hostId)) return platforms.get(hostId);
+    const api = {
       getAgentStatus: () => buildAgentStatus(hostId),
-      canRestartHost: () => Boolean(secondaryHosts.get(hostId)?.canRestart),
-      requestHostRestart: params => {
-        const supervisor = secondaryHosts.get(hostId);
-        return supervisor ? supervisor.requestRestart(params) : Promise.resolve({ accepted: false, reason: "stopped" });
-      },
-      inspectHostProxy: () => {
-        const supervisor = secondaryHosts.get(hostId);
-        return supervisor ? supervisor.inspectProxy() : Promise.resolve({ supported: true, running: false, proxyPort: null });
-      },
-      restartHostWithProxy: options => restartWithProxy(hostPlatformApi, options)
+      canRestartHost: () => Boolean(runtimes.get(hostId)?.canRestart),
+      requestHostRestart: params => runtimes.get(hostId)?.requestRestart?.(params) ?? Promise.resolve({ accepted: false, reason: "stopped" }),
+      inspectHostProxy: () => runtimes.get(hostId)?.inspectProxy?.() ?? Promise.resolve({ supported: true, running: false, proxyPort: null }),
+      restartHostWithProxy: restartOptions => restartWithProxy(api, restartOptions),
+      ...updateApi
     };
-    return hostPlatformApi;
-  }
-  const pause = ms => new Promise(resolvePause => {
-    if (stopped) return resolvePause();
-    const timer = setTimer(() => { waits.delete(timer); resolvePause(); }, ms);
-    waits.set(timer, resolvePause);
-  });
-
-  async function accept(snapshot) {
-    if (stopped) return;
-    if (adapter.snapshotValue && snapshot.now < adapter.snapshotValue.now) return;
-    adapter.observe(snapshot);
-    await controller.handleSnapshot(snapshot);
-    if (!stopped && controller.pendingLaunch && !pendingTimer) {
-      pendingTimer = setTimer(() => { pendingTimer = null; void poll(); }, 300);
-    }
-  }
-
-  function poll() {
-    if (stopped) return Promise.resolve();
-    if (polling) return polling;
-    polling = adapter.snapshot().then(accept).catch(report).finally(() => { polling = null; });
-    return polling;
-  }
-
-  function schedulePoll() {
-    if (stopped || watchHealthy || pollTimer) return;
-    pollTimer = setTimer(async () => {
-      pollTimer = null;
-      await poll();
-      schedulePoll();
-    }, 2000);
+    platforms.set(hostId, api);
+    return api;
   }
 
   // 定期检查卡片目录：安装、卸载、更新卡片（或开发中重新打包）后几秒内生效，不用重启后台服务。
@@ -417,37 +373,37 @@ export async function runAgent(options = {}) {
     }, options.cardsRefreshMs ?? 3000);
   }
 
-  function startWatch() {
-    if (stopped || !deps.nativeBridge) return;
-    const generation = ++watchGeneration;
-    const startedAt = now();
-    let ended = false;
-    const onExit = error => {
-      if (stopped || generation !== watchGeneration || ended) return;
-      ended = true;
-      nativeWatch?.close();
-      nativeWatch = null;
-      watchHealthy = false;
-      report(error ?? new Error("native watch 已退出"));
-      schedulePoll();
-      retryTimer = setTimer(() => { retryTimer = null; startWatch(); }, retryMs);
-      retryMs = Math.min(retryMs * 2, 30_000);
+  function hostDriverOptions(hostAdapter) {
+    const hostId = hostAdapter.id;
+    const hostState = stateWriter.host(hostId);
+    const { nativeBridge, fallbackSnapshot, appPath, executable } = deps.desktopFor(hostAdapter);
+    return {
+      hostAdapter, configStore: deps.configStore, initialConfig: config, logger, platform: platformFor(hostId), cards: deps.cards,
+      hostPlatform: deps.hostPlatform, helperPath: deps.helperPath, env: deps.env,
+      nativeBridge, snapshot: fallbackSnapshot, appPath, executable,
+      execFileImpl: options.execFileImpl, spawnImpl: options.spawnImpl,
+      ...(options.notifyImpl ? { notifyImpl: options.notifyImpl } : {}),
+      ...(options.waitForTargets ? { waitForTargets: options.waitForTargets } : {}),
+      ...(options.reservePort ? { reservePort: options.reservePort } : {}),
+      sessionFactory: options.sessionFactory ?? createHostSession,
+      now, setTimer, clearTimer,
+      seenKeys: hostState.handledKeys,
+      lastAttemptAt: hostState.lastAttemptAt,
+      onHandledKey: (key) => stateWriter.rememberHostKeys(hostId, [key]).catch(() => {}),
+      onAttached: (entry) => stateWriter.updateHost(hostId, { port: entry.port, pid: entry.pid, key: entry.key }).catch(report),
+      onDetached: () => stateWriter.updateHost(hostId, { port: null, pid: null, key: null }).catch(report),
+      // 记录失败要传回状态机（冷却时间必须真的落盘才算一次尝试）。
+      onRecord: (event, details, lastEvent) => stateWriter.updateHost(hostId, (host) => {
+        const handledKeys = mergeHandledKeys(host.handledKeys,
+          [details?.processKey, details?.key, ...(Array.isArray(details?.processKeys) ? details.processKeys : [])]);
+        return {
+          lastEvent,
+          ...(event === "attempt" && Number.isFinite(details?.lastAttemptAt) ? { lastAttemptAt: details.lastAttemptAt } : {}),
+          ...(handledKeys ? { handledKeys } : {})
+        };
+      }),
+      ...deps.hostOptions(hostId)
     };
-    try {
-      const handle = deps.nativeBridge.watch({
-        onSnapshot: snapshot => {
-          if (stopped || ended || generation !== watchGeneration) return;
-          // 运行至少一个心跳周期才清零退避，避免「输出基线后立即崩溃」反复拉起。
-          if (now() - startedAt >= 30_000) retryMs = 1000;
-          watchHealthy = true;
-          clearTimer(pollTimer);
-          pollTimer = null;
-          void accept(snapshot).catch(report);
-        }, onExit
-      });
-      if (ended) handle.close();
-      else nativeWatch = handle;
-    } catch (error) { onExit(error); }
   }
 
   function stop() {
@@ -456,23 +412,18 @@ export async function runAgent(options = {}) {
     // 先停看门狗：正常退出期间的清理不应触发卡死判定。
     watchdog?.stop();
     watchdog = null;
-    controller?.stop();
     for (const signal of ["SIGTERM", "SIGINT"]) processRef.removeListener(signal, onSignal);
     if (watchParentStdin) processRef.stdin?.removeListener?.("end", onSignal);
-    nativeWatch?.close();
-    nativeWatch = null;
-    for (const timer of [pollTimer, pendingTimer, retryTimer, cardsTimer]) clearTimer(timer);
-    for (const [timer, resolvePause] of waits) { clearTimer(timer); resolvePause(); }
-    waits.clear();
+    clearTimer(cardsTimer);
     const updaterStopped = updater?.stop();
     stopping = (async () => {
       try {
         await updaterStopped?.catch(report);
-        for (const supervisor of secondaryHosts.values()) {
-          await supervisor.stop().catch(report);
-        }
+        await runtimes.stop();
         try { await watcher?.close(); }
-        finally { await adapter?.close(); }
+        finally {
+          await stateWriter?.update((state) => ({ ...clearHostAttachments(state), agentPid: null }));
+        }
       } catch (error) {
         fileLogger?.error(`[agent-companion] agent 停止失败：${error.message}`);
         throw error;
@@ -484,7 +435,7 @@ export async function runAgent(options = {}) {
     return stopping;
   }
   const watchParentStdin = deps.hostPlatform === "win32"
-    && (options.env ?? process.env).AGENT_COMPANION_PARENT_STDIN_SHUTDOWN === "1"
+    && deps.env.AGENT_COMPANION_PARENT_STDIN_SHUTDOWN === "1"
     && Boolean(processRef.stdin?.once);
   function onSignal() { void stop().then(() => { processRef.exitCode = 0; }, error => { report(error); processRef.exitCode = 1; }); }
   // 新版本已装好：正常清理后以非零码退出，launchd 按 KeepAlive.SuccessfulExit=false 拉起新版本。
@@ -516,17 +467,11 @@ export async function runAgent(options = {}) {
     }
     config = await deps.configStore.loadV2({ strict: true });
     await deps.cards?.load();
-    const initialState = await deps.runtimeState.load();
-    const codexAdapter = requireHost("codex");
-    const initialCodexState = readHostState(initialState, codexAdapter.id);
-    adapter = createAgentAdapter({ ...options, ...deps, hostAdapter: codexAdapter, initialConfig: config, initialState,
-      platform, logger, now, pid: processRef.pid });
-    await adapter.initialize(lock.startedAt);
-    controller = new AgentController({ adapter, now, sleep: pause,
-      lastAttemptAt: initialCodexState.lastAttemptAt ?? 0,
-      seenKeys: initialCodexState.handledKeys ?? [],
-      autoRelaunch: () => Boolean(deps.nativeBridge && config.agent.autoRelaunch),
-      notifyWhenManual: deps.hostPlatform === "linux" });
+    stateWriter = createRuntimeStateWriter({
+      store: deps.runtimeState, codec: legacyRuntimeStateCodec,
+      initialState: decodeLegacyRuntimeState(await deps.runtimeState.load() ?? {})
+    });
+    await stateWriter.update((state) => ({ ...clearHostAttachments(state), agentPid: processRef.pid, daemonPid: null, startedAt: lock.startedAt }));
     for (const signal of ["SIGTERM", "SIGINT"]) processRef.once(signal, onSignal);
     if (watchParentStdin) {
       processRef.stdin.once("end", onSignal);
@@ -535,28 +480,17 @@ export async function runAgent(options = {}) {
     watcher = await (options.watchConfig ?? watchCompanionConfig)({ config: deps.configStore,
       onChange: async next => {
         if (stopped) return;
-        try {
-          await Promise.all([
-            adapter.applyConfig(next),
-            ...[...secondaryHosts.values()].map((supervisor) => supervisor.applyConfig(next))
-          ]);
-        } finally { if (!stopped) { config = next; updater?.applyConfig(); } }
+        try { await runtimes.applyConfig(next); }
+        finally { if (!stopped) { config = next; updater?.applyConfig(); } }
       }, onError: report });
     if (stopped) { await watcher.close(); await stopping; return { running: false, stop }; }
     if (options.updater !== false) {
       try {
-        const env = options.env ?? process.env;
-        const install = await (options.detectInstallImpl ?? detectInstall)({ env, hostPlatform: deps.hostPlatform });
-        updater = (options.updaterFactory ?? createUpdater)({ currentVersion: AGENT_VERSION, install, env,
+        const install = await (options.detectInstallImpl ?? detectInstall)({ env: deps.env, hostPlatform: deps.hostPlatform });
+        updater = (options.updaterFactory ?? createUpdater)({ currentVersion: AGENT_VERSION, install, env: deps.env,
           statePath: options.updateStatePath ?? defaultUpdateStatePath(deps.home), getConfig: () => config,
           logger, now, hostPlatform: deps.hostPlatform, setTimer, clearTimer,
-          isMediaPlaying: async () => {
-            if (await adapter.isMediaPlaying()) return true;
-            for (const supervisor of secondaryHosts.values()) {
-              if (await supervisor.isMediaPlaying()) return true;
-            }
-            return false;
-          },
+          isMediaPlaying: () => runtimes.isMediaPlaying(),
           restart: restartForUpdate });
         await updater.start();
       } catch (error) {
@@ -565,81 +499,18 @@ export async function runAgent(options = {}) {
         updater = null;
       }
     }
-    // 遍历已注册的非主宿主适配器，按启动选项开启监管器（测试默认不开启，避免接触本机正在运行的其它应用）。
+    // 按注册表遍历已启用的宿主（测试默认只开缺省宿主，避免接触本机正在运行的其它应用）。
     for (const hostAdapter of listHosts()) {
-      if (hostAdapter.isPrimary || stopped) continue;
-      const hostOption = options.hosts?.[hostAdapter.id] ?? options[hostAdapter.id];
-      const enabled = hostOption !== undefined ? Boolean(hostOption) : hostAdapter.enabledByDefault === true;
-      if (!enabled) continue;
-      try {
-        const hostPlatformApi = createSecondaryPlatform(hostAdapter.id);
-        const hostInitialState = readHostState(initialState, hostAdapter.id);
-        const hostConfig = typeof hostOption === "object" && hostOption !== null ? hostOption : {};
-        const customFactory = options.hostFactories?.[hostAdapter.id]
-          ?? (hostAdapter.id === "antigravity" ? options.antigravityHostFactory : null);
-        const commonOptions = {
-          configStore: deps.configStore, initialConfig: config, logger, platform: hostPlatformApi, cards: deps.cards,
-          hostPlatform: deps.hostPlatform, helperPath: deps.helperPath, env: options.env,
-          execFileImpl: options.execFileImpl, spawnImpl: options.spawnImpl,
-          ...(options.notifyImpl ? { notifyImpl: options.notifyImpl } : {}),
-          now, setTimer, clearTimer,
-          seenKeys: hostInitialState.handledKeys,
-          lastAttemptAt: hostInitialState.lastAttemptAt ?? 0,
-          onHandledKey: (key) => adapter.rememberHostKey(hostAdapter.id, key),
-          onAttached: (entry) => adapter.updateHostState(hostAdapter.id, { port: entry.port, pid: entry.pid, key: entry.key }),
-          onDetached: () => adapter.updateHostState(hostAdapter.id, { port: null, pid: null, key: null }),
-          onRecord: (event, details, lastEvent) => adapter.updateHostState(hostAdapter.id, {
-            lastEvent,
-            ...(event === "attempt" && Number.isFinite(details?.lastAttemptAt) ? { lastAttemptAt: details.lastAttemptAt } : {})
-          }),
-          ...hostConfig
-        };
-        const supervisor = customFactory
-          ? customFactory(commonOptions)
-          : hostAdapter.id === "antigravity"
-            ? createAntigravityHost(commonOptions)
-            : (() => {
-              const targetAppPath = hostConfig.appPath ?? hostAdapter.resolveAppPath?.({ env: options.env, platform: deps.hostPlatform });
-              const bridge = hostConfig.nativeBridge !== undefined
-                ? hostConfig.nativeBridge
-                : (!hostConfig.snapshot && hostAdapter.capabilities?.autoRelaunch && (deps.hostPlatform === "darwin" || deps.hostPlatform === "win32") && deps.helperPath && targetAppPath)
-                  ? createNativeBridge({
-                    helperPath: deps.helperPath,
-                    appPath: targetAppPath,
-                    execFileImpl: options.execFileImpl,
-                    spawnImpl: options.spawnImpl,
-                    platform: deps.hostPlatform
-                  })
-                  : null;
-              return createHostSupervisor({
-                hostAdapter,
-                nativeBridge: bridge,
-                useController: Boolean(bridge),
-                fallbackSnapshot: hostConfig.snapshot ?? hostAdapter.createFallbackSnapshot?.({
-                  executable: hostAdapter.resolveExecutable?.({ appPath: targetAppPath, env: options.env, platform: deps.hostPlatform }),
-                  execFileImpl: options.execFileImpl,
-                  platform: deps.hostPlatform
-                }),
-                sessionFactory: hostConfig.sessionFactory ?? options.sessionFactory ?? createCodexSession,
-                buildSessionOptions: (entry, currentConfig) => ({
-                  port: entry.port, host: hostAdapter.id, configStore: deps.configStore, logger,
-                  platform: hostPlatformApi, initialConfig: currentConfig, processRef: {},
-                  ...(deps.cards ? { cards: deps.cards } : {})
-                }),
-                ...commonOptions
-              });
-            })();
-        secondaryHosts.set(hostAdapter.id, supervisor);
-        await supervisor.start();
-      } catch (error) {
-        report(error);
-        secondaryHosts.delete(hostAdapter.id);
-      }
+      if (stopped) break;
+      if (!hostEnabled(options, hostAdapter)) continue;
+      const factory = options.hostFactories?.[hostAdapter.id] ?? createDesktopHostDriver;
+      let driver;
+      try { driver = factory(hostDriverOptions(hostAdapter)); }
+      catch (error) { report(error); continue; }
+      await runtimes.add(hostAdapter.id, driver);
     }
-    startWatch();
     scheduleCardsRefresh();
-    if (!watchHealthy) { await poll(); schedulePoll(); }
-    return { running: true, stop, controller, adapter, ...platform };
+    return { running: true, stop, hosts: runtimes, platformFor, getAgentStatus: () => buildAgentStatus(), ...updateApi };
   } catch (error) {
     fileLogger?.error(`[agent-companion] agent 启动失败：${error.message}`);
     await stop();

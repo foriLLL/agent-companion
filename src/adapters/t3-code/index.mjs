@@ -2,10 +2,11 @@ import { execFile } from "node:child_process";
 import { existsSync } from "node:fs";
 import path from "node:path";
 import { promisify } from "node:util";
-import { parseCodexDebugArgs } from "../../agent/codex-args.mjs";
 import { buildCodexLaunchEnvironment, buildProxyLaunchEnv, buildProxyServerArgs } from "../../launcher.mjs";
 import { findWindowsProcesses } from "../../platform/processes.mjs";
 import { rpcError } from "../../platform/services/errors.mjs";
+import { LOOPBACK_ADDRESSES, isLoopbackAddress, parseDebugArgs } from "../shared/desktop/debug-args.mjs";
+import { desktopSnapshot } from "../shared/desktop/snapshot.mjs";
 import { isT3CodeMainProcess, t3CodeDescriptor } from "./descriptor.mjs";
 import { createT3CodeQuotaService } from "./quota.mjs";
 import { T3CodeSessions } from "./sessions.mjs";
@@ -13,7 +14,6 @@ import { T3CodeSessions } from "./sessions.mjs";
 const execFileAsync = promisify(execFile);
 export const DEFAULT_T3_CODE_NIGHTLY_APP = "/Applications/T3 Code (Nightly).app";
 export const DEFAULT_T3_CODE_APP = "/Applications/T3 Code.app";
-const LOOPBACK = new Set(["127.0.0.1", "localhost", "::1", "[::1]"]);
 const EMBEDDED_SERVER_ARG_PATTERN = /apps[\\/]server[\\/]dist[\\/]bin\.mjs|compileCache\.cjs/i;
 
 export function defaultWindowsT3CodeExecutable({ env = process.env, exists = existsSync } = {}) {
@@ -58,7 +58,7 @@ export function resolveT3CodeExecutable({ appPath, env = process.env, platform =
 export function isT3CodeDebugInstance(parsed) {
   return parsed?.known === true
     && Number.isInteger(parsed.debugPort) && parsed.debugPort >= 1 && parsed.debugPort <= 65_535
-    && (parsed.debugAddress === null || LOOPBACK.has(parsed.debugAddress));
+    && (parsed.debugAddress === null || LOOPBACK_ADDRESSES.has(parsed.debugAddress));
 }
 
 export function parseT3CodeDebugArgs(args = []) {
@@ -71,7 +71,7 @@ export function parseT3CodeDebugArgs(args = []) {
     if (addressMatch) address = addressMatch[1];
   }
   if (!Number.isInteger(port) || port < 1 || port > 65_535) port = null;
-  return { port, address, loopback: address === null || LOOPBACK.has(address), proxyPort: parseCodexDebugArgs(args).proxyPort };
+  return { port, address, loopback: isLoopbackAddress(address), proxyPort: parseDebugArgs(args).proxyPort };
 }
 
 /** 启动 T3 Code 的参数：本机随机调试端口，开了代理时再加 --proxy-server。 */
@@ -79,45 +79,47 @@ export function buildT3CodeLaunchArgs(port, proxyPort = null) {
   return [`--remote-debugging-port=${port}`, "--remote-debugging-address=127.0.0.1", ...buildProxyServerArgs(proxyPort)];
 }
 
-/** 列出正在运行的 T3 Code 主进程（显式排除内嵌 server 子进程与 Helper）。 */
+/** 进程参数 → DesktopSnapshot 实例（只看得到 argv 解析结果，没有启动时间：不参与自动重开，只用于识别与 attach）。 */
+export function t3CodeInstance(pid, args) {
+  const { port, address, loopback, proxyPort } = parseT3CodeDebugArgs(args);
+  return { pid, key: `${pid}:${port ?? 0}`, launchedAt: null, finishedLaunching: true, arguments: null,
+    debugPort: port, debugAddress: address, loopback, proxyPort };
+}
+
+/** 列出正在运行的 T3 Code 主进程（显式排除内嵌 server 子进程与 Helper），返回 DesktopSnapshot。 */
 export function createT3CodeSnapshot({
   executable,
   env = process.env,
   exists = existsSync,
   execFileImpl = execFileAsync,
   platform = process.platform,
-  findWindowsImpl = findWindowsProcesses
+  findWindowsImpl = findWindowsProcesses,
+  now = Date.now
 } = {}) {
   const targetExecutable = executable ?? resolveT3CodeExecutable({ env, platform, exists });
   if (platform === "win32") {
     return async () => {
       const processes = await findWindowsImpl(targetExecutable, { execFileImpl });
-      return processes
+      return desktopSnapshot(processes
         .filter(({ command, arguments: args }) => {
           if (typeof command === "string" && (EMBEDDED_SERVER_ARG_PATTERN.test(command) || /\bELECTRON_RUN_AS_NODE\b/.test(command))) return false;
           if (Array.isArray(args) && args.some((arg) => arg === "--bootstrap-fd" || EMBEDDED_SERVER_ARG_PATTERN.test(arg))) return false;
           return true;
         })
-        .map(({ pid, arguments: args }) => ({
-          pid,
-          ...parseT3CodeDebugArgs(Array.isArray(args) ? args : [])
-        }));
+        .map(({ pid, arguments: args }) => t3CodeInstance(pid, Array.isArray(args) ? args : [])), { observedAt: now() });
     };
   }
   return async () => {
     const { stdout } = await execFileImpl("/bin/ps", ["-axo", "pid=,command="], { timeout: 2000, encoding: "utf8" });
-    const apps = [];
+    const instances = [];
     for (const line of String(stdout).split("\n")) {
       const match = /^\s*(\d+)\s+(.+)$/.exec(line);
       if (!match) continue;
       const [, pid, command] = match;
       if (!isT3CodeMainProcess(command, targetExecutable)) continue;
-      apps.push({
-        pid: Number(pid),
-        ...parseT3CodeDebugArgs(command.slice(targetExecutable.length).trim().split(/\s+/).filter(Boolean))
-      });
+      instances.push(t3CodeInstance(Number(pid), command.slice(targetExecutable.length).trim().split(/\s+/).filter(Boolean)));
     }
-    return apps;
+    return desktopSnapshot(instances, { observedAt: now() });
   };
 }
 
@@ -130,7 +132,14 @@ export const t3CodeHostAdapter = Object.freeze({
   ...t3CodeDescriptor,
   descriptor: t3CodeDescriptor,
   enabledByDefault: false,
-  isPrimary: false,
+  desktop: Object.freeze({
+    pollIntervalMs: 3000,
+    targetTimeoutMs: 5000,
+    retryMs: 1000,
+    maxRetryMs: 30_000,
+    // 真实进程入口（cli.mjs）在 macOS / Windows 上默认接管，环境变量设为 0 时关闭；测试与其它子命令从不自动开启。
+    autoStart: ({ platform, env }) => (platform === "darwin" || platform === "win32") && env.AGENT_COMPANION_T3_CODE !== "0"
+  }),
   createSessions: (options) => new T3CodeSessions(options),
   createQuotaService: (options) => createT3CodeQuotaService(options),
   openThread: openT3CodeThread,
@@ -139,7 +148,7 @@ export const t3CodeHostAdapter = Object.freeze({
   buildLaunchArgs: buildT3CodeLaunchArgs,
   buildLaunchEnv: (proxyPort) => (proxyPort === null ? {} : buildProxyLaunchEnv(proxyPort)),
   launchEnvironment: (proxyPort, env) => buildCodexLaunchEnvironment(proxyPort, env),
-  parseDebugArgs: parseCodexDebugArgs,
+  parseDebugArgs,
   isDebugInstance: isT3CodeDebugInstance,
   createFallbackSnapshot: createT3CodeSnapshot,
   inspectProxy: async () => ({ supported: false, running: null, proxyPort: null })
