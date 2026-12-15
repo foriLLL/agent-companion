@@ -135,8 +135,8 @@ export class AgentCompanionService {
       }
     }
     await this.cards.refresh();
-    // 常驻 agent 里目录订阅也会同步一次；这里直接同步，保证返回时它的服务已经撤下。
-    await this.syncCards(await this.loadConfig());
+    // 常驻 agent 里目录订阅也会同步一次；这里直接同步，保证返回时它的服务已经撤下（恢复内置版本时同时补上配置）。
+    await this.refreshCards(await this.loadConfig());
     return { id, title: card.manifest.title, linked: result.linked, restoresBuiltin, purged: purgeData };
   }
 
@@ -295,12 +295,20 @@ export class AgentCompanionService {
         throw rpcError("RPC_METHOD_NOT_FOUND", "未知平台 RPC 方法");
     }
   }
+  /**
+   * 按卡片目录与配置同步服务，并把当前配置交给本次新登记的服务（与 applyConfig 的最后一步同一段逻辑）。
+   * 卡片目录热更新（安装、更新、卸载插件）时调用：新登记的服务不必等下一次配置变化才拿到配置。
+   */
+  async refreshCards(config) {
+    const added = await this.syncCards(config);
+    if (added.size > 0) await this.registry.applyConfig(config, { ids: added });
+    return added;
+  }
   // 先把新配置交给现有服务（即将关闭的卡片借此收尾，例如撤掉写进宿主的提示），再按启用集合增删服务，
   // 最后给刚登记的服务补一次配置。
   async applyConfig(config) {
     await this.registry.applyConfig(config);
-    const added = await this.syncCards(config);
-    if (added.size > 0) await this.registry.applyConfig(config, { ids: added });
+    await this.refreshCards(config);
   }
   disposeContext(targetId, executionContextId) { return this.registry.disposeContext(targetId, executionContextId); }
   disposeTarget(targetId) { return this.registry.disposeTarget(targetId); }

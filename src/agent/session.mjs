@@ -43,9 +43,14 @@ export async function createInjectionRuntime(port, {
     logger,
     ...(onEvent ? { onEvent } : {})
   });
-  // 卡片目录变化（安装、卸载、更新）：先按新目录同步后台服务，再换注入产物，页面随后整体重新注入。
+  // 卡片目录变化（安装、卸载、更新）：先按新目录同步后台服务并把当前配置交给新登记的服务（复用 applyConfig 的同一段逻辑），
+  // 再换注入产物，页面随后整体重新注入。
   const unsubscribeCards = cards?.subscribe?.(async () => {
-    try { await service.syncCards?.(await loadConfig()); }
+    try {
+      const latest = await loadConfig();
+      if (typeof service.refreshCards === "function") await service.refreshCards(latest);
+      else await service.syncCards?.(latest);
+    }
     catch (error) { logger.warn?.(`[agent-companion] 同步卡片服务失败：${error.message ?? error}`); }
     injector.setArtifact?.(cardsArtifact(cards, host));
   }) ?? (() => {});

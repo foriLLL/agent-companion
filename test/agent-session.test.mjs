@@ -107,3 +107,42 @@ test("createInjectionRuntime 把会话事件回调交给 injector", async () => 
   assert.equal(received.onEvent, onEvent);
   await runtime.service.dispose();
 });
+
+test("卡片目录热更新：同步服务后把当前配置交给新登记的服务，再换注入产物", async (t) => {
+  const { mkdtemp, mkdir, rm, writeFile } = await import("node:fs/promises");
+  const { tmpdir } = await import("node:os");
+  const { join } = await import("node:path");
+  const { CardCatalog } = await import("../src/platform/cards/catalog.mjs");
+  const dir = await mkdtemp(join(tmpdir(), "session-hot-cards-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const manifest = (id) => ({ id, title: id, version: 1, defaultEnabled: true, defaultOrder: 1, apiVersion: 2,
+    layout: { height: "content", minHeight: 0, scroll: "outer" }, lifecycle: { hidden: "retain", start: "immediate" },
+    state: { scope: "global", version: 1 }, capabilities: ["rpc"] });
+  const writeCard = async (id) => {
+    await mkdir(join(dir, id), { recursive: true });
+    await writeFile(join(dir, id, "manifest.json"), JSON.stringify(manifest(id)));
+    await writeFile(join(dir, id, "renderer.js"), "__companionDefine({ mount() {} });");
+    await writeFile(join(dir, id, "service.mjs"), `export function createService() {
+      return { methods: { ping: () => "pong" }, applyConfig(config) { (globalThis.__hotConfigs ??= []).push([${JSON.stringify(id)}, config.revision]); } };
+    }`);
+  };
+  await writeCard("first");
+  globalThis.__hotConfigs = [];
+  t.after(() => { delete globalThis.__hotConfigs; });
+  const catalog = new CardCatalog({ roots: [{ dir, source: "builtin" }], logger });
+  await catalog.load();
+  const config = { version: 2, revision: 7, enabled: true, cards: {}, order: [] };
+  const artifacts = [];
+  const runtime = await createInjectionRuntime(51234, {
+    host: "codex", cards: catalog, configStore: { loadV2: async () => config }, logger,
+    InjectorClass: class { constructor() {} setArtifact(artifact) { artifacts.push(artifact); } stop() {} }
+  });
+  t.after(async () => { runtime.unsubscribeCards(); await runtime.service.dispose(); });
+  // 插件安装：目录刷新后新卡片的服务登记，并立即拿到当前配置（不必等下一次配置变化）。
+  await writeCard("second");
+  await catalog.refresh();
+  for (let index = 0; index < 50 && !globalThis.__hotConfigs.some(([id]) => id === "second"); index += 1) await new Promise((resolve) => setTimeout(resolve, 10));
+  assert.deepEqual(globalThis.__hotConfigs.filter(([id]) => id === "second"), [["second", 7]]);
+  assert.equal(await runtime.service.handleRpc("second.ping", {}, { cardId: "second", generation: 1, targetId: "t", executionContextId: 1 }), "pong");
+  assert.ok(artifacts.length >= 1, "随后换上新的注入产物");
+});
