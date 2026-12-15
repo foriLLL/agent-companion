@@ -187,6 +187,13 @@ export function createTaskBoardController({
     };
   }
 
+  /** 任意一个宿主会话的快照（不要求在看板上，只读）。 */
+  async function session(ref) {
+    const id = await source.canonicalId(assertId(ref));
+    const { snapshot } = await snapshotOf({ threadId: id, projectId: null }, await titlesMap());
+    return { hostId, session: { ...snapshot, threadId: id } };
+  }
+
   /** 宿主里的会话（带看板归属），供 Agent 选择要加入看板的会话。 */
   async function sessions({ query = null, limit = 50, signal } = {}) {
     const [titles, document] = await Promise.all([titlesMap(), store.read()]);
@@ -426,6 +433,7 @@ export function createTaskBoardController({
     supports: Object.freeze({ plan: supportsPlan, trace: supportsTrace, discovery: supportsDiscovery, open: typeof openThread === "function" }),
     list,
     get,
+    session,
     sessions,
     watch,
     trace,

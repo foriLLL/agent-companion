@@ -9,7 +9,7 @@ import { installAgent, launcherProgramArguments, uninstallAgent } from "../src/a
 import { createCodexPollingSnapshot as createPollingSnapshot } from "../src/adapters/codex/index.mjs";
 import { getAgentStatus } from "../src/agent/main.mjs";
 import { openCodex } from "../src/agent/open-codex.mjs";
-import { parseArgs } from "../src/cli.mjs";
+import { parseArgs } from "../src/commands/app.mjs";
 import { notifyDesktop } from "../src/daemon.mjs";
 import { normalizeCompanionConfigV2 } from "../src/companion-config.mjs";
 import { configStore, stateStore, temporary } from "./helpers/agent.mjs";

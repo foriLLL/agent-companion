@@ -52,3 +52,29 @@ test("Shell 与卡片样式不再引用宿主自己的 CSS 令牌，统一走 --
   const offenders = files.filter((file) => /var\(--(?:color-token|color-background|cubic-move)/.test(readFileSync(file, "utf8")));
   assert.deepEqual(offenders.map(rel), []);
 });
+
+const CLI_FORBIDDEN = Object.freeze([
+  // 页面渲染产物与注入
+  "src/renderer-embedded.generated.mjs", "src/injection.mjs", "src/renderer/", "src/rpc-bridge.mjs",
+  // CDP 传输
+  "src/transports/",
+  // 媒体
+  "src/platform/media/", "sdk/media.mjs", "sdk/renderer-media.mjs",
+  // 主动控制宿主（桌面进程、原生助手、启动 / 退出、注入会话、完整适配器）
+  "src/adapters/shared/desktop/", "src/launcher.mjs", "src/daemon.mjs", "src/agent/", "src/adapters/index.mjs",
+  "src/adapters/codex/index.mjs", "src/adapters/antigravity/index.mjs", "src/adapters/t3-code/index.mjs",
+  "src/agent-companion-service.mjs", "src/platform/services/", "src/commands/app.mjs"
+]);
+
+function forbiddenIn(files) {
+  return [...files].map(rel).filter((file) => CLI_FORBIDDEN.some((prefix) => (prefix.endsWith("/") ? file.startsWith(prefix) : file === prefix)));
+}
+
+test("CLI 入口静态只依赖改名兼容模块；控制面命令（board / action）的完整导入图不含渲染产物、CDP、媒体与主动宿主控制", () => {
+  const entry = resolve(ROOT, "src/cli.mjs");
+  const staticImports = [...new Set(importsOf(entry).filter((specifier) => !specifier.startsWith("./commands/")))];
+  assert.deepEqual(staticImports.sort(), ["./platform/legacy-names.mjs", "node:url"]);
+  const { files, external } = importGraph(["src/commands/board.mjs", "src/commands/action.mjs", "cards/tasks/actions.mjs"]);
+  assert.deepEqual(forbiddenIn(files), []);
+  assert.deepEqual([...external].filter((name) => !name.startsWith("node:")), [], "不引入任何 npm 依赖");
+});

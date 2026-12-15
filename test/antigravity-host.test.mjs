@@ -4,7 +4,8 @@ import { ANTIGRAVITY_NOTIFICATIONS } from "../src/adapters/antigravity/descripto
 import { antigravityHostAdapter, createAntigravitySnapshot, isAntigravityDebugInstance, parseAntigravityDebugArgs, resolveAntigravityAppPath } from "../src/adapters/antigravity/index.mjs";
 import { createDesktopHostDriver } from "../src/adapters/shared/desktop/host-driver.mjs";
 import { openAntigravity } from "../src/agent/open-antigravity.mjs";
-import { parseArgs, runCli } from "../src/cli.mjs";
+import { parseArgs } from "../src/commands/app.mjs";
+import { runCli } from "../src/cli.mjs";
 import { app, clock, flush, nativeBridge, snapshot } from "./helpers/agent.mjs";
 
 // Antigravity 走通用桌面驱动：宿主差异只来自适配器。

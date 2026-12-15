@@ -64,7 +64,12 @@ export const boardActions = defineCardActions([
       { name: "threadId", type: "ref", positional: true, required: true, description: text("完整会话 id", "Full session id") },
       { name: "title", type: "string", description: text("宿主还没有标题时用的名字", "Name used until the host provides a title") }
     ],
-    run: async ({ board }, params) => withTask(board, await board.mutate({ type: "add", threadId: params.threadId, title: params.title ?? null }, { ifRevision: params.ifRevision }))
+    async run({ board }, params) {
+      // Agent 只能加入宿主里确实存在的会话（页面里新建会话的临时 id 由任务卡片自己处理）。
+      const { session } = await board.session(params.threadId);
+      if (session.status === "missing") throw actionError("NOT_FOUND", `宿主里找不到会话 ${params.threadId}`);
+      return withTask(board, await board.mutate({ type: "add", threadId: params.threadId, title: params.title ?? null }, { ifRevision: params.ifRevision }));
+    }
   },
   {
     name: "rename", kind: "write", requires: ["board"],

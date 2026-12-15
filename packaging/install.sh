@@ -248,7 +248,7 @@ LINUX_RUNTIME_DIR="openhongguo"
 LINUX_RUNTIME_FILES=(index.js package.json LICENSE GO_LICENSE dist/openhongguo.wasm dist/wasm_exec.js)
 # 内置卡片：cards/<id>/ 下只有这几个文件；与 scripts/package-cards.mjs 的 PACKAGED_CARD_FILES 一致。
 LINUX_CARDS_DIR="cards"
-LINUX_CARD_FILES=(manifest.json renderer.js service.mjs)
+LINUX_CARD_FILES=(manifest.json renderer.js service.mjs actions.mjs)
 
 linux_install_dir() {
   if [ -n "${AGENT_COMPANION_INSTALL_DIR:-}" ]; then

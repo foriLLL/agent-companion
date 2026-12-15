@@ -16,7 +16,8 @@ import { isCompanionDebugInstance, parseDebugArgs } from "../shared/desktop/debu
 import { desktopSnapshot } from "../shared/desktop/snapshot.mjs";
 import { codexDescriptor, isCodexMainProcess } from "./descriptor.mjs";
 import { createPlanHint } from "./plan-hint.mjs";
-import { CodexSessions, defaultCodexHome } from "./sessions.mjs";
+import { defaultCodexHome } from "./sessions.mjs";
+import { codexBoardHost } from "./board.mjs";
 
 const execFileAsync = promisify(execFile);
 
@@ -125,7 +126,7 @@ export const codexHostAdapter = Object.freeze({
     notifyWhenManual: (platform) => platform === "linux",
     autoStart: () => true
   }),
-  createSessions: (options) => new CodexSessions(options),
+  createSessions: codexBoardHost.createSessions,
   createQuotaService: (options) => createCodexQuotaService(options),
   openThread: openCodexThread,
   createPlanHint: ({ home, env, codexHome } = {}) => createPlanHint({ codexHome: codexHome ?? defaultCodexHome({ env, home }) }),

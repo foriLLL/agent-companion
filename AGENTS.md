@@ -60,6 +60,9 @@ Antigravity（预览，macOS / Windows）与 T3 Code 和 Codex 走同一条桌�
   `agent install|uninstall|status|restart-codex`；原生助手 `node scripts/build-native.mjs`
 - 卡片插件：`node src/cli.mjs cards list|install|update|remove|link|build|create`（测试里用临时 HOME /
   `AGENT_COMPANION_CARDS_DIR`，不要动真实数据目录里的卡片）
+- 任务看板控制面：`node src/cli.mjs board hosts|list|get|sessions|add|rename|archive|unarchive|remove|restore|group|color|read|close|pin … [--host <宿主>] [--json]`
+  （`src/commands/board.mjs`，一次执行一次退出；读操作不写盘、不启动或注入宿主）；任意卡片的动作：`node src/cli.mjs action <卡片 id> <动作> …`。
+  `src/cli.mjs` 按命令动态 import，控制面命令的导入图不含页面产物 / CDP / 媒体 / 宿主控制（`test/core-import-boundaries.test.mjs` 检查）
 - 原生冒烟：`node scripts/smoke-native.mjs`（默认档不抢焦点；`--interactive` 会激活窗口）
 - 旧一次性 CDP 启动与注入：`npm run start:legacy`
 - 测试：`npm test`（即 `node --test`）

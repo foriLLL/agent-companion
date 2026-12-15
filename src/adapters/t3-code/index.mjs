@@ -9,7 +9,7 @@ import { LOOPBACK_ADDRESSES, isLoopbackAddress, parseDebugArgs } from "../shared
 import { desktopSnapshot } from "../shared/desktop/snapshot.mjs";
 import { isT3CodeMainProcess, t3CodeDescriptor } from "./descriptor.mjs";
 import { createT3CodeQuotaService } from "./quota.mjs";
-import { T3CodeSessions } from "./sessions.mjs";
+import { t3CodeBoardHost } from "./board.mjs";
 
 const execFileAsync = promisify(execFile);
 export const DEFAULT_T3_CODE_NIGHTLY_APP = "/Applications/T3 Code (Nightly).app";
@@ -140,7 +140,7 @@ export const t3CodeHostAdapter = Object.freeze({
     // 真实进程入口（cli.mjs）在 macOS / Windows 上默认接管，环境变量设为 0 时关闭；测试与其它子命令从不自动开启。
     autoStart: ({ platform, env }) => (platform === "darwin" || platform === "win32") && env.AGENT_COMPANION_T3_CODE !== "0"
   }),
-  createSessions: (options) => new T3CodeSessions(options),
+  createSessions: t3CodeBoardHost.createSessions,
   createQuotaService: (options) => createT3CodeQuotaService(options),
   openThread: openT3CodeThread,
   resolveAppPath: resolveT3CodeAppPath,

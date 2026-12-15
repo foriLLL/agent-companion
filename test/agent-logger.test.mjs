@@ -4,7 +4,8 @@ import { appendFile, chmod, mkdir, readFile, readdir, rm, stat, writeFile } from
 import { EventEmitter } from "node:events";
 import { join } from "node:path";
 import { AGENT_LOG_MAX_BYTES, createAgentFileLogger } from "../src/agent/logger.mjs";
-import { parseArgs, runCli } from "../src/cli.mjs";
+import { parseArgs } from "../src/commands/app.mjs";
+import { runCli } from "../src/cli.mjs";
 import { defaultAgentLockPath } from "../src/agent/main.mjs";
 import { clock, configStore, deferred, fakeLockSpawn, logger, nativeBridge, ours, snapshot, stateStore, temporary } from "./helpers/agent.mjs";
 import { assertMode } from "./helpers/permissions.mjs";

@@ -33,7 +33,8 @@ import { createT3CodeQuotaService, readT3EnabledProviders } from "../src/adapter
 import { T3CodeSessions } from "../src/adapters/t3-code/sessions.mjs";
 import { openT3Code } from "../src/agent/open-t3-code.mjs";
 import { CARD_MANIFESTS } from "../src/card-registry.mjs";
-import { parseArgs, runCli } from "../src/cli.mjs";
+import { parseArgs } from "../src/commands/app.mjs";
+import { runCli } from "../src/cli.mjs";
 import { createCardApi, createHostApi } from "../src/platform/services/card-api.mjs";
 import { createCardRuntime } from "../src/renderer/runtime/card-runtime.mjs";
 import { createCardShell } from "../src/renderer/shell/card-shell.mjs";

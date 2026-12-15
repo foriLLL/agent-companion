@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { createInjectionRuntime, createRuntimeShutdown } from "../src/cli.mjs";
+import { createInjectionRuntime, createRuntimeShutdown } from "../src/agent/session.mjs";
 
 test("CLI 把本地 HLS prelude 和统一 RPC Service 交给 Injector", async () => {
   const service = { handleRpc() {} };

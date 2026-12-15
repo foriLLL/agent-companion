@@ -7,7 +7,7 @@ import { rpcError } from "../../platform/services/errors.mjs";
 import { LOOPBACK_ADDRESSES, isLoopbackAddress, parseDebugArgs } from "../shared/desktop/debug-args.mjs";
 import { desktopSnapshot } from "../shared/desktop/snapshot.mjs";
 import { antigravityDescriptor, isAntigravityMainProcess } from "./descriptor.mjs";
-import { AntigravitySessions } from "./sessions.mjs";
+import { antigravityBoardHost } from "./board.mjs";
 
 const execFileAsync = promisify(execFile);
 export const DEFAULT_ANTIGRAVITY_APP = "/Applications/Antigravity.app";
@@ -103,7 +103,7 @@ export const antigravityHostAdapter = Object.freeze({
     // 真实进程入口（cli.mjs）在 macOS / Windows 上默认接管，环境变量设为 0 时关闭；测试与其它子命令从不自动开启。
     autoStart: ({ platform, env }) => (platform === "darwin" || platform === "win32") && env.AGENT_COMPANION_ANTIGRAVITY !== "0"
   }),
-  createSessions: (options) => new AntigravitySessions(options),
+  createSessions: antigravityBoardHost.createSessions,
   openThread: openAntigravityThread,
   resolveAppPath: resolveAntigravityAppPath,
   resolveExecutable: resolveAntigravityExecutable,

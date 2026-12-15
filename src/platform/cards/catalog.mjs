@@ -1,9 +1,8 @@
 import { createHash } from "node:crypto";
 import { lstat, readdir, readFile, realpath, stat } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
-import { fileURLToPath, pathToFileURL } from "node:url";
+import { pathToFileURL } from "node:url";
 import { requireHost } from "../../adapters/index.mjs";
-import { companionDataDir } from "../paths.mjs";
 import { CARD_API_VERSION, compareManifests, matchesHost, validateManifest } from "../registry/manifest.mjs";
 
 /**
@@ -26,24 +25,7 @@ export const MANIFEST_FILE = "manifest.json";
 // 注入页面的卡片界面上限；超过多半是把不该打包的东西打了进去。
 export const MAX_RENDERER_BYTES = 16 * 1024 * 1024;
 
-export function builtinCardsDir({ env = process.env, execPath = process.execPath, moduleUrl = import.meta.url } = {}) {
-  if (env.AGENT_COMPANION_BUILTIN_CARDS) return env.AGENT_COMPANION_BUILTIN_CARDS;
-  // bun --compile 的单文件后端：模块位于虚拟文件系统，内置卡片随包放在可执行文件同级的 cards/。
-  if (/\$bunfs|~BUN/.test(moduleUrl)) return join(dirname(execPath), "cards");
-  return fileURLToPath(new URL("../../../cards/", moduleUrl));
-}
-
-export function userCardsDir({ dataDir, env = process.env, ...options } = {}) {
-  if (env.AGENT_COMPANION_CARDS_DIR) return env.AGENT_COMPANION_CARDS_DIR;
-  return join(dataDir ?? companionDataDir(undefined, { env, ...options }), "cards");
-}
-
-export function defaultCardRoots(options = {}) {
-  return [
-    { dir: builtinCardsDir(options), source: "builtin" },
-    { dir: userCardsDir(options), source: "user" }
-  ];
-}
+export { builtinCardsDir, defaultCardRoots, userCardsDir } from "./roots.mjs";
 
 class CardProblem extends Error {
   constructor(code, message) {

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { parseArgs } from "../src/cli.mjs";
+import { parseArgs } from "../src/commands/app.mjs";
 
 test("launch 默认使用随机端口并保持常驻", () => {
   const options = parseArgs([]);

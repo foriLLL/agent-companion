@@ -1,6 +1,6 @@
 // 由 smoke-backend-platform 复制到临时目录并将导入根替换为源码快照。
 import { createInterface } from "node:readline";
-import { createInjectionRuntime } from "__SOURCE_ROOT__/src/cli.mjs";
+import { createInjectionRuntime } from "__SOURCE_ROOT__/src/agent/session.mjs";
 import { CompanionConfig } from "__SOURCE_ROOT__/src/companion-config.mjs";
 import { watchCompanionConfig } from "__SOURCE_ROOT__/src/platform/config/watcher.mjs";
 import { CardCatalog } from "__SOURCE_ROOT__/src/platform/cards/catalog.mjs";
