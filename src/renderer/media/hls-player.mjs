@@ -374,6 +374,16 @@ export function createHlsPlayer(scope, ui, media = {}) {
     };
     listen(video, "error", onVideoError);
 
+    // 清理函数在任何 hls 实例创建之前就建立：初始化（attachMedia / loadSource）或降级重挂载中途抛错时，
+    // 与外层 destroy 走同一条路径，视频监听与 hls 实例一个都不留。
+    const cleanup = () => {
+      if (destroyed) return;
+      destroyed = true;
+      unlisten(video, "error", onVideoError);
+      try { activeHls?.destroy?.(); } catch {}
+      activeHls = null;
+    };
+
     const mountInstance = (resumeSeconds) => {
       if (destroyed || isDisposed()) return;
       const safeProxyUrl = transport === "direct" ? requireLoopbackMediaUrl(proxyUrl) : null;
@@ -425,6 +435,17 @@ export function createHlsPlayer(scope, ui, media = {}) {
         hls = new HlsClass({ ...hlsOptions, enableWorker: false });
       }
       activeHls = hls;
+      try { attachAndLoad(hls, { resumeSeconds, useProxy, safeProxyUrl }); }
+      catch (error) {
+        // 这个实例已经建好：先销毁它，再把错误交给调用方（初始化时由外层清理，降级重挂载时由错误处理清理）。
+        try { hls.destroy?.(); } catch {}
+        if (activeHls === hls) activeHls = null;
+        throw error;
+      }
+    };
+
+    // 事件绑定与挂载拆开：attachMedia / loadSource 任一步抛错都由 mountInstance 统一回收这个实例。
+    function attachAndLoad(hls, { resumeSeconds, useProxy, safeProxyUrl }) {
 
       if (typeof hls.on === "function" && HlsClass.Events?.MANIFEST_PARSED) {
         hls.on(HlsClass.Events.MANIFEST_PARSED, () => {
@@ -476,7 +497,12 @@ export function createHlsPlayer(scope, ui, media = {}) {
             const nextResume = Number.isFinite(current) && current > 0 ? current : resumeSeconds;
             try { hls.destroy(); } catch {}
             if (activeHls === hls) activeHls = null;
-            mountInstance(nextResume);
+            try { mountInstance(nextResume); }
+            catch (error) {
+              // 降级重挂载失败：释放全部监听与实例，再如实报错（不留半挂着的播放器）。
+              cleanup();
+              onFailure(toRpcError(error));
+            }
             return;
           }
 
@@ -529,18 +555,16 @@ export function createHlsPlayer(scope, ui, media = {}) {
 
       hls.attachMedia(video);
       hls.loadSource(useProxy ? safeProxyUrl : sourceUrl);
-    };
+    }
 
-    mountInstance(startSeconds);
+    try { mountInstance(startSeconds); }
+    catch (error) {
+      cleanup();
+      throw error;
+    }
 
     return {
-      destroy() {
-        if (destroyed) return;
-        destroyed = true;
-        unlisten(video, "error", onVideoError);
-        try { activeHls?.destroy?.(); } catch {}
-        activeHls = null;
-      },
+      destroy: cleanup,
       getDiagnostics: () => ({ ...diagnostics })
     };
   };

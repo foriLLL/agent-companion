@@ -154,14 +154,20 @@ export function createAntigravityHostApi({ document, now = Date.now } = {}) {
     quotaTitle: antigravityDescriptor.quota?.title ?? null,
     /** Antigravity 账号的额度（QuotaSnapshot）：按模型分组，每组短窗口在前。force 时让 Antigravity 重新向服务端取（受最小间隔限制）。 */
     async quota({ force = false, locale = "zh-CN" } = {}) {
-      const age = now() - attemptedAt;
-      if (!raw || age >= QUOTA_CACHE_MS || (force && age >= QUOTA_MIN_REFRESH_MS)) {
-        inflight ??= (async () => {
-          attemptedAt = now();
-          try { raw = await call(force && raw !== null); fetchedAt = now(); failure = null; }
-          catch (error) { failure = error; }
-        })().finally(() => { inflight = null; });
-        await inflight;
+      // 读取进行中：任何调用（含 force）都等同一次读取。尝试时间独立记录：失败同样进入冷却——
+      // 还没成功读到过时最快每 QUOTA_MIN_REFRESH_MS 重试一次，绝不因为 raw 为空就每次调用都去打接口。
+      if (inflight) await inflight;
+      else {
+        const age = now() - attemptedAt;
+        const due = raw ? age >= QUOTA_CACHE_MS || (force && age >= QUOTA_MIN_REFRESH_MS) : age >= QUOTA_MIN_REFRESH_MS;
+        if (due) {
+          inflight = (async () => {
+            attemptedAt = now();
+            try { raw = await call(force && raw !== null); fetchedAt = now(); failure = null; }
+            catch (error) { failure = error; }
+          })().finally(() => { inflight = null; });
+          await inflight;
+        }
       }
       if (!raw) throw failure;
       return {

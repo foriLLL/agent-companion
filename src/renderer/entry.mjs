@@ -61,7 +61,7 @@ function defineCard(id, hash, module) {
   return { status: accepted ? "defined" : "registered", id };
 }
 
-function bootstrap({ action = "mount", config = {}, host, artifactHash, version, manifests = [], assets: assetHashes = {} } = {}) {
+function bootstrap({ action = "mount", config = {}, host, artifactHash, sourceArtifactHash = artifactHash, version, manifests = [], cards: cardHashes = {}, assets: assetHashes = {} } = {}) {
   const previous = globalThis[BRIDGE_KEY];
   if (action === "unmount") {
     pending?.();
@@ -73,7 +73,7 @@ function bootstrap({ action = "mount", config = {}, host, artifactHash, version,
   }
   if (!document.body) {
     pending?.();
-    const ready = () => { pending = null; bootstrap({ action, config, host, artifactHash, version, manifests, assets: assetHashes }); };
+    const ready = () => { pending = null; bootstrap({ action, config, host, artifactHash, sourceArtifactHash, version, manifests, cards: cardHashes, assets: assetHashes }); };
     document.addEventListener("DOMContentLoaded", ready, { once: true });
     pending = () => document.removeEventListener("DOMContentLoaded", ready);
     return { status: "scheduled", version };
@@ -107,12 +107,14 @@ function bootstrap({ action = "mount", config = {}, host, artifactHash, version,
   // 入口是渲染端唯一认识宿主注册表的地方：按注入时给出的宿主 id 取适配器交给运行时（未知宿主抛 UNKNOWN_HOST）。
   const runtime = createCardRuntime({
     manifests, renderers, rendererHashes, config, artifactHash, host: hosts.requireHost(host), restoreUi,
+    // 按需拉取卡片时带上注入产物版本与卡片哈希（语言切换就地重建时 artifactHash 带后缀，版本仍是原产物）。
+    sourceArtifactHash, cardHashes,
     assets: assetHashes, loadAsset,
     onLocaleChange(nextConfig) {
       if (rebuildingForLocale || globalThis[BRIDGE_KEY]?.runtime !== runtime) return;
       rebuildingForLocale = true;
       // 切换界面语言时就地重建运行时，沿用 restoreUi 保持抽屉和设置页打开状态。
-      bootstrap({ action: "mount", config: nextConfig, host, artifactHash: `${artifactHash}:rebuild:${Date.now()}`, version, manifests, assets: assetHashes });
+      bootstrap({ action: "mount", config: nextConfig, host, artifactHash: `${artifactHash}:rebuild:${Date.now()}`, sourceArtifactHash, version, manifests, cards: cardHashes, assets: assetHashes });
       if (globalThis[BRIDGE_KEY]) globalThis[BRIDGE_KEY].artifactHash = artifactHash;
     }
   });

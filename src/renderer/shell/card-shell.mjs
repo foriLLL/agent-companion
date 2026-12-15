@@ -472,6 +472,13 @@ export function createCardShell({ document: doc = document, hostId = "agent-comp
       headerCollapsedSummary: null,
       headerTone: "",
       headerCollapsedTone: null,
+      // 本卡折叠状态的订阅者（运行时据此把「抽屉可见 ∧ 本卡展开」交给卡片的可见性与 effects 暂停）。
+      collapseListeners: new Set(),
+      onCollapseChange(listener) {
+        if (typeof listener !== "function") return () => {};
+        entry.collapseListeners.add(listener);
+        return () => entry.collapseListeners.delete(listener);
+      },
       setCollapsed(next) {
         if (!collapsible) return false;
         const flag = Boolean(next);
@@ -493,6 +500,9 @@ export function createCardShell({ document: doc = document, hostId = "agent-comp
         nav.scheduleSync();
         if (typeof onCollapse === "function") {
           try { onCollapse(id, flag); } catch { /* 回调出错不影响折叠本身。 */ }
+        }
+        for (const listener of [...entry.collapseListeners]) {
+          try { listener(flag); } catch { /* 回调出错不影响折叠本身。 */ }
         }
         return flag;
       },
@@ -582,6 +592,7 @@ export function createCardShell({ document: doc = document, hostId = "agent-comp
         nav.scheduleSync();
       },
       remove() {
+        entry.collapseListeners.clear();
         button.removeEventListener("click", retry);
         if (bar) bar.removeEventListener("click", onBarClick);
         if (actionEl) actionEl.removeEventListener("click", onActionClick);

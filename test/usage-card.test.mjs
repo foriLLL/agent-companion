@@ -453,3 +453,19 @@ test("宿主原生数据也是左 5h 右 周：Antigravity 适配器归一化桶
   ] }] });
   assert.deepEqual(codex.items.map((item) => item.remaining), [97, 60]);
 });
+
+// Stage 2 CR P1-09：初次读取失败后不绕过冷却；同一时刻的多次刷新共享一次读取。
+test("Antigravity 宿主接口：读取失败同样进入冷却，同一时刻连续 3 次刷新只打一轮接口；冷却后才重试", async () => {
+  let calls = 0;
+  const service = { async retrieveUserQuotaSummary() { calls += 1; throw Object.assign(new Error("UNAVAILABLE"), { code: "UNAVAILABLE" }); } };
+  let clock = 1_000_000;
+  const api = createAntigravityHostApi({ document: fakeHubDocument(service), now: () => clock });
+  const results = await Promise.allSettled([api.quota({ force: true }), api.quota({ force: true }), api.quota()]);
+  assert.ok(results.every((result) => result.status === "rejected" && result.reason.code === "UNAVAILABLE"));
+  assert.equal(calls, 2, "一次读取（含页面重载后的一次重找重试）");
+  for (let index = 0; index < 3; index += 1) await assert.rejects(api.quota({ force: true }), { code: "UNAVAILABLE" });
+  assert.equal(calls, 2, "冷却期内不再打接口，沿用上次的失败");
+  clock += 61_000;
+  await assert.rejects(api.quota(), { code: "UNAVAILABLE" });
+  assert.equal(calls, 4, "冷却期满后才重试");
+});

@@ -69,6 +69,8 @@ function isRendererHost(host) {
 // 运行时本身不认识任何具体宿主，也不做宿主查找。
 export function createCardRuntime({
   manifests: allManifests, renderers = {}, rendererHashes = {}, config: initialConfig = {}, artifactHash, host,
+  // 注入产物版本与各卡片当前的界面哈希：按需拉取卡片时一并带上，后台核对一致（且卡片仍启用）才执行。
+  sourceArtifactHash = artifactHash, cardHashes = {},
   assets = {}, loadAsset = null,
   shellFactory = createCardShell,
   adapterFactory,
@@ -100,15 +102,33 @@ export function createCardRuntime({
   const docNav = shell.host?.ownerDocument?.defaultView?.navigator ?? null;
   const locale = resolveLocale(config.locale, docNav);
   const t = createTranslator(locale);
-  const titleOf = (manifest) => {
-    const titles = modules.get(manifest.id)?.module?.titles;
-    return localizeTitle({ title: manifest.title, titles }, locale);
-  };
-  const cardTitles = new Map(manifests.map((manifest) => [manifest.id, modules.get(manifest.id)?.module?.titles]).filter(([, titles]) => Boolean(titles)));
-  const settingsEntry = (manifest) => {
+  // 卡片的轻量元数据：界面模块送到后以模块为准；还没送到（first-visible 卡片）时用 manifest 里随产物生成的
+  // titles / hasSettings，标题照样本地化、设置入口照样出现。
+  const cardMeta = (manifest) => {
     const mod = modules.get(manifest.id)?.module;
-    const settings = mod?.settings;
-    return typeof settings === "function" ? { id: manifest.id, title: manifest.title, titles: mod?.titles, settings } : null;
+    return {
+      titles: mod?.titles ?? manifest.titles ?? null,
+      settings: typeof mod?.settings === "function" ? mod.settings : null,
+      hasSettings: typeof mod?.settings === "function" || manifest.hasSettings === true
+    };
+  };
+  const titleOf = (manifest) => localizeTitle({ title: manifest.title, titles: cardMeta(manifest).titles }, locale);
+  const cardTitles = new Map(manifests.map((manifest) => [manifest.id, cardMeta(manifest).titles]).filter(([, titles]) => Boolean(titles)));
+  // 设置节：模块已送到时用卡片自己的 settings(kit)；还没送到但 manifest 声明了 hasSettings 时先放一个占位节，
+  // 打开设置就按需拉取这张卡片，送到后由 defineCard 换成真正的设置节。
+  let requestCardForSettings = () => {};
+  const settingsEntry = (manifest) => {
+    const meta = cardMeta(manifest);
+    if (meta.settings) return { id: manifest.id, title: manifest.title, titles: meta.titles, settings: meta.settings };
+    if (!meta.hasSettings) return null;
+    return {
+      id: manifest.id, title: manifest.title, titles: meta.titles,
+      settings(kit) {
+        const note = kit.node("p", kit.t("正在载入这张卡片的设置…", "Loading this card's settings…"), "cc-settings-note");
+        kit.group.append(note);
+        return { render() { if (kit.isOpen() && kit.enabled()) requestCardForSettings(manifest.id); } };
+      }
+    };
   };
   const platformController = new AbortController();
   // 设置有独立代次和 signal，关闭业务卡片不能中止平台 RPC。
@@ -198,6 +218,20 @@ export function createCardRuntime({
     return facade;
   }
 
+  // 单卡可见性 = 卡片区可见 ∧ 本卡没有被单独折叠：ctx.isVisible()、hidden: "suspend" 的 effects 暂停与
+  // visibilityChanged 都按这两层判断（单独折叠额度卡时它的定时刷新也会停下，展开后恢复并立即通知一次）。
+  const cardVisibility = (record) => {
+    const collapsed = record.slot?.collapsed === true;
+    return { ...visibility, visible: visibility.visible && !collapsed, collapsed };
+  };
+  function syncCardVisibility(record, { notify = true } = {}) {
+    const state = cardVisibility(record);
+    record.effects?.setSuspended?.(record.manifest.lifecycle.hidden === "suspend" && !state.visible);
+    // 首次挂载仍按卡片区可见启动：折叠着的卡片也要挂上，标题栏里的折叠摘要（例如剩余额度）才有内容。
+    if (visibility.visible) start(record);
+    if (notify) record.lifecycle.visibilityChanged(state).catch((error) => report(error, { cardId: record.manifest.id }));
+  }
+
   function start(record) {
     if (record.started || disposed) return;
     record.started = true;
@@ -243,13 +277,38 @@ export function createCardRuntime({
     }
   });
 
-  // 按需拉取卡片界面：同一张卡片同时只拉一次；失败时下次需要再试。
+  // 按需拉取卡片界面：同一张卡片同时只拉一次。请求带着产物版本与卡片哈希，后台核对后才执行。
+  // 拉取失败时给这张卡片放一个带「重试」的占位（标题、错误说明），用户可以随时重试；送到或关闭后占位撤下。
   const requested = new Set();
+  const loadFailures = new Map();
+  function clearLoadFailure(id) {
+    const slot = loadFailures.get(id);
+    if (!slot) return;
+    loadFailures.delete(id);
+    try { slot.remove(); } catch {}
+  }
+  function showLoadFailure(id, error) {
+    const manifest = manifests.find((item) => item.id === id);
+    if (!manifest || disposed || records.has(id) || !config.enabled || !config.cards[id]?.enabled) return;
+    clearLoadFailure(id);
+    const titles = cardMeta(manifest)?.titles;
+    const slot = shell.add(titles ? { ...manifest, titles } : manifest, () => { clearLoadFailure(id); requestCard(id); });
+    loadFailures.set(id, slot);
+    slot.showError(error);
+    shell.reorder(config.order);
+    shell.setEmptyState?.({ enabled: config.enabled, count: records.size + loadFailures.size });
+  }
+  requestCardForSettings = (id) => requestCard(id);
   function requestCard(id) {
     if (disposed || modules.has(id) || requested.has(id) || typeof rpcClient.load !== "function") return;
     requested.add(id);
-    rpcClient.load({ kind: "card", id })
-      .catch((error) => { if (!disposed && error?.code !== "ABORTED") report(error, { cardId: id, phase: "load" }); })
+    const hash = typeof cardHashes?.[id] === "string" ? cardHashes[id] : undefined;
+    rpcClient.load({ kind: "card", id, ...(hash ? { hash } : {}), ...(typeof sourceArtifactHash === "string" ? { artifact: sourceArtifactHash } : {}) })
+      .catch((error) => {
+        if (disposed || error?.code === "ABORTED") return;
+        report(error, { cardId: id, phase: "load" });
+        showLoadFailure(id, error);
+      })
       .finally(() => requested.delete(id));
   }
   // 启用了但还没送来的卡片：immediate 立即拉；其余等卡片区第一次可见再拉。
@@ -282,7 +341,7 @@ export function createCardRuntime({
 
   function createRecord(manifest) {
     const record = { manifest, capabilities: capabilitiesOf(manifest), settings: config.cards[manifest.id].settings, started: false, handle: null };
-    const modTitles = modules.get(manifest.id)?.module?.titles;
+    const modTitles = cardMeta(manifest).titles;
     record.slot = shell.add(modTitles ? { ...manifest, titles: modTitles } : manifest, () => retry(manifest.id));
     record.shared = acquireShared(record.capabilities);
     const { threads, hostApi, attention } = record.shared;
@@ -290,7 +349,7 @@ export function createCardRuntime({
     record.lifecycle = createCardLifecycle({
       createContext({ signal, effects, settings }) {
         record.effects = effects;
-        effects.setSuspended?.(manifest.lifecycle.hidden === "suspend" && !visibility.visible);
+        effects.setSuspended?.(manifest.lifecycle.hidden === "suspend" && !cardVisibility(record).visible);
         const generation = allocateGeneration();
         record.generation = generation;
         const can = (capability) => record.capabilities.has(capability);
@@ -303,7 +362,7 @@ export function createCardRuntime({
           effects,
           media,
           reportError: (error) => report(error, { cardId: manifest.id, phase: "card" }),
-          isVisible: () => visibility.visible,
+          isVisible: () => cardVisibility(record).visible,
           ...(can("threads") ? { threads } : {}),
           // 宿主页面提供的数据与能力（ctx.host）。
           ...(can("host") && hostApi ? { host: hostApi } : {}),
@@ -332,7 +391,10 @@ export function createCardRuntime({
       }
     });
     records.set(manifest.id, record);
-    record.lifecycle.visibilityChanged(visibility);
+    record.unwatchCollapse = record.slot.onCollapseChange?.(() => {
+      if (records.get(manifest.id) === record && !disposed) syncCardVisibility(record);
+    }) ?? (() => {});
+    record.lifecycle.visibilityChanged(cardVisibility(record));
     if (manifest.lifecycle.start === "immediate" || visibility.visible) start(record);
     return record;
   }
@@ -341,11 +403,7 @@ export function createCardRuntime({
     visibility = typeof state === "boolean" ? { visible: state, placement: config.placement } : state;
     shell.setVisible?.(visibility.visible);
     if (visibility.visible) requestMissing();
-    for (const record of records.values()) {
-      record.effects?.setSuspended?.(record.manifest.lifecycle.hidden === "suspend" && !visibility.visible);
-      if (visibility.visible) start(record);
-      record.lifecycle.visibilityChanged(visibility).catch((error) => report(error, { cardId: record.manifest.id }));
-    }
+    for (const record of records.values()) syncCardVisibility(record);
   }
 
   const adapter = resolvedAdapterFactory({
@@ -358,6 +416,7 @@ export function createCardRuntime({
 
   function remove(record, reason) {
     records.delete(record.manifest.id);
+    record.unwatchCollapse?.();
     record.unobserveMedia?.();
     const cleanup = record.lifecycle.dispose(reason);
     record.slot.remove();
@@ -387,6 +446,7 @@ export function createCardRuntime({
     for (const [id, record] of records) {
       if (!config.enabled || !config.cards[id]?.enabled) cleanups.push(remove(record, "disabled"));
     }
+    for (const id of [...loadFailures.keys()]) if (!config.enabled || !config.cards[id]?.enabled) clearLoadFailure(id);
     for (const manifest of manifests) {
       if (!config.enabled || !config.cards[manifest.id].enabled) continue;
       const record = records.get(manifest.id);
@@ -417,6 +477,7 @@ export function createCardRuntime({
     if (module?.titles) shell.setCardTitles?.(id, module.titles);
     const entry = settingsEntry(manifest);
     if (entry) shell.addCardSettings?.(entry);
+    clearLoadFailure(id);
     const record = records.get(id);
     if (record) void remove(record, "updated");
     void applyConfig(config);
@@ -435,6 +496,7 @@ export function createCardRuntime({
     if (disposal) return disposal;
     disposed = true;
     platformController.abort();
+    for (const id of [...loadFailures.keys()]) clearLoadFailure(id);
     const jobs = [...records.values()].map((record) => remove(record, "unmounted"));
     adapter.dispose();
     shell.dispose();

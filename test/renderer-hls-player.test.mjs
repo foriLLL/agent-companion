@@ -331,3 +331,52 @@ test("共享 HLS 懒加载：没有显式 HlsClass 时经 ctx.media.loadHls 首�
   assert.equal(failures[0].retryable, true);
   assert.throws(() => createHlsPlayer(scope, makeFakeUi()).attachHlsPlayer(makeFakeVideo(), options), { code: "HLS_UNAVAILABLE" }, "既没有显式 HlsClass 也没有 ctx.media 时明确报错");
 });
+
+// Stage 2 CR P1-13：attachMedia() 初始化或降级重挂载抛错时，视频监听与 hls 实例全部释放。
+test("attachHlsPlayer：attachMedia 抛错时同步释放视频监听与 hls 实例，外层销毁后不留任何东西", () => {
+  const scope = makeFakeScope(() => ({ data: "#EXTM3U\n", encoding: "utf8" }));
+  const { attachHlsPlayer } = createHlsPlayer(scope, makeFakeUi());
+  const { FakeHls, instances } = makeFakeHlsClass();
+  class Broken extends FakeHls { attachMedia() { throw new Error("attach failed"); } }
+  const video = makeFakeVideo();
+  assert.throws(() => attachHlsPlayer(video, { HlsClass: Broken, sourceUrl: "https://example.invalid/index.m3u8" }), /attach failed/);
+  assert.equal(video._listeners.get("error").size, 0, "视频 error 监听已移除");
+  assert.equal(instances.length, 1);
+  assert.equal(instances[0].destroyed, true, "建好的 hls 实例已销毁");
+});
+
+test("attachHlsPlayer：共享 hls.js 异步加载后初始化抛错，外层句柄销毁后不留监听与实例", async () => {
+  const scope = makeFakeScope(() => ({ data: "#EXTM3U\n", encoding: "utf8" }));
+  const { FakeHls, instances } = makeFakeHlsClass();
+  class Broken extends FakeHls { attachMedia() { throw new Error("attach failed"); } }
+  const { attachHlsPlayer } = createHlsPlayer(scope, makeFakeUi(), { loadHls: async () => Broken });
+  const video = makeFakeVideo();
+  const failures = [];
+  const handle = attachHlsPlayer(video, { sourceUrl: "https://example.invalid/index.m3u8", onFailure: (error) => failures.push(error.message) });
+  await new Promise((resolve) => setImmediate(resolve));
+  handle.destroy();
+  assert.deepEqual(failures, ["attach failed"]);
+  assert.equal(video._listeners.get("error").size, 0);
+  assert.equal(instances[0].destroyed, true);
+});
+
+test("attachHlsPlayer：loopback 降级重挂载时 attachMedia 抛错，释放全部资源并报错", () => {
+  const prevLocation = globalThis.location;
+  globalThis.location = { protocol: "app:" };
+  try {
+    const scope = makeFakeScope(() => ({ data: "#EXTM3U\n", encoding: "utf8" }));
+    const { attachHlsPlayer } = createHlsPlayer(scope, makeFakeUi(), { transport: "direct" });
+    const { FakeHls, instances } = makeFakeHlsClass();
+    class SecondBroken extends FakeHls { attachMedia(video) { if (instances.length > 1) throw new Error("remount failed"); super.attachMedia(video); } }
+    const video = makeFakeVideo();
+    const failures = [];
+    attachHlsPlayer(video, {
+      HlsClass: SecondBroken, proxyUrl: "http://127.0.0.1:4321/hls/11111111-1111-4111-8111-111111111111/local/index.m3u8",
+      sourceUrl: "https://example.invalid/index.m3u8", onFailure: (error) => failures.push(error.message)
+    });
+    instances[0].emit("error", { type: "networkError", fatal: true, details: "manifestLoadError" });
+    assert.deepEqual(failures, ["remount failed"]);
+    assert.equal(video._listeners.get("error").size, 0);
+    assert.ok(instances.every((instance) => instance.destroyed), "两个实例都已销毁");
+  } finally { globalThis.location = prevLocation; }
+});

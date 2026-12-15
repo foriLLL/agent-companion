@@ -1370,3 +1370,102 @@ test("页面整体重建（换注入产物）：新运行时接着打开抽屉�
   assert.equal(message(second.shell.root).textContent, "已保存");
   await second.runtime.dispose();
 });
+
+// Stage 2 CR P1-10：单独折叠一张卡时，它的 isVisible()、hidden: "suspend" 的 effects 与 visibilityChanged 都按「抽屉可见 ∧ 本卡展开」。
+test("runtime：单独折叠一张卡时它的 isVisible 为 false、suspend 的定时器暂停，展开后恢复并收到 visibilityChanged", async () => {
+  const document = makeDocument();
+  const client = createRpcClient({ binding: () => () => ({}) });
+  const shell = createCardShell({ document });
+  const backend = { getItem: () => null, setItem() {} };
+  const manifest = { ...catalog[0], layout: { minHeight: 0, collapsible: true }, state: { scope: "target", version: 1 },
+    lifecycle: { start: "first-visible", hidden: "suspend" }, capabilities: [] };
+  let ctx = null;
+  const changes = [];
+  let onVisibility = null;
+  const runtime = createCardRuntime({ host: requireRendererHost("codex"),
+    manifests: [manifest], renderers: { alpha: { mount: (context) => { ctx = context; context.effects.interval(() => {}, 60_000); return { visibilityChanged: (state) => changes.push([state.visible, state.collapsed]) }; } } },
+    config: initialConfig(), shellFactory: () => shell, rpcClient: client, localStorage: backend, sessionStorage: backend,
+    adapterFactory: ({ host, onVisibilityChange }) => {
+      document.body.append(host);
+      onVisibility = onVisibilityChange;
+      return { setPlacement() {}, setHasCards() {}, setOpen() {}, dispose() {}, getDiagnostics: () => ({ mode: "fixture" }) };
+    }
+  });
+  await turn();
+  onVisibility({ visible: true, reason: "popover" });
+  await turn();
+  await turn();
+  assert.ok(ctx, "卡片区可见后挂载");
+  assert.equal(ctx.isVisible(), true);
+  assert.equal(ctx.effects.diagnostics().suspended, false);
+  shell.get("alpha").setCollapsed(true);
+  await turn();
+  assert.equal(ctx.isVisible(), false, "单独折叠后不再算可见");
+  assert.equal(ctx.effects.diagnostics().suspended, true, "hidden: suspend 的 effects 暂停");
+  shell.get("alpha").setCollapsed(false);
+  await turn();
+  assert.equal(ctx.isVisible(), true);
+  assert.equal(ctx.effects.diagnostics().suspended, false, "展开后恢复");
+  assert.deepEqual(changes.slice(-2), [[false, true], [true, false]], "折叠与展开都通知卡片");
+  // 抽屉整体隐藏：同样不可见；折叠状态下再打开抽屉，卡片仍不可见。
+  shell.get("alpha").setCollapsed(true);
+  onVisibility({ visible: false, reason: "closed" });
+  onVisibility({ visible: true, reason: "popover" });
+  await turn();
+  assert.equal(ctx.isVisible(), false);
+  assert.equal(ctx.effects.diagnostics().suspended, true);
+  await runtime.dispose();
+});
+
+// Stage 2 CR P1-12 / P2-1：按需拉取卡片时带产物版本与卡片哈希；拉取失败有可操作的重试入口；还没送到的卡片也有本地化标题与设置入口。
+test("runtime：按需拉取卡片带 artifact 与 hash；失败时放一个带「重试」的占位，重试成功后换成卡片；未送到的卡片照样有英文标题与设置节", async () => {
+  const document = makeDocument();
+  const loads = [];
+  let fail = true;
+  let runtime = null;
+  const client = createRpcClient({ binding: () => (raw) => {
+    const request = JSON.parse(raw);
+    if (request.method !== "rpc.load") return Promise.resolve({});
+    loads.push(request.params);
+    if (fail) return Promise.reject(Object.assign(new Error("代码不可用"), { code: "RPC_LOAD_UNAVAILABLE" }));
+    runtime.defineCard("alpha", { mount() { return {}; }, titles: { en: "Alpha EN" } }, "h-alpha");
+    return Promise.resolve({ loaded: true });
+  } });
+  const inner = createCardShell({ document, locale: "en" });
+  let cardSettings = null;
+  const shell = { ...inner, configureSettings(options) { cardSettings = options.cardSettings; } };
+  const backend = { getItem: () => null, setItem() {} };
+  const manifest = { ...catalog[0], titles: { en: "Alpha EN" }, hasSettings: true, layout: { minHeight: 0 }, state: { scope: "target", version: 1 },
+    lifecycle: { start: "first-visible", hidden: "retain" }, capabilities: [] };
+  let onVisibility = null;
+  runtime = createCardRuntime({ host: requireRendererHost("codex"),
+    manifests: [manifest], renderers: {}, cardHashes: { alpha: "h-alpha" }, artifactHash: "art-1:rebuild:1", sourceArtifactHash: "art-1",
+    config: { ...initialConfig(), locale: "en", cards: { alpha: { enabled: true, settings: {} } } },
+    shellFactory: () => shell, rpcClient: client, localStorage: backend, sessionStorage: backend,
+    adapterFactory: ({ host, onVisibilityChange }) => {
+      document.body.append(host);
+      onVisibility = onVisibilityChange;
+      return { setPlacement() {}, setHasCards() {}, setOpen() {}, dispose() {}, getDiagnostics: () => ({ mode: "fixture" }) };
+    }
+  });
+  // 还没送到：设置面板里已有这张卡的一节（占位），标题本地化。
+  assert.deepEqual(cardSettings.map(({ id, titles }) => [id, titles?.en]), [["alpha", "Alpha EN"]]);
+  onVisibility({ visible: true, reason: "popover" });
+  await turn();
+  await turn();
+  assert.deepEqual(loads[0], { kind: "card", id: "alpha", hash: "h-alpha", artifact: "art-1" }, "带着原产物版本与卡片哈希");
+  const placeholder = inner.get("alpha");
+  assert.ok(placeholder, "拉取失败后有占位");
+  assert.equal(placeholder.headerTitle, "Alpha EN", "占位标题本地化");
+  const retry = descendants(placeholder.outer).find((item) => item.tagName === "button" && item.textContent === "Retry");
+  assert.ok(retry, "占位里有重试按钮");
+  fail = false;
+  retry.click();
+  await turn();
+  await turn();
+  await turn();
+  assert.equal(loads.length, 2, "重试再拉一次");
+  assert.ok(runtime.getDiagnostics().cards.alpha, "送到后挂载为正式卡片");
+  assert.equal(inner.diagnostics().count, 1, "占位已撤下");
+  await runtime.dispose();
+});
