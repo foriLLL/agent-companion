@@ -175,7 +175,8 @@ test("卡片服务换代码时撤下与按需加载并发：迟到的撤下不�
 });
 
 test("加载中的服务被连续换代码两次：撤下与加载不互等，之后的同步都能完成", async t => {
-  const manifest = { id: "xcard", title: "X", version: "1.0.0", defaultEnabled: false, defaultOrder: 50, capabilities: [],
+  // 测试调用本卡的后台方法，按 rpc 授权规则声明 rpc 能力。
+  const manifest = { id: "xcard", title: "X", version: "1.0.0", defaultEnabled: false, defaultOrder: 50, capabilities: ["rpc"],
     layout: { height: "content" }, lifecycle: {}, state: { scope: "target", version: 1 } };
   let mtime = 1;
   let release;

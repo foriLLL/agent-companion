@@ -1,5 +1,16 @@
 import { rpcError } from "./errors.mjs";
 
+/**
+ * 页面调用后台业务方法的权限，按 manifest 在登记时确定并保存在服务条目上（与页面 ctx.rpc 的门控同一条规则）：
+ * - 带能力声明的卡片（Card API v2 与 v1 都一样）：capabilities 里有 rpc 才是 granted，否则 denied；
+ * - 没有任何能力信息的旧式登记（只有 id 的内部桩 / 旧版页面兼容入口）：显式标记为 legacy，只对 v1 生效；
+ *   apiVersion ≥ 2 却没有能力声明的一律 denied（不能把「不知道」当成「授权」）。
+ */
+export function rpcPermission(manifest) {
+  if (Array.isArray(manifest?.capabilities)) return manifest.capabilities.includes("rpc") ? "granted" : "denied";
+  return (manifest?.apiVersion ?? 1) >= 2 ? "denied" : "legacy";
+}
+
 // 方法只能由已加载卡片的 service entry 声明，不能由配置或 RPC 提供模块路径。
 // cardApi(manifest) 为每张卡片构造 createService 的参数（见 card-api.mjs 的 createCardApi）；
 // 缺省时把 dependencies 原样交给每张卡片（测试用）。
@@ -36,7 +47,10 @@ export class ServiceRegistry {
       initializationError = error;
       Promise.resolve().then(() => this.logger.warn?.(`[agent-companion] 卡片 ${manifest.id} 服务初始化失败`)).catch(() => {});
     }
-    const entry = { id: manifest.id, service, initializationError, defaultEnabled: manifest.defaultEnabled };
+    const entry = {
+      id: manifest.id, service, initializationError, defaultEnabled: manifest.defaultEnabled,
+      apiVersion: manifest.apiVersion ?? 1, rpc: rpcPermission(manifest)
+    };
     const routes = [];
     const add = (method, route) => {
       if (this.routes.has(method)) throw new TypeError(`重复 RPC 方法：${method}`);
@@ -122,11 +136,15 @@ export class ServiceRegistry {
 
   // 全部 RPC 入口（卡片方法、别名、生命周期释放）共用的授权：服务关闭、命名空间与路由所属卡片不符一律拒绝。
   // 带卡片命名空间的调用只能走本卡的全名方法；不带命名空间的别名只留给旧版页面，也只能落到它实际指向的那张卡。
+  // 业务方法（含卡片声明的清理方法）还要求登记时保存的 rpc 权限：没有声明 rpc 的卡片只剩平台的 lifecycle.dispose。
   authorize(method, route, context) {
     if (this.closed) throw rpcError("RPC_UNAVAILABLE", "卡片服务已关闭");
     if (context.cardId !== undefined && (context.cardId !== route.entry.id || !method.startsWith(`${route.entry.id}.`))) {
       throw rpcError("RPC_INVALID_REQUEST", "RPC 方法与卡片命名空间不匹配");
     }
+    if (route.operation === "lifecycle.dispose") return;
+    // legacy（没有能力信息的旧式登记）只可能来自 v1：rpcPermission 对 apiVersion ≥ 2 一律给 denied。
+    if (route.entry.rpc === "denied") throw rpcError("RPC_FORBIDDEN", "卡片没有声明 rpc 能力，不能调用后台方法");
   }
 
   // 业务调用另外要求卡片仍处于启用状态；清理类方法（释放资源）不受开关限制。

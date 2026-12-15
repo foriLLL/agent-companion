@@ -6,5 +6,6 @@ import { CodexSessions } from "./sessions.mjs";
 export const codexBoardHost = Object.freeze({
   descriptor: codexDescriptor,
   resolveSkillTargets: resolveCodexSkillTargets,
+  sessionSource: CodexSessions,
   createSessions: (options) => new CodexSessions(options)
 });

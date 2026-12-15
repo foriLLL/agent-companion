@@ -4,15 +4,17 @@ import { mkdtemp, mkdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { listHosts, registerHost, requireHost, unregisterHost } from "../src/adapters/index.mjs";
+import { listBoardHosts, validateBoardHost } from "../src/adapters/board-hosts.mjs";
 import { listRendererHosts, registerRendererHost, unregisterRendererHost } from "../src/adapters/renderer.mjs";
 import { AgentCompanionService } from "../src/agent-companion-service.mjs";
 import { CARD_MANIFESTS } from "../src/card-registry.mjs";
-import { satisfiesRequires } from "../src/core/capabilities.mjs";
+import { NODE_CAPABILITY_IMPLEMENTATIONS, SESSION_SOURCE_CAPABILITY_METHODS, satisfiesRequires } from "../src/core/capabilities.mjs";
 import { validateHostDescriptor } from "../src/core/host-contract.mjs";
 import { CardCatalog } from "../src/platform/cards/catalog.mjs";
-import { CARD_API_VERSION, effectiveCardCapabilities, matchesHost, validateManifest } from "../src/platform/registry/manifest.mjs";
+import { CARD_API_VERSION, SERVICE_CAPABILITIES, effectiveCardCapabilities, matchesHost, validateManifest } from "../src/platform/registry/manifest.mjs";
 import { createCardApi, createHostApi } from "../src/platform/services/card-api.mjs";
-import { ServiceRegistry } from "../src/platform/services/registry.mjs";
+import { ServiceRegistry, rpcPermission } from "../src/platform/services/registry.mjs";
+import { createTaskBoardController } from "../src/core/board/controller.mjs";
 
 const base = (id, extra = {}) => ({
   id, title: id, version: 1, defaultEnabled: true, defaultOrder: 1,
@@ -177,4 +179,164 @@ test("测试注册的临时宿主不影响内置宿主注册表", () => {
   assert.equal(requireHost("conf-temp").id, "conf-temp");
   unregisterHost("conf-temp");
   assert.throws(() => requireHost("conf-temp"), { code: "UNKNOWN_HOST" });
+});
+
+// ---- P0-3：能力声明与实际实现严格一致，目录过滤 / 运行时授权 / CLI 查询共用同一份有效矩阵 ----
+
+const SERVICE_API_NAME = { sessions: "sessions", board: "board", planHint: "planHint", quota: "quota", hostControl: "app", mediaIntercept: "media" };
+
+test("页面额度与后台额度分开：Antigravity 只有 rendererQuota，要求后台 quota 的 v2 卡片在目录里就被过滤，不会在构造 API 时才失败", () => {
+  const agy = requireHost("antigravity");
+  assert.deepEqual([agy.capabilities.quota, agy.capabilities.rendererQuota, agy.capabilities.backendQuota], [true, true, false]);
+  for (const id of ["codex", "t3-code"]) {
+    const host = requireHost(id);
+    assert.deepEqual([host.capabilities.backendQuota, host.capabilities.rendererQuota], [true, false], id);
+  }
+  const needsBackendQuota = validateManifest(base("backend-quota", { apiVersion: 2, serviceCapabilities: ["quota"] }));
+  assert.equal(matchesHost(needsBackendQuota, agy), false, "目录过滤：页面额度的宿主不提供后台 quota");
+  assert.deepEqual(effectiveCardCapabilities(needsBackendQuota, agy.capabilities).missing, ["service:quota"]);
+  const api = createCardApi({ manifest: needsBackendQuota, hostApi: createHostApi({ host: "codex" }), logger: quiet });
+  assert.equal(typeof api.quota.create, "function", "后台额度宿主上真正拿到实现");
+  // 可选的后台 quota：页面额度宿主上不授予，也不报错。
+  const optional = validateManifest(base("optional-quota", { apiVersion: 2, optionalServiceCapabilities: ["quota"] }));
+  assert.equal(effectiveCardCapabilities(optional, agy.capabilities).service.includes("quota"), false);
+  assert.equal(createCardApi({ manifest: optional, hostApi: createHostApi({ host: "antigravity" }), logger: quiet }).quota, undefined);
+  // 派生能力只能由 quota.source 推出，描述符里直接写 backendQuota / rendererQuota 会被忽略。
+  const forged = validateHostDescriptor({ id: "conf-forged", displayName: "x", capabilities: { backendQuota: true, rendererQuota: true } });
+  assert.deepEqual([forged.capabilities.backendQuota, forged.capabilities.rendererQuota], [false, false]);
+  const aliasSource = validateHostDescriptor({ id: "conf-alias", displayName: "x", capabilities: { quota: true }, quota: { source: "renderer" } });
+  assert.deepEqual([aliasSource.quota.source, aliasSource.capabilities.rendererQuota], ["host", true]);
+});
+
+test("每个内置宿主 × 每个后台接口：目录过滤（matchesHost）与运行时授权（createCardApi）结论一致，授予的接口真实可用", () => {
+  for (const host of listHosts()) {
+    const hostApi = createHostApi({ host: host.id, logger: quiet });
+    try {
+      for (const name of SERVICE_CAPABILITIES) {
+        const manifest = validateManifest(base(`svc-${name.toLowerCase()}`, { apiVersion: 2, serviceCapabilities: [name] }));
+        const listed = matchesHost(manifest, host);
+        if (!listed) {
+          assert.ok(effectiveCardCapabilities(manifest, host.capabilities).missing.length > 0, `${host.id}/${name}`);
+          continue;
+        }
+        const api = createCardApi({ manifest, hostApi, logger: quiet });
+        const member = api[SERVICE_API_NAME[name]];
+        assert.ok(member, `${host.id} 授予了 ${name}，api 上必须真的有实现`);
+        if (name === "quota" || name === "planHint") assert.equal(typeof member.create, "function", `${host.id}/${name}`);
+        if (name === "board") assert.equal(typeof member.list, "function");
+        if (name === "sessions") assert.equal(typeof member.source.status, "function");
+      }
+    } finally { hostApi.dispose(); }
+  }
+});
+
+test("内置宿主声明的每项能力都在注册表与数据源上有实测可用的实现（含 trace / plan / 新会话发现）", async (t) => {
+  for (const host of listHosts()) {
+    for (const [capability, members] of Object.entries(NODE_CAPABILITY_IMPLEMENTATIONS)) {
+      if (!host.capabilities[capability]) continue;
+      for (const member of members) assert.equal(typeof host[member], "function", `${host.id}.${member}（${capability}）`);
+    }
+  }
+  const dir = await mkdtemp(join(tmpdir(), "capability-sources-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const options = { codex: { codexHome: dir }, antigravity: { dataDir: dir }, "t3-code": { dataDir: dir, home: dir, env: {} } };
+  const id = "01a18216-3b02-7db0-b394-9543cce4d535";
+  for (const boardHost of listBoardHosts()) {
+    const source = boardHost.createSessions(options[boardHost.id]);
+    const capabilities = boardHost.descriptor.capabilities;
+    // 实际调用：数据目录为空时也要正常返回，而不是「不是函数」或抛错。
+    if (capabilities.sessionTrace) assert.ok(Array.isArray((await source.trace(id)).turns), `${boardHost.id}.trace`);
+    if (capabilities.sessionPlan) assert.equal(await source.plan(id), null, `${boardHost.id}.plan`);
+    if (capabilities.sessionDiscovery) assert.ok(Array.isArray(await source.listRecentUserSessions({ baselineOnly: true })), `${boardHost.id}.listRecentUserSessions`);
+    const board = createTaskBoardController({ hostInfo: boardHost.descriptor, source, dataDir: dir, isValidId: boardHost.descriptor.isValidSessionId, logger: quiet });
+    assert.deepEqual(
+      { plan: board.supports.plan, trace: board.supports.trace, discovery: board.supports.discovery },
+      { plan: capabilities.sessionPlan, trace: capabilities.sessionTrace, discovery: capabilities.sessionDiscovery },
+      `${boardHost.id}：控制面的能力与注册表声明一致`
+    );
+    board.dispose();
+  }
+});
+
+test("声明了 sessionTrace / sessionPlan / sessionDiscovery 的宿主，数据源缺方法时注册直接失败（完整适配器与控制面宿主同一规则）", () => {
+  const declared = { sessions: true, sessionTrace: true, sessionPlan: true, sessionDiscovery: true };
+  const descriptor = validateHostDescriptor({ id: "conf-source", displayName: "x", capabilities: declared });
+  const partial = { canonicalId() {}, aliases() {}, status() {}, fingerprint() {}, stamp() {}, trace() {} };
+  assert.throws(() => registerHost({ ...descriptor, descriptor, createSessions: () => partial }), (error) => {
+    assert.equal(error.code, "CAPABILITY_NOT_IMPLEMENTED");
+    assert.deepEqual(error.missing, ["sessionPlan.plan", "sessionDiscovery.listRecentUserSessions"]);
+    return true;
+  });
+  class TraceOnly { trace() {} }
+  assert.throws(() => registerHost({ ...descriptor, descriptor, sessionSource: TraceOnly, createSessions: () => new TraceOnly() }), { code: "CAPABILITY_NOT_IMPLEMENTED" });
+  assert.throws(() => validateBoardHost({ descriptor, createSessions: () => partial, resolveSkillTargets() {} }), { code: "CAPABILITY_NOT_IMPLEMENTED" });
+  // 建立在 sessions 之上的能力不能单独声明。
+  const orphan = validateHostDescriptor({ id: "conf-orphan", displayName: "x", capabilities: { sessionTrace: true } });
+  assert.throws(() => registerHost({ ...orphan, descriptor: orphan }), { code: "CAPABILITY_NOT_IMPLEMENTED", missing: ["sessionTrace.sessions", "sessionTrace.trace"] });
+  assert.equal(listHosts().some((adapter) => adapter.id.startsWith("conf-")), false, "失败的注册不留痕迹");
+  // 完整实现时注册成功；控制面按声明 ∧ 实现提供能力。
+  class Complete { canonicalId() {} aliases() {} status() {} fingerprint() {} stamp() {} trace() {} plan() {} listRecentUserSessions() {} }
+  registerHost({ ...descriptor, descriptor, sessionSource: Complete, createSessions: () => new Complete() });
+  unregisterHost("conf-source");
+  for (const [capability, methods] of Object.entries(SESSION_SOURCE_CAPABILITY_METHODS)) assert.ok(methods.length > 0, capability);
+});
+
+test("控制面只按「声明 ∧ 实现」提供 Trace：缺少能力信息时不把「不知道」当成「具备」", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "capability-board-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const source = { canonicalId: async (id) => id, aliases: async () => [], status: async () => ({ status: "idle" }), fingerprint: async () => "", stamp: async () => "", trace: async () => ({ turns: [] }) };
+  const unknown = createTaskBoardController({ hostInfo: { id: "conf-board" }, source, dataDir: dir, isValidId: () => true, logger: quiet });
+  t.after(() => unknown.dispose());
+  assert.equal(unknown.supports.trace, false);
+  await assert.rejects(unknown.trace("conf-thread-0001"), { code: "UNSUPPORTED" });
+});
+
+// ---- P1-02：后台 RPC 按登记时保存的 rpc 权限授权 ----
+
+test("后台 RPC 严格校验 rpc 授权：v2 卡片 capabilities: [] 不能调用业务方法（含清理方法），只剩平台的 lifecycle.dispose", async () => {
+  const manifests = [
+    validateManifest(base("no-rpc", { apiVersion: 2, capabilities: [] })),
+    validateManifest(base("with-rpc", { apiVersion: 2, capabilities: ["rpc"] })),
+    validateManifest(base("v1-no-rpc", { capabilities: ["storage"] })),
+    { id: "legacy-stub", defaultEnabled: true }
+  ];
+  assert.deepEqual(manifests.map(rpcPermission), ["denied", "granted", "denied", "legacy"]);
+  assert.equal(rpcPermission({ id: "x", apiVersion: 2 }), "denied", "v2 缺能力信息不授权");
+  const calls = [];
+  const service = () => ({ methods: { ping: () => { calls.push("ping"); return "pong"; }, stop: () => { calls.push("stop"); return "stopped"; } }, cleanupMethods: ["stop"], aliases: {} });
+  const registry = new ServiceRegistry({
+    manifests,
+    modules: Object.fromEntries(manifests.map((manifest) => [manifest.id, { createService: service }])),
+    loadConfig: async () => ({ enabled: true, cards: {} }), logger: quiet
+  });
+  const ctx = (cardId, generation = 1) => ({ cardId, generation, targetId: "t", executionContextId: 1 });
+  await assert.rejects(registry.handleRpc("no-rpc.ping", {}, ctx("no-rpc")), { code: "RPC_FORBIDDEN" });
+  await assert.rejects(registry.handleRpc("no-rpc.stop", {}, ctx("no-rpc")), { code: "RPC_FORBIDDEN" }, "清理方法同样要求 rpc");
+  await assert.rejects(registry.handleRpc("no-rpc.ping", {}, { targetId: "old-page" }), { code: "RPC_FORBIDDEN" }, "旧版页面入口也不能绕过");
+  assert.deepEqual(await registry.handleRpc("no-rpc.lifecycle.dispose", {}, ctx("no-rpc")), { disposed: true });
+  await assert.rejects(registry.handleRpc("v1-no-rpc.ping", {}, { targetId: "old-page" }), { code: "RPC_FORBIDDEN" }, "v1 卡片同样按声明授权");
+  assert.equal(await registry.handleRpc("with-rpc.ping", {}, ctx("with-rpc")), "pong");
+  assert.equal(await registry.handleRpc("legacy-stub.ping", {}, { targetId: "old-page" }), "pong", "没有能力信息的旧式登记显式按 legacy 兼容");
+  assert.deepEqual(calls, ["ping", "ping"], "被拒绝的调用一次也没有进入卡片代码");
+  await registry.dispose();
+});
+
+test("经卡片目录加载的 v2 卡片：没声明 rpc 时服务照常登记，页面调用被拒绝；声明后可调用", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "capability-rpc-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  for (const [id, capabilities] of [["silent", []], ["talker", ["rpc"]]]) {
+    await mkdir(join(dir, id));
+    await writeFile(join(dir, id, "manifest.json"), JSON.stringify(base(id, { apiVersion: 2, capabilities })));
+    await writeFile(join(dir, id, "renderer.js"), "__companionDefine({ mount() {} });");
+    await writeFile(join(dir, id, "service.mjs"), "export function createService() { return { methods: { ping: () => 'pong' } }; }");
+  }
+  const catalog = new CardCatalog({ roots: [{ dir, source: "builtin" }], logger: quiet });
+  await catalog.load();
+  const config = { enabled: true, cards: {} };
+  const service = new AgentCompanionService({ host: "codex", cards: catalog, configStore: { loadV2: async () => config }, logger: quiet });
+  t.after(() => service.dispose());
+  await service.applyConfig(config);
+  assert.equal(service.registry.has("silent"), true);
+  await assert.rejects(service.handleRpc("silent.ping", {}, { cardId: "silent", generation: 1, targetId: "t", executionContextId: 1 }), { code: "RPC_FORBIDDEN" });
+  assert.equal(await service.handleRpc("talker.ping", {}, { cardId: "talker", generation: 1, targetId: "t", executionContextId: 1 }), "pong");
 });

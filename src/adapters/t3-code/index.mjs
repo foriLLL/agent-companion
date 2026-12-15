@@ -140,6 +140,7 @@ export const t3CodeHostAdapter = Object.freeze({
     // 真实进程入口（cli.mjs）在 macOS / Windows 上默认接管，环境变量设为 0 时关闭；测试与其它子命令从不自动开启。
     autoStart: ({ platform, env }) => (platform === "darwin" || platform === "win32") && env.AGENT_COMPANION_T3_CODE !== "0"
   }),
+  sessionSource: t3CodeBoardHost.sessionSource,
   createSessions: t3CodeBoardHost.createSessions,
   createQuotaService: (options) => createT3CodeQuotaService(options),
   openThread: openT3CodeThread,

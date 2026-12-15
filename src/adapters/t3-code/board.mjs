@@ -6,5 +6,6 @@ import { T3CodeSessions } from "./sessions.mjs";
 export const t3CodeBoardHost = Object.freeze({
   descriptor: t3CodeDescriptor,
   resolveSkillTargets: resolveT3CodeSkillTargets,
+  sessionSource: T3CodeSessions,
   createSessions: (options) => new T3CodeSessions(options)
 });

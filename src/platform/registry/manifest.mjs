@@ -21,12 +21,13 @@ import { HOST_CAPABILITIES, HOST_ID_PATTERN, isKnownHostCapability, satisfiesReq
 // 高于它时不加载（需要更新 Agent Companion）；只增加字段时不升版本，删除或改变已有字段的语义时才升。
 export const CARD_API_VERSION = 2;
 
-// 后台接口 → 宿主需要具备的能力。board 是任务看板控制面（TaskBoardController），建立在会话数据源之上。
+// 后台接口 → 宿主需要具备的（有效）能力。board 是任务看板控制面（TaskBoardController），建立在会话数据源之上；
+// 后台 quota 只认 backendQuota：额度在页面侧实现的宿主（rendererQuota）不能把后台额度授予卡片。
 export const SERVICE_CAPABILITY_REQUIREMENTS = Object.freeze({
   sessions: "sessions",
   board: "sessions",
   planHint: "planHint",
-  quota: "quota",
+  quota: "backendQuota",
   hostControl: "proxyLaunch",
   mediaIntercept: "mediaIntercept"
 });

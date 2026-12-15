@@ -1,4 +1,7 @@
-import { HOST_ID_PATTERN, missingCapabilityImplementations, normalizeCapabilities } from "./capabilities.mjs";
+import {
+  HOST_ID_PATTERN, SESSION_SOURCE_CAPABILITY_METHODS, missingCapabilityImplementations, missingSessionSourceMethods, normalizeCapabilities,
+  normalizeQuotaSource
+} from "./capabilities.mjs";
 
 /**
  * 统一宿主契约校验与通用注册表工厂（纯逻辑，浏览器与 Node 共用，不含任何宿主名硬编码）。
@@ -44,7 +47,8 @@ function normalizePlanHintMeta(raw) {
 
 function normalizeQuotaMeta(raw) {
   if (!raw || typeof raw !== "object") return null;
-  const source = raw.source === "host" ? "host" : "rpc";
+  // rpc / backend：后台实现；host / renderer：页面实现。归一为 rpc / host 两个取值。
+  const source = normalizeQuotaSource(raw.source);
   const title = normalizeLocalized(raw.title);
   return Object.freeze({ source, ...(title ? { title } : {}) });
 }
@@ -67,11 +71,12 @@ export function validateHostDescriptor(input) {
       throw new TypeError(`宿主 ${input.id} 的 ${name} 必须是函数`);
     }
   }
-  const capabilities = normalizeCapabilities(input.capabilities);
+  const quota = normalizeQuotaMeta(input.quota);
+  // 额度来源决定派生的 backendQuota / rendererQuota：缺少 quota 元数据时按后台额度处理。
+  const capabilities = normalizeCapabilities(input.capabilities, { quotaSource: quota?.source ?? "rpc" });
   const isValidSessionId = typeof input.isValidSessionId === "function" ? input.isValidSessionId : isSafeSessionId;
   const storageSuffix = typeof input.storageSuffix === "string" ? input.storageSuffix : `-${input.id}`;
   const planHint = normalizePlanHintMeta(input.planHint);
-  const quota = normalizeQuotaMeta(input.quota);
   const notifications = input.notifications && typeof input.notifications === "object"
     ? Object.freeze({ ...input.notifications })
     : Object.freeze({});
@@ -105,6 +110,33 @@ export function assertCapabilityImplementations(descriptor, implementation, requ
       code: "CAPABILITY_NOT_IMPLEMENTED", hostId: descriptor.id, missing
     });
   }
+}
+
+/**
+ * 会话数据源的能力一致性：声明了 sessionTrace / sessionPlan / sessionDiscovery，数据源却缺对应方法时抛
+ * CAPABILITY_NOT_IMPLEMENTED。source 可以是数据源实例，也可以是数据源类的原型（注册时不必实例化）。
+ */
+export function assertSessionSourceImplementation(descriptor, source) {
+  const declared = Object.keys(SESSION_SOURCE_CAPABILITY_METHODS).some((name) => descriptor.capabilities[name] === true);
+  if (!declared) return;
+  // source 可以是取形状的函数：只有声明了会话能力时才取（避免无谓地构造数据源）。
+  const shape = typeof source === "function" ? (descriptor.capabilities.sessions ? source() : null) : source;
+  const missing = missingSessionSourceMethods(descriptor.capabilities, shape);
+  if (missing.length > 0) {
+    throw Object.assign(new TypeError(`宿主 ${descriptor.id} 声明了会话能力但数据源缺少实现：${missing.join(", ")}`), {
+      code: "CAPABILITY_NOT_IMPLEMENTED", hostId: descriptor.id, missing
+    });
+  }
+}
+
+/**
+ * 适配器的会话数据源形状：优先用声明的数据源类（sessionSource）的原型，免得注册时实例化；
+ * 没有声明类时调用一次 createSessions() 取实例（只构造，不读任何数据）。
+ */
+export function sessionSourceShape(adapter) {
+  if (typeof adapter?.sessionSource === "function") return adapter.sessionSource.prototype;
+  if (typeof adapter?.createSessions !== "function") return null;
+  return adapter.createSessions();
 }
 
 /**

@@ -1,5 +1,7 @@
 import { NODE_CAPABILITY_IMPLEMENTATIONS } from "../core/capabilities.mjs";
-import { assertCapabilityImplementations, createHostRegistry, validateHostDescriptor } from "../core/host-contract.mjs";
+import {
+  assertCapabilityImplementations, assertSessionSourceImplementation, createHostRegistry, sessionSourceShape, validateHostDescriptor
+} from "../core/host-contract.mjs";
 import { antigravityHostAdapter } from "./antigravity/index.mjs";
 import { codexHostAdapter } from "./codex/index.mjs";
 import { t3CodeHostAdapter } from "./t3-code/index.mjs";
@@ -7,7 +9,8 @@ import { t3CodeHostAdapter } from "./t3-code/index.mjs";
 /**
  * Node 端宿主适配器注册表：集中维护所有受支持宿主的描述符、目标匹配、进程发现、会话源与启动配置。
  * 新增宿主只需实现适配器并在此注册，Core、传输层、桌面监管与 card-api 均自动适配。
- * 注册时校验能力声明与实现一致：声明了能力却缺少实现直接报错（CAPABILITY_NOT_IMPLEMENTED）。
+ * 注册时校验能力声明与实现一致：声明了能力却缺少实现直接报错（CAPABILITY_NOT_IMPLEMENTED）——
+ * 包括后台额度（backendQuota → createQuotaService）与会话数据源的 trace / plan / listRecentUserSessions。
  */
 
 export function validateNodeHostAdapter(adapter) {
@@ -16,11 +19,7 @@ export function validateNodeHostAdapter(adapter) {
   }
   const descriptor = validateHostDescriptor(adapter.descriptor ?? adapter);
   assertCapabilityImplementations(descriptor, adapter, NODE_CAPABILITY_IMPLEMENTATIONS);
-  if (descriptor.capabilities.quota && descriptor.quota?.source !== "host" && typeof adapter.createQuotaService !== "function") {
-    throw Object.assign(new TypeError(`宿主 ${descriptor.id} 声明了后台额度但缺少 createQuotaService`), {
-      code: "CAPABILITY_NOT_IMPLEMENTED", hostId: descriptor.id, missing: ["quota.createQuotaService"]
-    });
-  }
+  assertSessionSourceImplementation(descriptor, () => sessionSourceShape(adapter));
   return Object.freeze({
     ...adapter,
     ...descriptor,

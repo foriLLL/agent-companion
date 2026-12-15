@@ -126,6 +126,7 @@ export const codexHostAdapter = Object.freeze({
     notifyWhenManual: (platform) => platform === "linux",
     autoStart: () => true
   }),
+  sessionSource: codexBoardHost.sessionSource,
   createSessions: codexBoardHost.createSessions,
   createQuotaService: (options) => createCodexQuotaService(options),
   openThread: openCodexThread,

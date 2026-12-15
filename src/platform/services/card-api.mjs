@@ -19,7 +19,7 @@ async function unsupportedOpen(displayName) {
  * - hostInfo：{ id, displayName, capabilities, storageSuffix }
  * - sessions（需 capabilities.sessions 或显式 sessionsFactory）：source、isValidId(id)、open(id)、listRecentUserSessions(options)
  * - planHint（需 capabilities.planHint）：{ create(options) }
- * - quota（需 capabilities.quota）：{ create(options) }
+ * - quota（需 capabilities.backendQuota，即后台实现的额度）：{ create(options) }
  * - app（需 capabilities.proxyLaunch 或显式 control）：inspectProxy()、restartWithProxy(options)、launchEnvironment(proxyPort, env)
  * - codex（仅在 Codex 宿主下保留的 v1 兼容层）：inspectProxy、launchEnvironment、createPlanHint
  * - media.interceptor：CDP 媒体拦截端口登记表
@@ -67,7 +67,7 @@ export function createHostApi({
     ? Object.freeze({ create: (options) => adapter.createPlanHint(options) })
     : undefined;
 
-  const quota = capabilities.quota && typeof adapter.createQuotaService === "function"
+  const quota = capabilities.backendQuota && typeof adapter.createQuotaService === "function"
     ? Object.freeze({ create: (options) => adapter.createQuotaService(options) })
     : undefined;
 

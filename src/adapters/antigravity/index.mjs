@@ -103,6 +103,7 @@ export const antigravityHostAdapter = Object.freeze({
     // 真实进程入口（cli.mjs）在 macOS / Windows 上默认接管，环境变量设为 0 时关闭；测试与其它子命令从不自动开启。
     autoStart: ({ platform, env }) => (platform === "darwin" || platform === "win32") && env.AGENT_COMPANION_ANTIGRAVITY !== "0"
   }),
+  sessionSource: antigravityBoardHost.sessionSource,
   createSessions: antigravityBoardHost.createSessions,
   openThread: openAntigravityThread,
   resolveAppPath: resolveAntigravityAppPath,

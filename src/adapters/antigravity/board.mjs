@@ -6,5 +6,6 @@ import { AntigravitySessions } from "./sessions.mjs";
 export const antigravityBoardHost = Object.freeze({
   descriptor: antigravityDescriptor,
   resolveSkillTargets: resolveAntigravitySkillTargets,
+  sessionSource: AntigravitySessions,
   createSessions: (options) => new AntigravitySessions(options)
 });
