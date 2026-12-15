@@ -152,9 +152,24 @@ export function normalizeActivity(raw, status) {
   return { kind, label };
 }
 
-/** 数据源 status() 的结果 + 计划 → SessionSnapshot。读不到时给 missing 并标记 degraded。 */
+const DEGRADED_CODE = /^[A-Z][A-Z0-9_]{0,63}$/;
+const ENVIRONMENT_TOKEN = /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/;
+
+/**
+ * 降级原因 `{ code, retryable, environmentId? }`（读不到、远端环境不可用、计划读取失败等）：只留白名单字段。
+ * 远端环境不可用（REMOTE_ENVIRONMENT_UNAVAILABLE）带上环境 id，界面与 CLI 能如实说明是哪一个环境读不到。
+ */
+export function normalizeDegraded(raw) {
+  if (!raw || typeof raw !== "object") return null;
+  const code = typeof raw.code === "string" && DEGRADED_CODE.test(raw.code) ? raw.code : "SOURCE_UNAVAILABLE";
+  const environmentId = typeof raw.environmentId === "string" && ENVIRONMENT_TOKEN.test(raw.environmentId) ? raw.environmentId : null;
+  return { code, retryable: raw.retryable !== false, ...(environmentId ? { environmentId } : {}) };
+}
+
+/** 数据源 status() 的结果 + 计划 → SessionSnapshot。读不到时给 missing 并标记 degraded（数据源在 status 上给出的原因同样保留）。 */
 export function normalizeSessionSnapshot({ threadId, aliases = [], title = null, project = null, raw = null, plan = null, degraded = null }) {
   const status = SESSION_STATUSES.includes(raw?.status) ? raw.status : "missing";
+  const reason = normalizeDegraded(degraded ?? raw?.degraded ?? null);
   return {
     threadId,
     aliases: [...new Set(aliases.filter((alias) => typeof alias === "string" && alias))],
@@ -166,7 +181,7 @@ export function normalizeSessionSnapshot({ threadId, aliases = [], title = null,
     summary: text(raw?.summary, MAX_SUMMARY),
     updatedAt: finiteTime(raw?.updatedAt),
     turnAt: finiteTime(raw?.turnAt),
-    ...(degraded ? { degraded } : {})
+    ...(reason ? { degraded: reason } : {})
   };
 }
 
@@ -292,7 +307,12 @@ export function normalizeSessionTrace(raw, { threadId, plan = null, maxTurns = D
     if (fitted !== turn) truncated = true;
     turns = [fitted];
   }
-  const trace = { threadId, model: base.model, contextWindow: base.contextWindow, turns, plan: base.plan, truncated, updatedAt: base.updatedAt };
+  // 数据源明确说明读不到（例如远端环境不可用）时保留原因：空 Trace 不能被当成「没有任何回合」。
+  const unavailable = normalizeDegraded(raw?.unavailable ?? null);
+  const trace = {
+    threadId, model: base.model, contextWindow: base.contextWindow, turns, plan: base.plan, truncated, updatedAt: base.updatedAt,
+    ...(unavailable ? { unavailable } : {})
+  };
   return { ...trace, sig: traceSignature(trace) };
 }
 
@@ -306,7 +326,8 @@ export function traceSignature(trace) {
     contextWindow: trace.contextWindow ?? null,
     turns: trace.turns ?? [],
     plan: trace.plan ? trace.plan.steps.map(({ text: label, status, startedAt, endedAt, estimated }) => [label, status, startedAt ?? null, endedAt ?? null, estimated === true]) : null,
-    truncated: trace.truncated === true
+    truncated: trace.truncated === true,
+    unavailable: trace.unavailable ?? null
   });
 }
 

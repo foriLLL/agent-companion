@@ -4,9 +4,12 @@ import { isSafeSessionId } from "../../core/host-contract.mjs";
  * T3 Code 渲染侧会话定位与侧栏标记适配器：
  * - 真实 T3 侧栏 DOM 结构为 `<li data-thread-item="${envId}:${threadId}"><div role="button" data-sidebar-row="${envId}:${threadId}">`；
  *   项目分组行、草稿行、`settled:more`、`<projectKey>:more` 也带 `data-sidebar-row`，只识别 `li[data-thread-item]` 且排除 `:more`；
- * - 按第一个 `:` 拆分 `envId` 与 `threadId`（兼容 `thread:delegated-task:...` 等自身含 `:` 的长 ID），并持续更新 `lastEnvId`；
+ * - 按第一个 `:` 拆分 `envId` 与 `threadId`（兼容 `thread:delegated-task:...` 等自身含 `:` 的长 ID）；
+ * - 会话身份全链路用环境复合键 `${envId}:${threadId}`：路由、侧栏索引、悬停动作、颜色标记与 RPC 都带环境，
+ *   只有后台确认属于本机环境时才归一为裸线程 id（后台把本机复合键列为别名，看板两种写法都认）。
+ *   远端环境的同名线程因此绝不会被当成本机线程读取；没有环境信息的裸 id 只匹配同样没有环境的侧栏行；
  * - 跳转优先走 TanStack Router 的 `history.pushState({ __TSR_index, key, __TSR_key })` + `PopStateEvent("popstate")` 无刷新导航，
- *   兜底点击匹配侧栏行；
+ *   目标路径只用会话自己的环境（绝不从当前页面或最近见过的行猜环境），兜底点击匹配侧栏行；
  * - 支持侧栏任务色条标记、落点脉冲与避让 T3 原生行按钮（Snooze / Settle / Wake / Un-settle）的悬停「加入/移出看板」按钮。
  */
 export function createT3CodeThreads({ document, onError } = {}) {
@@ -35,7 +38,6 @@ export function createT3CodeThreads({ document, onError } = {}) {
   let styled = false;
   let disposed = false;
   let timer = 0;
-  let lastEnvId = null;
   let lastPath = String(window?.location?.pathname ?? "");
   let lastRawTitle = String(document.title ?? "");
   let titleOwnerPath = lastPath;
@@ -45,19 +47,26 @@ export function createT3CodeThreads({ document, onError } = {}) {
     try { return decodeURIComponent(segment); } catch { return segment; }
   }
 
+  const ENV_ID = /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/;
+  // 环境 + 线程 → 看板用的会话键：有环境时一律是复合键，没有环境时才是裸线程 id。
+  const keyOf = (envId, threadId) => (envId ? `${envId}:${threadId}` : threadId);
+
+  function identity(envId, threadId) {
+    if (!isSafeSessionId(threadId)) return null;
+    if (envId !== null && !ENV_ID.test(envId)) return null;
+    const id = keyOf(envId, threadId);
+    return isSafeSessionId(id) ? { envId, threadId, id } : null;
+  }
+
   function parseThreadRoute(pathname) {
     const raw = String(pathname ?? "");
     const withEnv = ROUTE_WITH_ENV.exec(raw);
     if (withEnv) {
-      const envId = safeDecode(withEnv[1]);
-      const id = safeDecode(withEnv[2]);
-      if (isSafeSessionId(id)) return { envId, id };
+      const found = identity(safeDecode(withEnv[1]), safeDecode(withEnv[2]));
+      if (found) return found;
     }
     const single = ROUTE_SINGLE.exec(raw);
-    if (single) {
-      const id = safeDecode(single[1]);
-      if (isSafeSessionId(id)) return { envId: null, id };
-    }
+    if (single) return identity(null, safeDecode(single[1]));
     return null;
   }
 
@@ -70,13 +79,8 @@ export function createT3CodeThreads({ document, onError } = {}) {
     const value = raw.trim();
     if (!value || value.endsWith(":more")) return null;
     const colon = value.indexOf(":");
-    if (colon > 0) {
-      const envId = value.slice(0, colon);
-      const id = value.slice(colon + 1);
-      if (envId && isSafeSessionId(id)) return { envId, id };
-      return null;
-    }
-    return isSafeSessionId(value) ? { envId: null, id: value } : null;
+    if (colon > 0) return identity(value.slice(0, colon), value.slice(colon + 1));
+    return identity(null, value);
   }
 
   function extractRowInfo(node) {
@@ -96,14 +100,13 @@ export function createT3CodeThreads({ document, onError } = {}) {
 
     const parsed = parseCompositeKey(rawItem) ?? (rawRow ? parseCompositeKey(rawRow) : null);
     if (!parsed) return null;
-    const { envId, id } = parsed;
-    if (envId) lastEnvId = envId;
+    const { envId, threadId, id } = parsed;
 
     const projectId = row.getAttribute("data-project-id")
       || item.getAttribute("data-project-id")
       || row.closest?.("[data-project-id]")?.getAttribute?.("data-project-id")
       || null;
-    return { item, row, id, envId, projectId };
+    return { item, row, id, envId, threadId, projectId };
   }
 
   function rows() {
@@ -119,18 +122,29 @@ export function createT3CodeThreads({ document, onError } = {}) {
     return found;
   }
 
-  // id → 侧栏行：一次同步调用（例如看板一次渲染里对每个任务的 has / title）共用同一次侧栏扫描，
-  // 不再对每个任务重复 rows()；下一个微任务作废，DOM 变化后自然重建。
-  let rowCache = null;
-  function rowIndex() {
-    if (!rowCache) {
-      const index = new Map();
-      for (const entry of rows()) if (!index.has(entry.id)) index.set(entry.id, entry);
-      rowCache = index;
-      queueMicrotask(() => { rowCache = null; });
+  // 侧栏索引：会话键 → 侧栏行、项目 id / 工作区路径 → 项目名。一次同步调用（例如看板一次渲染里对每个任务的
+  // has / title / projectLabel）共用同一次侧栏扫描，不再对每个任务重复扫描；下一个微任务作废，DOM 变化后自然重建。
+  let sidebarCache = null;
+  function sidebarIndex() {
+    if (!sidebarCache) {
+      const threadsByKey = new Map();
+      for (const entry of rows()) if (!threadsByKey.has(entry.id)) threadsByKey.set(entry.id, entry);
+      const projects = new Map();
+      if (typeof document.querySelectorAll === "function") {
+        for (const node of document.querySelectorAll("[data-project-id], [data-workspace-root]")) {
+          const label = node.getAttribute("data-project-label") || node.getAttribute("aria-label") || node.textContent?.trim();
+          if (!label) continue;
+          for (const key of [node.getAttribute("data-project-id"), node.getAttribute("data-workspace-root")]) {
+            if (key && !projects.has(key)) projects.set(key, label.slice(0, 120));
+          }
+        }
+      }
+      sidebarCache = { threads: threadsByKey, projects };
+      queueMicrotask(() => { sidebarCache = null; });
     }
-    return rowCache;
+    return sidebarCache;
   }
+  const rowIndex = () => sidebarIndex().threads;
 
   function rowEntryFor(target) {
     const el = target?.nodeType === 1 ? target : target?.parentElement;
@@ -154,8 +168,6 @@ export function createT3CodeThreads({ document, onError } = {}) {
 
   function syncRoute() {
     const path = String(window?.location?.pathname ?? "");
-    const parsed = parseThreadRoute(path);
-    if (parsed?.envId) lastEnvId = parsed.envId;
     const raw = String(document.title ?? "");
     if (raw !== lastRawTitle) {
       lastRawTitle = raw;
@@ -316,6 +328,7 @@ export function createT3CodeThreads({ document, onError } = {}) {
         event.stopPropagation();
         if (!rowAction || !hoveredId || !hoveredRow?.isConnected) return;
         try {
+          // hoveredId 是带环境的会话键：后台确认是本机环境才归一，远端线程不会被当成本机同名线程加入。
           rowAction.onTrigger?.({
             id: hoveredId,
             title: rowTitleOf(hoveredRow),
@@ -479,16 +492,6 @@ export function createT3CodeThreads({ document, onError } = {}) {
     }
   };
 
-  function resolveEnvId(id) {
-    const index = rowIndex();
-    const row = index.get(id);
-    if (row?.envId) return row.envId;
-    const fromPath = parseThreadRoute(window?.location?.pathname);
-    if (fromPath?.envId) return fromPath.envId;
-    const anyRowEnv = [...index.values()].find((item) => item.envId)?.envId;
-    return lastEnvId || anyRowEnv || null;
-  }
-
   function navigateHistory(targetPath) {
     syncRoute();
     const state = window.history.state ?? {};
@@ -522,14 +525,8 @@ export function createT3CodeThreads({ document, onError } = {}) {
       return id === currentId() ? currentTitle() : null;
     },
     projectLabel(projectId) {
-      if (!projectId || typeof document.querySelectorAll !== "function") return null;
-      for (const node of document.querySelectorAll("[data-project-id], [data-workspace-root]")) {
-        if (node.getAttribute("data-project-id") === projectId || node.getAttribute("data-workspace-root") === projectId) {
-          const label = node.getAttribute("data-project-label") || node.getAttribute("aria-label") || node.textContent?.trim();
-          if (label) return label.slice(0, 120);
-        }
-      }
-      return null;
+      if (typeof projectId !== "string" || !projectId) return null;
+      return sidebarIndex().projects.get(projectId) ?? null;
     },
     subscribe(listener) {
       if (disposed || typeof listener !== "function") return () => {};
@@ -557,12 +554,14 @@ export function createT3CodeThreads({ document, onError } = {}) {
     },
     async reveal(id) {
       if (disposed || !isSafeSessionId(id)) return { ok: false, reason: "invalid" };
+      const target = parseCompositeKey(id);
+      if (!target) return { ok: false, reason: "invalid" };
       try {
         if (currentId() !== id) {
           const entry = rowIndex().get(id);
-          const envId = resolveEnvId(id);
-          const targetPath = envId
-            ? `/threads/${encodeURIComponent(envId)}/${encodeURIComponent(id)}`
+          // 只用会话键自己带的环境：裸线程 id 没有环境信息，只能点同样没有环境的那一行，绝不从当前页面或其它行猜环境。
+          const targetPath = target.envId
+            ? `/threads/${encodeURIComponent(target.envId)}/${encodeURIComponent(target.threadId)}`
             : null;
           if (targetPath && typeof window?.history?.pushState === "function" && typeof window?.PopStateEvent === "function") {
             navigateHistory(targetPath);

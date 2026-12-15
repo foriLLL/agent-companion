@@ -335,15 +335,15 @@ test("T3 Code 额度适配：读取非敏感 settings.json 并经统一 Normaliz
   // 多个 Codex 实例：按各自的 CODEX_HOME 分别读取，同一个 Home 只读一次。
   const multiDir = await makeTempDir(t, "t3-quota-multi-");
   await writeFile(join(multiDir, "settings.json"), JSON.stringify({ providerInstances: {
-    work: { driver: "codex", displayName: "Codex 工作", homePath: "/tmp/codex-work" },
-    personal: { driver: "codex", displayName: "Codex 个人" },
-    mirror: { driver: "codex", displayName: "Codex 镜像", homePath: "/tmp/codex-work" }
+    work: { driver: "codex", displayName: "Codex 工作", usageAccess: "allowed", config: { homePath: "/tmp/codex-work" } },
+    personal: { driver: "codex", displayName: "Codex 个人", usageAccess: "allowed" },
+    mirror: { driver: "codex", displayName: "Codex 镜像", usageAccess: "allowed", homePath: "/tmp/codex-work" }
   } }));
   const homes = [];
-  const multi = createT3CodeQuotaService({ dataDir: multiDir, env: { PATH: "/usr/bin" }, resolveCliImpl: () => "/usr/local/bin/codex", readImpl: async ({ env }) => { homes.push(env.CODEX_HOME ?? null); return sampleLimits; } });
+  const multi = createT3CodeQuotaService({ dataDir: multiDir, home: "/home/tester", env: { PATH: "/usr/bin" }, resolveCliImpl: () => "/usr/local/bin/codex", readImpl: async ({ env }) => { homes.push(env.CODEX_HOME ?? null); return sampleLimits; } });
   t.after(() => multi.dispose());
   const multiRes = await multi.methods.status({}, {});
-  assert.deepEqual(homes.sort(), [null, "/tmp/codex-work"].sort());
+  assert.deepEqual(homes.sort(), ["/home/tester/.codex", "/tmp/codex-work"].sort(), "没配置 Home 的实例显式用默认 CODEX_HOME，不靠继承");
   assert.deepEqual(multiRes.providers.map(({ id, title }) => [id, title]), [["work+mirror", "Codex 工作 / Codex 镜像"], ["personal", "Codex 个人"]]);
 });
 
@@ -713,21 +713,24 @@ test("T3CodeSessions [P1-5 & P2-3]：无关线程写入不触发指纹变化、�
     .run(unrelatedId, iso(-30_000), iso(-5_000));
   db.close();
 
+  // queries：每一批只读读取（querySqliteBatch，一次读取 = 同一快照的一批语句）记一次；statements 记下全部语句。
   const queries = [];
+  const statements = [];
+  const { querySqliteBatch } = await import("../src/sqlite.mjs");
   const sessions = new T3CodeSessions({
     dbPath,
     now: () => nowMs,
-    query: async (targetPath, sql) => {
-      queries.push(sql);
-      const { querySqlite } = await import("../src/sqlite.mjs");
-      return querySqlite(targetPath, sql);
+    queryBatch: async (targetPath, batch) => {
+      queries.push(batch);
+      statements.push(...batch);
+      return querySqliteBatch(targetPath, batch);
     }
   });
 
-  // 1. 首次 fingerprint 走 1 条 SQL；未变化时再次调用走 stat 缓存（0 SQL）
+  // 1. 首次 fingerprint：索引一批 + 视图投影一批；未变化时再次调用走 stat 缓存（0 SQL）
   const fp1 = await sessions.fingerprint([ids.mainId, ids.runningId]);
   const qAfterFirstFp = queries.length;
-  assert.equal(qAfterFirstFp, 1, "fingerprint 首次只需 1 条轻量化 SQL");
+  assert.equal(qAfterFirstFp, 2, "fingerprint 首次只需索引与投影两批读取");
   const fp1Cached = await sessions.fingerprint([ids.mainId, ids.runningId]);
   assert.equal(fp1Cached, fp1);
   assert.equal(queries.length, qAfterFirstFp, "db+wal 未变时 fingerprint 应零 SQL 返回");
@@ -740,12 +743,12 @@ test("T3CodeSessions [P1-5 & P2-3]：无关线程写入不触发指纹变化、�
   const fpAfterUnrelated = await sessions.fingerprint([ids.mainId, ids.runningId]);
   assert.equal(fpAfterUnrelated, fp1, "无关线程写入不应改变受关注线程的 fingerprint");
 
-  // 3. 并发刷新 4 个线程的 status + plan 应合并为常数条 SQL（而非 3*N + 2 = 14 条）
+  // 3. 并发刷新 4 个线程的 status + plan 应合并为常数批读取（而非 3*N + 2 = 14 条）
   queries.length = 0;
   const targetIds = [ids.mainId, ids.runningId, ids.askingId, hugeId];
   const statuses = await Promise.all(targetIds.map((id) => sessions.status(id)));
   const plans = await Promise.all(targetIds.map((id) => sessions.plan(id)));
-  assert.ok(queries.length <= 6, `并发刷新 4 个线程的 status+plan 应合并为常数条 SQL，实际 ${queries.length}`);
+  assert.ok(queries.length <= 2, `并发刷新 4 个线程的 status+plan 应合并为常数批读取，实际 ${queries.length}`);
   assert.equal(statuses[0].status, "idle");
   assert.equal(statuses[1].status, "running");
   assert.equal(statuses[2].status, "asking");
@@ -765,7 +768,7 @@ test("T3CodeSessions [P1-5 & P2-3]：无关线程写入不触发指纹变化、�
   assert.equal(hugeTrace.turns.length, 1);
   assert.equal(hugeTrace.turns[0].asking, true);
   assert.ok(hugeTrace.turns[0].segments.some((s) => s.lane === "shell" && s.label.includes("npm test")));
-  assert.ok(queries.every((sql) => !/,\s*payload_json\b/.test(sql)), "所有 SQL 均应通过 json_extract 提取字段，不直接拉整列 payload_json");
+  assert.ok(statements.every((sql) => !/,\s*payload_json\b/.test(sql)), "所有 SQL 均应通过 json_extract 提取字段，不直接拉整列 payload_json");
 });
 
 test("createT3CodeThreads [P0-1 & P2-2]：真实 li[data-thread-item] 解析、首冒号切分、干扰项过滤与 has() 精确判定", async () => {
@@ -865,25 +868,31 @@ test("createT3CodeThreads [P0-1 & P2-2]：真实 li[data-thread-item] 解析、�
   };
 
   const threads = createT3CodeThreads({ document: doc });
-  // 首页 `/` 下仍可通过真实侧栏项识别存在性与标题
-  assert.equal(threads.has(threadA), true);
-  assert.equal(threads.has(threadColon), true);
+  // 首页 `/` 下仍可通过真实侧栏项识别存在性与标题；会话键带环境（Stage 2 CR P0-01）。
+  const keyA = `local:${threadA}`;
+  const keyColon = `local:${threadColon}`;
+  assert.equal(threads.has(keyA), true);
+  assert.equal(threads.has(keyColon), true);
+  assert.equal(threads.has(threadA), false, "裸线程 id 不能匹配带环境的侧栏行（可能是远端同名线程）");
   assert.equal(threads.has(missingId), false, "未渲染且非当前路由的合法 ID 应返回 false");
   assert.equal(threads.has("settled:more"), false);
-  assert.equal(threads.title(threadColon), "带冒号子代理");
+  assert.equal(threads.title(keyColon), "带冒号子代理");
 
   // 标记只作用于真实线程行，不误伤分组行与 :more 项
-  threads.setMarks([{ id: threadA, color: 0 }, { id: threadColon, color: 3 }]);
+  threads.setMarks([{ id: keyA, color: 0 }, { id: keyColon, color: 3 }]);
   assert.equal(rowA.getAttribute("data-agent-companion-task"), "0");
   assert.equal(rowColon.getAttribute("data-agent-companion-task"), "3");
   assert.equal(groupRow.getAttribute("data-agent-companion-task"), null);
   assert.equal(projMoreRow.getAttribute("data-agent-companion-task"), null);
   assert.equal(liMore.children[0].getAttribute("data-agent-companion-task"), null);
 
-  // 首页 `/` 点击看板任务可拿到侧栏拆出的 envId=local 并正确保留含 `:` 的完整 threadId
-  const res = await threads.reveal(threadColon);
+  // 首页 `/` 点击看板任务：用会话键自己的 envId=local，并正确保留含 `:` 的完整 threadId
+  const res = await threads.reveal(keyColon);
   assert.deepEqual(res, { ok: true });
   assert.equal(pushed[0], `/threads/local/${encodeURIComponent(threadColon)}`);
-  assert.equal(threads.current().id, threadColon);
+  assert.equal(threads.current().id, keyColon);
+  // 裸 id 没有环境信息：不从当前页面或其它行猜环境，找不到同样没有环境的行就不跳转。
+  assert.deepEqual(await threads.reveal(missingId), { ok: false, reason: "missing" });
+  assert.equal(pushed.length, 1);
   threads.dispose();
 });

@@ -1,9 +1,9 @@
-import { createHash } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join } from "node:path";
+import { contentDigest } from "../../core/board/contracts.mjs";
 import { isSafeSessionId } from "../../core/host-contract.mjs";
-import { querySqlite } from "../../sqlite.mjs";
+import { querySqlite, querySqliteBatch } from "../../sqlite.mjs";
 import { createStatCache, fileIdentity, walIdentity, watchFiles } from "../shared/sessions/file-watch.mjs";
 import { STALLED_AFTER_MS, endsWithQuestion, firstLine } from "../shared/sessions/text.mjs";
 
@@ -20,6 +20,7 @@ export { querySqlite };
 const MAX_TRACE_TURNS = 6;
 const MAX_TURN_NOTES = 20;
 const MAX_FINGERPRINT_CACHE = 64;
+const MAX_TRACE_CACHE = 32;
 const DAY_MS = 86_400_000;
 const RUNNING_STATUSES = new Set(["running", "in_progress", "queued", "pending", "active", "starting", "preparing", "waiting"]);
 const STOPPED_STATUSES = new Set(["cancelled", "canceled", "stopped", "aborted", "interrupted"]);
@@ -442,6 +443,235 @@ function buildStatusEntry(thread, runs, items) {
   return { isRunning: false, result: { status: "idle", updatedAt, turnAt, activity: null, summary: clip(assistantText) } };
 }
 
+/**
+ * Trace 中与当前时间无关的部分（可按库版本缓存）：最近 6 个 run 切成回合，条目与子 Agent 归到对应的段。
+ * 仍在进行的回合保留 end: null 与游标 cursor，由 finishTrace 按调用时刻判断 stalled 或补「思考中」段。
+ */
+function buildTraceBase(thread, { runs: allRuns, items, subagents }) {
+  const selectedRuns = allRuns.slice(-MAX_TRACE_TURNS);
+  const subagentById = new Map();
+  const subagentByChild = new Map();
+  const subagentsByRun = new Map();
+  for (const sub of subagents) {
+    if (sub.subagentId) subagentById.set(sub.subagentId, sub);
+    if (sub.childThreadId) subagentByChild.set(sub.childThreadId, sub);
+    if (sub.runId) {
+      if (!subagentsByRun.has(sub.runId)) subagentsByRun.set(sub.runId, []);
+      subagentsByRun.get(sub.runId).push(sub);
+    }
+  }
+
+  const itemsByRun = new Map(selectedRuns.map((run) => [run.runId, []]));
+  for (const item of items) {
+    if (item.runId && itemsByRun.has(item.runId)) {
+      itemsByRun.get(item.runId).push(item);
+    } else if (!item.runId && selectedRuns.length > 0) {
+      itemsByRun.get(selectedRuns.at(-1).runId).push(item);
+    }
+  }
+
+  let model = thread.model ?? thread.defaultProvider ?? null;
+  const turns = [];
+  for (const run of selectedRuns) {
+    if (run.model) model = run.model;
+    else if (run.provider && !model) model = run.provider;
+
+    const runItems = itemsByRun.get(run.runId) ?? [];
+    const running = RUNNING_STATUSES.has(run.status);
+    const turnStart = run.startedAt
+      ?? run.requestedAt
+      ?? runItems.map((item) => item.startedAt ?? item.updatedAt).find(Number.isFinite)
+      ?? thread.updatedAt
+      ?? thread.createdAt
+      ?? 0;
+    const turn = {
+      start: turnStart,
+      end: running ? null : (run.completedAt ?? null),
+      status: running
+        ? "running"
+        : STOPPED_STATUSES.has(run.status)
+          ? "stopped"
+          : FAILED_STATUSES.has(run.status)
+            ? "failed"
+            : "done",
+      ttftMs: null,
+      asking: run.status === "waiting",
+      segments: [],
+      notes: [],
+      tokens: { input: 0, output: 0, reasoning: 0 }
+    };
+
+    const matchedSubagents = new Set();
+    let cursor = turnStart;
+    for (const item of runItems) {
+      if (item.type === "user_message" || item.type === "checkpoint") continue;
+      const lane = t3ToolLane(item.type, item.payload);
+      const label = describeT3TurnItem(item.type, item.payload);
+      const itemRunning = RUNNING_STATUSES.has(item.status);
+      const failed = FAILED_STATUSES.has(item.status)
+        || (item.type === "command_execution" && Number.isInteger(item.payload?.exitCode) && item.payload.exitCode !== 0);
+
+      if (lane === "model") {
+        const kind = item.type === "reasoning" ? "think" : "reply";
+        const start = item.startedAt ?? cursor;
+        const end = itemRunning ? null : (item.completedAt ?? item.updatedAt ?? start);
+        const safeStart = Math.max(turnStart, start);
+        const safeEnd = end === null ? null : Math.max(safeStart, end);
+        turn.segments.push({ kind, lane: "model", start: safeStart, end: safeEnd, label });
+        if (item.type === "assistant_message" && label && item.payload?.phase !== "final_answer") {
+          turn.notes = [...turn.notes, { at: safeStart, text: label }].slice(-MAX_TURN_NOTES);
+        }
+        if (item.type === "assistant_message" && endsWithQuestion(item.payload?.text ?? "")) {
+          turn.asking = true;
+        }
+        cursor = Math.max(cursor, safeEnd ?? safeStart);
+        continue;
+      }
+
+      if (lane === "agent") {
+        const matched = (item.payload?.subagentId && subagentById.get(item.payload.subagentId))
+          || (item.payload?.childThreadId && subagentByChild.get(item.payload.childThreadId))
+          || (subagentsByRun.get(run.runId) ?? []).find((sub) => !matchedSubagents.has(sub.subagentId)
+            && ((item.nodeId && sub.parentNodeId === item.nodeId) || (item.payload?.providerThreadId && sub.providerThreadId === item.payload.providerThreadId)))
+          || null;
+        if (matched) matchedSubagents.add(matched.subagentId);
+        const subRunning = matched ? RUNNING_STATUSES.has(matched.status) : itemRunning;
+        const subFailed = failed || (matched ? FAILED_STATUSES.has(matched.status) : false);
+        const start = Math.max(turnStart, matched?.startedAt ?? item.startedAt ?? cursor);
+        const end = subRunning ? null : Math.max(start, matched?.completedAt ?? item.completedAt ?? item.updatedAt ?? start);
+        const provider = matched?.provider ?? item.payload?.driver ?? item.payload?.providerInstanceId ?? null;
+        const childThreadId = matched?.childThreadId ?? item.payload?.childThreadId ?? null;
+        turn.segments.push({
+          kind: "tool",
+          lane: "agent",
+          start,
+          end,
+          label: matched?.title ? `子代理 · ${matched.title}` : label,
+          failed: subFailed,
+          ...(childThreadId ? { childThreadId } : {}),
+          ...(provider ? { provider } : {})
+        });
+        cursor = Math.max(cursor, end ?? start);
+        continue;
+      }
+
+      if (lane === "you" && (WAITING_ITEM_STATUSES.has(item.status) || itemRunning || (item.type === "secret_request" && item.payload?.secretStatus === "pending"))) {
+        turn.asking = true;
+      }
+      const start = Math.max(turnStart, item.startedAt ?? cursor);
+      const end = itemRunning ? null : Math.max(start, item.completedAt ?? item.updatedAt ?? start);
+      turn.segments.push({ kind: "tool", lane, start, end, label, failed });
+      cursor = Math.max(cursor, end ?? start);
+    }
+
+    // 补齐仅出现在 subagents 投影表、未在 turn_items 中出现的子代理记录。
+    for (const sub of subagentsByRun.get(run.runId) ?? []) {
+      if (matchedSubagents.has(sub.subagentId)) continue;
+      const subRunning = RUNNING_STATUSES.has(sub.status);
+      const start = Math.max(turnStart, sub.startedAt ?? cursor);
+      const end = subRunning ? null : Math.max(start, sub.completedAt ?? sub.updatedAt ?? start);
+      turn.segments.push({
+        kind: "tool",
+        lane: "agent",
+        start,
+        end,
+        label: sub.title ? `子代理 · ${sub.title}` : "子代理任务",
+        failed: FAILED_STATUSES.has(sub.status),
+        ...(sub.childThreadId ? { childThreadId: sub.childThreadId } : {}),
+        ...(sub.provider ? { provider: sub.provider } : {})
+      });
+      cursor = Math.max(cursor, end ?? start);
+    }
+
+    if (turn.end === null) {
+      turn.cursor = cursor;
+    } else {
+      for (const segment of turn.segments) segment.end ??= Math.max(segment.start, turn.end);
+      turn.end = Math.max(turn.start, turn.end, ...turn.segments.map((segment) => segment.end ?? segment.start));
+    }
+    turns.push(turn);
+  }
+  return { model, turns };
+}
+
+/** 按调用时刻收尾（不改动缓存，调用方传入副本）：长时间没有进展的进行中回合转 stalled，否则补「思考中」段。 */
+function finishTrace(base, thread, now) {
+  for (const turn of base.turns) {
+    if (turn.end !== null) continue;
+    const cursor = turn.cursor ?? turn.start;
+    delete turn.cursor;
+    const lastUpdated = Math.max(
+      ...[turn.start, thread.updatedAt, ...turn.segments.map((segment) => segment.end ?? segment.start)].filter(Number.isFinite)
+    );
+    if (now - lastUpdated > STALLED_AFTER_MS) {
+      turn.end = lastUpdated;
+      turn.status = "stalled";
+      for (const segment of turn.segments) segment.end ??= lastUpdated;
+    } else if (!turn.segments.some((segment) => segment.end === null)) {
+      turn.segments.push({ kind: "think", lane: "model", start: cursor, end: null, label: "思考中" });
+    }
+  }
+  const updatedAt = Math.max(
+    ...[thread.updatedAt, ...base.turns.map((turn) => turn.end ?? turn.start)].filter(Number.isFinite)
+  );
+  return { model: base.model, contextWindow: null, turns: base.turns, updatedAt: Number.isFinite(updatedAt) ? updatedAt : null };
+}
+
+/**
+ * 用户会话资格（list 分页、新会话自动发现、控制面列会话共用同一条规则）：
+ * 不含已删除、子 Agent、旁聊、工作流步骤、委派子任务与已交接离开的线程。归档与否由调用方另外判断。
+ */
+export function isT3UserThread(thread) {
+  return Boolean(thread) && !thread.deleted && thread.relationshipToParent !== "subagent"
+    && !thread.sideChat && !thread.workflowStep && !thread.delegatedFrom && !thread.departed;
+}
+
+const PLAN_ROW_KEYS = ["plan_id", "run_id", "kind", "status", "steps_json", "run_ordinal", "run_status", "latest_run_ordinal"];
+
+// 视图读到的同一份投影（一批 SQL、同一快照）：runs 全部、turn_items 只取最近 runCount 个 run（以及不属于任何 run 的条目）、
+// 每个线程的最新计划；Trace 范围另加子 Agent。指纹对同一份规范化结果做摘要，视图看到的内容变了指纹一定变。
+function projectionStatements(ids, { runCount, subagents }) {
+  const inList = ids.map(sqlQuote).join(",");
+  const statements = [
+    `${RUNS_SELECT}
+     WHERE thread_id IN (${inList})
+     ORDER BY thread_id ASC, ordinal ASC, requested_at ASC`,
+    `${TURN_ITEMS_SELECT}
+     WHERE thread_id IN (${inList}) AND (run_id IS NULL OR run_id IN (
+       SELECT run_id FROM (
+         SELECT run_id, ROW_NUMBER() OVER (PARTITION BY thread_id ORDER BY ordinal DESC, requested_at DESC) AS rn
+         FROM orchestration_v2_projection_runs WHERE thread_id IN (${inList})
+       ) WHERE rn <= ${runCount}))
+     ORDER BY thread_id ASC, ordinal ASC, updated_at ASC`,
+    `SELECT thread_id, plan_id, run_id, kind, status, steps_json, run_ordinal, run_status, latest_run_ordinal
+     FROM (
+       SELECT p.thread_id, p.plan_id, p.run_id, p.kind, p.status,
+         CASE WHEN json_valid(p.payload_json)
+           THEN COALESCE(json_extract(p.payload_json, '$.steps'), json_extract(p.payload_json, '$.items'))
+           ELSE NULL END AS steps_json,
+         r.ordinal AS run_ordinal,
+         r.status AS run_status,
+         (SELECT MAX(r2.ordinal) FROM orchestration_v2_projection_runs r2 WHERE r2.thread_id = p.thread_id) AS latest_run_ordinal,
+         ROW_NUMBER() OVER (PARTITION BY p.thread_id ORDER BY COALESCE(r.ordinal, -1) DESC, p.rowid DESC) AS rn
+       FROM orchestration_v2_projection_plans p
+       LEFT JOIN orchestration_v2_projection_runs r ON r.run_id = p.run_id AND r.thread_id = p.thread_id
+       WHERE p.thread_id IN (${inList})
+     )
+     WHERE rn = 1`
+  ];
+  if (subagents) {
+    statements.push(`${SUBAGENTS_SELECT}
+     WHERE thread_id IN (${inList})
+     ORDER BY thread_id ASC, started_at ASC, subagent_id ASC`);
+  }
+  return statements;
+}
+
+const SCOPES = Object.freeze({
+  board: { runCount: 1, subagents: false },
+  trace: { runCount: MAX_TRACE_TURNS, subagents: true }
+});
+
 export class T3CodeSessions {
   constructor({
     home = homedir(),
@@ -449,7 +679,8 @@ export class T3CodeSessions {
     dbPath,
     env = process.env,
     now = Date.now,
-    query = (path, sql) => querySqlite(path, sql),
+    query,
+    queryBatch,
     localEnvironmentIds = [],
     statCache = createStatCache({ ttlMs: 0, now }),
     watchImpl,
@@ -460,20 +691,25 @@ export class T3CodeSessions {
     this.dbPath = dbPath ?? join(this.dataDir, "statev2.sqlite");
     this.environmentPath = join(this.dataDir, "environment-id");
     this.now = now;
-    this.query = query;
+    // 一批查询合并成一次只读读取（同一快照，进程内一个事务 / 命令行一个子进程）。只注入了单条 query 的（测试）逐条执行。
+    this.query = query ?? ((path, sql) => querySqlite(path, sql));
+    this.queryBatch = queryBatch ?? (query
+      ? async (path, statements) => { const results = []; for (const sql of statements) results.push(await query(path, sql)); return results; }
+      : (path, statements) => querySqliteBatch(path, statements));
     this.statCache = statCache;
     // watchTiers：分级轮询参数（tickMs / hotMs / warmMs / coldRate …），只供测试与基准调整。
     this.watchOptions = { ...(watchImpl ? { watchImpl } : {}), ...watchTiers };
     this.configuredEnvironments = new Set(localEnvironmentIds.filter((value) => typeof value === "string" && value));
     this.environment = { identity: null, ids: new Set(this.configuredEnvironments), primary: null };
     this.cache = { stamp: null, threads: new Map(), projects: new Map(), projectsByRoot: new Map() };
+    // 按库版本（dbStamp）缓存的投影：board（状态 / 计划）与 trace 两个范围，库一变整体作废。
+    this.rows = { stamp: null, board: new Map(), trace: new Map() };
     this.statusCache = { stamp: null, entries: new Map() };
-    this.planCache = { stamp: null, entries: new Map() };
+    this.traceCache = new Map();
     this.fingerprintCache = new Map();
     this.stampInflight = null;
     this.loading = null;
-    this.statusBatch = null;
-    this.planBatch = null;
+    this.batches = { board: null, trace: null };
   }
 
   isValidId(id) {
@@ -544,6 +780,24 @@ export class T3CodeSessions {
     }
   }
 
+  /**
+   * 一批只读查询（同一快照）。某张可选表不存在时整批失败，这时逐条重查：缺表的那条为空，其它表照常（不会因为缺
+   * subagents 表就丢掉计划）。其它错误照常抛出，由调用方按读取失败降级。
+   */
+  async batch(statements, stamp) {
+    if (stamp.startsWith("-|")) return statements.map(() => []);
+    try {
+      const results = await this.queryBatch(this.dbPath, statements);
+      return statements.map((_, index) => (Array.isArray(results?.[index]) ? results[index] : []));
+    } catch (error) {
+      if (error?.code === "ENOENT") return statements.map(() => []);
+      if (!isMissingSchemaError(error)) throw error;
+      const results = [];
+      for (const sql of statements) results.push(await this.safeQuery(sql, stamp));
+      return results;
+    }
+  }
+
   async loadIndex() {
     const stamp = await this.dbStamp();
     if (stamp === this.cache.stamp) return this.cache;
@@ -552,10 +806,7 @@ export class T3CodeSessions {
     }
     this.loading ??= (async () => {
       try {
-        const [threadRows, projectRows] = await Promise.all([
-          this.safeQuery(THREADS_SQL, stamp),
-          this.safeQuery(PROJECTS_SQL, stamp)
-        ]);
+        const [threadRows, projectRows] = await this.batch([THREADS_SQL, PROJECTS_SQL], stamp);
         const projects = new Map();
         const projectsByRoot = new Map();
         for (const row of projectRows) {
@@ -658,9 +909,7 @@ export class T3CodeSessions {
     const { threads } = await this.loadIndex();
     const since = this.now() - 2 * DAY_MS;
     const candidates = [...threads.values()].filter((thread) => {
-      if (thread.deleted || thread.archived) return false;
-      if (thread.relationshipToParent === "subagent") return false;
-      if (thread.sideChat || thread.workflowStep || thread.delegatedFrom || thread.departed) return false;
+      if (!isT3UserThread(thread) || thread.archived) return false;
       const timestamp = thread.createdAt ?? thread.updatedAt ?? 0;
       return timestamp >= since;
     });
@@ -678,106 +927,40 @@ export class T3CodeSessions {
     });
   }
 
-  async loadRuns(id, knownStamp = null) {
-    const quoted = sqlQuote(id);
-    const rows = await this.safeQuery(
-      `${RUNS_SELECT}
-       WHERE thread_id = ${quoted}
-       ORDER BY ordinal ASC, requested_at ASC`,
-      knownStamp
-    );
-    return rows.map(mapRunRow);
-  }
+  // ---- 按库版本缓存的投影（状态、计划、Trace 与指纹共用） ----
 
-  async loadRunsBatch(ids, knownStamp = null) {
-    if (!ids.length) return new Map();
-    const inList = ids.map(sqlQuote).join(",");
-    const rows = await this.safeQuery(
-      `${RUNS_SELECT}
-       WHERE thread_id IN (${inList})
-       ORDER BY thread_id ASC, ordinal ASC, requested_at ASC`,
-      knownStamp
-    );
-    const byThread = new Map(ids.map((id) => [id, []]));
-    for (const row of rows) {
-      const mapped = mapRunRow(row);
-      if (byThread.has(mapped.threadId)) byThread.get(mapped.threadId).push(mapped);
+  /**
+   * 线程在某个范围（board / trace）下的投影 `{ runs, items, planRow, subagents }`。同一库版本里已有的直接返回；
+   * 同一轮（微任务）里要的线程合并成一批 SQL。库版本变了整体作废，异步结果只写回发起时的那个版本。
+   */
+  #projection(stamp, scope, id) {
+    if (this.rows.stamp !== stamp) this.rows = { stamp, board: new Map(), trace: new Map() };
+    const cached = this.rows[scope].get(id) ?? (scope === "board" ? this.rows.trace.get(id) : undefined);
+    if (cached) return Promise.resolve(cached);
+    let batch = this.batches[scope];
+    if (!batch || batch.stamp !== stamp || batch.started) {
+      batch = { stamp, ids: new Set(), started: false, promise: null };
+      this.batches[scope] = batch;
+      batch.promise = Promise.resolve().then(async () => {
+        batch.started = true;
+        if (this.batches[scope] === batch) this.batches[scope] = null;
+        const ids = [...batch.ids];
+        const options = SCOPES[scope];
+        const [runRows, itemRows, planRows, subagentRows = []] = await this.batch(projectionStatements(ids, options), stamp);
+        const byThread = new Map(ids.map((threadId) => [threadId, { runs: [], items: [], planRow: null, subagents: [] }]));
+        for (const row of runRows) byThread.get(String(row.thread_id ?? ""))?.runs.push(mapRunRow(row));
+        for (const row of itemRows) byThread.get(String(row.thread_id ?? ""))?.items.push(mapTurnItemRow(row));
+        for (const row of planRows) {
+          const entry = byThread.get(String(row.thread_id ?? ""));
+          if (entry) entry.planRow = Object.fromEntries(PLAN_ROW_KEYS.map((key) => [key, row[key] ?? null]));
+        }
+        for (const row of subagentRows) byThread.get(String(row.thread_id ?? ""))?.subagents.push(mapSubagentRow(row));
+        if (this.rows.stamp === stamp) for (const [threadId, entry] of byThread) this.rows[scope].set(threadId, entry);
+        return byThread;
+      });
     }
-    return byThread;
-  }
-
-  async loadTurnItems(id, runIds = null, knownStamp = null) {
-    const quoted = sqlQuote(id);
-    const runClause = Array.isArray(runIds) && runIds.length > 0
-      ? ` AND (run_id IN (${runIds.map(sqlQuote).join(",")}) OR run_id IS NULL)`
-      : "";
-    const rows = await this.safeQuery(
-      `${TURN_ITEMS_SELECT}
-       WHERE thread_id = ${quoted}${runClause}
-       ORDER BY ordinal ASC, updated_at ASC`,
-      knownStamp
-    );
-    return rows.map(mapTurnItemRow);
-  }
-
-  async loadTurnItemsBatch(ids, runIds = null, knownStamp = null) {
-    if (!ids.length) return new Map();
-    const inList = ids.map(sqlQuote).join(",");
-    const runClause = Array.isArray(runIds) && runIds.length > 0
-      ? ` AND (run_id IN (${runIds.map(sqlQuote).join(",")}) OR run_id IS NULL)`
-      : "";
-    const rows = await this.safeQuery(
-      `${TURN_ITEMS_SELECT}
-       WHERE thread_id IN (${inList})${runClause}
-       ORDER BY thread_id ASC, ordinal ASC, updated_at ASC`,
-      knownStamp
-    );
-    const byThread = new Map(ids.map((id) => [id, []]));
-    for (const row of rows) {
-      const mapped = mapTurnItemRow(row);
-      if (byThread.has(mapped.threadId)) byThread.get(mapped.threadId).push(mapped);
-    }
-    return byThread;
-  }
-
-  async loadSubagents(id, knownStamp = null) {
-    const quoted = sqlQuote(id);
-    const rows = await this.safeQuery(
-      `${SUBAGENTS_SELECT}
-       WHERE thread_id = ${quoted}
-       ORDER BY started_at ASC, subagent_id ASC`,
-      knownStamp
-    );
-    return rows.map(mapSubagentRow);
-  }
-
-  async loadPlansBatch(ids, knownStamp = null) {
-    if (!ids.length) return new Map();
-    const inList = ids.map(sqlQuote).join(",");
-    const rows = await this.safeQuery(
-      `SELECT thread_id, plan_id, run_id, kind, status, steps_json, run_ordinal, run_status, latest_run_ordinal
-       FROM (
-         SELECT p.thread_id, p.plan_id, p.run_id, p.kind, p.status,
-           CASE WHEN json_valid(p.payload_json)
-             THEN COALESCE(json_extract(p.payload_json, '$.steps'), json_extract(p.payload_json, '$.items'))
-             ELSE NULL END AS steps_json,
-           r.ordinal AS run_ordinal,
-           r.status AS run_status,
-           (SELECT MAX(r2.ordinal) FROM orchestration_v2_projection_runs r2 WHERE r2.thread_id = p.thread_id) AS latest_run_ordinal,
-           ROW_NUMBER() OVER (PARTITION BY p.thread_id ORDER BY COALESCE(r.ordinal, -1) DESC, p.rowid DESC) AS rn
-         FROM orchestration_v2_projection_plans p
-         LEFT JOIN orchestration_v2_projection_runs r ON r.run_id = p.run_id AND r.thread_id = p.thread_id
-         WHERE p.thread_id IN (${inList})
-       )
-       WHERE rn = 1`,
-      knownStamp
-    );
-    const byThread = new Map(ids.map((id) => [id, null]));
-    for (const row of rows) {
-      const threadId = String(row.thread_id ?? "");
-      if (byThread.has(threadId)) byThread.set(threadId, mapPlanRow(row));
-    }
-    return byThread;
+    batch.ids.add(id);
+    return batch.promise.then((byThread) => byThread.get(id));
   }
 
   materializeStatus(entry) {
@@ -787,84 +970,6 @@ export class T3CodeSessions {
     return stalled ? { ...entry.result, status: "stalled" } : entry.result;
   }
 
-  enqueuePlanBatch(stamp, id) {
-    if (this.planBatch && this.planBatch.stamp !== stamp) {
-      this.planBatch = null;
-    }
-    if (!this.planBatch) {
-      const batch = { stamp, ids: new Set(), waiters: new Map() };
-      this.planBatch = batch;
-      queueMicrotask(async () => {
-        if (this.planBatch === batch) this.planBatch = null;
-        const ids = [...batch.ids];
-        try {
-          const results = await this.loadPlansBatch(ids, stamp);
-          if (this.planCache.stamp !== stamp) this.planCache = { stamp, entries: new Map() };
-          for (const targetId of ids) {
-            const value = results.get(targetId) ?? null;
-            this.planCache.entries.set(targetId, value);
-            for (const { resolve } of batch.waiters.get(targetId) ?? []) resolve(value);
-          }
-        } catch (error) {
-          for (const list of batch.waiters.values()) {
-            for (const { reject } of list) reject(error);
-          }
-        }
-      });
-    }
-    this.planBatch.ids.add(id);
-    return new Promise((resolve, reject) => {
-      if (!this.planBatch.waiters.has(id)) this.planBatch.waiters.set(id, []);
-      this.planBatch.waiters.get(id).push({ resolve, reject });
-    });
-  }
-
-  enqueueStatusBatch(stamp, thread) {
-    if (this.statusBatch && this.statusBatch.stamp !== stamp) {
-      this.statusBatch = null;
-    }
-    if (!this.statusBatch) {
-      const batch = { stamp, threads: new Map(), waiters: new Map() };
-      this.statusBatch = batch;
-      queueMicrotask(async () => {
-        if (this.statusBatch === batch) this.statusBatch = null;
-        const ids = [...batch.threads.keys()];
-        try {
-          const runsByThread = await this.loadRunsBatch(ids, stamp);
-          const latestRunIds = [];
-          for (const runs of runsByThread.values()) {
-            const latest = runs.at(-1);
-            if (latest?.runId) latestRunIds.push(latest.runId);
-          }
-          const itemsByThread = await this.loadTurnItemsBatch(ids, latestRunIds, stamp);
-          if (this.statusCache.stamp !== stamp) this.statusCache = { stamp, entries: new Map() };
-          for (const targetId of ids) {
-            const targetThread = batch.threads.get(targetId);
-            const runs = runsByThread.get(targetId) ?? [];
-            const latestRunId = runs.at(-1)?.runId ?? null;
-            const allItems = itemsByThread.get(targetId) ?? [];
-            const items = latestRunId
-              ? allItems.filter((item) => item.runId === latestRunId || item.runId === null)
-              : allItems;
-            const entry = buildStatusEntry(targetThread, runs, items);
-            this.statusCache.entries.set(targetId, entry);
-            const value = this.materializeStatus(entry);
-            for (const { resolve } of batch.waiters.get(targetId) ?? []) resolve(value);
-          }
-        } catch (error) {
-          for (const list of batch.waiters.values()) {
-            for (const { reject } of list) reject(error);
-          }
-        }
-      });
-    }
-    this.statusBatch.threads.set(thread.id, thread);
-    return new Promise((resolve, reject) => {
-      if (!this.statusBatch.waiters.has(thread.id)) this.statusBatch.waiters.set(thread.id, []);
-      this.statusBatch.waiters.get(thread.id).push({ resolve, reject });
-    });
-  }
-
   async plan(rawId) {
     const ref = await this.resolveRef(rawId);
     if (!ref || ref.remote) return null;
@@ -872,10 +977,8 @@ export class T3CodeSessions {
     const index = await this.loadIndex();
     const thread = index.threads.get(id);
     if (!thread || thread.deleted) return null;
-    if (this.planCache.stamp === index.stamp && this.planCache.entries.has(id)) {
-      return this.planCache.entries.get(id);
-    }
-    return this.enqueuePlanBatch(index.stamp, id);
+    const rows = await this.#projection(index.stamp, "board", id);
+    return mapPlanRow(rows.planRow);
   }
 
   async status(rawId) {
@@ -895,9 +998,19 @@ export class T3CodeSessions {
     if (this.statusCache.stamp === index.stamp && this.statusCache.entries.has(id)) {
       return this.materializeStatus(this.statusCache.entries.get(id));
     }
-    return this.enqueueStatusBatch(index.stamp, thread);
+    const rows = await this.#projection(index.stamp, "board", id);
+    const latestRunId = rows.runs.at(-1)?.runId ?? null;
+    const items = latestRunId ? rows.items.filter((item) => item.runId === latestRunId || item.runId === null) : rows.items;
+    const entry = buildStatusEntry(thread, rows.runs, items);
+    if (this.statusCache.stamp !== index.stamp) this.statusCache = { stamp: index.stamp, entries: new Map() };
+    this.statusCache.entries.set(id, entry);
+    return this.materializeStatus(entry);
   }
 
+  /**
+   * Trace：与时间无关的部分按 (库版本, 线程) 缓存（库没变时零 SQL、零重算），「进行中」回合是否已 stalled、
+   * 末尾的「思考中」段等与当前时间有关的状态在返回时按本次时间计算。
+   */
   async trace(rawId) {
     const ref = await this.resolveRef(rawId);
     if (!ref || ref.remote) {
@@ -909,272 +1022,68 @@ export class T3CodeSessions {
     if (!thread || thread.deleted) {
       return { model: null, contextWindow: null, turns: [], updatedAt: null };
     }
-    const allRuns = await this.loadRuns(thread.id, index.stamp);
-    const selectedRuns = allRuns.slice(-MAX_TRACE_TURNS);
-    const runIds = selectedRuns.map((run) => run.runId);
-    const [items, subagents] = await Promise.all([
-      this.loadTurnItems(thread.id, runIds, index.stamp),
-      this.loadSubagents(thread.id, index.stamp)
-    ]);
-
-    const subagentById = new Map();
-    const subagentByChild = new Map();
-    const subagentsByRun = new Map();
-    for (const sub of subagents) {
-      if (sub.subagentId) subagentById.set(sub.subagentId, sub);
-      if (sub.childThreadId) subagentByChild.set(sub.childThreadId, sub);
-      if (sub.runId) {
-        if (!subagentsByRun.has(sub.runId)) subagentsByRun.set(sub.runId, []);
-        subagentsByRun.get(sub.runId).push(sub);
-      }
+    let base = this.traceCache.get(id);
+    if (base?.stamp !== index.stamp) {
+      const rows = await this.#projection(index.stamp, "trace", id);
+      base = { stamp: index.stamp, value: buildTraceBase(thread, rows) };
+      this.traceCache.delete(id);
+      this.traceCache.set(id, base);
+      while (this.traceCache.size > MAX_TRACE_CACHE) this.traceCache.delete(this.traceCache.keys().next().value);
     }
-
-    const itemsByRun = new Map(selectedRuns.map((run) => [run.runId, []]));
-    for (const item of items) {
-      if (item.runId && itemsByRun.has(item.runId)) {
-        itemsByRun.get(item.runId).push(item);
-      } else if (selectedRuns.length > 0) {
-        itemsByRun.get(selectedRuns.at(-1).runId).push(item);
-      }
-    }
-
-    let model = thread.model ?? thread.defaultProvider ?? null;
-    const turns = [];
-    for (const run of selectedRuns) {
-      if (run.model) model = run.model;
-      else if (run.provider && !model) model = run.provider;
-
-      const runItems = itemsByRun.get(run.runId) ?? [];
-      const running = RUNNING_STATUSES.has(run.status);
-      const turnStart = run.startedAt
-        ?? run.requestedAt
-        ?? runItems.map((item) => item.startedAt ?? item.updatedAt).find(Number.isFinite)
-        ?? thread.updatedAt
-        ?? this.now();
-      const turn = {
-        start: turnStart,
-        end: running ? null : (run.completedAt ?? null),
-        status: running
-          ? "running"
-          : STOPPED_STATUSES.has(run.status)
-            ? "stopped"
-            : FAILED_STATUSES.has(run.status)
-              ? "failed"
-              : "done",
-        ttftMs: null,
-        asking: run.status === "waiting",
-        segments: [],
-        notes: [],
-        tokens: { input: 0, output: 0, reasoning: 0 }
-      };
-
-      const matchedSubagents = new Set();
-      let cursor = turnStart;
-      for (const item of runItems) {
-        if (item.type === "user_message" || item.type === "checkpoint") continue;
-        const lane = t3ToolLane(item.type, item.payload);
-        const label = describeT3TurnItem(item.type, item.payload);
-        const itemRunning = RUNNING_STATUSES.has(item.status);
-        const failed = FAILED_STATUSES.has(item.status)
-          || (item.type === "command_execution" && Number.isInteger(item.payload?.exitCode) && item.payload.exitCode !== 0);
-
-        if (lane === "model") {
-          const kind = item.type === "reasoning" ? "think" : "reply";
-          const start = item.startedAt ?? cursor;
-          const end = itemRunning ? null : (item.completedAt ?? item.updatedAt ?? start);
-          const safeStart = Math.max(turnStart, start);
-          const safeEnd = end === null ? null : Math.max(safeStart, end);
-          turn.segments.push({ kind, lane: "model", start: safeStart, end: safeEnd, label });
-          if (item.type === "assistant_message" && label && item.payload?.phase !== "final_answer") {
-            turn.notes = [...turn.notes, { at: safeStart, text: label }].slice(-MAX_TURN_NOTES);
-          }
-          if (item.type === "assistant_message" && endsWithQuestion(item.payload?.text ?? "")) {
-            turn.asking = true;
-          }
-          cursor = Math.max(cursor, safeEnd ?? safeStart);
-          continue;
-        }
-
-        if (lane === "agent") {
-          const matched = (item.payload?.subagentId && subagentById.get(item.payload.subagentId))
-            || (item.payload?.childThreadId && subagentByChild.get(item.payload.childThreadId))
-            || (subagentsByRun.get(run.runId) ?? []).find((sub) => !matchedSubagents.has(sub.subagentId)
-              && ((item.nodeId && sub.parentNodeId === item.nodeId) || (item.payload?.providerThreadId && sub.providerThreadId === item.payload.providerThreadId)))
-            || null;
-          if (matched) matchedSubagents.add(matched.subagentId);
-          const subRunning = matched ? RUNNING_STATUSES.has(matched.status) : itemRunning;
-          const subFailed = failed || (matched ? FAILED_STATUSES.has(matched.status) : false);
-          const start = Math.max(turnStart, matched?.startedAt ?? item.startedAt ?? cursor);
-          const end = subRunning ? null : Math.max(start, matched?.completedAt ?? item.completedAt ?? item.updatedAt ?? start);
-          const provider = matched?.provider ?? item.payload?.driver ?? item.payload?.providerInstanceId ?? null;
-          const childThreadId = matched?.childThreadId ?? item.payload?.childThreadId ?? null;
-          turn.segments.push({
-            kind: "tool",
-            lane: "agent",
-            start,
-            end,
-            label: matched?.title ? `子代理 · ${matched.title}` : label,
-            failed: subFailed,
-            ...(childThreadId ? { childThreadId } : {}),
-            ...(provider ? { provider } : {})
-          });
-          cursor = Math.max(cursor, end ?? start);
-          continue;
-        }
-
-        if (lane === "you" && (WAITING_ITEM_STATUSES.has(item.status) || itemRunning || (item.type === "secret_request" && item.payload?.secretStatus === "pending"))) {
-          turn.asking = true;
-        }
-        const start = Math.max(turnStart, item.startedAt ?? cursor);
-        const end = itemRunning ? null : Math.max(start, item.completedAt ?? item.updatedAt ?? start);
-        turn.segments.push({ kind: "tool", lane, start, end, label, failed });
-        cursor = Math.max(cursor, end ?? start);
-      }
-
-      // 补齐仅出现在 subagents 投影表、未在 turn_items 中出现的子代理记录。
-      for (const sub of subagentsByRun.get(run.runId) ?? []) {
-        if (matchedSubagents.has(sub.subagentId)) continue;
-        const subRunning = RUNNING_STATUSES.has(sub.status);
-        const start = Math.max(turnStart, sub.startedAt ?? cursor);
-        const end = subRunning ? null : Math.max(start, sub.completedAt ?? sub.updatedAt ?? start);
-        turn.segments.push({
-          kind: "tool",
-          lane: "agent",
-          start,
-          end,
-          label: sub.title ? `子代理 · ${sub.title}` : "子代理任务",
-          failed: FAILED_STATUSES.has(sub.status),
-          ...(sub.childThreadId ? { childThreadId: sub.childThreadId } : {}),
-          ...(sub.provider ? { provider: sub.provider } : {})
-        });
-        cursor = Math.max(cursor, end ?? start);
-      }
-
-      if (turn.end === null) {
-        const lastUpdated = Math.max(
-          ...[turnStart, thread.updatedAt, ...turn.segments.map((segment) => segment.end ?? segment.start)].filter(Number.isFinite)
-        );
-        if (this.now() - lastUpdated > STALLED_AFTER_MS) {
-          turn.end = lastUpdated;
-          turn.status = "stalled";
-          for (const segment of turn.segments) segment.end ??= lastUpdated;
-        } else if (!turn.segments.some((segment) => segment.end === null)) {
-          turn.segments.push({ kind: "think", lane: "model", start: cursor, end: null, label: "思考中" });
-        }
-      } else {
-        for (const segment of turn.segments) segment.end ??= Math.max(segment.start, turn.end);
-        turn.end = Math.max(turn.start, turn.end, ...turn.segments.map((segment) => segment.end ?? segment.start));
-      }
-
-      turns.push(turn);
-    }
-
-    const updatedAt = Math.max(
-      ...[thread.updatedAt, ...turns.map((turn) => turn.end ?? turn.start)].filter(Number.isFinite)
-    );
-    return {
-      model,
-      contextWindow: null,
-      turns,
-      updatedAt: Number.isFinite(updatedAt) ? updatedAt : null
-    };
+    return finishTrace(structuredClone(base.value), thread, this.now());
   }
 
   async stamp(id) {
     if (!this.isValidId(id)) return "-";
-    return this.fingerprint([id]);
+    return this.fingerprint([id], { scope: "trace" });
   }
 
-  async fingerprint(rawIds = [], { reuse = false } = {}) {
+  /**
+   * 指纹：对视图实际读取的规范化投影（线程与项目字段、runs、最近 run 的 turn_items 实际内容、最新计划；
+   * Trace 范围另含最近 6 个 run 的条目与子 Agent）做确定性摘要。等长、同时间、同状态的内容修改（例如命令
+   * `npm test` → `npm lint`）同样改变指纹。读取的投影随即被同一库版本下的视图复用（不会为指纹再查一遍）。
+   */
+  async fingerprint(rawIds = [], { reuse = false, scope = "board" } = {}) {
     const dbStamp = await this.dbStamp({ reuse });
     if (dbStamp.startsWith("-|")) return dbStamp;
     const refs = await Promise.all((Array.isArray(rawIds) ? rawIds : []).map((id) => this.resolveRef(id)));
+    const remote = [...new Set(refs.filter((ref) => ref?.remote).map((ref) => `${ref.environmentId}:${ref.threadId}`))].sort();
     const validIds = [...new Set(refs.filter((ref) => ref && !ref.remote).map((ref) => ref.threadId))].sort();
-    if (!validIds.length) return "empty";
+    if (!validIds.length && !remote.length) return "empty";
 
-    const idsKey = validIds.join("\u0000");
+    const environment = await this.localEnvironments();
+    const idsKey = `${scope}\u0000${validIds.join("\u0000")}\u0001${remote.join("\u0000")}`;
     const cached = this.fingerprintCache.get(idsKey);
-    if (cached && cached.dbStamp === dbStamp) return cached.value;
+    if (cached && cached.dbStamp === dbStamp && cached.environment === environment.identity) return cached.value;
 
-    const inList = validIds.map(sqlQuote).join(",");
-    const fullSql = `SELECT src, thread_id, sig FROM (
-      SELECT 't' AS src, thread_id,
-        COALESCE(updated_at, '') || '|' || COALESCE(title, '') || '|' || COALESCE(archived_at, '') || '|' || COALESCE(deleted_at, '') AS sig
-      FROM orchestration_v2_projection_threads
-      WHERE thread_id IN (${inList})
-      UNION ALL
-      SELECT 'r' AS src, thread_id,
-        COALESCE(run_id, '') || '|' || COALESCE(ordinal, '') || '|' || COALESCE(status, '') || '|' || COALESCE(requested_at, '') || '|' || COALESCE(completed_at, '') AS sig
-      FROM orchestration_v2_projection_runs
-      WHERE thread_id IN (${inList})
-      UNION ALL
-      SELECT 'i' AS src, thread_id,
-        CAST(COUNT(*) AS TEXT) || '|' || COALESCE(MAX(ordinal), 0) || '|' || COALESCE(MAX(updated_at), '') || '|' ||
-        CAST(SUM(CASE WHEN status = 'waiting' THEN 1 ELSE 0 END) AS TEXT) || '|' ||
-        CAST(SUM(CASE WHEN status IN ('running','in_progress','queued','pending','active','starting','preparing') THEN 1 ELSE 0 END) AS TEXT) AS sig
-      FROM orchestration_v2_projection_turn_items
-      WHERE thread_id IN (${inList})
-      GROUP BY thread_id
-      UNION ALL
-      SELECT 'p' AS src, thread_id,
-        CAST(rowid AS TEXT) || '|' || COALESCE(status, '') || '|' || COALESCE(payload_json, '') AS sig
-      FROM orchestration_v2_projection_plans
-      WHERE thread_id IN (${inList})
-      UNION ALL
-      SELECT 's' AS src, thread_id,
-        COALESCE(subagent_id, '') || '|' || COALESCE(status, '') || '|' || COALESCE(updated_at, '') || '|' || COALESCE(child_thread_id, '') AS sig
-      FROM orchestration_v2_projection_subagents
-      WHERE thread_id IN (${inList})
-    ) ORDER BY src, thread_id, sig`;
-
-    let rows;
-    try {
-      const raw = await this.query(this.dbPath, fullSql);
-      rows = Array.isArray(raw) ? raw : [];
-    } catch (error) {
-      if (isMissingSchemaError(error)) {
-        // 最小库仅含基础表时退回 threads/runs/turn_items 轻查询；空库安全返回空数组。
-        rows = await this.safeQuery(
-          `SELECT src, thread_id, sig FROM (
-            SELECT 't' AS src, thread_id,
-              COALESCE(updated_at, '') || '|' || COALESCE(title, '') || '|' || COALESCE(archived_at, '') || '|' || COALESCE(deleted_at, '') AS sig
-            FROM orchestration_v2_projection_threads
-            WHERE thread_id IN (${inList})
-            UNION ALL
-            SELECT 'r' AS src, thread_id,
-              COALESCE(run_id, '') || '|' || COALESCE(ordinal, '') || '|' || COALESCE(status, '') || '|' || COALESCE(requested_at, '') || '|' || COALESCE(completed_at, '') AS sig
-            FROM orchestration_v2_projection_runs
-            WHERE thread_id IN (${inList})
-            UNION ALL
-            SELECT 'i' AS src, thread_id,
-              CAST(COUNT(*) AS TEXT) || '|' || COALESCE(MAX(ordinal), 0) || '|' || COALESCE(MAX(updated_at), '') AS sig
-            FROM orchestration_v2_projection_turn_items
-            WHERE thread_id IN (${inList})
-            GROUP BY thread_id
-          ) ORDER BY src, thread_id, sig`,
-          dbStamp
-        );
-      } else if (error?.code === "ENOENT") {
-        rows = [];
-      } else {
-        throw error;
-      }
-    }
-
-    // 对排序后的实际内容计算摘要：runs / subagents 逐行（不用顺序不定的 GROUP_CONCAT），计划逐行带完整内容，
-    // 等长的计划内容修改、同样状态集合的不同排列都会改变指纹。
-    const value = createHash("sha256").update(rows.map((row) => `${row.src}:${row.thread_id}:${row.sig}`).join("\n")).digest("hex").slice(0, 32);
+    const index = await this.loadIndex();
+    const parts = await Promise.all(validIds.map(async (id) => {
+      const thread = index.threads.get(id) ?? null;
+      if (!thread) return [id, null];
+      const project = thread.projectId ? index.projects.get(thread.projectId) ?? null : null;
+      const rows = await this.#projection(index.stamp, scope, id);
+      return [id, {
+        thread, project, runs: rows.runs, items: rows.items, plan: rows.planRow,
+        ...(scope === "trace" ? { subagents: rows.subagents } : {})
+      }];
+    }));
+    const value = contentDigest({
+      environment: { primary: environment.primary, ids: [...environment.ids].sort() },
+      remote,
+      threads: parts
+    }, 32);
     if (this.fingerprintCache.size >= MAX_FINGERPRINT_CACHE) {
       const oldest = this.fingerprintCache.keys().next().value;
       if (oldest !== undefined) this.fingerprintCache.delete(oldest);
     }
-    this.fingerprintCache.set(idsKey, { dbStamp, value });
+    this.fingerprintCache.set(idsKey, { dbStamp, environment: environment.identity, value });
     return value;
   }
 
   /**
-   * 一次读多个会话（SessionSource v2）：状态与计划沿用按库版本合并的批量查询（同一轮只发一次 SQL）。
-   * 条目为 `{ canonical, aliases, status, plan, projectId, title, environmentId }`；远端环境的会话带不可用原因。
+   * 一次读多个会话（SessionSource v2）：状态与计划共用按库版本合并的批量投影（同一轮只发一批 SQL）。
+   * 条目为 `{ canonical, aliases, status, plan, planError?, projectId, title, environmentId }`；远端环境的会话带不可用原因。
+   * planError 表示这次计划没读出来（不是「确认没有计划」），控制面据此沿用上一次的计划。
    */
   async readMany(ids, { includePlan = true, signal, fresh = true } = {}) {
     // 显式读取重新 stat 库文件（订阅维护的身份可能晚一个轮询周期）；长轮询续订传 fresh: false 复用。
@@ -1184,12 +1093,15 @@ export class T3CodeSessions {
       signal?.throwIfAborted();
       try {
         const ref = await this.resolveRef(id);
+        let planError = null;
         const [status, plan, aliases, projectId] = await Promise.all([
-          this.status(id), includePlan ? this.plan(id).catch(() => null) : null, this.aliases(id), this.projectOf(id)
+          this.status(id),
+          includePlan ? this.plan(id).catch((error) => { planError = { code: typeof error?.code === "string" ? error.code : "PLAN_UNAVAILABLE", retryable: error?.retryable !== false }; return null; }) : null,
+          this.aliases(id), this.projectOf(id)
         ]);
         const thread = ref && !ref.remote ? threads.get(ref.threadId) : null;
         return [id, {
-          canonical: ref && !ref.remote ? ref.threadId : id, aliases, status, plan, projectId,
+          canonical: ref && !ref.remote ? ref.threadId : id, aliases, status, plan, ...(planError ? { planError } : {}), projectId,
           title: thread && !thread.deleted ? thread.title : null, environmentId: ref?.environmentId ?? null
         }];
       } catch (error) {
@@ -1200,7 +1112,8 @@ export class T3CodeSessions {
   }
 
   /**
-   * 会话分页（SessionSource v2）：本机用户会话（不含已删除、子 Agent、旁聊、工作流步骤、委派子任务），最近更新在前。
+   * 会话分页（SessionSource v2）：本机用户会话（isT3UserThread：不含已删除、子 Agent、旁聊、工作流步骤、委派子任务、
+   * 已交接离开），最近更新在前。
    */
   async list({ cursor = null, limit = 50, archived = false, signal } = {}) {
     const size = Math.min(Math.max(1, Number(limit) || 50), LIST_LIMIT_MAX);
@@ -1209,8 +1122,7 @@ export class T3CodeSessions {
     const { threads } = await this.loadIndex();
     signal?.throwIfAborted();
     const all = [...threads.values()]
-      .filter((thread) => !thread.deleted && thread.archived === archived && thread.relationshipToParent !== "subagent"
-        && !thread.sideChat && !thread.workflowStep && !thread.delegatedFrom)
+      .filter((thread) => isT3UserThread(thread) && thread.archived === archived)
       .sort((a, b) => (b.updatedAt ?? b.createdAt ?? 0) - (a.updatedAt ?? a.createdAt ?? 0));
     const sessions = all.slice(offset, offset + size).map((thread) => ({ threadId: thread.id, title: thread.title, archived: thread.archived }));
     return { sessions, nextCursor: offset + size < all.length ? String(offset + size) : null };

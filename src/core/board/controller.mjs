@@ -91,21 +91,32 @@ export function createTaskBoardController({
     return value;
   }
 
+  // 计划读取失败（不是「确认没有计划」）：沿用上一次可信快照里的计划，并标记 degraded（PLAN_UNAVAILABLE）。
+  const planFailure = (error) => ({ code: typeof error?.code === "string" && /^[A-Z][A-Z0-9_]{0,63}$/.test(error.code) ? error.code : "PLAN_UNAVAILABLE", retryable: error?.retryable !== false });
+
+  function withPlanFallback(id, snapshot, planError) {
+    if (!planError) return snapshot;
+    const last = trusted.get(id);
+    return { ...snapshot, plan: last?.plan ?? null, degraded: snapshot.degraded ?? { code: "PLAN_UNAVAILABLE", retryable: planError.retryable !== false } };
+  }
+
   async function snapshotOf(record, titles) {
     const id = record.threadId;
     try {
       const canonical = await source.canonicalId(id);
+      let planError = null;
       const [raw, plan, aliases, project] = await Promise.all([
         source.status(id),
-        supportsPlan ? Promise.resolve(source.plan(id)).catch(() => null) : null,
+        supportsPlan ? Promise.resolve().then(() => source.plan(id)).catch((error) => { planError = planFailure(error); return null; }) : null,
         source.aliases(id),
-        record.projectId ? null : Promise.resolve(source.projectOf?.(id)).catch(() => null)
+        // 项目归属以数据源当前的可信值为准（会话可能被移到别的项目），看板里持久化的值只在数据源给不出时兜底。
+        Promise.resolve().then(() => source.projectOf?.(id)).catch(() => null)
       ]);
-      const snapshot = normalizeSessionSnapshot({
+      const snapshot = withPlanFallback(id, normalizeSessionSnapshot({
         threadId: id, aliases, raw, plan,
         title: titles.get(canonical) ?? titles.get(id) ?? null,
         project: typeof project === "string" && project ? { id: project, label: project } : null
-      });
+      }), planError);
       trusted.set(id, snapshot);
       return { snapshot, canonical };
     } catch (error) {
@@ -123,6 +134,7 @@ export function createTaskBoardController({
   }
 
   // 数据源一次读多个会话（SessionSource v2 readMany）的结果 → 快照；单个会话读不到时沿用最后一次可信快照并标记 degraded。
+  // 条目里的 planError 表示「这次计划没读出来」（不是确认没有计划）：沿用上一次的计划并标记 degraded。
   function snapshotFromEntry(record, entry) {
     const id = record.threadId;
     if (!entry || entry.error) {
@@ -130,12 +142,12 @@ export function createTaskBoardController({
       const degraded = { code: entry?.error?.code ?? "SOURCE_UNAVAILABLE", retryable: entry?.error?.retryable !== false };
       return { snapshot: last ? { ...last, degraded } : normalizeSessionSnapshot({ threadId: id, raw: null, degraded }), canonical: id };
     }
-    const project = record.projectId ? null : entry.projectId;
-    const snapshot = normalizeSessionSnapshot({
+    const project = entry.projectId;
+    const snapshot = withPlanFallback(id, normalizeSessionSnapshot({
       threadId: id, aliases: entry.aliases ?? [], raw: entry.status, plan: supportsPlan ? entry.plan : null, title: entry.title ?? null,
       project: typeof project === "string" && project ? { id: project, label: project } : null,
       ...(entry.status?.degraded ? { degraded: entry.status.degraded } : {})
-    });
+    }), supportsPlan && entry.planError ? entry.planError : null);
     trusted.set(id, snapshot);
     return { snapshot, canonical: entry.canonical ?? id };
   }
@@ -279,13 +291,39 @@ export function createTaskBoardController({
     return { hostId, session: { ...snapshot, threadId: id } };
   }
 
+  // 控制面列会话最多翻这么多页（每页 500），防止异常数据源无限分页。
+  const SESSION_PAGE_SIZE = 500;
+  const SESSION_PAGE_LIMIT = 40;
+
+  /**
+   * 数据源里符合「用户会话」资格的会话：支持分页 list()（SessionSource v2）时只用它——与自动发现同一套资格判断，
+   * 不含子 Agent、旁聊、工作流步骤、宿主已归档的会话；老数据源没有 list() 时才退回 titles()。
+   */
+  async function eligibleSessions(signal) {
+    if (typeof source.list !== "function") return [...(await titlesMap())].map(([threadId, title]) => ({ threadId, title }));
+    const sessions = [];
+    let cursor = null;
+    for (let page = 0; page < SESSION_PAGE_LIMIT; page += 1) {
+      signal?.throwIfAborted();
+      const result = await source.list({ cursor, limit: SESSION_PAGE_SIZE, archived: false, signal });
+      for (const entry of Array.isArray(result?.sessions) ? result.sessions : []) {
+        if (typeof entry?.threadId !== "string" || entry.archived === true) continue;
+        sessions.push({ threadId: entry.threadId, title: typeof entry.title === "string" ? entry.title : null });
+      }
+      cursor = typeof result?.nextCursor === "string" ? result.nextCursor : null;
+      if (cursor === null) break;
+    }
+    return sessions;
+  }
+
   /** 宿主里的会话（带看板归属），供 Agent 选择要加入看板的会话。 */
   async function sessions({ query = null, limit = 50, signal } = {}) {
-    const [titles, document] = await Promise.all([titlesMap(), store.read()]);
+    const [listed, document] = await Promise.all([eligibleSessions(signal), store.read()]);
     signal?.throwIfAborted();
     const onBoard = new Map(document.tasks.map((task) => [task.threadId, task]));
     const needle = typeof query === "string" && query.trim() ? query.trim().toLowerCase() : null;
-    const entries = [...titles].map(([threadId, title]) => ({
+    const seen = new Set();
+    const entries = listed.filter(({ threadId }) => !seen.has(threadId) && seen.add(threadId)).map(({ threadId, title }) => ({
       threadId, title, onBoard: onBoard.has(threadId), archived: onBoard.get(threadId)?.archivedAt != null
     })).filter((entry) => !needle || entry.title?.toLowerCase().includes(needle) || entry.threadId.toLowerCase().includes(needle));
     return { hostId, total: entries.length, sessions: entries.slice(0, clamp(limit, 1, 500)) };
@@ -311,11 +349,13 @@ export function createTaskBoardController({
   }
 
   async function readTrace(id, maxTurns = DEFAULT_TRACE_TURNS) {
+    let planFailed = false;
     const [raw, plan] = await Promise.all([
       source.trace(id),
-      supportsPlan ? Promise.resolve(source.plan(id)).catch(() => null) : null
+      supportsPlan ? Promise.resolve().then(() => source.plan(id)).catch(() => { planFailed = true; return null; }) : null
     ]);
-    return normalizeSessionTrace(raw, { threadId: id, plan, maxTurns });
+    // 计划这次没读出来：沿用看板上最近一次可信的计划，不让 Trace 的计划区闪空。
+    return normalizeSessionTrace(raw, { threadId: id, plan: planFailed ? (trusted.get(id)?.plan ?? null) : plan, maxTurns });
   }
 
   /** 单个会话的 Trace（长轮询）：since 与当前签名不同立即返回，否则等会话记录变化或超时。读 Trace 前记下会话戳作为等待基线。 */

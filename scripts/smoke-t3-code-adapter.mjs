@@ -65,6 +65,9 @@ try {
     const threadB = "thread:delegated-task:019c8e12-3456-7890-abcd-ef0123456789:subagent%3Aworker-alpha";
     const threadC = "019c8e12-3456-7890-abcd-ef01234567aa";
     const missingId = "019c8e12-ffff-ffff-ffff-ffffffffffff";
+    const keyA = `local:${threadA}`;
+    const keyB = `local:${threadB}`;
+    const keyC = `remote-env:${threadC}`;
 
     await connection.send("Page.enable");
     // 先从首页 `/` 打开，验证在路由不含 envId 时也能从真实侧栏 `li[data-thread-item]` 解析出 envId 并完成无刷新跳转。
@@ -264,12 +267,12 @@ try {
       addEventListener('popstate', () => { pops += 1; });
       globalThis.unsub = threads.subscribe(() => { routeChanges += 1; });
       threads.setMarks([
-        { id: ${JSON.stringify(threadA)}, color: 0 },
-        { id: ${JSON.stringify(threadB)}, color: 2 },
-        { id: ${JSON.stringify(threadC)}, color: 4 }
+        { id: ${JSON.stringify(keyA)}, color: 0 },
+        { id: ${JSON.stringify(keyB)}, color: 2 },
+        { id: ${JSON.stringify(keyC)}, color: 4 }
       ]);
       threads.setRowAction({
-        state: (id) => ({ active: id === ${JSON.stringify(threadA)}, label: id === ${JSON.stringify(threadA)} ? '移出看板' : '加入看板' }),
+        state: (id) => ({ active: id === ${JSON.stringify(keyA)}, label: id === ${JSON.stringify(keyA)} ? '移出看板' : '加入看板' }),
         onTrigger: (payload) => triggered.push(payload)
       });
     })()`);
@@ -278,9 +281,10 @@ try {
     const threadInfo = await evaluate(`({
       current: threads.current(),
       projectLabel: threads.projectLabel('/workspace/codex-companion'),
-      hasA: threads.has(${JSON.stringify(threadA)}),
-      hasB: threads.has(${JSON.stringify(threadB)}),
-      hasC: threads.has(${JSON.stringify(threadC)}),
+      hasA: threads.has(${JSON.stringify(keyA)}),
+      hasB: threads.has(${JSON.stringify(keyB)}),
+      hasC: threads.has(${JSON.stringify(keyC)}),
+      hasBareC: threads.has(${JSON.stringify(threadC)}),
       hasMissing: threads.has(${JSON.stringify(missingId)}),
       rowAMark: document.getElementById('row-a').getAttribute('data-agent-companion-task'),
       rowBMark: document.getElementById('row-b').getAttribute('data-agent-companion-task'),
@@ -289,13 +293,14 @@ try {
       moreSettledMark: document.getElementById('more-settled').getAttribute('data-agent-companion-task'),
       moreProjectMark: document.getElementById('more-project').getAttribute('data-agent-companion-task')
     })`);
-    assert.equal(threadInfo.current.id, threadA);
+    assert.equal(threadInfo.current.id, keyA, "当前会话带环境复合键");
     assert.equal(threadInfo.current.title, "实现适配器");
     assert.equal(threadInfo.current.projectId, "proj-1");
     assert.equal(threadInfo.projectLabel, "Companion Repo");
     assert.equal(threadInfo.hasA, true);
     assert.equal(threadInfo.hasB, true);
     assert.equal(threadInfo.hasC, true);
+    assert.equal(threadInfo.hasBareC, false, "远端线程的裸 id 不能被当成侧栏里有这一行");
     assert.equal(threadInfo.hasMissing, false, "不存在的合法 ID 不应返回 true");
     assert.equal(threadInfo.rowAMark, "0");
     assert.equal(threadInfo.rowBMark, "2");
@@ -306,7 +311,7 @@ try {
 
     // 从首页 `/` 跳转到含多个 `:` 的长子代理 ID：按第一个 `:` 拆出 envId=local，保留完整 threadId
     const navResult = await evaluate(`(async () => {
-      const res = await threads.reveal(${JSON.stringify(threadB)});
+      const res = await threads.reveal(${JSON.stringify(keyB)});
       return { res, pathname: location.pathname, state: history.state, pops, routeChanges, current: threads.current() };
     })()`);
     assert.deepEqual(navResult.res, { ok: true });
@@ -315,15 +320,24 @@ try {
     assert.ok(navResult.state.__TSR_key);
     assert.equal(navResult.pops, 1);
     assert.ok(navResult.routeChanges >= 1);
-    assert.equal(navResult.current.id, threadB);
+    assert.equal(navResult.current.id, keyB);
 
     // 跳转到不同环境的线程 C：使用该行自己的 envId=remote-env
     const navC = await evaluate(`(async () => {
-      const res = await threads.reveal(${JSON.stringify(threadC)});
-      return { res, pathname: location.pathname };
+      const res = await threads.reveal(${JSON.stringify(keyC)});
+      return { res, pathname: location.pathname, current: threads.current().id };
     })()`);
     assert.deepEqual(navC.res, { ok: true });
     assert.equal(navC.pathname, `/threads/remote-env/${encodeURIComponent(threadC)}`);
+    assert.equal(navC.current, keyC, "远端路由下 current() 返回带远端环境的复合键，绝不是本机同名线程的裸 id");
+
+    // 裸 id 没有环境：不从当前页面猜环境（停在 remote-env 页面时也不会跳到 remote-env）
+    const bareNav = await evaluate(`(async () => {
+      const before = location.pathname;
+      const res = await threads.reveal(${JSON.stringify(missingId)});
+      return { res, unchanged: location.pathname === before };
+    })()`);
+    assert.deepEqual(bareNav, { res: { ok: false, reason: "missing" }, unchanged: true });
 
     // 悬停干扰项（分组行 / :more）不得挂载动作按钮
     const distractorHover = await evaluate(`(() => {
@@ -371,7 +385,7 @@ try {
     assert.equal(hoverB.mode, "fallback");
     assert.equal(hoverB.noOverlap, true, "fallback 按钮应避让右侧原生 absolute 按钮");
     assert.equal(hoverB.triggered.length, 1);
-    assert.equal(hoverB.triggered[0].id, threadB);
+    assert.equal(hoverB.triggered[0].id, keyB, "悬停动作带环境复合键");
 
     // 清理后不残留 DOM / 样式 / 错误
     await evaluate("unsub(); threads.dispose(); adapter.dispose()");

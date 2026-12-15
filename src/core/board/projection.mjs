@@ -33,8 +33,8 @@ export function projectTask(record, snapshot) {
     name: record.customName ?? suggestedName ?? UNNAMED,
     customName: record.customName,
     suggestedName: suggestedName ?? null,
-    // 自动加入时宿主可能还没写项目分配：没存项目 id 的按当前分配补上（只补视图，不写盘）。
-    projectId: record.projectId ?? snapshot?.project?.id ?? null,
+    // 项目归属以数据源当前的可信值为准（会话被移到别的项目后跟着变）；数据源给不出时才用加入时存下的值（只影响视图，不写盘）。
+    projectId: snapshot?.project?.id ?? record.projectId ?? null,
     group: record.group,
     color: record.color,
     pinned: record.pinned,

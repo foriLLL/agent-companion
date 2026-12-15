@@ -353,7 +353,10 @@ test("看板里没存项目 id 的任务按 Codex 当前的项目分配补上，
   assert.equal((await store.read()).tasks[0].projectId, null, "不写盘");
   await call("remove", { threadId: id });
   await call("add", { threadId: id, projectId: "/repo" });
-  assert.equal((await call("list")).tasks[0].projectId, "/repo", "已存的项目 id 优先");
+  // Stage 2 CR P1-08：项目归属以 Codex 当前的分配为准（会话可能被移到别的项目），加入时存下的值只在数据源给不出时兜底。
+  assert.equal((await call("list")).tasks[0].projectId, "proj-1", "当前的项目分配优先于加入时存下的值");
+  await writeFile(join(codexHome, ".codex-global-state.json"), JSON.stringify({}));
+  assert.equal((await call("list")).tasks[0].projectId, "/repo", "Codex 不再给出项目分配时退回存下的值");
 });
 
 test("自动加入：加入看板失败时下一轮重试，连续 30 秒仍失败才放弃；失败只记一次日志", async () => {

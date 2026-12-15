@@ -110,7 +110,11 @@ export function agentPlan(plan) {
 
 function agentDegraded(degraded) {
   if (!degraded || typeof degraded !== "object") return null;
-  return { code: pick(degraded.code, /^[A-Z][A-Z0-9_]{0,63}$/) ?? "SOURCE_UNAVAILABLE", retryable: degraded.retryable === true };
+  const environmentId = pick(degraded.environmentId, /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/);
+  return {
+    code: pick(degraded.code, /^[A-Z][A-Z0-9_]{0,63}$/) ?? "SOURCE_UNAVAILABLE", retryable: degraded.retryable === true,
+    ...(environmentId ? { environmentId } : {})
+  };
 }
 
 /** 看板记录（撤销移除时返回的原记录等）：只含看板自己的字段。 */
@@ -226,6 +230,7 @@ export function agentTrace(trace) {
     truncated: bool(trace.truncated),
     updatedAt: time(trace.updatedAt),
     sig: pick(trace.sig, SAFE_DIGEST),
+    ...(trace.unavailable ? { unavailable: agentDegraded(trace.unavailable) } : {}),
     ...(time(trace.now) ? { now: trace.now } : {})
   };
 }
