@@ -18,8 +18,17 @@ export { querySqlite };
 
 const CONVERSATION_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const TRANSCRIPT_TAIL = [512 * 1024, 4 * 1024 * 1024];
-// 摘要（回复、活动、companion-plan）冷启动时找回合开头的窗口：512 KiB 起步，没找到用户输入就逐步扩大。
-const DIGEST_WINDOWS = [512 * 1024, 4 * 1024 * 1024, 16 * 1024 * 1024];
+// 摘要（回复、活动、companion-plan）冷启动时至少带上的尾部上下文；回合开头更早时一直回溯到回合开头（没有上限）。
+const DIGEST_CONTEXT_BYTES = 512 * 1024;
+// 摘要按块读取（冷启动回溯与增量推进都是），内存占用与 transcript 大小无关。
+const DIGEST_CHUNK_BYTES = 4 * 1024 * 1024;
+// 行首（正文字段之前）：step_index / source / type / status / created_at 都在这里。
+const STEP_HEAD_BYTES = 1024;
+// 超过这个长度的工具结果行（GENERIC）不整行解析：摘要只用得到它的类型。
+const LARGE_LINE_BYTES = 64 * 1024;
+const TURN_MARKERS = [Buffer.from('"type":"USER_INPUT"'), Buffer.from('"type": "USER_INPUT"')];
+// 冷启动回溯的回合数：当前回合 + 上一回合（没做完的计划延续一个回合）。
+const PLAN_TURNS = 2;
 // 摘要里保留的最近步骤数（只留看板用得到的小字段）。
 const DIGEST_RECENT_STEPS = 40;
 const ANCHOR_BYTES = 64;
@@ -304,8 +313,12 @@ export function parseAntigravityTrace(steps, { live = null, children = [] } = {}
       if (next) segment.end = Math.max(segment.start, next.start);
     });
     // 没配上结果的工具：后面还有段就在那一段开始时结束（推算），否则（最新回合进行中）仍在运行。
+    // 进行中的最新回合里，带明确调用 id、仍在等结果的工具（例如 A、B 分两次模型步骤发起、只有 B 返回）只能由自己的
+    // 结果结束：后面有别的段不代表它已经返回，推算结束会把 A 提前收尾并补出虚假的「思考中」段。
+    const inProgress = latest && running;
     segments.forEach((segment, index) => {
       if (segment.end !== null || segment.kind !== "tool") return;
+      if (inProgress && segment.invocationId) return;
       const next = segments.slice(index + 1).find((other) => other.kind !== "tool");
       if (next) { segment.end = Math.max(segment.start, next.start); segment.estimated = true; }
     });
@@ -415,16 +428,129 @@ async function readRange(path, start, end) {
   } finally { await handle.close(); }
 }
 
-// 只取完整的行：窗口中途开始时丢掉第一段残行，末尾没写完的半行留到下次。used 为消费到的字节数。
-function completeLines(buffer, skipFirst) {
-  const from = skipFirst ? buffer.indexOf(10) + 1 : 0;
-  if (skipFirst && from === 0) return { lines: [], used: 0 };
-  const last = buffer.lastIndexOf(10);
-  if (last < from) return { lines: [], used: from };
-  return { lines: buffer.subarray(from, last + 1).toString("utf8").split("\n").filter(Boolean), used: last + 1 };
+const sameFile = (entry, info) => Boolean(entry && info && entry.ino === info.ino && entry.dev === info.dev);
+
+/** 行首（content / thinking / tool_calls 等正文字段之前）里的步骤类型与时间；认不出时为 null。 */
+function stepFromHead(head) {
+  const text = head.toString("utf8");
+  const body = text.search(/"(?:content|thinking|tool_calls|args|truncated_fields)"\s*:/);
+  const prefix = body < 0 ? text : text.slice(0, body);
+  const type = /"type"\s*:\s*"([A-Z_]{1,64})"/.exec(prefix)?.[1];
+  if (!type) return null;
+  const createdAt = /"created_at"\s*:\s*"([^"\\]{1,64})"/.exec(prefix)?.[1];
+  return { type, ...(createdAt ? { created_at: createdAt } : {}) };
 }
 
-const sameFile = (entry, info) => Boolean(entry && info && entry.ino === info.ino && entry.dev === info.dev);
+/** 一段完整行 → 步骤。很长的工具结果行（GENERIC）只取行首的类型与时间，不整行解析（摘要用不到它的正文）。 */
+function parseStepLines(buffer) {
+  const steps = [];
+  let start = 0;
+  while (start < buffer.length) {
+    let end = buffer.indexOf(10, start);
+    if (end < 0) end = buffer.length;
+    if (end > start) {
+      const line = buffer.subarray(start, end);
+      const head = line.length > LARGE_LINE_BYTES ? stepFromHead(line.subarray(0, STEP_HEAD_BYTES)) : null;
+      if (head?.type === "GENERIC") steps.push(head);
+      else { try { steps.push(JSON.parse(line.toString("utf8"))); } catch {} }
+    }
+    start = end + 1;
+  }
+  return steps;
+}
+
+/**
+ * 从 start 起按块读到 end，把完整的行解析成步骤交给 onSteps；返回消费到的位置（最后一个完整行之后）。
+ * skipFirst：start 不在行首时丢掉第一段残行。单行比一块还长时不整行载入：找到行尾后只按行首识别类型与时间；
+ * 末尾没写完的半行留到下次。
+ */
+async function scanSteps(path, start, end, onSteps, { skipFirst = false, chunk = DIGEST_CHUNK_BYTES } = {}) {
+  let position = start;
+  let skipping = skipFirst && start > 0;
+  while (position < end) {
+    const buffer = await readRange(path, position, Math.min(end, position + chunk));
+    if (!buffer.length) break;
+    let from = 0;
+    if (skipping) {
+      const newline = buffer.indexOf(10);
+      if (newline < 0) {
+        if (position + buffer.length >= end) break;
+        position += buffer.length;
+        continue;
+      }
+      from = newline + 1;
+      skipping = false;
+    }
+    const last = buffer.lastIndexOf(10);
+    if (last >= from) {
+      onSteps(parseStepLines(buffer.subarray(from, last + 1)));
+      position += last + 1;
+      continue;
+    }
+    const lineStart = position + from;
+    // 末尾没写完的半行：留到下次。
+    if (position + buffer.length >= end) { position = lineStart; break; }
+    // 比一块还长的一行：往后找行尾。
+    let cursor = position + buffer.length;
+    let lineEnd = -1;
+    while (cursor < end) {
+      const next = await readRange(path, cursor, Math.min(end, cursor + chunk));
+      if (!next.length) break;
+      const newline = next.indexOf(10);
+      if (newline >= 0) { lineEnd = cursor + newline; break; }
+      cursor += next.length;
+    }
+    if (lineEnd < 0) { position = lineStart; break; }
+    const step = stepFromHead(await readRange(path, lineStart, Math.min(lineEnd, lineStart + STEP_HEAD_BYTES)));
+    if (step) onSteps([step]);
+    position = lineEnd + 1;
+  }
+  return position;
+}
+
+/** end 之前最后一个换行之后的位置（完整行的末尾）；没有换行时为 0。 */
+async function lastLineEnd(path, end, chunk = DIGEST_CHUNK_BYTES) {
+  for (let high = end; high > 0;) {
+    const low = Math.max(0, high - chunk);
+    const buffer = await readRange(path, low, high);
+    const newline = buffer.lastIndexOf(10);
+    if (newline >= 0) return low + newline + 1;
+    high = low;
+  }
+  return 0;
+}
+
+/**
+ * [0, end) 里倒数第 turns 个「用户输入」行的起点（真实回合边界）；不够 turns 个时为 0（文件头）。end 须在行尾。
+ * 从尾部按块往前找，每块向前多读 STEP_HEAD_BYTES，行首识别不受块边界影响；只认行首字段里的 type
+ * （工具输出正文里出现的同样字样不算）。每处出现只由包含它的那一块计数一次。
+ */
+async function turnStartBefore(path, end, turns, chunk = DIGEST_CHUNK_BYTES) {
+  let found = 0;
+  for (let high = end; high > 0;) {
+    const low = Math.max(0, high - chunk);
+    const from = Math.max(0, low - STEP_HEAD_BYTES);
+    const buffer = await readRange(path, from, high);
+    const starts = new Set();
+    for (const marker of TURN_MARKERS) {
+      for (let index = buffer.lastIndexOf(marker); index >= 0; index = index > 0 ? buffer.lastIndexOf(marker, index - 1) : -1) {
+        if (from > 0 && from + index < low) break;
+        const newline = index > 0 ? buffer.lastIndexOf(10, index - 1) : -1;
+        if (newline < 0 && from > 0) continue;
+        const lineStart = newline + 1;
+        if (index - lineStart > STEP_HEAD_BYTES) continue;
+        if (stepFromHead(buffer.subarray(lineStart, lineStart + STEP_HEAD_BYTES))?.type !== "USER_INPUT") continue;
+        starts.add(from + lineStart);
+      }
+    }
+    for (const start of [...starts].sort((a, b) => b - a)) {
+      found += 1;
+      if (found >= turns) return start;
+    }
+    high = low;
+  }
+  return 0;
+}
 
 // 摘要只留看板用得到的小字段：步骤类型、截短的回复、最后一个工具调用的名字与参数。
 function digestStep(step) {
@@ -642,9 +768,11 @@ export class AntigravitySessions {
   /**
    * transcript 的摘要（回复、最近一次工具调用、companion-plan 计划状态），按文件身份与 offset 增量维护：
    * - 文件身份不变：零读取；
-   * - 同一个文件变长：只读新增的完整行（先核对 offset 之前的锚点，原地改写时对不上就重建），计划在同一回合里一直保留，
-   *   只有新的用户输入开始新回合才会过期——长回合里追加几百 KB 的工具输出不会把计划挤出窗口；
-   * - 首次、轮转、截断、等长改写：从尾部重建，窗口 512 KiB → 4 MiB → 16 MiB 逐步扩大，直到看到回合开头（用户输入）。
+   * - 同一个文件变长：从 offset 起按块只读新增的完整行（先核对 offset 之前的锚点，原地改写时对不上就重建），没有大小上限；
+   *   计划在同一回合里一直保留，只有新的用户输入开始新回合才会过期——长回合里追加再多的工具输出也不会把计划挤掉；
+   * - 首次、轮转、截断、等长改写：从尾部按块往前找到真实的回合边界（倒数第二个用户输入——没做完的计划会延续一个回合；
+   *   不够时到文件头），再从那里（至少带上尾部 512 KiB 的上下文）按块推进——回合再大（> 16 MiB）也不会丢掉回合开头写下的计划。
+   * stat 遇到 ENOENT 以外的错误（EBUSY、EACCES）时抛出，由调用方当作读取失败（不是「没有 transcript」）。
    * 同一会话的推进串行，并发的看板刷新不会重复计入步骤。
    */
   async #digest(id) {
@@ -662,8 +790,8 @@ export class AntigravitySessions {
 
   async #advanceDigest(id) {
     const path = this.transcriptPath(id);
-    let info = null;
-    try { info = await this.statCache.stat(path); } catch {}
+    // 只有确认不存在（ENOENT / ENOTDIR，stat 缓存记为 null）才当作没有 transcript；其它错误照常抛出。
+    const info = await this.statCache.stat(path);
     const identity = fileIdentity(info);
     const cached = this.digests.get(id);
     if (cached?.identity === identity) return remember(this.digests, id, cached, DIGEST_CACHE_LIMIT);
@@ -671,39 +799,28 @@ export class AntigravitySessions {
 
     let state = null;
     let offset = 0;
-    let anchor = Buffer.alloc(0);
-    const grown = cached?.state && sameFile(cached.state, info) && info.size > cached.state.size && info.size >= cached.state.offset
-      && info.size - cached.state.offset <= DIGEST_WINDOWS.at(-1);
+    const grown = cached?.state && sameFile(cached.state, info) && info.size > cached.state.size && info.size >= cached.state.offset;
     if (grown) {
       const previous = cached.state;
-      const bytes = await readRange(path, previous.offset - previous.anchor.length, info.size);
-      if (bytes.subarray(0, previous.anchor.length).equals(previous.anchor)) {
-        const appended = bytes.subarray(previous.anchor.length);
-        const { lines, used } = completeLines(appended, false);
+      const head = await readRange(path, previous.offset - previous.anchor.length, previous.offset);
+      if (head.equals(previous.anchor)) {
         // 推进的是这次的副本：读到一半失败时缓存里的旧摘要原样保留。
-        state = feedDigest({ plan: structuredClone(previous.plan), recent: [...previous.recent] }, parseLines(lines));
-        offset = previous.offset + used;
-        const joined = Buffer.concat([previous.anchor, appended.subarray(0, used)]);
-        anchor = Buffer.from(joined.subarray(Math.max(0, joined.length - ANCHOR_BYTES)));
+        const draft = { plan: structuredClone(previous.plan), recent: [...previous.recent] };
+        offset = await scanSteps(path, previous.offset, info.size, (steps) => feedDigest(draft, steps));
+        state = draft;
       }
     }
     if (!state) {
-      let start = 0;
-      let used = 0;
-      let buffer = Buffer.alloc(0);
-      let steps = [];
-      for (const window of DIGEST_WINDOWS) {
-        start = Math.max(0, info.size - window);
-        buffer = await readRange(path, start, info.size);
-        const lines = completeLines(buffer, start > 0);
-        used = lines.used;
-        steps = parseLines(lines.lines);
-        if (start === 0 || steps.some((step) => step?.type === "USER_INPUT")) break;
-      }
-      state = feedDigest({ plan: createPlanState(), recent: [] }, steps);
-      offset = start + used;
-      anchor = Buffer.from(buffer.subarray(Math.max(0, used - ANCHOR_BYTES), used));
+      // 没做完的计划会延续到下一个回合（currentPlan），所以回溯到倒数第二个用户输入：与一路增量推进过来的实例看到的一致。
+      const complete = await lastLineEnd(path, info.size);
+      const turnStart = await turnStartBefore(path, complete, PLAN_TURNS);
+      const contextStart = Math.max(0, info.size - DIGEST_CONTEXT_BYTES);
+      const start = Math.min(turnStart, contextStart);
+      const draft = { plan: createPlanState(), recent: [] };
+      offset = await scanSteps(path, start, info.size, (steps) => feedDigest(draft, steps), { skipFirst: start !== turnStart });
+      state = draft;
     }
+    const anchor = await readRange(path, Math.max(0, offset - ANCHOR_BYTES), offset);
     const entry = {
       identity,
       ...digestView(state),

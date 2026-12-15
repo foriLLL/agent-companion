@@ -57,6 +57,21 @@ function isMissingSchemaError(error) {
   return /no such table|no such column/i.test(String(error?.stderr ?? error?.message ?? error));
 }
 
+const PLANS_TABLE = "orchestration_v2_projection_plans";
+// 投影语句的顺序（projectionStatements）：runs、turn_items、plans、[subagents]。
+const PLAN_STATEMENT = 2;
+
+/**
+ * 计划语句的结构错误怎么算：整张计划表不存在 = 这个 T3 版本没有计划功能（确认没有计划）；
+ * 表在但缺列、或它依赖的表缺失 = 结构不兼容，这次计划读不出来（planError，控制面沿用上一次可信计划）。
+ */
+function planSchemaFailure(error) {
+  const text = String(error?.stderr ?? error?.message ?? error);
+  const table = /no such table:\s*(?:main\.)?([A-Za-z0-9_]+)/i.exec(text)?.[1];
+  if (table === PLANS_TABLE) return null;
+  return { code: "PLAN_SCHEMA_INCOMPATIBLE", retryable: false };
+}
+
 // 环境 id：T3 本机环境是 UUID；`thread:` 是 T3 自己线程 id 的命名空间前缀，不是环境。
 const ENVIRONMENT_ID = /^[A-Za-z0-9][A-Za-z0-9_-]{2,63}$/;
 const READ_CONCURRENCY = 4;
@@ -708,7 +723,11 @@ export class T3CodeSessions {
     this.traceCache = new Map();
     this.fingerprintCache = new Map();
     this.stampInflight = null;
+    // 进行中的索引加载 `{ stamp, promise }`：只与同一库版本共享；库已变化时另起一次读取，不拿旧版本的结果冒充新版本。
     this.loading = null;
+    // 索引加载的发起序号：较早发起、较晚完成的旧读取不覆盖较新的缓存。
+    this.loadGeneration = 0;
+    this.cacheGeneration = 0;
     this.batches = { board: null, trace: null };
   }
 
@@ -768,23 +787,12 @@ export class T3CodeSessions {
     return { threadId: id, environmentId: environment.primary, remote: false };
   }
 
-  async safeQuery(sql, knownStamp = null) {
-    const stamp = knownStamp ?? await this.dbStamp();
-    if (stamp.startsWith("-|")) return [];
-    try {
-      const rows = await this.query(this.dbPath, sql);
-      return Array.isArray(rows) ? rows : [];
-    } catch (error) {
-      if (isMissingSchemaError(error) || error?.code === "ENOENT") return [];
-      throw error;
-    }
-  }
-
   /**
    * 一批只读查询（同一快照）。某张可选表不存在时整批失败，这时逐条重查：缺表的那条为空，其它表照常（不会因为缺
-   * subagents 表就丢掉计划）。其它错误照常抛出，由调用方按读取失败降级。
+   * subagents 表就丢掉计划）。逐条重查里因结构不符（缺表、缺列）而为空的语句记进 schemaErrors（序号 → 错误），
+   * 调用方据此区分「确认没有」与「读不出来」。其它错误照常抛出，由调用方按读取失败降级。
    */
-  async batch(statements, stamp) {
+  async batch(statements, stamp, schemaErrors = null) {
     if (stamp.startsWith("-|")) return statements.map(() => []);
     try {
       const results = await this.queryBatch(this.dbPath, statements);
@@ -793,7 +801,16 @@ export class T3CodeSessions {
       if (error?.code === "ENOENT") return statements.map(() => []);
       if (!isMissingSchemaError(error)) throw error;
       const results = [];
-      for (const sql of statements) results.push(await this.safeQuery(sql, stamp));
+      for (const [index, sql] of statements.entries()) {
+        try {
+          const rows = await this.query(this.dbPath, sql);
+          results.push(Array.isArray(rows) ? rows : []);
+        } catch (inner) {
+          if (inner?.code !== "ENOENT" && !isMissingSchemaError(inner)) throw inner;
+          if (inner?.code !== "ENOENT") schemaErrors?.set(index, inner);
+          results.push([]);
+        }
+      }
       return results;
     }
   }
@@ -804,7 +821,12 @@ export class T3CodeSessions {
     if (stamp.startsWith("-|")) {
       return { stamp, threads: new Map(), projects: new Map(), projectsByRoot: new Map() };
     }
-    this.loading ??= (async () => {
+    // 只共享同一库版本的加载：旧版本的读取还没结束时库又变了（例如改了标题），新调用方另起一次读取。
+    if (this.loading?.stamp === stamp) return this.loading.promise;
+    const generation = ++this.loadGeneration;
+    const loading = { stamp, promise: null };
+    this.loading = loading;
+    loading.promise = (async () => {
       try {
         const [threadRows, projectRows] = await this.batch([THREADS_SQL, PROJECTS_SQL], stamp);
         const projects = new Map();
@@ -849,13 +871,17 @@ export class T3CodeSessions {
             departed
           });
         }
-        this.cache = { stamp, threads, projects, projectsByRoot };
-        return this.cache;
+        const index = { stamp, threads, projects, projectsByRoot };
+        if (generation > this.cacheGeneration) {
+          this.cache = index;
+          this.cacheGeneration = generation;
+        }
+        return index;
       } finally {
-        this.loading = null;
+        if (this.loading === loading) this.loading = null;
       }
     })();
-    return this.loading;
+    return loading.promise;
   }
 
   async thread(id) {
@@ -946,8 +972,11 @@ export class T3CodeSessions {
         if (this.batches[scope] === batch) this.batches[scope] = null;
         const ids = [...batch.ids];
         const options = SCOPES[scope];
-        const [runRows, itemRows, planRows, subagentRows = []] = await this.batch(projectionStatements(ids, options), stamp);
-        const byThread = new Map(ids.map((threadId) => [threadId, { runs: [], items: [], planRow: null, subagents: [] }]));
+        const schemaErrors = new Map();
+        const [runRows, itemRows, planRows, subagentRows = []] = await this.batch(projectionStatements(ids, options), stamp, schemaErrors);
+        // 计划表结构不兼容：这批线程的计划都是「读不出来」，不是「没有计划」。
+        const planError = schemaErrors.has(PLAN_STATEMENT) ? planSchemaFailure(schemaErrors.get(PLAN_STATEMENT)) : null;
+        const byThread = new Map(ids.map((threadId) => [threadId, { runs: [], items: [], planRow: null, subagents: [], ...(planError ? { planError } : {}) }]));
         for (const row of runRows) byThread.get(String(row.thread_id ?? ""))?.runs.push(mapRunRow(row));
         for (const row of itemRows) byThread.get(String(row.thread_id ?? ""))?.items.push(mapTurnItemRow(row));
         for (const row of planRows) {
@@ -978,6 +1007,7 @@ export class T3CodeSessions {
     const thread = index.threads.get(id);
     if (!thread || thread.deleted) return null;
     const rows = await this.#projection(index.stamp, "board", id);
+    if (rows.planError) throw Object.assign(new Error("T3 Code 的计划表结构不兼容，这次没能读出计划"), rows.planError);
     return mapPlanRow(rows.planRow);
   }
 
@@ -1044,7 +1074,7 @@ export class T3CodeSessions {
    * `npm test` → `npm lint`）同样改变指纹。读取的投影随即被同一库版本下的视图复用（不会为指纹再查一遍）。
    */
   async fingerprint(rawIds = [], { reuse = false, scope = "board" } = {}) {
-    const dbStamp = await this.dbStamp({ reuse });
+    let dbStamp = await this.dbStamp({ reuse });
     if (dbStamp.startsWith("-|")) return dbStamp;
     const refs = await Promise.all((Array.isArray(rawIds) ? rawIds : []).map((id) => this.resolveRef(id)));
     const remote = [...new Set(refs.filter((ref) => ref?.remote).map((ref) => `${ref.environmentId}:${ref.threadId}`))].sort();
@@ -1056,7 +1086,17 @@ export class T3CodeSessions {
     const cached = this.fingerprintCache.get(idsKey);
     if (cached && cached.dbStamp === dbStamp && cached.environment === environment.identity) return cached.value;
 
-    const index = await this.loadIndex();
+    // 索引必须正是 dbStamp 这一版，绝不把别的版本的内容记在它名下：
+    // - reuse（刚 readMany 过，作为 watch 基线）：库在那之后又变了，说明视图读到的不是现在的内容——返回一个不会与任何
+    //   真实指纹相等的标记，watch 下一次复核就会发现变化并重读，不会把新内容的指纹当成旧视图的基线；
+    // - 其它：按最新库版本重新读取，仍对不上就只返回本次结果、不写缓存。
+    let index = await this.loadIndex();
+    if (reuse && index.stamp !== dbStamp) return `stale:${dbStamp}`;
+    for (let attempt = 0; index.stamp !== dbStamp && attempt < 2; attempt += 1) {
+      dbStamp = await this.dbStamp();
+      if (dbStamp.startsWith("-|")) return dbStamp;
+      index = await this.loadIndex();
+    }
     const parts = await Promise.all(validIds.map(async (id) => {
       const thread = index.threads.get(id) ?? null;
       if (!thread) return [id, null];
@@ -1072,6 +1112,7 @@ export class T3CodeSessions {
       remote,
       threads: parts
     }, 32);
+    if (index.stamp !== dbStamp) return value;
     if (this.fingerprintCache.size >= MAX_FINGERPRINT_CACHE) {
       const oldest = this.fingerprintCache.keys().next().value;
       if (oldest !== undefined) this.fingerprintCache.delete(oldest);

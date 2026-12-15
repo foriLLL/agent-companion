@@ -16,6 +16,8 @@ import { basename, dirname } from "node:path";
  *   同档到期的文件超出额度时轮流检查；classify(path) 每轮重新判定，会话状态变化后自动换档。
  *   跨档公平：warm / cold 文件等待超过各自的最长等待时间（warmMaxWaitMs / coldMaxWaitMs）后进入保底名额
  *   （每轮至少 1 个、最多四分之一的额度，按超期比例排序），hot 文件再多也不会让它们永远得不到检查。
+ *   stat 失败（EACCES、EBUSY …）同样记下这次调度的时间，并按 failureBackoffMs 起指数退避（上限 failureMaxBackoffMs）：
+ *   持续失败的文件不会一直占着保底名额、饿死其它文件；最后一次成功的身份单独保留，恢复后与它比较判断是否变化。
  */
 
 /** 文件身份：设备、inode、修改时间与大小；同一路径被换成另一个文件（轮转、原子替换）或原地改写都会变。 */
@@ -77,13 +79,18 @@ export function watchFiles({
   identityOf = (path) => (path.endsWith("-wal") ? walIdentity : fileIdentity),
   tickMs = 250, hotMs = 250, warmMs = 1000, coldMinMs = 5000, debounceMs = 60,
   warmMaxWaitMs = Math.max(warmMs * 4, 4000), coldMaxWaitMs = Math.max(coldMinMs * 4, 20_000),
+  failureBackoffMs = 1000, failureMaxBackoffMs = 30_000,
   setTimer = setTimeout, clearTimer = clearTimeout, now = Date.now
 }) {
   let watched = new Set();
   const watchers = new Map();
   const dirty = new Set();
+  // 路径 → 最后一次成功 stat 的身份（失败不覆盖）。
   const known = new Map();
+  // 路径 → 最近一次调度检查的时间（成功与失败都记）。
   const checkedAt = new Map();
+  // 路径 → 连续失败 `{ count, retryAt }`：退避期内不参与任何档位与保底名额。
+  const failures = new Map();
   // 开始订阅的时刻：从没检查过的文件按它计算等待时间（新文件照常按所在档位立即到期）。
   const addedAt = new Map();
   const cursors = { hot: 0, warm: 0, cold: 0 };
@@ -128,7 +135,16 @@ export function watchFiles({
     const format = identityOf(path);
     const previous = known.has(path) ? known.get(path) : cached !== undefined ? format(cached) : undefined;
     let info;
-    try { info = await statCache.stat(path, { fresh: true }); } catch { return; }
+    try { info = await statCache.stat(path, { fresh: true }); }
+    catch {
+      // 失败同样算一次调度：记下时间并退避，最后一次成功的身份（known）原样保留。
+      const count = (failures.get(path)?.count ?? 0) + 1;
+      const at = now();
+      checkedAt.set(path, at);
+      failures.set(path, { count, retryAt: at + Math.min(failureMaxBackoffMs, failureBackoffMs * 2 ** Math.min(count - 1, 20)) });
+      return;
+    }
+    failures.delete(path);
     checkedAt.set(path, now());
     const identity = format(info);
     if (previous !== undefined && previous !== identity) mark(path);
@@ -145,6 +161,8 @@ export function watchFiles({
     const tiers = { hot: [], warm: [], cold: [] };
     const tierOf = new Map();
     for (const path of watched) {
+      // 退避中的失败文件这一轮不参与分配。
+      if ((failures.get(path)?.retryAt ?? 0) > at) continue;
       const raw = classify(path);
       const tier = tiers[raw] ? raw : "cold";
       tiers[tier].push(path);
@@ -202,7 +220,7 @@ export function watchFiles({
 
   function update(next) {
     const wanted = new Set([...next].filter((path) => typeof path === "string" && path));
-    for (const path of watched) if (!wanted.has(path)) { statCache.unpin(path); known.delete(path); checkedAt.delete(path); addedAt.delete(path); }
+    for (const path of watched) if (!wanted.has(path)) { statCache.unpin(path); known.delete(path); checkedAt.delete(path); addedAt.delete(path); failures.delete(path); }
     for (const path of wanted) {
       if (watched.has(path)) continue;
       statCache.pin(path);

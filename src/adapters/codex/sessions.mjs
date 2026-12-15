@@ -544,6 +544,9 @@ const TRACE_CACHE_BYTES = 4 * 1024 * 1024;
 // 一次读多个会话时的并发上限（禁止对 100 条任务同时发起尾读）。
 const READ_CONCURRENCY = 4;
 const LIST_LIMIT_MAX = 500;
+// 会话列表资格（session_meta 是否是桌面端用户会话）的缓存上限：session_meta 写定后不变，按 id 缓存结论。
+const ELIGIBILITY_CACHE_LIMIT = 4096;
+const ARCHIVED_ROLLOUT = /-([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\.jsonl(?:\.zst)?$/i;
 
 async function mapLimit(items, limit, run) {
   const results = new Array(items.length);
@@ -590,6 +593,7 @@ export class CodexSessions {
     this.advancing = new Map();
     this.traces = new Map();
     this.traceBytes = 0;
+    this.eligibility = new Map();
   }
 
   // 新会话自动加入看板用，与 AntigravitySessions 同一接口：是否是用户在桌面端自己新开的会话、创建时间。
@@ -733,15 +737,17 @@ export class CodexSessions {
   }
 
   // 规范 id → `{ path, info }`：缓存的路径只 stat 一次，这次的身份同时用于读取与指纹。
+  // 只有确认不存在（ENOENT / ENOTDIR，stat 缓存记为 null）才当作找不到；EBUSY、EACCES 等照常抛出，
+  // 由调用方按读取失败处理（控制面沿用上一次可信快照并标记 degraded），不把读失败当成「会话没了」。
   async #locateInfo(id) {
     const cached = this.paths.get(id);
     if (cached) {
-      const info = await this.statCache.stat(cached).catch(() => null);
+      const info = await this.statCache.stat(cached);
       if (info) return { path: cached, info };
       this.paths.delete(id);
     }
     const path = await this.#search(id);
-    const info = path ? await this.statCache.stat(path).catch(() => null) : null;
+    const info = path ? await this.statCache.stat(path) : null;
     return info ? { path, info } : { path: null, info: null };
   }
 
@@ -770,8 +776,9 @@ export class CodexSessions {
   async #relocate(id) {
     const cached = this.paths.get(id);
     if (cached) {
-      const info = await this.statCache.stat(cached).catch(() => null);
-      if (info) return cached;
+      // 一时 stat 不了（EBUSY 等）不等于文件没了：保留原路径，下一轮再确认。
+      const info = await this.statCache.stat(cached).catch(() => undefined);
+      if (info !== null) return cached;
       this.paths.delete(id);
     }
     return this.#search(id, { retry: true });
@@ -1027,36 +1034,89 @@ export class CodexSessions {
 
   /**
    * 会话分页（SessionSource v2）：session_index.jsonl 里有名字的会话按最近在前；archived 时列 archived_sessions。
-   * cursor 是上一页给出的不透明字符串。返回 `{ sessions: [{ threadId, title, archived }], nextCursor }`。
+   * 分页前先排除已归档的会话 id，同一个 id 不会同时出现在正常列表与归档列表里；每页再按与新会话自动发现同一套资格
+   * （isDesktopUserSession）过滤掉终端、子代理、自动化等会话。cursor 是上一页给出的不透明字符串。
+   * 返回 `{ sessions: [{ threadId, title, archived }], nextCursor }`。
    */
   async list({ cursor = null, limit = 50, archived = false, signal } = {}) {
     const size = Math.min(Math.max(1, Number(limit) || 50), LIST_LIMIT_MAX);
     const offset = cursor === null ? 0 : Number.parseInt(String(cursor), 10);
     if (!Number.isSafeInteger(offset) || offset < 0) throw Object.assign(new Error("cursor 无效"), { code: "INVALID_ARGUMENT" });
-    let all;
-    if (archived) {
-      let names = [];
-      try { names = await readdir(join(this.codexHome, "archived_sessions")); } catch {}
-      const titles = await this.titles();
-      all = names.filter(isRolloutName).sort().reverse()
-        .map((name) => name.match(/-([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\.jsonl/i)?.[1])
-        .filter(Boolean).map((threadId) => ({ threadId, title: titles.get(threadId) ?? null, archived: true }));
-    } else {
-      await this.titles();
-      all = [...this.index.order].reverse().map((threadId) => ({ threadId, title: this.index.titles.get(threadId) ?? null, archived: false }));
-    }
+    const [titles, archivedRollouts] = await Promise.all([this.titles(), this.#archivedRollouts()]);
+    const candidates = archived
+      ? [...archivedRollouts.keys()]
+      : [...this.index.order].reverse().filter((threadId) => !archivedRollouts.has(threadId));
     signal?.throwIfAborted();
-    const sessions = all.slice(offset, offset + size);
-    return { sessions, nextCursor: offset + size < all.length ? String(offset + size) : null };
+    const directories = new Map();
+    const page = candidates.slice(offset, offset + size);
+    const listable = await mapLimit(page, READ_CONCURRENCY, (threadId) => {
+      signal?.throwIfAborted();
+      return this.#listable(threadId, archivedRollouts.get(threadId) ?? null, directories);
+    });
+    signal?.throwIfAborted();
+    const sessions = page.filter((_, index) => listable[index])
+      .map((threadId) => ({ threadId, title: titles.get(threadId) ?? null, archived }));
+    return { sessions, nextCursor: offset + size < candidates.length ? String(offset + size) : null };
+  }
+
+  /** archived_sessions 里的会话 id → 会话记录路径（最近在前，同一 id 只取最新一份）。目录不存在时为空；读不出来时抛出。 */
+  async #archivedRollouts() {
+    const directory = join(this.codexHome, "archived_sessions");
+    let names;
+    try { names = await readdir(directory); }
+    catch (error) {
+      if (error?.code === "ENOENT" || error?.code === "ENOTDIR") return new Map();
+      throw error;
+    }
+    const byId = new Map();
+    for (const name of names.filter(isRolloutName).sort().reverse()) {
+      const threadId = name.match(ARCHIVED_ROLLOUT)?.[1];
+      if (threadId && !byId.has(threadId)) byId.set(threadId, join(directory, name));
+    }
+    return byId;
+  }
+
+  /**
+   * 列表资格：与新会话自动发现同一判断（isDesktopUserSession 读会话记录第一行的 session_meta）。会话记录只按日期目录找
+   * （同一次列表共用目录读取，不整树遍历）；找不到或第一行暂时读不出时不排除（照常列出，状态由看板显示），
+   * 确认是终端、子代理、自动化等会话时才排除。读出的结论按 id 缓存。
+   */
+  async #listable(id, knownPath, directories) {
+    const cached = this.eligibility.get(id);
+    if (cached !== undefined) return cached;
+    const path = knownPath ?? this.paths.get(id) ?? await this.#findByDay(id, directories);
+    if (!path) return true;
+    const meta = await this.sessionMeta(path).catch(() => null);
+    if (meta === null) return true;
+    // 第一行不是 session_meta（sessionMeta 给空对象）：认不出来源，不当成确认的非用户会话。
+    const eligible = Object.keys(meta).length === 0 || isDesktopUserSession(meta);
+    if (this.eligibility.size >= ELIGIBILITY_CACHE_LIMIT) this.eligibility.delete(this.eligibility.keys().next().value);
+    this.eligibility.set(id, eligible);
+    return eligible;
+  }
+
+  async #findByDay(id, directories) {
+    const created = threadCreatedAt(id);
+    if (!created) return null;
+    const sessions = join(this.codexHome, "sessions");
+    const plain = `-${id}.jsonl`;
+    const compressed = `-${id}.jsonl.zst`;
+    for (const offset of [0, -DAY_MS, DAY_MS]) {
+      const directory = dayDir(sessions, created + offset);
+      if (!directories.has(directory)) directories.set(directory, readdir(directory).catch(() => []));
+      const names = await directories.get(directory);
+      const name = names.find((entry) => entry.startsWith("rollout-") && entry.endsWith(plain))
+        ?? names.find((entry) => entry.startsWith("rollout-") && entry.endsWith(compressed));
+      if (name) return join(directory, name);
+    }
+    return null;
   }
 
   /** 单个会话记录文件的指纹，Trace 长轮询用：与摘要、Trace 缓存同一个文件身份（含设备与 inode，轮转、等长改写都会变）。 */
   async stamp(id) {
-    const path = await this.locate(id);
-    if (!path) return "-";
     try {
-      const info = await this.statCache.stat(path);
-      return info ? `${path}#${rolloutIdentity(info)}` : "-";
+      const { path, info } = await this.#locateInfo(await this.canonicalId(id));
+      return path && info ? `${path}#${rolloutIdentity(info)}` : "-";
     } catch { return "x"; }
   }
 
