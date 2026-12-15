@@ -8,11 +8,16 @@
  *   name: "rename", kind: "read" | "write",
  *   summary: { zh, en },
  *   requires: ["board"],                       // 需要卡片 api 上存在的后台接口
- *   params: [{ name, type, required?, positional?, flag?, nullable?, enum?, min?, max?, description? }],
+ *   params: [{ name, type, required?, positional?, flag?, nullable?, enum?, min?, max?, skipWith?, description? }],
  *   check?(params),                            // 跨参数校验（例如「给出 id 或 --query 二选一」）
  *   run(api, params, context)                  // context: { signal, ifRevision }
  * }
  * 写动作自动多一个可选参数 ifRevision（CLI `--if-revision`），用于乐观并发。
+ * 位置参数的 skipWith 列出与它互斥的参数：命令行给了其中之一时跳过这个位置参数（例如给了 --query 就不再把
+ * 第一个位置值当成任务 id，`rename --query 词 新名` 里的「新名」落到 name 上）。
+ *
+ * 调用时 api 按动作裁剪：只含动作 requires 声明的接口；读动作拿到的是接口的只读视图（接口对象上的 readOnly），
+ * 没有只读视图的接口不交给读动作（UNSUPPORTED），读动作因此拿不到任何写方法。
  */
 
 export const ACTION_KINDS = Object.freeze(["read", "write"]);
@@ -36,6 +41,9 @@ function defineParam(raw, actionName) {
   if (!raw || typeof raw !== "object" || !PARAM_NAME.test(raw.name ?? "")) throw new TypeError(`动作 ${actionName} 的参数名无效`);
   if (!PARAM_TYPES.includes(raw.type)) throw new TypeError(`动作 ${actionName} 的参数 ${raw.name} 类型无效`);
   if (raw.enum !== undefined && (!Array.isArray(raw.enum) || raw.enum.length === 0)) throw new TypeError(`动作 ${actionName} 的参数 ${raw.name} 的 enum 无效`);
+  if (raw.skipWith !== undefined && (!raw.positional || !Array.isArray(raw.skipWith) || !raw.skipWith.every((name) => PARAM_NAME.test(name)))) {
+    throw new TypeError(`动作 ${actionName} 的参数 ${raw.name} 的 skipWith 无效（只用于位置参数）`);
+  }
   return Object.freeze({
     name: raw.name,
     type: raw.type,
@@ -46,6 +54,7 @@ function defineParam(raw, actionName) {
     ...(raw.enum ? { enum: Object.freeze([...raw.enum]) } : {}),
     ...(Number.isFinite(raw.min) ? { min: raw.min } : {}),
     ...(Number.isFinite(raw.max) ? { max: raw.max } : {}),
+    ...(raw.skipWith ? { skipWith: Object.freeze([...raw.skipWith]) } : {}),
     ...(raw.description ? { description: Object.freeze({ ...raw.description }) } : {})
   });
 }
@@ -58,6 +67,9 @@ export function defineAction(raw) {
   if (raw.kind === "write" && !params.some((param) => param.name === "ifRevision")) params.push(IF_REVISION);
   const names = params.map((param) => param.name);
   if (new Set(names).size !== names.length) throw new TypeError(`动作 ${raw.name} 的参数名重复`);
+  for (const param of params) {
+    for (const other of param.skipWith ?? []) if (!names.includes(other)) throw new TypeError(`动作 ${raw.name} 的参数 ${param.name} 的 skipWith 指向不存在的参数 ${other}`);
+  }
   return Object.freeze({
     name: raw.name,
     kind: raw.kind,
@@ -81,9 +93,10 @@ export function defineCardActions(specs) {
 export function describeActions(actions) {
   return actions.list.map(({ name, kind, summary, requires, params }) => ({
     name, kind, summary, requires: [...requires],
-    params: params.map(({ name: paramName, type, required, positional, nullable, flag, enum: values, min, max, description }) => ({
+    params: params.map(({ name: paramName, type, required, positional, nullable, flag, enum: values, min, max, skipWith, description }) => ({
       name: paramName, type, required, positional, nullable, ...(flag ? { flag: `--${flag}` } : {}),
       ...(values ? { enum: [...values] } : {}), ...(min !== undefined ? { min } : {}), ...(max !== undefined ? { max } : {}),
+      ...(skipWith ? { skipWith: [...skipWith] } : {}),
       ...(description ? { description } : {})
     }))
   }));
@@ -133,57 +146,112 @@ export function normalizeActionParams(action, input = {}) {
   return params;
 }
 
+const splitFlag = (arg) => (arg.startsWith("--") && arg.includes("=") ? [arg.slice(0, arg.indexOf("=")), arg.slice(arg.indexOf("=") + 1)] : [arg, undefined]);
+
+// 取标志的值：--flag=value 或下一个参数；缺值、空值、或下一个参数本身是 --标志 时报错（不把 --json 之类误当成取值）。
+function flagValue(argv, index, flag, inline) {
+  if (inline !== undefined) {
+    if (inline === "") throw actionError("INVALID_ARGUMENT", `${flag} 的取值不能为空`);
+    return { value: inline, next: index };
+  }
+  const value = argv[index + 1];
+  if (value === undefined || value.startsWith("--")) throw actionError("INVALID_ARGUMENT", `${flag} 需要取值`);
+  if (value === "") throw actionError("INVALID_ARGUMENT", `${flag} 的取值不能为空`);
+  return { value, next: index + 1 };
+}
+
 /**
- * 把命令行参数解析成动作参数：位置参数按声明顺序，其余是 `--flag value` / `--flag`（布尔）。
+ * 先取出全局参数（例如 --host、--json），在加载任何动作代码之前就能确定宿主等上下文。
+ * globals：`[{ flag, value }]`。重复、缺值、空值一律报 INVALID_ARGUMENT（不静默取第一个）。
+ * 返回 `{ values: Map<flag, string | true>, rest }`；`--` 之后的参数原样留在 rest 里。
+ */
+export function parseGlobalArgs(argv, globals = []) {
+  const values = new Map();
+  const rest = [];
+  for (let index = 0; index < argv.length; index += 1) {
+    const arg = argv[index];
+    if (arg === "--") { rest.push(...argv.slice(index)); break; }
+    const [flag, inline] = splitFlag(arg);
+    const global = globals.find((entry) => entry.flag === flag);
+    if (!global) { rest.push(arg); continue; }
+    if (values.has(flag)) throw actionError("INVALID_ARGUMENT", `${flag} 重复给出`);
+    if (global.value) {
+      const { value, next } = flagValue(argv, index, flag, inline);
+      values.set(flag, value);
+      index = next;
+    } else {
+      if (inline !== undefined) throw actionError("INVALID_ARGUMENT", `${flag} 不接受取值`);
+      values.set(flag, true);
+    }
+  }
+  return { values, rest };
+}
+
+/**
+ * 把命令行参数解析成动作参数：位置参数按声明顺序（给了 skipWith 里的参数时跳过对应位置参数），
+ * 其余是 `--flag value` / `--flag`（布尔）。重复、缺值、空值、不认识的参数一律报 INVALID_ARGUMENT。
  * 返回 { params, rest }：rest 是动作不认识、交给调用方处理的全局参数（例如 --host、--json）。
  */
 export function parseActionArgv(action, argv, { globals = [] } = {}) {
   const params = {};
+  const { values: globalValues, rest: remaining } = parseGlobalArgs(argv, globals);
   const rest = [];
-  const positional = action.params.filter((param) => param.positional);
+  for (const [flag, value] of globalValues) rest.push(...(value === true ? [flag] : [flag, value]));
   const flags = new Map(action.params.filter((param) => param.flag).map((param) => [`--${param.flag}`, param]));
   const values = [];
-  for (let index = 0; index < argv.length; index += 1) {
-    const arg = argv[index];
-    if (arg === "--") { values.push(...argv.slice(index + 1)); break; }
-    const [flag, inline] = arg.startsWith("--") && arg.includes("=") ? [arg.slice(0, arg.indexOf("=")), arg.slice(arg.indexOf("=") + 1)] : [arg, undefined];
+  for (let index = 0; index < remaining.length; index += 1) {
+    const arg = remaining[index];
+    if (arg === "--") { values.push(...remaining.slice(index + 1)); break; }
+    const [flag, inline] = splitFlag(arg);
     const param = flags.get(flag);
     if (param) {
+      if (Object.hasOwn(params, param.name)) throw actionError("INVALID_ARGUMENT", `${flag} 重复给出`);
       if (param.type === "boolean") {
         if (inline !== undefined) throw actionError("INVALID_ARGUMENT", `${flag} 不接受取值`);
         params[param.name] = true;
       } else {
-        const value = inline ?? argv[++index];
-        if (value === undefined) throw actionError("INVALID_ARGUMENT", `${flag} 需要取值`);
+        const { value, next } = flagValue(remaining, index, flag, inline);
         params[param.name] = value;
-      }
-      continue;
-    }
-    const global = globals.find((entry) => entry.flag === flag);
-    if (global) {
-      rest.push(flag);
-      if (global.value) {
-        const value = inline ?? argv[++index];
-        if (value === undefined) throw actionError("INVALID_ARGUMENT", `${flag} 需要取值`);
-        rest.push(value);
+        index = next;
       }
       continue;
     }
     if (arg.startsWith("--")) throw actionError("INVALID_ARGUMENT", `动作 ${action.name} 不认识参数 ${flag}`);
     values.push(arg);
   }
+  // 给了互斥参数（例如 --query）的位置参数不再占位：后面的位置值依次落到下一个位置参数上。
+  const positional = action.params.filter((param) => param.positional && !(param.skipWith ?? []).some((name) => Object.hasOwn(params, name)));
   if (values.length > positional.length) throw actionError("INVALID_ARGUMENT", `动作 ${action.name} 多出了参数 ${values.slice(positional.length).join(" ")}`);
   values.forEach((value, index) => { params[positional[index].name] = value; });
   return { params, rest };
 }
 
-/** 调用动作：检查卡片 api 上是否有所需接口（UNSUPPORTED），校验参数，再执行。 */
+const API_CONTEXT = Object.freeze(["apiVersion", "card", "host", "hostInfo"]);
+
+/**
+ * 按动作裁剪 api：只交出动作 requires 声明的接口（外加宿主与卡片的只读描述）；读动作只拿接口的只读视图。
+ * 接口对象的 readOnly 是它自己声明的只读视图（例如看板控制面的 list / get / sessions / trace），没有时读动作拿不到这个接口。
+ */
+export function scopeActionApi(action, api) {
+  const scoped = {};
+  for (const key of API_CONTEXT) if (api?.[key] !== undefined) scoped[key] = api[key];
+  for (const requirement of action.requires) {
+    const value = api?.[requirement];
+    if (!value) continue;
+    if (action.kind === "write") scoped[requirement] = value;
+    else if (value.readOnly && typeof value.readOnly === "object") scoped[requirement] = value.readOnly;
+  }
+  return Object.freeze(scoped);
+}
+
+/** 调用动作：按动作裁剪 api、检查所需接口（UNSUPPORTED），校验参数，再执行。 */
 export async function invokeAction(actions, name, { api, params = {}, signal } = {}) {
   const action = actions.get(name);
   if (!action) throw actionError("UNSUPPORTED", `没有名为 ${name} 的动作`);
-  const missing = action.requires.filter((requirement) => !api?.[requirement]);
+  const scoped = scopeActionApi(action, api);
+  const missing = action.requires.filter((requirement) => !scoped[requirement]);
   if (missing.length > 0) throw actionError("UNSUPPORTED", `当前宿主不提供动作 ${name} 需要的接口：${missing.join(", ")}`);
   const normalized = normalizeActionParams(action, params);
   signal?.throwIfAborted();
-  return action.run(api, normalized, { signal });
+  return action.run(scoped, normalized, { signal });
 }

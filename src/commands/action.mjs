@@ -1,20 +1,23 @@
 import { readFile, stat } from "node:fs/promises";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
-import { describeActions, invokeAction, parseActionArgv } from "../core/actions/index.mjs";
+import { listBoardHosts } from "../adapters/board-hosts.mjs";
+import { describeActions, invokeAction, parseActionArgv, parseGlobalArgs } from "../core/actions/index.mjs";
 import { createTaskBoardController } from "../core/board/controller.mjs";
 import { CompanionConfig, defaultCompanionConfigPath } from "../companion-config.mjs";
 import { ACTIONS_ENTRY, MANIFEST_ENTRY, defaultCardRoots } from "../platform/cards/roots.mjs";
 import { companionDataDir } from "../platform/paths.mjs";
-import { effectiveCardCapabilities, matchesHost, validateManifest } from "../platform/registry/manifest.mjs";
+import { CARD_API_VERSION, effectiveCardCapabilities, matchesHost, validateManifest } from "../platform/registry/manifest.mjs";
 import { errorPayload, hostInfoOf, resolveHost } from "./board.mjs";
 
 /**
  * `agent-companion action <cardId> <action> [参数] [--host <宿主>] [--json]`：执行任意卡片按 Card Action 协议声明的动作。
  * `agent-companion action <cardId> --describe` 输出该卡片全部动作的参数 Schema（将来包成 MCP 工具清单即可）。
  *
- * 只执行 Card API v2、在当前宿主可用且已启用的卡片的 actions.mjs；卡片拿到的 api 只含 manifest 声明过、
- * 且在命令行里可提供的后台接口（目前是 board）。关闭的插件不会被 import。
+ * 只执行 Card API v2（且不高于平台支持的版本）、在当前宿主可用且已启用的卡片的 actions.mjs：这些检查全部在
+ * import 卡片代码之前完成，关闭的、版本过新的或当前宿主不提供的插件不会被 import。
+ * 卡片拿到的 api 只含 manifest 声明过、且在命令行里可提供的后台接口（目前是 board），并按动作裁剪：
+ * 读动作只拿到只读视图（没有任何写方法）。
  */
 
 const GLOBALS = Object.freeze([
@@ -70,26 +73,39 @@ export async function runActionCommand(argv, dependencies = {}) {
       stderr("用法：agent-companion action <卡片 id> <动作> [参数] [--host <宿主>] [--json]\n      agent-companion action <卡片 id> --describe\n");
       return { exitCode: cardId ? 0 : 1 };
     }
+    const describing = actionName === "--describe" || actionName === undefined;
+    // 全局参数先单独解析（重复 / 缺值 / 空值直接报错），宿主上下文在加载任何卡片代码之前确定。
+    const { values: globals, rest: actionArgs } = parseGlobalArgs(describing ? argv.slice(2) : rest, GLOBALS);
+    if (describing && actionArgs.length > 0) throw cliError("INVALID_ARGUMENT", `--describe 不接受参数 ${actionArgs[0]}`);
     const dataDir = dependencies.dataDir ?? companionDataDir(undefined, { env });
     const card = await locateCard(cardId, dependencies.roots ?? defaultCardRoots({ env, dataDir }));
-    if ((card.manifest.apiVersion ?? 1) < 2 || !card.actionsPath) throw cliError("UNSUPPORTED", `卡片 ${cardId} 没有声明动作（需要 Card API v2 与 ${ACTIONS_ENTRY}）`);
+    const apiVersion = card.manifest.apiVersion ?? 1;
+    if (apiVersion < 2 || !card.actionsPath) throw cliError("UNSUPPORTED", `卡片 ${cardId} 没有声明动作（需要 Card API v2 与 ${ACTIONS_ENTRY}）`);
+    if (apiVersion > CARD_API_VERSION) {
+      throw cliError("UNSUPPORTED", `卡片 ${cardId} 需要平台接口 v${apiVersion}，当前最高 v${CARD_API_VERSION}，请先更新 Agent Companion`);
+    }
     const configStore = dependencies.configStore ?? new CompanionConfig({ path: env.AGENT_COMPANION_CONFIG_PATH ?? defaultCompanionConfigPath() });
     if (!cardEnabled(card, await readConfig(configStore))) throw cliError("CARD_DISABLED", `卡片 ${cardId} 已关闭`);
+    // 宿主资格：执行动作时按确定的宿主判断；只看动作说明时，卡片至少要在一个（或指定的）宿主上可用。
+    let boardHost = null;
+    if (!describing || globals.has("--host")) {
+      boardHost = await resolveHost(globals.get("--host") ?? null, { env, dataDir });
+      if (!matchesHost(card.manifest, boardHost.descriptor)) throw cliError("UNSUPPORTED", `卡片 ${cardId} 不在宿主 ${boardHost.id} 上提供`);
+    } else if (!listBoardHosts().some((host) => matchesHost(card.manifest, host.descriptor))) {
+      throw cliError("UNSUPPORTED", `卡片 ${cardId} 不在任何宿主上提供`);
+    }
     const { actions } = await import(pathToFileURL(card.actionsPath).href);
     if (typeof actions?.get !== "function" || !Array.isArray(actions?.list)) throw cliError("UNSUPPORTED", `卡片 ${cardId} 的 ${ACTIONS_ENTRY} 没有导出 actions`);
     let result;
-    if (actionName === "--describe" || actionName === undefined) {
+    if (describing) {
       result = { cardId, actions: describeActions(actions) };
     } else {
       const spec = actions.get(actionName);
       if (!spec) throw cliError("UNSUPPORTED", `卡片 ${cardId} 没有动作 ${actionName}`);
-      const { params, rest: globals } = parseActionArgv(spec, rest, { globals: GLOBALS });
-      const hostIndex = globals.indexOf("--host");
-      const boardHost = await resolveHost(hostIndex >= 0 ? globals[hostIndex + 1] : null, { env, dataDir });
-      if (!matchesHost(card.manifest, boardHost.descriptor)) throw cliError("UNSUPPORTED", `卡片 ${cardId} 不在宿主 ${boardHost.id} 上提供`);
+      const { params } = parseActionArgv(spec, actionArgs);
       const granted = effectiveCardCapabilities(card.manifest, boardHost.descriptor.capabilities).service;
       const api = { apiVersion: 2, card: { id: cardId }, host: boardHost.id, hostInfo: hostInfoOf(boardHost) };
-      if (granted.includes("board")) {
+      if (granted.includes("board") && spec.requires.includes("board")) {
         controller = createTaskBoardController({
           hostInfo: hostInfoOf(boardHost), source: (dependencies.hosts?.[boardHost.id]?.createSessions ?? boardHost.createSessions)(),
           dataDir, isValidId: boardHost.descriptor.isValidSessionId, logger: { info() {}, warn: (message) => stderr(`${message}\n`) }

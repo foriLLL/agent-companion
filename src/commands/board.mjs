@@ -1,5 +1,5 @@
 import { listBoardHosts, requireBoardHost } from "../adapters/board-hosts.mjs";
-import { describeActions, invokeAction, parseActionArgv } from "../core/actions/index.mjs";
+import { describeActions, invokeAction, parseActionArgv, parseGlobalArgs } from "../core/actions/index.mjs";
 import { boardActions } from "../core/board/actions.mjs";
 import { createTaskBoardController } from "../core/board/controller.mjs";
 import { BoardStore, boardPaths } from "../core/board/store.mjs";
@@ -26,7 +26,8 @@ export const BOARD_HELP = `用法：agent-companion board <命令> [参数] [--h
   color <id> <0-7> | read <id> | close <id> | pin <id> [--off]
   --describe                    以 JSON 输出全部动作的参数 Schema
 
-<id> 可以是完整 id、别名或唯一前缀；也可以用 --query 按名字匹配（多个候选时报 AMBIGUOUS_TASK 并列出候选）。
+<id> 可以是完整 id、别名或唯一前缀；也可以用 --query 按名字匹配（多个候选时报 AMBIGUOUS_TASK 并列出候选），
+  例如 rename --query <词> <新名字>、group --query <词> <分组>、color --query <词> <0-7>。
 写操作可加 --if-revision <n>，看板已被别人改过时报 REVISION_CONFLICT 且不写入。
 只有一个宿主有看板时可省略 --host；多宿主时请用 --host 或 AGENT_COMPANION_BOARD_HOST 指定。`;
 
@@ -156,21 +157,19 @@ export async function runBoardCommand(argv, dependencies = {}) {
       result = { actions: describeActions(boardActions) };
       action = "describe";
     } else if (command === "hosts") {
-      let hostFlag = null;
-      for (let index = 0; index < rest.length; index += 1) {
-        if (rest[index] === "--json") continue;
-        if (rest[index] === "--host" && rest[index + 1]) { hostFlag = rest[++index]; continue; }
-        throw cliError("INVALID_ARGUMENT", `board hosts 不认识参数 ${rest[index]}`);
-      }
+      const { values, rest: extra } = parseGlobalArgs(rest, GLOBALS);
+      if (extra.length > 0) throw cliError("INVALID_ARGUMENT", `board hosts 不认识参数 ${extra[0]}`);
+      const hostFlag = values.get("--host") ?? null;
       let context = null;
       try { context = (await resolveHost(hostFlag, { env, dataDir })).id; } catch (error) { if (error.code !== "UNKNOWN_HOST" || hostFlag) throw error; }
       result = { hosts: await listHostStatus(dataDir), context };
     } else {
       const spec = boardActions.get(command);
       if (!spec) throw cliError("UNSUPPORTED", `未知的 board 命令：${command}（见 agent-companion board --help）`);
-      const { params, rest: globals } = parseActionArgv(spec, rest, { globals: GLOBALS });
-      const hostIndex = globals.indexOf("--host");
-      const boardHost = await resolveHost(hostIndex >= 0 ? globals[hostIndex + 1] : null, { env, dataDir });
+      // 全局参数先单独解析：重复 / 缺值 / 空值的 --host、--json 直接报错，不静默取第一个。
+      const { values: globals, rest: actionArgs } = parseGlobalArgs(rest, GLOBALS);
+      const { params } = parseActionArgv(spec, actionArgs);
+      const boardHost = await resolveHost(globals.get("--host") ?? null, { env, dataDir });
       const override = dependencies.hosts?.[boardHost.id];
       controller = createTaskBoardController({
         hostInfo: hostInfoOf(boardHost),
@@ -179,6 +178,7 @@ export async function runBoardCommand(argv, dependencies = {}) {
         isValidId: boardHost.descriptor.isValidSessionId,
         logger: { info() {}, warn: (message) => stderr(`${message}\n`) }
       });
+      // invokeAction 按动作裁剪：读动作只拿到控制面的只读视图。
       result = await invokeAction(boardActions, command, { api: { board: controller }, params });
     }
     stdout(json || action === "describe" ? `${JSON.stringify(result)}\n` : `${humanText(action, result)}\n`);
