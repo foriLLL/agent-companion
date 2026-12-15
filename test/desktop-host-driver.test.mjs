@@ -187,3 +187,28 @@ test("驱动把会话自愈事件经状态机记录链路记为最近事件；�
   await driver.stop();
   assert.throws(() => createDesktopHostDriver({ hostAdapter: codexHostAdapter }), /sessionFactory/);
 });
+
+test("实例身份：可安全连接与可自动重开分开表达；fallback 快照（arguments 为 null）已接上时状态不再误判为未连接", async () => {
+  const { desktopSnapshot, instanceIdentity, isAttachedInstance, toDesktopSnapshot } = await import("../src/adapters/shared/desktop/snapshot.mjs");
+  const { desktopHostStatus } = await import("../src/adapters/shared/desktop/host-supervisor.mjs");
+  const { requireHost } = await import("../src/adapters/index.mjs");
+  const { t3CodeInstance } = await import("../src/adapters/t3-code/index.mjs");
+  const { antigravityInstance } = await import("../src/adapters/antigravity/index.mjs");
+  const t3 = requireHost("t3-code");
+  const fallback = t3CodeInstance(100, ["--remote-debugging-port=9555", "--remote-debugging-address=127.0.0.1"]);
+  assert.deepEqual(instanceIdentity(fallback, { isDebugInstance: t3.isDebugInstance }), { argumentsKnown: false, connectable: true, relaunchable: false, debugPort: 9555 });
+  const native = toDesktopSnapshot([{ pid: 101, launchedAt: 5, arguments: ["--remote-debugging-port=9556", "--remote-debugging-address=127.0.0.1"] }], { parseArgs: t3.parseDebugArgs }).instances[0];
+  assert.deepEqual(instanceIdentity(native, { isDebugInstance: t3.isDebugInstance }), { argumentsKnown: true, connectable: true, relaunchable: true, debugPort: 9556 });
+  const exposed = antigravityInstance(102, ["--remote-debugging-port=9557", "--remote-debugging-address=0.0.0.0"]);
+  assert.equal(instanceIdentity(exposed).connectable, false, "监听非本机地址的实例不连接");
+  assert.equal(instanceIdentity({ pid: 103, key: "103:0", arguments: null, debugPort: null }).connectable, false);
+
+  const snapshot = desktopSnapshot([fallback]);
+  const attachment = { key: fallback.key, port: 9555 };
+  assert.equal(isAttachedInstance(fallback, attachment), true);
+  assert.equal(desktopHostStatus({ hostAdapter: t3, snapshot, attachment }).attached, true, "fallback 快照里同一个本机实例：已接上");
+  assert.equal(desktopHostStatus({ hostAdapter: t3, snapshot, attachment: { ...attachment, port: 9999 } }).attached, false, "端口变了");
+  assert.equal(desktopHostStatus({ hostAdapter: t3, snapshot, attachment: { ...attachment, key: "100:1" } }).attached, false, "实例换了");
+  assert.equal(desktopHostStatus({ hostAdapter: t3, snapshot, attachment, available: false }).attached, false, "agent 不在运行");
+  assert.equal(desktopHostStatus({ hostAdapter: t3, snapshot: desktopSnapshot([exposed]), attachment: { key: exposed.key, port: 9557 } }).attached, false);
+});

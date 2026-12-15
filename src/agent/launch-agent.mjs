@@ -2,13 +2,14 @@ import { execFile } from "node:child_process";
 import { access, chmod, mkdir, rename, unlink, writeFile } from "node:fs/promises";
 import { randomUUID } from "node:crypto";
 import { homedir } from "node:os";
-import { basename, join, resolve } from "node:path";
+import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { defaultHostId, listHosts, requireHost } from "../adapters/index.mjs";
 import { launchDesktopHost } from "../adapters/shared/desktop/host-supervisor.mjs";
 import { resolveNativeHelperPath, resolveWindowsRunnerPath } from "../adapters/shared/desktop/native-bridge.mjs";
-import { toDesktopSnapshot } from "../adapters/shared/desktop/snapshot.mjs";
+import { isAttachedInstance, toDesktopSnapshot } from "../adapters/shared/desktop/snapshot.mjs";
+import { cliProgramArguments } from "../installer/cli-entry.mjs";
 import { readHostState } from "../core/runtime-state.mjs";
 import { decodeLegacyRuntimeState } from "../platform/legacy-runtime-state.mjs";
 import { removeInstalledSkills, syncInstalledSkills } from "../installer/lifecycle.mjs";
@@ -26,9 +27,7 @@ export const AGENT_PATH = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin";
 export function agentProgramArguments({ execPath = process.execPath,
   cliPath = fileURLToPath(new URL("../cli.mjs", import.meta.url)), isBun = typeof Bun !== "undefined", program } = {}) {
   // Homebrew 等包管理器安装时，由启动脚本给出固定入口：node 与源码的真实路径带版本号，升级后会失效。
-  if (program) return [resolve(program), "agent"];
-  const compiled = isBun && !/^(?:node|nodejs|bun)(?:\.exe)?$/.test(basename(execPath));
-  return compiled ? [resolve(execPath), "agent"] : [resolve(execPath), resolve(cliPath), "agent"];
+  return [...cliProgramArguments({ execPath, cliPath, isBun, program }), "agent"];
 }
 
 // Linux 应用菜单入口执行的命令：与常驻 agent 同一程序，子命令换成 open-codex。
@@ -253,8 +252,8 @@ export async function uninstallAgent(options = {}) {
       const raw = await (nativeBridge ? nativeBridge.snapshot() : fallbackSnapshot?.());
       const { instances } = toDesktopSnapshot(raw, { parseArgs: hostAdapter.parseDebugArgs });
       const app = instances.find(entry => hostState.key ? entry.key === hostState.key : entry.pid === hostState.pid);
-      const parsed = { known: Boolean(app?.arguments), debugPort: app?.debugPort ?? null, debugAddress: app?.debugAddress ?? null };
-      if (app && hostAdapter.isDebugInstance?.(parsed) && parsed.debugPort === hostState.port) {
+      // 与连接、状态查询同一份身份判断：只连仍是同一个、只监听本机的实例（fallback 快照没有完整 argv 也算）。
+      if (app && isAttachedInstance(app, { key: hostState.key ?? app.key, port: hostState.port })) {
         injector = (options.injectorFactory ?? ((port, { host }) => new CdpInjector(port, { host })))(hostState.port, { host: hostAdapter.id });
         await injector.injectOnce("unmount");
         unmounted = true;

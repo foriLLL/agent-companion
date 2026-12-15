@@ -4,7 +4,7 @@ import { configuredProxyPort, reserveLoopbackPort } from "../../../launcher.mjs"
 import { waitForHostTargets } from "../../../transports/cdp/targets.mjs";
 import { AgentController } from "./controller.mjs";
 import { parseDebugArgs } from "./debug-args.mjs";
-import { toDesktopSnapshot } from "./snapshot.mjs";
+import { instanceIdentity, isAttachedInstance, toDesktopSnapshot } from "./snapshot.mjs";
 
 const NOTIFICATION_COOLDOWN_MS = Object.freeze({ reopening: 15_000, "reopening-background": 15_000 });
 const DEFAULT_NOTIFICATION_COOLDOWN_MS = 600_000;
@@ -176,16 +176,15 @@ export async function launchDesktopHost({
 export function desktopHostStatus({ hostAdapter, snapshot = null, attachment = null, available = true, lastEvent = null }) {
   const instances = snapshot?.instances ?? [];
   const app = instances.find((entry) => entry.key === attachment?.key) ?? instances[0];
-  const parsed = { known: Boolean(app?.arguments), debugPort: app?.debugPort ?? null, debugAddress: app?.debugAddress ?? null, proxyPort: app?.proxyPort ?? null };
-  const isOurs = typeof hostAdapter.isDebugInstance === "function" ? hostAdapter.isDebugInstance(parsed) : true;
+  // 与连接、卸载同一份身份判断：fallback 快照（arguments 为 null）只要已解析出同一个本机端口就算已接上。
   return {
     id: hostAdapter.id,
     displayName: hostAdapter.displayName ?? hostAdapter.id,
     running: instances.length > 0,
     pid: app?.pid ?? null,
-    attached: Boolean(available && attachment && app?.key === attachment.key && isOurs && parsed.debugPort === attachment.port),
-    port: parsed.debugPort,
-    proxyPort: parsed.proxyPort,
+    attached: Boolean(available && isAttachedInstance(app, attachment)),
+    port: app?.debugPort ?? null,
+    proxyPort: app?.proxyPort ?? null,
     lastEvent: lastEvent ? { ...lastEvent } : null
   };
 }
@@ -366,7 +365,8 @@ export function createHostSupervisor({
     if (typeof fallbackSnapshot !== "function") return;
     const value = await readSnapshot();
     latestSnapshot = value;
-    const app = value.instances.find((entry) => entry.debugPort !== null && entry.loopback);
+    // 没有原生助手时只连接、不接管：可安全连接（已解析出本机调试端口）即可，不要求完整 argv。
+    const app = value.instances.find((entry) => instanceIdentity(entry).connectable);
     for (const entry of value.instances) {
       if (entry.debugPort === null || entry.loopback || warnedNonLoopback.has(entry.pid)) continue;
       warnedNonLoopback.add(entry.pid);

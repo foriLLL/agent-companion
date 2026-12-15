@@ -1,5 +1,5 @@
 import { isCompanionDebugInstance, parseDebugArgs } from "./debug-args.mjs";
-import { toDesktopSnapshot } from "./snapshot.mjs";
+import { instanceIdentity, toDesktopSnapshot } from "./snapshot.mjs";
 
 // 桌面宿主自动重开状态机（纯逻辑）：只处理 DesktopSnapshot，平台动作全部经构造参数里的 adapter 完成；
 // 启动参数解析（parseArgs）与实例归属判断（isOurs）由宿主适配器提供。
@@ -8,7 +8,8 @@ const STOPPED = Symbol("stopped");
 
 function classify(snapshot, isOurs = isCompanionDebugInstance) {
   return snapshot.instances.map((app) => {
-    const parsed = { known: app.arguments !== null, debugPort: app.debugPort, debugAddress: app.debugAddress, proxyPort: app.proxyPort };
+    // 接管（自动重开）需要完整 argv：与连接 / 状态 / 卸载共用 instanceIdentity 的 argumentsKnown 判断。
+    const parsed = { known: instanceIdentity(app).argumentsKnown, debugPort: app.debugPort, debugAddress: app.debugAddress, proxyPort: app.proxyPort };
     // 非法或缺值的调试端口标志也不能当作普通实例退出。
     const hasDebugFlag = parsed.known && app.arguments.some((arg) =>
       arg === "--remote-debugging-port" || arg.startsWith("--remote-debugging-port="));

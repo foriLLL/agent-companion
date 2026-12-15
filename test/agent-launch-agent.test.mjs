@@ -124,6 +124,29 @@ test("uninstall 先 bootout 再删除 plist，并验证同一实例端口后执�
   assert.deepEqual(calls, [["/bin/launchctl", ["bootout", "gui/501/local.test.agent"]], ["unmount"], ["stop"]]);
 });
 
+test("uninstall：没有原生助手时 fallback 快照（argv 无法完整还原）里仍是同一个本机调试实例，同样撤下卡片", async t => {
+  const { desktopSnapshot } = await import("../src/adapters/shared/desktop/snapshot.mjs");
+  const { t3CodeInstance } = await import("../src/adapters/t3-code/index.mjs");
+  const home = await temporary(t);
+  const instance = t3CodeInstance(100, ["--remote-debugging-port=9555", "--remote-debugging-address=127.0.0.1"]);
+  assert.equal(instance.arguments, null, "fallback 快照没有完整 argv");
+  const runtimeState = stateStore({ hosts: { "t3-code": { port: 9555, key: instance.key, pid: 100 } } });
+  const connected = [];
+  const result = await uninstallMac({ home, label: "local.test.agent", uid: 501, helperPath: null, runtimeState,
+    hosts: { codex: false, "t3-code": { nativeBridge: null, snapshot: async () => desktopSnapshot([instance]) } },
+    execFileImpl: async () => {},
+    injectorFactory: (port, { host }) => { connected.push([port, host]); return { injectOnce: async () => {}, stop() {} }; }
+  });
+  assert.equal(result.unmounted, true);
+  assert.deepEqual(connected, [[9555, "t3-code"]]);
+  // 端口对不上（实例已换）时不连接。
+  const stale = stateStore({ hosts: { "t3-code": { port: 9556, key: instance.key, pid: 100 } } });
+  const again = await uninstallMac({ home, label: "local.test.agent", uid: 501, helperPath: null, runtimeState: stale,
+    hosts: { codex: false, "t3-code": { nativeBridge: null, snapshot: async () => desktopSnapshot([instance]) } },
+    execFileImpl: async () => {}, injectorFactory: () => { throw new Error("must not connect"); } });
+  assert.equal(again.unmounted, false);
+});
+
 test("uninstall 过期端口不连接；未注册可幂等删除，bootout 权限错误保留 plist", async t => {
   const home = await temporary(t);
   const plistPath = join(home, "Library/LaunchAgents/com.agentcompanion.agent.plist");
