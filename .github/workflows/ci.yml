@@ -64,51 +64,6 @@ jobs:
       - name: Run tests
         run: npm test
 
-  # npm 包 @agent-companion/core（packages/companion-core）：Paseo 插件仓库 foriLLL/paseo-agent-companion 依赖它。
-  # npm pack 先经 prepack 用 Bun 构建 dist/（构建脚本自带检查：无构建机绝对路径、不含红果、web 产物不引用 Node），
-  # 再核对包里只有入口、类型、README、LICENSE 与第三方许可证，两个入口都能被 Node 直接 import。
-  core-package:
-    name: Core package
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-
-    steps:
-      - name: Check out repository
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-
-      - name: Set up Node.js
-        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
-        with:
-          node-version: 22
-          cache: npm
-
-      - name: Install dependencies
-        run: npm ci --no-audit
-
-      - name: Pack @agent-companion/core
-        working-directory: packages/companion-core
-        run: npm pack --json > ../../core-pack.json
-
-      - name: Check package contents and entries
-        run: |
-          node -e '
-            const [pack] = JSON.parse(require("fs").readFileSync("core-pack.json", "utf8"));
-            const files = pack.files.map((f) => f.path).sort();
-            const expected = ["LICENSE", "README.md", "dist/THIRD-PARTY-LICENSES.txt", "dist/server.mjs", "dist/web.mjs", "package.json", "types/server.d.ts", "types/web.d.ts"];
-            if (JSON.stringify(files) !== JSON.stringify(expected)) { console.error("unexpected files:", files); process.exit(1); }
-            console.log(pack.filename, pack.size, "bytes");
-          '
-          mkdir -p "$RUNNER_TEMP/core-check/node_modules/@agent-companion/core"
-          tar -xzf packages/companion-core/agent-companion-core-*.tgz -C "$RUNNER_TEMP/core-check/node_modules/@agent-companion/core" --strip-components=1
-          cd "$RUNNER_TEMP/core-check"
-          node --input-type=module -e '
-            const server = await import("@agent-companion/core/server");
-            if (!server.EMBY_OPERATIONS?.includes("resource.load") || typeof server.createCodexUsageService !== "function") throw new Error("server entry incomplete");
-            const pkg = (await import("@agent-companion/core/package.json", { with: { type: "json" } })).default;
-            if (server.BUILD_INFO.version !== pkg.version) throw new Error("BUILD_INFO.version mismatch");
-            console.log("server entry ok", server.BUILD_INFO.version);
-          '
-
   macos-app:
     name: Build app ${{ matrix.target }}
     runs-on: ${{ matrix.runner }}

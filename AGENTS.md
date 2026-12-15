@@ -41,8 +41,6 @@ Antigravity（预览，macOS / Windows）是第二个宿主：后台 agent 里�
 - `scripts/` — 构建 (`build-app.mjs`、`build-linux.mjs`、`build-native.mjs`、`package-cards.mjs`、`prepare-installer.mjs`)、生成 (`generate-renderer.mjs`)、
   探测 (`probe-emby.mjs`)、冒烟 (`smoke-*.mjs`)
 - `packaging/` — `install.sh`（macOS 与 Linux）与 macOS 启动器 (`mac-app/`)
-- `packages/companion-core/` — npm 包 `@agent-companion/core`（给独立仓库里的 Paseo 插件用的共享核心，见下文同名一节）；
-  构建脚本 `scripts/build-paseo-core.mjs`
 
 ## 常用命令
 - 以源码注册 agent：`npm start`（即 `agent install`；`prestart` 先生成渲染器，再由
@@ -142,32 +140,6 @@ Codex 每次升级都可能改掉类名、data 属性、DOM 层级和打包方�
 - `scripts/upgrade.sh` 给 0.2.0 之前的老安装一键升级（README 里是 raw main 地址，改路径要同步）：按 launchd plist /
   systemd 单元登记的程序判断 Homebrew 还是源码；源码仓库不在 main 或有改动（`*.generated.mjs` 除外）时拒绝。
   测试 `test/upgrade-script.test.mjs` 把 brew / npm 换成桩，**不要让它真的执行 `npm start` 或 `agent install`**。
-
-## 共享核心 `@agent-companion/core`（`packages/companion-core/`）
-Paseo 插件在独立仓库 [foriLLL/paseo-agent-companion](https://github.com/foriLLL/paseo-agent-companion)（npm 包
-`paseo-agent-companion`，插件 id `agent-companion`），它的实现细节与约定见那边的 AGENTS.md。本仓库只维护它依赖的 npm 包
-`@agent-companion/core`：把 `cards/`、`sdk/`、`src/renderer/shell/` 与 `packages/companion-core/src/` 的源码打成两个自包含、
-不压缩的 ES 模块，Codex 注入版直接用同一份源码。
-- 入口：`@agent-companion/core/server`（daemon，Node 22：Emby 服务、本机 `codex app-server` 额度、计划提示文案、错误脱敏、
-  `BUILD_INFO`）与 `@agent-companion/core/web`（客户端：全局抽屉、卡片外壳、额度 / 任务 / Emby 卡片界面、`CARD_CHANNELS`、
-  `createCardRpc`）。类型在 `types/*.d.ts`，改导出要同步。
-- **只放 Paseo 用得到的代码**：Codex 注入版专用的设置面板（`src/renderer/shell/settings-panel.mjs`，含「通过代理启动」）由
-  `card-runtime.mjs` 经 `shell.configureSettings({ createSettingsPanel, ... })` 传给外壳，`card-shell.mjs` 不直接 import 它；
-  额度服务分两层：`cards/usage/codex-usage.mjs` 的 `createCodexUsageService`（读取与缓存，核心只用这层）和
-  `cards/usage/service.mjs`（Codex 版卡片服务，让 app-server 跟随 Codex 的启动代理）。构建脚本发现这些模块打进产物就失败。
-- **公开版不带红果**：红果只在 Codex 注入版里。`scripts/build-paseo-core.mjs` 发现产物里有 openhongguo / 红果卡片就失败；
-  `CARD_CHANNELS`（`src/card-channels.mjs`）只有 emby。不要往共享核心里加只对某个人环境有意义的逻辑（指定账号、强制代理等）。
-- 构建：`node scripts/build-paseo-core.mjs`（Bun，先根目录 `npm ci`）→ `packages/companion-core/dist`（`server.mjs`、`web.mjs`、
-  `THIRD-PARTY-LICENSES.txt`：按产物里残留的 `node_modules/<包>` 路径收集打进去的第三方许可证）。产物里**不能有构建机绝对路径**
-  （Paseo 以 eval 执行后台，没有 `import.meta.url`；Bun 的 require 垫片换成 `PASEO_REQUIRE_SHIM`），web 产物不能引用 Node。
-  插件仓库联调：那边 `npm run core:link -- <本仓库>`，即 `node scripts/build-paseo-core.mjs --materialize <插件>/node_modules/@agent-companion/core`
-  （真实目录，内容与 npm 包一致）。
-- 冒烟：`node scripts/build-paseo-core.mjs && node scripts/smoke-paseo-drawer.mjs [--plugin <插件仓库>] [--locale en]
-  [--screenshot-dir <dir>]`（真实 Chromium + 假 Paseo 页面，缺省找同级 `paseo-agent-companion`；没有 Chrome 时
-  `CHROME=<Chromium 内核浏览器路径>`）。插件库截图用它出。抽屉控制器的假 DOM 用例在 `test/paseo-drawer.test.mjs`。
-- 发布：改 `packages/companion-core/package.json` 的版本 → `cd packages/companion-core && npm publish`（`prepack` 重新构建并带上
-  根目录 LICENSE；`publishConfig` 固定公共 npm 源，本机全局源可能是公司镜像）→ 插件仓库按精确版本升级依赖。
-  版本与主仓库的 Release 版本独立。CI 的 `core-package` job 用 `npm pack` 核对包内文件并 import 服务端入口。
 
 ## 代码约定
 - 无 lint/format 配置。风格：2 空格缩进、双引号、分号、ESM
