@@ -12,6 +12,8 @@ export const PLAN_STEP_STATUSES = Object.freeze(["pending", "in_progress", "comp
 export const PLAN_SOURCES = Object.freeze(["native", "tool", "message"]);
 export const TRACE_LANES = Object.freeze(["model", "shell", "read", "edit", "search", "web", "agent", "you", "other"]);
 export const SEGMENT_KINDS = Object.freeze(["think", "reply", "call", "tool"]);
+// 工具失败细分：命令非零退出、脚本报错、超时、被拒绝执行。
+export const SEGMENT_FAILURES = Object.freeze(["exit", "error", "timeout", "rejected"]);
 // 回合状态：成功（completed）、失败（failed）、中断（interrupted，非用户主动）、停止（stopped，用户主动）、
 // 长时间没有进展（stalled）与进行中（running）。数据源的历史取值经 TURN_STATUS_ALIASES 显式映射。
 export const TURN_STATUSES = Object.freeze(["running", "completed", "failed", "interrupted", "stopped", "stalled"]);
@@ -201,6 +203,7 @@ function normalizeSegment(segment, index, start) {
     start: finiteTime(segment?.start) ?? start,
     end: finiteTime(segment?.end),
     failed: segment?.failed === true,
+    ...(segment?.failed === true && SEGMENT_FAILURES.includes(segment?.failure) ? { failure: segment.failure } : {}),
     ...(segment?.estimated === true ? { estimated: true } : {}),
     ...(tokens ? { tokens } : {}),
     ...(childThreadId ? { childThreadId } : {}),

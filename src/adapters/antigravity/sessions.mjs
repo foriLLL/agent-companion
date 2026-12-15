@@ -1,6 +1,8 @@
-import { open, stat } from "node:fs/promises";
+import { open, readFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, isAbsolute, join } from "node:path";
+import { applyPlanEvents, createPlanState, currentPlan, planFromMessage } from "../../codex-plan.mjs";
+import { createStatCache, fileIdentity, watchFiles } from "../shared/sessions/file-watch.mjs";
 import { STALLED_AFTER_MS, endsWithQuestion, firstLine } from "../shared/sessions/text.mjs";
 import { querySqlite } from "../../sqlite.mjs";
 
@@ -8,8 +10,10 @@ export { querySqlite };
 
 // 只读 Antigravity 本机会话数据，接口与 CodexSessions 一致，任务看板换个数据源就能用：
 // - conversation_summaries.db：Hub 侧栏用的会话摘要（标题、运行状态、等你处理的步骤、任务进度），
-//   raw_summary 列是 exa.jetski_cortex_pb.CascadeTrajectorySummary（protobuf），这里按字段号容错解码；
-// - brain/<id>/.system_generated/logs/transcript.jsonl：会话步骤记录，Trace 与回复摘要用。
+//   raw_summary 列是 exa.jetski_cortex_pb.CascadeTrajectorySummary（protobuf），这里按字段号容错解码。
+//   索引查询分页、不带 raw_summary；只有本次要读的会话才在同一条查询里带上并解码（库没变时零 SQL）；
+// - brain/<id>/.system_generated/logs/transcript.jsonl：会话步骤记录，Trace、回复摘要与 companion-plan 计划用，
+//   按文件身份缓存解析结果（没变时零读取）；brain/<id>/task.md：Antigravity 的任务清单（真实结构化步骤）。
 // 不连语言服务器（要 CSRF token），不写任何文件。
 
 const CONVERSATION_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -21,6 +25,8 @@ const RUNNING_STATUS = new Set([2, 3, 4]);
 const RUN_STATUS_NAMES = { CASCADE_RUN_STATUS_IDLE: 1, CASCADE_RUN_STATUS_RUNNING: 2, CASCADE_RUN_STATUS_CANCELING: 3, CASCADE_RUN_STATUS_BUSY: 4 };
 // 回复没有结束时间：旧回合的最后一段回复按输出 token 估一个时长（只用于画 Trace）。
 const ESTIMATED_TOKENS_PER_SECOND = 60;
+// 子会话创建时间与发起它的工具段开始时间之间允许的误差（步骤时间只有秒级）。
+const CHILD_MATCH_SLACK_MS = 2000;
 
 export function defaultAntigravityDataDir({ env = process.env, home = homedir() } = {}) {
   const custom = env.AGENT_COMPANION_ANTIGRAVITY_DATA_DIR;
@@ -199,13 +205,20 @@ const userRequest = (content) => {
   return (match ? match[1] : content ?? "").trim();
 };
 
+const callIdOf = (value) => {
+  const id = value?.id ?? value?.call_id ?? value?.tool_call_id ?? null;
+  return typeof id === "string" && id ? id.slice(0, 128) : null;
+};
+
 /**
- * 把 transcript 切成回合：用户输入开始一个回合；模型步骤带工具调用时，后面紧跟的 GENERIC 步骤按顺序是这些调用的结果。
+ * 把 transcript 切成回合：用户输入开始一个回合；模型步骤带工具调用时，后面紧跟的 GENERIC 步骤是这些调用的结果。
+ * 结果优先按调用 id（invocationId）配对；transcript 没有调用 id 时按顺序配对，并标记 estimated（时间是推算的）。
  * 步骤时间只有秒级，模型步骤只有开始时间：模型段的结束取同回合下一段的开始；回合最后一段回复没有下一段，
  * 最新回合用会话的最后修改时间，旧回合按输出 token 估一个时长（只用于画图）。
+ * children：本会话的子会话 `[{ id, createdAt }]`，按时间关联到子 Agent 工具段（childThreadId）。
  * 返回与 Codex 版 parseTrace 一样的结构。live：该会话当前状态 { running, waiting, activity, status, updatedAt }。
  */
-export function parseAntigravityTrace(steps, { live = null } = {}) {
+export function parseAntigravityTrace(steps, { live = null, children = [] } = {}) {
   const turns = [];
   let model = null;
   let turn = null;
@@ -221,7 +234,10 @@ export function parseAntigravityTrace(steps, { live = null } = {}) {
     }
     if (!turn) continue;
     if (step.type === "GENERIC" && pending.length) {
-      const segment = pending.shift();
+      const callId = callIdOf(step);
+      const matched = callId ? pending.findIndex((segment) => segment.invocationId === callId) : -1;
+      const [segment] = pending.splice(Math.max(0, matched), 1);
+      if (matched < 0) segment.estimated = true;
       const { start, end } = toolTimes(step);
       segment.start = Math.max(segment.start, start);
       segment.end = Math.max(segment.start, end ?? start);
@@ -241,7 +257,8 @@ export function parseAntigravityTrace(steps, { live = null } = {}) {
       const labels = calls.map((call) => describeAntigravityTool(call.name, call.args));
       turn.segments.push({ kind: "call", lane: "model", start, end: null, label: `准备${labels[0]}`, tokens: { output, reasoning: 0, perSecond: null } });
       pending = calls.map((call, index) => {
-        const segment = { kind: "tool", lane: antigravityToolLane(call.name), start, end: null, label: labels[index], failed: false };
+        const invocationId = callIdOf(call);
+        const segment = { kind: "tool", lane: antigravityToolLane(call.name), start, end: null, label: labels[index], failed: false, calledAt: start, ...(invocationId ? { invocationId } : {}) };
         turn.segments.push(segment);
         return segment;
       });
@@ -266,11 +283,11 @@ export function parseAntigravityTrace(steps, { live = null } = {}) {
         : segments.slice(index + 1).find((other) => other.start >= segment.start);
       if (next) segment.end = Math.max(segment.start, next.start);
     });
-    // 没配上结果的工具：后面还有段就在那一段开始时结束，否则（最新回合进行中）仍在运行。
+    // 没配上结果的工具：后面还有段就在那一段开始时结束（推算），否则（最新回合进行中）仍在运行。
     segments.forEach((segment, index) => {
       if (segment.end !== null || segment.kind !== "tool") return;
       const next = segments.slice(index + 1).find((other) => other.kind !== "tool");
-      if (next) segment.end = Math.max(segment.start, next.start);
+      if (next) { segment.end = Math.max(segment.start, next.start); segment.estimated = true; }
     });
     if (!(latest && running)) {
       const fallbackEnd = (segment) => {
@@ -295,22 +312,67 @@ export function parseAntigravityTrace(steps, { live = null } = {}) {
       delete segment.output;
     }
   }
+  // 子 Agent 关联：子会话按创建时间依次对上同一时间之后最近的子 Agent 工具段。
+  const unassigned = [...children].filter((child) => Number.isFinite(child.createdAt)).sort((a, b) => a.createdAt - b.createdAt);
+  // 以发起调用的时刻为准（工具结果回来时 start 会被改成结果里的开始时间）。
+  for (const turn of turns) {
+    for (const segment of turn.segments) {
+      const calledAt = segment.calledAt;
+      delete segment.calledAt;
+      if (segment.lane !== "agent" || segment.kind !== "tool" || !unassigned.length) continue;
+      const index = unassigned.findIndex((child) => child.createdAt >= calledAt - CHILD_MATCH_SLACK_MS);
+      if (index >= 0) segment.childThreadId = unassigned.splice(index, 1)[0].id;
+    }
+  }
   return { model, contextWindow: null, turns: turns.slice(-MAX_TRACE_TURNS) };
+}
+
+// ---------- 计划 ----------
+
+/**
+ * brain/<id>/task.md 的任务清单（Antigravity 自己维护的结构化步骤）：`- [ ]` 待做、`- [/]` 进行中、`- [x]` 完成。
+ * 没有清单项时返回 null（不虚构步骤）。
+ */
+export function parseTaskChecklist(text, { updatedAt = null } = {}) {
+  const steps = [];
+  for (const line of String(text ?? "").split("\n")) {
+    const match = /^\s*[-*+]\s+\[([ xX/~-])\]\s+(\S.*?)\s*$/.exec(line);
+    if (!match) continue;
+    const mark = match[1];
+    const label = clip(match[2].replace(/<!--.*?-->/g, ""), 200);
+    if (!label) continue;
+    steps.push({ text: label, status: mark === "x" || mark === "X" ? "completed" : mark === " " ? "pending" : "in_progress" });
+    if (steps.length >= MAX_PLAN_STEPS) break;
+  }
+  return steps.length ? { source: "native", updatedAt, steps } : null;
+}
+
+/** transcript 里模型明确写出的 companion-plan 计划快照（与 Codex 同一格式）；用户输入开始新回合。 */
+export function antigravityPlanEvents(steps) {
+  const events = [];
+  for (const step of steps) {
+    const at = stepTime(step);
+    if (!Number.isFinite(at)) continue;
+    if (step.type === "USER_INPUT") { events.push({ type: "turn", at }); continue; }
+    if (step.type !== "PLANNER_RESPONSE" || typeof step.content !== "string" || !step.content.includes("companion-plan")) continue;
+    const plan = planFromMessage({ type: "message", role: "assistant", phase: "commentary", content: [{ type: "output_text", text: step.content }] });
+    if (plan) events.push({ type: "plan", at, ...plan, source: "message" });
+  }
+  return events;
 }
 
 // ---------- 数据源 ----------
 
-async function readTailLines(path, bytes) {
+async function readTailLines(path, bytes, size) {
   let handle;
   try {
-    const info = await stat(path);
-    const length = Math.min(info.size, bytes);
+    const length = Math.min(size, bytes);
     handle = await open(path, "r");
     const buffer = Buffer.alloc(length);
-    await handle.read(buffer, 0, length, info.size - length);
+    await handle.read(buffer, 0, length, size - length);
     const lines = buffer.toString("utf8").split("\n");
-    if (length < info.size) lines.shift();
-    return { lines: lines.filter(Boolean), complete: length >= info.size };
+    if (length < size) lines.shift();
+    return { lines: lines.filter(Boolean), complete: length >= size };
   } catch (error) {
     if (error?.code === "ENOENT" || error?.code === "ENOTDIR") return { lines: [], complete: true };
     throw error;
@@ -319,74 +381,151 @@ async function readTailLines(path, bytes) {
 
 const parseLines = (lines) => lines.flatMap((line) => { try { return [JSON.parse(line)]; } catch { return []; } });
 
-async function fileStamp(path) {
-  try { const info = await stat(path); return `${info.mtimeMs}:${info.size}`; } catch { return "-"; }
-}
-
-const SUMMARY_SQL = `SELECT conversation_id AS id, title, status, source, workspace_uris AS workspaces,
-  last_modified_time AS modifiedAt, hex(raw_summary) AS raw
-  FROM conversation_summaries WHERE nesting_depth = 0 AND parent_conversation_id = ''`;
+// 分页索引：不带 raw_summary；只有本次要读的会话（targets）在同一条查询里带上 raw_summary。
+const INDEX_PAGE = 2000;
+const indexSql = (targets, offset) => `SELECT conversation_id AS id, title, status, source, workspace_uris AS workspaces,
+  last_modified_time AS modifiedAt, parent_conversation_id AS parent, nesting_depth AS depth,
+  CASE WHEN conversation_id IN (${targets.length ? targets.map((id) => `'${id}'`).join(",") : "''"}) THEN hex(raw_summary) END AS raw
+  FROM conversation_summaries ORDER BY last_modified_time DESC LIMIT ${INDEX_PAGE} OFFSET ${offset}`;
 
 const parseTime = (value) => {
   const ms = Date.parse(String(value ?? "").replace(" ", "T"));
   return Number.isFinite(ms) ? ms : null;
 };
 
+const DIGEST_CACHE_LIMIT = 512;
+const TRACE_CACHE_LIMIT = 16;
+const READ_CONCURRENCY = 4;
+const MAX_PLAN_STEPS = 50;
+const LIST_LIMIT_MAX = 500;
+
+async function mapLimit(items, limit, run) {
+  const results = new Array(items.length);
+  let next = 0;
+  await Promise.all(Array.from({ length: Math.min(limit, items.length) }, async () => {
+    while (next < items.length) { const index = next++; results[index] = await run(items[index], index); }
+  }));
+  return results;
+}
+
+function remember(map, key, value, limit) {
+  map.delete(key);
+  map.set(key, value);
+  while (map.size > limit) map.delete(map.keys().next().value);
+  return value;
+}
+
 export class AntigravitySessions {
-  constructor({ dataDir = defaultAntigravityDataDir(), now = Date.now, query = (path, sql) => querySqlite(path, sql) } = {}) {
+  constructor({
+    dataDir = defaultAntigravityDataDir(), now = Date.now, query = (path, sql) => querySqlite(path, sql),
+    statCache = createStatCache({ ttlMs: 0, now }), watchImpl, sweepMs
+  } = {}) {
     this.dataDir = dataDir;
     this.now = now;
     this.query = query;
+    this.statCache = statCache;
+    this.watchOptions = { ...(watchImpl ? { watchImpl } : {}), ...(sweepMs ? { sweepMs } : {}) };
     this.dbPath = join(dataDir, "conversation_summaries.db");
-    this.cache = { stamp: null, rows: new Map() };
+    // 索引（不含 raw_summary）与本库版本下已解码的摘要；库文件身份变化时一起作废。
+    this.index = { stamp: null, rows: new Map() };
+    this.decoded = new Map();
     this.loading = null;
+    this.digests = new Map();
+    this.traces = new Map();
   }
+
+  isValidId(id) { return CONVERSATION_ID.test(id ?? ""); }
 
   transcriptPath(id) {
     return join(this.dataDir, "brain", id, ".system_generated", "logs", "transcript.jsonl");
   }
 
-  async dbStamp() {
-    return `${await fileStamp(this.dbPath)}|${await fileStamp(`${this.dbPath}-wal`)}`;
+  taskPath(id) {
+    return join(this.dataDir, "brain", id, "task.md");
   }
 
-  /** 全部顶层会话（id → 摘要），按库文件指纹缓存；并发调用只查一次。 */
-  async rows() {
-    const stamp = await this.dbStamp();
-    if (stamp === this.cache.stamp) return this.cache.rows;
-    // 库文件还没建（没用过 Antigravity 的会话）：直接当作没有会话，不去起 sqlite3（它找不到文件时退出码是 1，不是 ENOENT）。
-    if (stamp.startsWith("-|")) return new Map();
-    this.loading ??= (async () => {
-      try {
-        const rows = new Map();
-        for (const row of await this.query(this.dbPath, SUMMARY_SQL)) {
+  async #identity(path) {
+    try { return fileIdentity(await this.statCache.stat(path)); } catch { return "x"; }
+  }
+
+  async dbStamp() {
+    return `${await this.#identity(this.dbPath)}|${await this.#identity(`${this.dbPath}-wal`)}`;
+  }
+
+  /**
+   * 载入索引，并保证 targets 里的会话在当前库版本下已解码摘要。库没变且都已解码时零 SQL；
+   * 否则只发一条（分页）查询：全部会话的轻量索引 + targets 的 raw_summary。并发调用合并。
+   */
+  async #load(targets = []) {
+    const wanted = [...new Set(targets.map((id) => String(id).toLowerCase()).filter((id) => CONVERSATION_ID.test(id)))];
+    for (;;) {
+      const stamp = await this.dbStamp();
+      // 库文件还没建（没用过 Antigravity 的会话）：直接当作没有会话，不去起 sqlite3（它找不到文件时退出码是 1，不是 ENOENT）。
+      if (stamp.startsWith("-|")) {
+        this.index = { stamp, rows: new Map() };
+        this.decoded = new Map();
+        return this.index;
+      }
+      const fresh = this.index.stamp === stamp;
+      const missing = fresh ? wanted.filter((id) => this.index.rows.has(id) && !this.decoded.has(id)) : wanted;
+      if (fresh && missing.length === 0) return this.index;
+      if (this.loading) { await this.loading.catch(() => {}); continue; }
+      this.loading = this.#query(stamp, missing, fresh).finally(() => { this.loading = null; });
+      await this.loading;
+      return this.index;
+    }
+  }
+
+  async #query(stamp, targets, keepDecoded) {
+    const rows = new Map();
+    const decoded = keepDecoded ? this.decoded : new Map();
+    try {
+      for (let offset = 0; ; offset += INDEX_PAGE) {
+        const page = await this.query(this.dbPath, indexSql(targets, offset));
+        for (const row of Array.isArray(page) ? page : []) {
           if (!CONVERSATION_ID.test(row?.id ?? "")) continue;
-          let summary = null;
-          try { summary = row.raw ? decodeSummary(Buffer.from(row.raw, "hex")) : null; } catch {}
+          const id = row.id.toLowerCase();
           let workspaces = [];
           try { workspaces = JSON.parse(row.workspaces ?? "[]").filter((value) => typeof value === "string"); } catch {}
-          rows.set(row.id.toLowerCase(), {
-            id: row.id.toLowerCase(),
-            title: row.title || null,
-            runStatus: summary?.status ?? RUN_STATUS_NAMES[row.status] ?? null,
-            cli: /CLI/.test(row.source ?? ""),
-            workspaces,
-            modifiedAt: summary?.modifiedAt ?? parseTime(row.modifiedAt),
-            summary
+          const parent = typeof row.parent === "string" && CONVERSATION_ID.test(row.parent) ? row.parent.toLowerCase() : null;
+          rows.set(id, {
+            id, title: row.title || null, statusName: row.status ?? null, cli: /CLI/.test(row.source ?? ""), workspaces,
+            modifiedAt: parseTime(row.modifiedAt), parent, nested: Boolean(parent) || Number(row.depth) > 0
           });
+          if (row.raw && targets.includes(id)) {
+            let summary = null;
+            try { summary = decodeSummary(Buffer.from(row.raw, "hex")); } catch {}
+            decoded.set(id, summary);
+          }
         }
-        this.cache = { stamp, rows };
-        return rows;
-      } catch (error) {
-        if (error?.code === "ENOENT" && !this.cache.stamp) return this.cache.rows;
-        throw error;
-      } finally { this.loading = null; }
-    })();
-    return this.loading;
+        if (!Array.isArray(page) || page.length < INDEX_PAGE) break;
+      }
+      for (const id of targets) if (rows.has(id) && !decoded.has(id)) decoded.set(id, null);
+      this.index = { stamp, rows };
+      this.decoded = decoded;
+    } catch (error) {
+      if (error?.code === "ENOENT" && !this.index.stamp) return;
+      throw error;
+    }
+  }
+
+  /** 会话索引（id → 轻量行）；兼容旧调用方。 */
+  async rows() {
+    return (await this.#load()).rows;
+  }
+
+  // 行 + 已解码摘要（runStatus / modifiedAt 优先取摘要里的值）。
+  #view(id) {
+    const row = this.index.rows.get(id);
+    if (!row) return null;
+    const summary = this.decoded.get(id) ?? null;
+    return { ...row, summary, runStatus: summary?.status ?? RUN_STATUS_NAMES[row.statusName] ?? null, modifiedAt: summary?.modifiedAt ?? row.modifiedAt };
   }
 
   async row(id) {
-    return (await this.rows()).get(String(id).toLowerCase()) ?? null;
+    const key = String(id).toLowerCase();
+    await this.#load([key]);
+    return this.#view(key);
   }
 
   async canonicalId(id) { return id; }
@@ -394,26 +533,52 @@ export class AntigravitySessions {
 
   /** 会话的工作区（第一个 workspace URI）当作项目 id，Antigravity 页面按它显示项目名。 */
   async projectOf(id) {
-    return (await this.row(id))?.workspaces[0] ?? null;
+    const key = String(id).toLowerCase();
+    return (await this.#load()).rows.get(key)?.workspaces[0] ?? null;
+  }
+
+  #titleOf(view) {
+    const title = view?.summary?.annotations.title || view?.summary?.title || view?.title;
+    return title?.trim() ? title.trim().slice(0, 200) : null;
   }
 
   async titles() {
+    await this.#load();
     const titles = new Map();
-    for (const row of (await this.rows()).values()) {
-      const title = row.summary?.annotations.title || row.summary?.title || row.title;
-      if (title?.trim()) titles.set(row.id, title.trim().slice(0, 200));
+    for (const id of this.index.rows.keys()) {
+      const title = this.#titleOf(this.#view(id));
+      if (title) titles.set(id, title);
     }
     return titles;
   }
 
-  async lastSteps(id, count = 40) {
-    if (!CONVERSATION_ID.test(id ?? "")) return [];
-    return parseLines((await readTailLines(this.transcriptPath(id.toLowerCase()), TRANSCRIPT_TAIL[0])).lines).slice(-count);
+  /**
+   * transcript 的摘要（按文件身份缓存，没变时零读取）：最近的回复、最近一次工具调用、companion-plan 计划状态。
+   */
+  async #digest(id) {
+    const path = this.transcriptPath(id);
+    let info = null;
+    try { info = await this.statCache.stat(path); } catch {}
+    const identity = fileIdentity(info);
+    const cached = this.digests.get(id);
+    if (cached?.identity === identity) return cached;
+    const steps = info ? parseLines((await readTailLines(path, TRANSCRIPT_TAIL[0], info.size)).lines) : [];
+    const lastCall = steps.slice(-8).findLast((step) => step.type === "PLANNER_RESPONSE")?.tool_calls?.at(-1);
+    return remember(this.digests, id, {
+      identity,
+      reply: clip(steps.slice(-40).findLast((step) => step.type === "PLANNER_RESPONSE" && step.content)?.content),
+      activity: lastCall?.name ? describeAntigravityTool(lastCall.name, lastCall.args) : null,
+      plan: applyPlanEvents(createPlanState(), antigravityPlanEvents(steps))
+    }, DIGEST_CACHE_LIMIT);
   }
 
   /** 与 CodexSessions.status 同一套状态：running / asking / idle / stopped / interrupted / stalled / archived / missing。 */
   async status(id) {
     const row = await this.row(id);
+    return this.#status(row);
+  }
+
+  async #status(row) {
     if (!row) return { status: "missing", updatedAt: null, turnAt: null, activity: null, summary: null };
     const summary = row.summary;
     const updatedAt = row.modifiedAt;
@@ -424,15 +589,10 @@ export class AntigravitySessions {
     const taskText = clip(task?.status) ?? clip(task?.name);
     if (RUNNING_STATUS.has(row.runStatus)) {
       const status = Number.isFinite(updatedAt) && this.now() - updatedAt > STALLED_AFTER_MS ? "stalled" : "running";
-      let activity = taskText;
-      if (!activity) {
-        const last = (await this.lastSteps(row.id, 8)).findLast((step) => step.type === "PLANNER_RESPONSE");
-        const call = last?.tool_calls?.at(-1);
-        activity = call ? describeAntigravityTool(call.name, call.args) : "思考中";
-      }
+      const activity = taskText ?? (await this.#digest(row.id)).activity ?? "思考中";
       return { status, updatedAt, turnAt: updatedAt, activity, summary: null };
     }
-    const reply = clip((await this.lastSteps(row.id)).findLast((step) => step.type === "PLANNER_RESPONSE" && step.content)?.content);
+    const reply = (await this.#digest(row.id)).reply;
     const notify = summary?.notify?.at && summary.notify.at >= (summary.userInputAt ?? 0) ? summary.notify : null;
     const text = clip(notify?.text) ?? reply ?? clip(task?.summary);
     const base = { updatedAt, turnAt: updatedAt, activity: null, summary: text };
@@ -442,43 +602,160 @@ export class AntigravitySessions {
     return { ...base, status: "idle" };
   }
 
+  /**
+   * 计划：优先 brain/<id>/task.md 的任务清单（真实结构化步骤），其次 transcript 里明确的 companion-plan 消息；
+   * 都没有时为 null。task_boundary 只是当前阶段，不当成计划。
+   */
+  async plan(id) {
+    const key = String(id).toLowerCase();
+    if (!CONVERSATION_ID.test(key)) return null;
+    const path = this.taskPath(key);
+    let info = null;
+    try { info = await this.statCache.stat(path); } catch {}
+    if (info?.isFile() && info.size <= 256 * 1024) {
+      try {
+        const checklist = parseTaskChecklist(await readFile(path, "utf8"), { updatedAt: Math.round(info.mtimeMs) });
+        if (checklist) return checklist;
+      } catch {}
+    }
+    const planned = currentPlan((await this.#digest(key)).plan);
+    return planned ? { ...planned, source: "message" } : null;
+  }
+
+  async #children(id) {
+    const children = [...this.index.rows.values()].filter((row) => row.parent === id).map((row) => row.id);
+    if (!children.length) return [];
+    await this.#load(children);
+    return children.map((child) => ({ id: child, createdAt: this.decoded.get(child)?.createdAt ?? null }));
+  }
+
   async trace(id) {
     const row = await this.row(id);
     if (!row) return { model: null, contextWindow: null, turns: [], updatedAt: null };
     const path = this.transcriptPath(row.id);
+    const state = await this.#status(row);
+    const children = await this.#children(row.id);
+    const key = `${this.index.stamp}#${await this.#identity(path)}#${state.status}`;
+    const cached = this.traces.get(row.id);
+    if (cached?.key === key) return structuredClone(cached.trace);
     let steps = [];
-    for (const bytes of TRANSCRIPT_TAIL) {
-      const { lines, complete } = await readTailLines(path, bytes);
+    let info = null;
+    try { info = await this.statCache.stat(path); } catch {}
+    for (const bytes of info ? TRANSCRIPT_TAIL : []) {
+      const { lines, complete } = await readTailLines(path, bytes, info.size);
       steps = parseLines(lines);
       if (complete || steps.filter((step) => step.type === "USER_INPUT").length >= MAX_TRACE_TURNS) break;
     }
-    const state = await this.status(row.id);
     const running = ["running", "stalled"].includes(state.status) || Boolean(row.summary?.waiting.length && RUNNING_STATUS.has(row.runStatus));
-    const trace = parseAntigravityTrace(steps, {
+    const trace = { ...parseAntigravityTrace(steps, {
+      children,
       live: { running: running && state.status !== "stalled", waiting: Boolean(row.summary?.waiting.length), activity: state.activity, status: state.status, updatedAt: row.modifiedAt }
-    });
-    return { ...trace, updatedAt: row.modifiedAt };
+    }), updatedAt: row.modifiedAt };
+    remember(this.traces, row.id, { key, trace }, TRACE_CACHE_LIMIT);
+    return structuredClone(trace);
   }
 
-  // Antigravity 的任务进度（task_boundary）没有分步列表，不画计划区。
-  async plan() { return null; }
-
   async stamp(id) {
-    return `${await this.dbStamp()}#${CONVERSATION_ID.test(id ?? "") ? await fileStamp(this.transcriptPath(id.toLowerCase())) : "-"}`;
+    const key = String(id ?? "").toLowerCase();
+    if (!CONVERSATION_ID.test(key)) return `${await this.dbStamp()}#-`;
+    return `${await this.dbStamp()}#${await this.#identity(this.transcriptPath(key))}#${await this.#identity(this.taskPath(key))}`;
   }
 
   async fingerprint(ids) {
-    return [await this.dbStamp(), ...await Promise.all(ids.map((id) => (CONVERSATION_ID.test(id ?? "") ? fileStamp(this.transcriptPath(id.toLowerCase())) : "-")))].join("|");
+    const parts = await Promise.all(ids.map((id) => {
+      const key = String(id ?? "").toLowerCase();
+      return CONVERSATION_ID.test(key) ? Promise.all([this.#identity(this.transcriptPath(key)), this.#identity(this.taskPath(key))]).then((pair) => pair.join("+")) : "-";
+    }));
+    return [await this.dbStamp(), ...parts].join("|");
+  }
+
+  /**
+   * 一次读多个会话（SessionSource v2）：一条查询带回这些会话的摘要，transcript 按文件身份缓存；并发上限 4。
+   * 条目为 `{ canonical, aliases, status, plan, projectId, title }`，单个会话失败时为 `{ error }`。
+   */
+  async readMany(ids, { includePlan = true, signal } = {}) {
+    await this.#load(ids);
+    const results = await mapLimit(ids, READ_CONCURRENCY, async (id) => {
+      signal?.throwIfAborted();
+      try {
+        const view = this.#view(String(id).toLowerCase());
+        const [status, plan] = await Promise.all([this.#status(view), includePlan ? this.plan(id).catch(() => null) : null]);
+        return [id, { canonical: id, aliases: [], status, plan, projectId: view?.workspaces[0] ?? null, title: this.#titleOf(view) }];
+      } catch (error) {
+        return [id, { error: { code: typeof error?.code === "string" ? error.code : "SOURCE_UNAVAILABLE", retryable: error?.retryable !== false } }];
+      }
+    });
+    return new Map(results);
+  }
+
+  /**
+   * 会话分页（SessionSource v2）：Hub 里的顶层会话（不含 CLI、子会话），最近修改在前；archived 只列 Hub 已归档的。
+   */
+  async list({ cursor = null, limit = 50, archived = false, signal } = {}) {
+    const size = Math.min(Math.max(1, Number(limit) || 50), LIST_LIMIT_MAX);
+    const offset = cursor === null ? 0 : Number.parseInt(String(cursor), 10);
+    if (!Number.isSafeInteger(offset) || offset < 0) throw Object.assign(new Error("cursor 无效"), { code: "INVALID_ARGUMENT" });
+    await this.#load();
+    const all = [...this.index.rows.values()].filter((row) => !row.cli && !row.nested);
+    const page = all.slice(offset, offset + size).map((row) => row.id);
+    await this.#load(page);
+    signal?.throwIfAborted();
+    const sessions = page.map((id) => this.#view(id))
+      .filter((view) => Boolean(view?.summary?.annotations.archived) === archived)
+      .map((view) => ({ threadId: view.id, title: this.#titleOf(view), archived: Boolean(view.summary?.annotations.archived) }));
+    return { sessions, nextCursor: offset + size < all.length ? String(offset + size) : null };
+  }
+
+  /**
+   * 订阅会话变化（SessionSource v2）：摘要库（含 -wal）与各会话的 transcript / task.md 按目录监听 + 低频兜底；
+   * 回调 onDirty({ ids })，库变化时 ids 为 null（全部）。空闲零读取、零 SQL。
+   */
+  subscribe(ids, onDirty) {
+    const shared = new Set([this.dbPath, `${this.dbPath}-wal`]);
+    let byPath = new Map();
+    let disposed = false;
+    const watcher = watchFiles({
+      paths: [...shared], statCache: this.statCache, ...this.watchOptions,
+      onDirty: (paths) => {
+        if (disposed) return;
+        let all = false;
+        const affected = new Set();
+        for (const path of paths) {
+          if (shared.has(path)) all = true;
+          const id = byPath.get(path);
+          if (id) affected.add(id);
+        }
+        onDirty({ ids: all ? null : [...affected] });
+      }
+    });
+    const update = (next) => {
+      byPath = new Map();
+      for (const id of next) {
+        const key = String(id ?? "").toLowerCase();
+        if (!CONVERSATION_ID.test(key)) continue;
+        byPath.set(this.transcriptPath(key), id);
+        byPath.set(this.taskPath(key), id);
+      }
+      watcher.update([...shared, ...byPath.keys()]);
+    };
+    update(ids);
+    return { update, dispose() { disposed = true; watcher.dispose(); } };
   }
 
   // ---------- 新会话自动加入（createSessionWatcher 用） ----------
 
+  async #recentRows() {
+    const since = this.now() - 2 * DAY_MS;
+    await this.#load();
+    // 先按索引里的修改时间粗筛（新建的会话一定是最近修改的），再只解码这些会话的摘要取创建时间。
+    const candidates = [...this.index.rows.values()].filter((row) => !row.cli && !row.nested && (row.modifiedAt ?? 0) >= since).map((row) => row.id);
+    await this.#load(candidates);
+    return candidates.map((id) => this.#view(id)).filter((view) => view && (view.summary?.createdAt ?? view.modifiedAt ?? 0) >= since);
+  }
+
   /** 最近两天新建、在 Hub 里新开的顶层会话；返回会话 id（看板的 watcher 把它当作「路径」去重）。 */
   async recentRollouts() {
-    const since = this.now() - 2 * DAY_MS;
-    return [...(await this.rows()).values()]
-      .filter((row) => !row.cli && (row.summary?.createdAt ?? row.modifiedAt ?? 0) >= since)
-      .map((row) => row.id);
+    return (await this.#recentRows()).map((row) => row.id);
   }
 
   async sessionMeta(id) {
@@ -490,12 +767,10 @@ export class AntigravitySessions {
   createdAt(meta) { return Number.isFinite(meta?.createdAt) ? meta.createdAt : null; }
 
   /**
-   * 统一新会话发现接口：返回最近两天在 Hub 里新开的顶层用户会话（排除 CLI）。
+   * 统一新会话发现接口：返回最近两天在 Hub 里新开的顶层用户会话（排除 CLI、子会话）。
    */
   async listRecentUserSessions({ skipKeys = null, baselineOnly = false } = {}) {
-    const since = this.now() - 2 * DAY_MS;
-    const rows = [...(await this.rows()).values()]
-      .filter((row) => !row.cli && (row.summary?.createdAt ?? row.modifiedAt ?? 0) >= since);
+    const rows = await this.#recentRows();
     if (baselineOnly) {
       return rows.map((row) => ({ key: row.id, known: true, ready: true, id: row.id, createdAt: null }));
     }

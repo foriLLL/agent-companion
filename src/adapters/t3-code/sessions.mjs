@@ -1,15 +1,21 @@
 import { createHash } from "node:crypto";
-import { stat } from "node:fs/promises";
+import { readFile } from "node:fs/promises";
 import { homedir } from "node:os";
-import { basename, isAbsolute, join } from "node:path";
+import { basename, dirname, isAbsolute, join } from "node:path";
 import { isSafeSessionId } from "../../core/host-contract.mjs";
 import { querySqlite } from "../../sqlite.mjs";
+import { createStatCache, fileIdentity, watchFiles } from "../shared/sessions/file-watch.mjs";
 import { STALLED_AFTER_MS, endsWithQuestion, firstLine } from "../shared/sessions/text.mjs";
 
 export { querySqlite };
 
 // 只读 T3 Code 本机 SQLite（~/.t3/userdata/statev2.sqlite），实现统一 SessionSource 契约。
 // 绝不读取 ~/.t3/userdata/secrets/，绝不写入数据库。
+//
+// 环境：本机库只含本机环境（~/.t3/userdata/environment-id）的线程。看板引用可以是本机线程 id，
+// 也可以是 T3 侧栏的复合键 `${environmentId}:${threadId}`：本机环境的复合键归一到线程 id；
+// 其它（远端）环境在没有接入远端数据源时一律返回不可用原因（REMOTE_ENVIRONMENT_UNAVAILABLE），
+// 绝不退回去读本机同名线程。
 
 const MAX_TRACE_TURNS = 6;
 const MAX_TURN_NOTES = 20;
@@ -50,13 +56,13 @@ function isMissingSchemaError(error) {
   return /no such table|no such column/i.test(String(error?.stderr ?? error?.message ?? error));
 }
 
-async function fileStamp(filePath) {
-  try {
-    const info = await stat(filePath);
-    return `${info.mtimeMs}:${info.size}`;
-  } catch {
-    return "-";
-  }
+// 环境 id：T3 本机环境是 UUID；`thread:` 是 T3 自己线程 id 的命名空间前缀，不是环境。
+const ENVIRONMENT_ID = /^[A-Za-z0-9][A-Za-z0-9_-]{2,63}$/;
+const READ_CONCURRENCY = 4;
+const LIST_LIMIT_MAX = 500;
+
+function remoteUnavailable(environmentId) {
+  return { code: "REMOTE_ENVIRONMENT_UNAVAILABLE", retryable: false, environmentId };
 }
 
 const clip = (text, limit = 120) => firstLine(typeof text === "string" ? text : "", limit);
@@ -443,12 +449,22 @@ export class T3CodeSessions {
     dbPath,
     env = process.env,
     now = Date.now,
-    query = (path, sql) => querySqlite(path, sql)
+    query = (path, sql) => querySqlite(path, sql),
+    localEnvironmentIds = [],
+    statCache = createStatCache({ ttlMs: 0, now }),
+    watchImpl,
+    sweepMs
   } = {}) {
-    this.dataDir = dataDir ?? defaultT3CodeDataDir({ env, home });
+    // 只给了库路径时，本机环境 id 等旁路文件也在库所在目录（不回落到真实用户目录）。
+    this.dataDir = dataDir ?? (dbPath ? dirname(dbPath) : defaultT3CodeDataDir({ env, home }));
     this.dbPath = dbPath ?? join(this.dataDir, "statev2.sqlite");
+    this.environmentPath = join(this.dataDir, "environment-id");
     this.now = now;
     this.query = query;
+    this.statCache = statCache;
+    this.watchOptions = { ...(watchImpl ? { watchImpl } : {}), ...(sweepMs ? { sweepMs } : {}) };
+    this.configuredEnvironments = new Set(localEnvironmentIds.filter((value) => typeof value === "string" && value));
+    this.environment = { identity: null, ids: new Set(this.configuredEnvironments), primary: null };
     this.cache = { stamp: null, threads: new Map(), projects: new Map(), projectsByRoot: new Map() };
     this.statusCache = { stamp: null, entries: new Map() };
     this.planCache = { stamp: null, entries: new Map() };
@@ -464,10 +480,50 @@ export class T3CodeSessions {
   }
 
   async dbStamp() {
-    this.stampInflight ??= Promise.all([fileStamp(this.dbPath), fileStamp(`${this.dbPath}-wal`)])
+    const identity = async (path) => { try { return fileIdentity(await this.statCache.stat(path)); } catch { return "x"; } };
+    this.stampInflight ??= Promise.all([identity(this.dbPath), identity(`${this.dbPath}-wal`)])
       .then(([db, wal]) => `${db}|${wal}`)
       .finally(() => { this.stampInflight = null; });
     return this.stampInflight;
+  }
+
+  /** 本机环境 id（~/.t3/userdata/environment-id，按文件身份缓存）加上显式配置的本机环境。 */
+  async localEnvironments() {
+    let info = null;
+    try { info = await this.statCache.stat(this.environmentPath); } catch {}
+    const identity = fileIdentity(info);
+    if (identity === this.environment.identity) return this.environment;
+    let primary = null;
+    if (info?.isFile() && info.size <= 256) {
+      try {
+        const value = (await readFile(this.environmentPath, "utf8")).trim();
+        if (ENVIRONMENT_ID.test(value)) primary = value;
+      } catch {}
+    }
+    this.environment = { identity, primary, ids: new Set([...this.configuredEnvironments, ...(primary ? [primary] : [])]) };
+    return this.environment;
+  }
+
+  /**
+   * 看板引用 → `{ threadId, environmentId, remote }`：本机线程 id 原样；本机环境的复合键归一为线程 id；
+   * 其它环境的复合键标记 remote（不可用，绝不读本机同名线程）。
+   */
+  async resolveRef(id) {
+    if (!this.isValidId(id)) return null;
+    const environment = await this.localEnvironments();
+    const colon = id.indexOf(":");
+    // 不含 `:` 的只可能是本机线程 id：不必载入索引（指纹等热路径零 SQL）。
+    if (colon < 0) return { threadId: id, environmentId: environment.primary, remote: false };
+    const { threads } = await this.loadIndex();
+    if (threads.has(id)) return { threadId: id, environmentId: environment.primary, remote: false };
+    if (colon > 0) {
+      const environmentId = id.slice(0, colon);
+      const threadId = id.slice(colon + 1);
+      if (environmentId !== "thread" && ENVIRONMENT_ID.test(environmentId) && this.isValidId(threadId)) {
+        return environment.ids.has(environmentId) ? { threadId, environmentId, remote: false } : { threadId, environmentId, remote: true };
+      }
+    }
+    return { threadId: id, environmentId: environment.primary, remote: false };
   }
 
   async safeQuery(sql, knownStamp = null) {
@@ -552,11 +608,15 @@ export class T3CodeSessions {
   }
 
   async canonicalId(id) {
-    return id;
+    const ref = await this.resolveRef(id);
+    return ref && !ref.remote ? ref.threadId : id;
   }
 
-  async aliases() {
-    return [];
+  /** 本机线程的另一种写法（侧栏复合键 `${本机环境}:${线程}`），看板两种都认。 */
+  async aliases(id) {
+    const ref = await this.resolveRef(id);
+    if (!ref || ref.remote || !ref.environmentId) return [];
+    return [...new Set([ref.threadId, `${ref.environmentId}:${ref.threadId}`])].filter((alias) => alias !== id);
   }
 
   async titles() {
@@ -570,8 +630,10 @@ export class T3CodeSessions {
   }
 
   async projectOf(id) {
+    const ref = await this.resolveRef(id);
+    if (!ref || ref.remote) return null;
     const { threads, projects } = await this.loadIndex();
-    const thread = this.isValidId(id) ? threads.get(id) : null;
+    const thread = threads.get(ref.threadId);
     if (!thread?.projectId) return null;
     const project = projects.get(thread.projectId);
     return project?.workspaceRoot || thread.projectId;
@@ -797,8 +859,10 @@ export class T3CodeSessions {
     });
   }
 
-  async plan(id) {
-    if (!this.isValidId(id)) return null;
+  async plan(rawId) {
+    const ref = await this.resolveRef(rawId);
+    if (!ref || ref.remote) return null;
+    const id = ref.threadId;
     const index = await this.loadIndex();
     const thread = index.threads.get(id);
     if (!thread || thread.deleted) return null;
@@ -808,10 +872,11 @@ export class T3CodeSessions {
     return this.enqueuePlanBatch(index.stamp, id);
   }
 
-  async status(id) {
-    if (!this.isValidId(id)) {
-      return { status: "missing", updatedAt: null, turnAt: null, activity: null, summary: null };
-    }
+  async status(rawId) {
+    const ref = await this.resolveRef(rawId);
+    if (!ref) return { status: "missing", updatedAt: null, turnAt: null, activity: null, summary: null };
+    if (ref.remote) return { status: "missing", updatedAt: null, turnAt: null, activity: null, summary: null, degraded: remoteUnavailable(ref.environmentId) };
+    const id = ref.threadId;
     const index = await this.loadIndex();
     const thread = index.threads.get(id);
     if (!thread || thread.deleted) {
@@ -827,10 +892,12 @@ export class T3CodeSessions {
     return this.enqueueStatusBatch(index.stamp, thread);
   }
 
-  async trace(id) {
-    if (!this.isValidId(id)) {
-      return { model: null, contextWindow: null, turns: [], updatedAt: null };
+  async trace(rawId) {
+    const ref = await this.resolveRef(rawId);
+    if (!ref || ref.remote) {
+      return { model: null, contextWindow: null, turns: [], updatedAt: null, ...(ref?.remote ? { unavailable: remoteUnavailable(ref.environmentId) } : {}) };
     }
+    const id = ref.threadId;
     const index = await this.loadIndex();
     const thread = index.threads.get(id);
     if (!thread || thread.deleted) {
@@ -1012,10 +1079,11 @@ export class T3CodeSessions {
     return this.fingerprint([id]);
   }
 
-  async fingerprint(ids = []) {
+  async fingerprint(rawIds = []) {
     const dbStamp = await this.dbStamp();
     if (dbStamp.startsWith("-|")) return dbStamp;
-    const validIds = [...new Set((Array.isArray(ids) ? ids : []).filter((id) => this.isValidId(id)))].sort();
+    const refs = await Promise.all((Array.isArray(rawIds) ? rawIds : []).map((id) => this.resolveRef(id)));
+    const validIds = [...new Set(refs.filter((ref) => ref && !ref.remote).map((ref) => ref.threadId))].sort();
     if (!validIds.length) return "empty";
 
     const idsKey = validIds.join("\u0000");
@@ -1030,10 +1098,9 @@ export class T3CodeSessions {
       WHERE thread_id IN (${inList})
       UNION ALL
       SELECT 'r' AS src, thread_id,
-        CAST(COUNT(*) AS TEXT) || '|' || COALESCE(MAX(ordinal), 0) || '|' || COALESCE(MAX(completed_at), '') || '|' || COALESCE(MAX(requested_at), '') || '|' || COALESCE(GROUP_CONCAT(status, ','), '') AS sig
+        COALESCE(run_id, '') || '|' || COALESCE(ordinal, '') || '|' || COALESCE(status, '') || '|' || COALESCE(requested_at, '') || '|' || COALESCE(completed_at, '') AS sig
       FROM orchestration_v2_projection_runs
       WHERE thread_id IN (${inList})
-      GROUP BY thread_id
       UNION ALL
       SELECT 'i' AS src, thread_id,
         CAST(COUNT(*) AS TEXT) || '|' || COALESCE(MAX(ordinal), 0) || '|' || COALESCE(MAX(updated_at), '') || '|' ||
@@ -1049,10 +1116,9 @@ export class T3CodeSessions {
       WHERE thread_id IN (${inList})
       UNION ALL
       SELECT 's' AS src, thread_id,
-        CAST(COUNT(*) AS TEXT) || '|' || COALESCE(MAX(updated_at), '') || '|' || COALESCE(GROUP_CONCAT(status, ','), '') AS sig
+        COALESCE(subagent_id, '') || '|' || COALESCE(status, '') || '|' || COALESCE(updated_at, '') || '|' || COALESCE(child_thread_id, '') AS sig
       FROM orchestration_v2_projection_subagents
       WHERE thread_id IN (${inList})
-      GROUP BY thread_id
     ) ORDER BY src, thread_id, sig`;
 
     let rows;
@@ -1070,17 +1136,16 @@ export class T3CodeSessions {
             WHERE thread_id IN (${inList})
             UNION ALL
             SELECT 'r' AS src, thread_id,
-              CAST(COUNT(*) AS TEXT) || '|' || COALESCE(MAX(ordinal), 0) || '|' || COALESCE(MAX(completed_at), '') || '|' || COALESCE(MAX(requested_at), '') || '|' || COALESCE(GROUP_CONCAT(status, ','), '') AS sig
+              COALESCE(run_id, '') || '|' || COALESCE(ordinal, '') || '|' || COALESCE(status, '') || '|' || COALESCE(requested_at, '') || '|' || COALESCE(completed_at, '') AS sig
             FROM orchestration_v2_projection_runs
             WHERE thread_id IN (${inList})
-            GROUP BY thread_id
             UNION ALL
             SELECT 'i' AS src, thread_id,
               CAST(COUNT(*) AS TEXT) || '|' || COALESCE(MAX(ordinal), 0) || '|' || COALESCE(MAX(updated_at), '') AS sig
             FROM orchestration_v2_projection_turn_items
             WHERE thread_id IN (${inList})
             GROUP BY thread_id
-          ) ORDER BY src, thread_id`,
+          ) ORDER BY src, thread_id, sig`,
           dbStamp
         );
       } else if (error?.code === "ENOENT") {
@@ -1090,7 +1155,8 @@ export class T3CodeSessions {
       }
     }
 
-    // 对规范化后的实际内容计算摘要（计划逐行带完整内容），等长的计划内容修改也会改变指纹。
+    // 对排序后的实际内容计算摘要：runs / subagents 逐行（不用顺序不定的 GROUP_CONCAT），计划逐行带完整内容，
+    // 等长的计划内容修改、同样状态集合的不同排列都会改变指纹。
     const value = createHash("sha256").update(rows.map((row) => `${row.src}:${row.thread_id}:${row.sig}`).join("\n")).digest("hex").slice(0, 32);
     if (this.fingerprintCache.size >= MAX_FINGERPRINT_CACHE) {
       const oldest = this.fingerprintCache.keys().next().value;
@@ -1098,5 +1164,60 @@ export class T3CodeSessions {
     }
     this.fingerprintCache.set(idsKey, { dbStamp, value });
     return value;
+  }
+
+  /**
+   * 一次读多个会话（SessionSource v2）：状态与计划沿用按库版本合并的批量查询（同一轮只发一次 SQL）。
+   * 条目为 `{ canonical, aliases, status, plan, projectId, title, environmentId }`；远端环境的会话带不可用原因。
+   */
+  async readMany(ids, { includePlan = true, signal } = {}) {
+    const { threads } = await this.loadIndex();
+    const results = await Promise.all(ids.map(async (id) => {
+      signal?.throwIfAborted();
+      try {
+        const ref = await this.resolveRef(id);
+        const [status, plan, aliases, projectId] = await Promise.all([
+          this.status(id), includePlan ? this.plan(id).catch(() => null) : null, this.aliases(id), this.projectOf(id)
+        ]);
+        const thread = ref && !ref.remote ? threads.get(ref.threadId) : null;
+        return [id, {
+          canonical: ref && !ref.remote ? ref.threadId : id, aliases, status, plan, projectId,
+          title: thread && !thread.deleted ? thread.title : null, environmentId: ref?.environmentId ?? null
+        }];
+      } catch (error) {
+        return [id, { error: { code: typeof error?.code === "string" ? error.code : "SOURCE_UNAVAILABLE", retryable: error?.retryable !== false } }];
+      }
+    }));
+    return new Map(results);
+  }
+
+  /**
+   * 会话分页（SessionSource v2）：本机用户会话（不含已删除、子 Agent、旁聊、工作流步骤、委派子任务），最近更新在前。
+   */
+  async list({ cursor = null, limit = 50, archived = false, signal } = {}) {
+    const size = Math.min(Math.max(1, Number(limit) || 50), LIST_LIMIT_MAX);
+    const offset = cursor === null ? 0 : Number.parseInt(String(cursor), 10);
+    if (!Number.isSafeInteger(offset) || offset < 0) throw Object.assign(new Error("cursor 无效"), { code: "INVALID_ARGUMENT" });
+    const { threads } = await this.loadIndex();
+    signal?.throwIfAborted();
+    const all = [...threads.values()]
+      .filter((thread) => !thread.deleted && thread.archived === archived && thread.relationshipToParent !== "subagent"
+        && !thread.sideChat && !thread.workflowStep && !thread.delegatedFrom)
+      .sort((a, b) => (b.updatedAt ?? b.createdAt ?? 0) - (a.updatedAt ?? a.createdAt ?? 0));
+    const sessions = all.slice(offset, offset + size).map((thread) => ({ threadId: thread.id, title: thread.title, archived: thread.archived }));
+    return { sessions, nextCursor: offset + size < all.length ? String(offset + size) : null };
+  }
+
+  /**
+   * 订阅会话变化（SessionSource v2）：库文件与 WAL（以及本机环境 id）按目录监听 + 低频兜底，变化时回调 onDirty({ ids: null })。
+   * 库没变时零 SQL、零子进程。
+   */
+  subscribe(_ids, onDirty) {
+    let disposed = false;
+    const watcher = watchFiles({
+      paths: [this.dbPath, `${this.dbPath}-wal`, this.environmentPath], statCache: this.statCache, ...this.watchOptions,
+      onDirty: () => { if (!disposed) onDirty({ ids: null }); }
+    });
+    return { update() {}, dispose() { disposed = true; watcher.dispose(); } };
   }
 }

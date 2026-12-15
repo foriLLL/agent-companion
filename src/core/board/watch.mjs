@@ -6,8 +6,10 @@ import { basename, dirname } from "node:path";
  * 每个宿主唯一的看板变化中心（BoardWatchHub）。只在有人等待时工作，CLI 这类一次性调用零开销：
  * - 看板目录 fs.watch（按文件名过滤，兼容原子 rename），事件 30ms 合并后复核：
  *   即使 mtime / size 看起来没变也重新读 revision；
- * - 1.5 秒一次轻量 stat 兜底（事件丢失、网络盘、休眠恢复）；
- * - 有人等待时按 sessionPollMs 轮询会话数据源的变化指纹（由控制面提供）；
+ * - 1.5 秒一次轻量 stat 兜底（事件丢失、网络盘、休眠恢复）：身份戳没变时不读看板内容；
+ * - 会话变化：数据源支持订阅（subscribeSessions，事件驱动 + 低频兜底）时只在事件到来时复核指纹，
+ *   不支持时才按 sessionPollMs 轮询变化指纹（由控制面提供）；
+ * - 最后一个等待者离开后监听再保留 lingerMs：页面拿到新视图立刻重新订阅，订阅与缓存不必反复重建；
  * - 本进程内的写入直接 bump。
  *
  * 首次订阅无盲区：等待者带上自己读视图时记下的基线（看板文件身份戳 / revision / 会话指纹），
@@ -18,12 +20,14 @@ import { basename, dirname } from "node:path";
 export function createBoardWatchHub({
   store,
   readSessionsStamp = async () => "",
+  subscribeSessions = null,
   watchImpl = fsWatch,
   setTimer = setTimeout,
   clearTimer = clearTimeout,
   debounceMs = 30,
   statIntervalMs = 1500,
   sessionPollMs = 400,
+  lingerMs = 0,
   now = Date.now,
   logger = console
 }) {
@@ -37,6 +41,10 @@ export function createBoardWatchHub({
   let debounce = null;
   let statTimer = null;
   let sessionTimer = null;
+  let lingerTimer = null;
+  let subscription = null;
+  let sessionIds = [];
+  let running = false;
   let boardStamp = null;
   let boardRevision = null;
   let sessionStamp = null;
@@ -61,8 +69,10 @@ export function createBoardWatchHub({
     }
   }
 
-  async function readBoardMarks() {
+  // 定时兜底（stat）只在身份戳变化时才读内容；目录事件、基线复核总是重新读 revision（mtime 粒度可能太粗）。
+  async function readBoardMarks(reason) {
     const stamp = await store.stamp();
+    if (reason === "stat" && stamp === boardStamp) return { stamp, revision: boardRevision };
     let revision = boardRevision;
     try { revision = (await store.read()).revision; } catch { revision = null; }
     return { stamp, revision };
@@ -72,7 +82,7 @@ export function createBoardWatchHub({
   // 复核进行中又被要求复核时，结束后再跑一轮，保证有一次读取发生在请求之后。
   function checkBoard(reason) {
     if (checking) { recheck = true; return checking; }
-    checking = readBoardMarks().then((marks) => {
+    checking = readBoardMarks(reason).then((marks) => {
       const changed = boardStamp !== null && (marks.stamp !== boardStamp || marks.revision !== boardRevision);
       boardStamp = marks.stamp;
       boardRevision = marks.revision;
@@ -98,18 +108,25 @@ export function createBoardWatchHub({
   }
 
   function scheduleStat() {
-    if (disposed || waiters.size === 0) return;
+    if (disposed || !running) return;
     statTimer = setTimer(() => { statTimer = null; void checkBoard("stat").finally(scheduleStat); }, statIntervalMs);
     statTimer?.unref?.();
   }
 
   function scheduleSessions() {
-    if (disposed || waiters.size === 0) return;
+    if (disposed || !running || subscription) return;
     sessionTimer = setTimer(() => { sessionTimer = null; void checkSessions().finally(scheduleSessions); }, sessionPollMs);
     sessionTimer?.unref?.();
   }
 
   function start() {
+    clearTimer(lingerTimer);
+    lingerTimer = null;
+    if (running) return;
+    running = true;
+    if (typeof subscribeSessions === "function") {
+      try { subscription = subscribeSessions(sessionIds, () => { if (running) void checkSessions(); }); } catch { subscription = null; }
+    }
     try {
       watcher = watchImpl(dirname(store.paths.board), { persistent: false }, (_event, filename) => {
         if (filename && !names.has(String(filename))) return;
@@ -126,11 +143,25 @@ export function createBoardWatchHub({
   }
 
   function stop() {
+    running = false;
+    clearTimer(lingerTimer);
+    lingerTimer = null;
+    subscription?.dispose?.();
+    subscription = null;
     watcher?.close();
     watcher = null;
     for (const timer of [debounce, statTimer, sessionTimer]) clearTimer(timer);
     debounce = statTimer = sessionTimer = null;
     boardStamp = boardRevision = sessionStamp = null;
+  }
+
+  // 最后一个等待者离开：保留监听一小段时间，期间有新等待者就接着用。
+  function release() {
+    if (disposed || waiters.size > 0 || !running) return;
+    if (lingerMs <= 0) { stop(); return; }
+    clearTimer(lingerTimer);
+    lingerTimer = setTimer(() => { lingerTimer = null; if (waiters.size === 0) stop(); }, lingerMs);
+    lingerTimer?.unref?.();
   }
 
   /**
@@ -154,12 +185,12 @@ export function createBoardWatchHub({
         clearTimer(timer);
         signal?.removeEventListener("abort", onAbort);
         waiters.delete(waiter);
-        if (waiters.size === 0) stop();
+        if (waiters.size === 0) release();
       }
       signal?.addEventListener("abort", onAbort, { once: true });
-      const first = waiters.size === 0;
+      const first = !running;
       waiters.add(waiter);
-      if (first) start();
+      start();
       // 监听已建立：立即复核一次（看板与会话），覆盖「读视图之后、监听建立之前」的变化。
       void checkBoard(first ? "baseline" : "recheck");
       void checkSessions();
@@ -222,6 +253,14 @@ export function createBoardWatchHub({
     epochAt,
     get viewSeq() { return viewSeq; },
     get waiting() { return waiters.size; },
+    get listening() { return running; },
+    /** 控制面看板上的会话变了：订阅跟着换（数据源订阅支持 update 时原地更新）。 */
+    setSessionIds(ids) {
+      const next = [...ids];
+      if (next.length === sessionIds.length && next.every((id, index) => id === sessionIds[index])) return;
+      sessionIds = next;
+      if (subscription?.update) void Promise.resolve(subscription.update(sessionIds)).catch(() => {});
+    },
     /** 本进程内的看板写入：立即唤醒等待者，并把基线更新到写入后的文件。 */
     bump(reason = "local") {
       boardStamp = null;

@@ -40,8 +40,9 @@ export const antigravityDescriptor = validateHostDescriptor({
   capabilities: {
     sessions: true,
     sessionTrace: true,
-    // 摘要库里没有可信的结构化计划步骤（task_boundary 只是当前阶段），不声明计划能力。
-    sessionPlan: false,
+    // 计划只认可信的结构化步骤：brain/<id>/task.md 任务清单，或模型明确写出的 companion-plan 消息；
+    // task_boundary 只是当前阶段，不当成计划，没有真实步骤时为 null。
+    sessionPlan: true,
     sessionDiscovery: true,
     mediaIntercept: true,
     mediaRpc: true,

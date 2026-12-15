@@ -5,6 +5,7 @@ import { promisify } from "node:util";
 import zlib from "node:zlib";
 import { querySqlite } from "../../sqlite.mjs";
 import { applyPlanEvents, createPlanState, currentPlan, parsePlanEvents, planFromMessage } from "../../codex-plan.mjs";
+import { createStatCache, fileIdentity, watchFiles } from "../shared/sessions/file-watch.mjs";
 import { STALLED_AFTER_MS, endsWithQuestion, firstLine } from "../shared/sessions/text.mjs";
 
 // 旧调用方（src/codex-sessions.mjs 兼容入口、测试）仍从这里取这几个共享辅助。
@@ -34,7 +35,6 @@ const USER_STOP_REASONS = new Set(["interrupted", "replaced"]);
 export const abortStatus = (payload) => (USER_STOP_REASONS.has(payload?.reason) ? "stopped" : "interrupted");
 // 计划快照可能远在尾部窗口之前（一步就能写出几 MB 输出）：首次按 2MB → 16MB 往前找到回合开头，之后只读新增部分。
 const PLAN_WINDOWS = [2 * 1024 * 1024, 16 * 1024 * 1024];
-const PLAN_CACHE_LIMIT = 64;
 const MAX_TURN_NOTES = 20;
 // session_meta 第一行带完整的 base_instructions，一般几十 KB；超过这个长度仍没有换行就当作读不出来。
 const META_LINE_LIMIT = 4 * 1024 * 1024;
@@ -148,56 +148,61 @@ export function describeTool(name, input) {
 }
 
 /**
- * 解析 rollout 尾部文本，返回最后一个回合生命周期事件。首行可能被截断，解析失败的行直接跳过。
+ * 回合生命周期的增量归约器（status 用）：createLifecycleState() → applyLifecycleText(state, 新增的完整行)…
+ * → finishLifecycle(state, { inTurn })。同一份状态可以随文件追加不断喂入新行，结果与一次读完整段尾部完全一致，
+ * 数据源因此只需按文件 identity + offset 读新增字节。首行可能被截断，解析失败的行直接跳过。
+ *
  * 回合以问句结束，或回合中有尚未得到回答的 request_user_input 调用时，状态为 asking。
  * 异步提问不阻塞回合：Codex 问完可能再补一句再结束回合，问题卡仍挂着等回答，所以回合结束后照样算 asking。
  * activity：进行中时最近的动作；summary：回合结束时的回复摘要（提问时是问题本身）。
  */
-// inTurn：调用方确认这段文字只是文件尾部窗口。窗口里有回合内条目却没有任何回合事件，
-// 说明回合开始在窗口之前且尚未结束（长回合的 task_started 可能在几 MB 之前）。
-export function lastLifecycle(text, { inTurn = false } = {}) {
-  let last = null;
-  let sawItem = false;
-  let activity = null;
-  // 本回合 Codex 最近一次的进度说明；思考间隙显示它，比「思考中」更能看出做到哪了。
-  let note = null;
-  const pending = new Set();
-  // 异步提问（request_user_input_async）的工具输出立即返回 accepted，
-  // 要等用户回答（send_user_message_question_reply 消息里带着 call_id）才算答完。
-  // call_id → 问题标题，用作摘要。
-  const asking = new Map();
-  // 还没回答的提问各自是什么时候问的（call_id → 毫秒）。回合中途提问时，「这次结果」的时间是提问时间，
-  // 不是回合开始时间，否则加入看板或看过会话之后的新提问永远算不上未读。
-  const askedAt = new Map();
+export function createLifecycleState() {
+  return {
+    last: null,
+    sawItem: false,
+    activity: null,
+    // 本回合 Codex 最近一次的进度说明；思考间隙显示它，比「思考中」更能看出做到哪了。
+    note: null,
+    pending: new Set(),
+    // 异步提问（request_user_input_async）的工具输出立即返回 accepted，
+    // 要等用户回答（send_user_message_question_reply 消息里带着 call_id）才算答完。call_id → 问题标题，用作摘要。
+    asking: new Map(),
+    // 还没回答的提问各自是什么时候问的（call_id → 毫秒）。回合中途提问时，「这次结果」的时间是提问时间，
+    // 不是回合开始时间，否则加入看板或看过会话之后的新提问永远算不上未读。
+    askedAt: new Map()
+  };
+}
+
+export function applyLifecycleText(state, text) {
   for (const line of text.split("\n")) {
     if (line.includes("\"response_item\"")) {
-      sawItem = true;
-      if (asking.size && line.includes("send_user_message_question_reply")) {
-        for (const callId of asking.keys()) if (line.includes(callId)) { asking.delete(callId); askedAt.delete(callId); }
+      state.sawItem = true;
+      if (state.asking.size && line.includes("send_user_message_question_reply")) {
+        for (const callId of state.asking.keys()) if (line.includes(callId)) { state.asking.delete(callId); state.askedAt.delete(callId); }
       }
       // 工具输出可能很大，只抠 call_id，不整行解析。
       if (line.includes("_call_output\"")) {
         const callId = line.match(/"call_id":"([^"]+)"/)?.[1];
-        if (callId && pending.delete(callId)) askedAt.delete(callId);
-        activity = "思考中";
+        if (callId && state.pending.delete(callId)) state.askedAt.delete(callId);
+        state.activity = "思考中";
         continue;
       }
       let record;
       try { record = JSON.parse(line); } catch { continue; }
       const payload = record.payload ?? {};
-      if (payload.type === "reasoning") activity = "思考中";
+      if (payload.type === "reasoning") state.activity = "思考中";
       else if (payload.type === "message" && payload.role === "assistant") {
         const plan = planFromMessage(payload);
         const progress = plan && (plan.steps.find(step => step.status === "in_progress")?.text
           || `计划 ${plan.steps.filter(step => step.status === "completed").length}/${plan.steps.length} 步`);
-        note = (plan ? progress : firstLine((payload.content ?? []).map((part) => part?.text ?? "").join("\n"))) ?? note;
-        activity = note ?? activity;
+        state.note = (plan ? progress : firstLine((payload.content ?? []).map((part) => part?.text ?? "").join("\n"))) ?? state.note;
+        state.activity = state.note ?? state.activity;
       } else if (payload.type === "function_call" || payload.type === "custom_tool_call") {
         const asked = /request_user_input_async/.test(payload.name ?? "") ? "async" : /request_user_input/.test(payload.name ?? "") ? "sync" : null;
-        if (asked === "async") asking.set(payload.call_id, questionTitle(payload.arguments));
-        else if (asked === "sync") pending.add(payload.call_id);
-        if (asked) askedAt.set(payload.call_id, Date.parse(record.timestamp));
-        activity = describeTool(payload.name, payload.arguments ?? payload.input);
+        if (asked === "async") state.asking.set(payload.call_id, questionTitle(payload.arguments));
+        else if (asked === "sync") state.pending.add(payload.call_id);
+        if (asked) state.askedAt.set(payload.call_id, Date.parse(record.timestamp));
+        state.activity = describeTool(payload.name, payload.arguments ?? payload.input);
       }
       continue;
     }
@@ -208,27 +213,42 @@ export function lastLifecycle(text, { inTurn = false } = {}) {
     let status = record?.type === "event_msg" ? LIFECYCLE[payload?.type] : undefined;
     if (!status) continue;
     if (payload.type === "turn_aborted") status = abortStatus(payload);
-    if (status === "running") { pending.clear(); asking.clear(); askedAt.clear(); activity = "思考中"; note = null; }
+    if (status === "running") { state.pending.clear(); state.asking.clear(); state.askedAt.clear(); state.activity = "思考中"; state.note = null; }
     if (status === "idle" && endsWithQuestion(payload.last_agent_message)) status = "asking";
     const at = Date.parse(record.timestamp);
-    last = { status, at: Number.isFinite(at) ? at : null, summary: replySummary(payload.last_agent_message, status === "asking") };
+    state.last = { status, at: Number.isFinite(at) ? at : null, summary: replySummary(payload.last_agent_message, status === "asking") };
   }
-  if (!last && inTurn && sawItem) last = { status: "running", at: null, summary: null };
-  if (last && !["running", "interrupted", "stopped"].includes(last.status) && asking.size) {
+  return state;
+}
+
+/**
+ * 归约状态 → 最后一个回合生命周期（不修改 state，之后还能继续喂新行）。
+ * inTurn：调用方确认喂入的只是文件尾部窗口。窗口里有回合内条目却没有任何回合事件，
+ * 说明回合开始在窗口之前且尚未结束（长回合的 task_started 可能在几 MB 之前）。
+ */
+export function finishLifecycle(state, { inTurn = false } = {}) {
+  let last = state.last ? { ...state.last } : null;
+  if (!last && inTurn && state.sawItem) last = { status: "running", at: null, summary: null };
+  if (last && !["running", "interrupted", "stopped"].includes(last.status) && state.asking.size) {
     last.status = "asking";
-    last.summary = [...asking.values()].findLast(Boolean) ?? last.summary;
+    last.summary = [...state.asking.values()].findLast(Boolean) ?? last.summary;
   }
   if (last?.status === "running") {
-    const waiting = pending.size + asking.size > 0;
+    const waiting = state.pending.size + state.asking.size > 0;
     if (waiting) last.status = "asking";
-    last.activity = waiting ? "在等你回答" : activity === "思考中" && note ? note : activity;
+    last.activity = waiting ? "在等你回答" : state.activity === "思考中" && state.note ? state.note : state.activity;
   }
   // 回合中途提问：结果时间取最近一次还没回答的提问（回合结束后才算 asking 的，回合结束时间本来就更晚）。
   if (last?.status === "asking") {
-    const latest = Math.max(...[...askedAt.values()].filter(Number.isFinite));
+    const latest = Math.max(...[...state.askedAt.values()].filter(Number.isFinite));
     if (Number.isFinite(latest) && !(last.at >= latest)) last.at = latest;
   }
   return last;
+}
+
+/** 一次性解析一段 rollout 尾部文本（兼容旧调用方与测试）。 */
+export function lastLifecycle(text, { inTurn = false } = {}) {
+  return finishLifecycle(applyLifecycleText(createLifecycleState(), text), { inTurn });
 }
 
 // 工具归到哪条泳道：命令、改文件、子代理、等你回答，其余归「其它」。
@@ -244,6 +264,16 @@ export function toolLane(name, input) {
 
 const stampOf = (line) => Date.parse(line.match(/"timestamp":"([^"]+)"/)?.[1]);
 const MAX_TRACE_TURNS = 6;
+const UUID = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i;
+
+/** 工具输出开头 → 失败细分：exit（命令非零退出）/ error（脚本报错）/ timeout / rejected（被拒绝执行）；成功为 null。 */
+export function toolFailure(head) {
+  if (/Process exited with code [1-9]|"exit_code":\s*[1-9]/.test(head)) return "exit";
+  if (/timed? ?out|deadline exceeded/i.test(head)) return "timeout";
+  if (/rejected|denied by (?:the )?user|not approved/i.test(head)) return "rejected";
+  if (/Script (failed|error)/.test(head)) return "error";
+  return null;
+}
 
 /**
  * 单个会话的 Trace：把最近几个回合切成首尾相接的段。
@@ -327,8 +357,12 @@ export function parseTrace(text) {
       if (!segment) continue;
       pending.delete(callId);
       segment.end = at;
-      const head = line.slice(line.indexOf("\"output\""), line.indexOf("\"output\"") + 200);
-      segment.failed = /Script (failed|error)|Process exited with code [1-9]|"exit_code":\s*[1-9]/.test(head);
+      const head = line.slice(line.indexOf("\"output\""), line.indexOf("\"output\"") + 400);
+      const failure = toolFailure(head);
+      segment.failed = failure !== null;
+      if (failure) segment.failure = failure;
+      // 子代理工具的输出带着子会话（线程）id：Trace 据此关联子 Agent。
+      if (segment.lane === "agent" && !segment.childThreadId) segment.childThreadId = head.match(UUID)?.[0]?.toLowerCase();
       if (!pending.size) cursor = Math.max(cursor, at);
       continue;
     }
@@ -346,7 +380,13 @@ export function parseTrace(text) {
       const label = describeTool(payload.name, input);
       modelSegment("call", at, `准备${label}`);
       const lane = toolLane(payload.name, input);
-      const segment = push({ kind: "tool", lane, start: at, end: null, label, failed: false });
+      // 并发工具按调用 id（call_id）各自配对：结束一个不影响其它仍在执行的调用。
+      const segment = push({ kind: "tool", lane, start: at, end: null, label, failed: false, ...(payload.call_id ? { invocationId: String(payload.call_id) } : {}) });
+      // 给已有子代理发消息 / 等它：参数里就有子会话 id。
+      if (lane === "agent") {
+        const child = (typeof input === "string" ? input : JSON.stringify(input ?? "")).match(UUID)?.[0];
+        if (child) segment.childThreadId = child.toLowerCase();
+      }
       if (payload.call_id) pending.set(payload.call_id, segment);
     }
   }
@@ -407,13 +447,6 @@ const BINDINGS_SQL = `SELECT key, value FROM settings
   WHERE key IN ('client-thread-bindings-v1', 'thread-project-assignments')
      OR key GLOB '${LOCAL_CLIENT_KEY}*'`;
 
-async function fileStamp(path) {
-  try {
-    const { mtimeMs, size, ino } = await stat(path);
-    return `${ino}:${mtimeMs}:${size}`;
-  } catch { return "-"; }
-}
-
 function parseBindings(scopes) {
   const real = new Map();
   const client = new Map();
@@ -460,26 +493,60 @@ async function readJsonBindings(path) {
   return parseBindings([root, ...Object.values(root ?? {})]);
 }
 
+// 每个会话文件的增量摘要缓存：覆盖全部活跃任务（看板上限 100），只按条数兜底淘汰最久未用的。
+const SUMMARY_CACHE_LIMIT = 512;
+// Trace 结果缓存（文件身份不变时直接返回）：按字节预算淘汰，避免大回合长期占内存。
+const TRACE_CACHE_BYTES = 4 * 1024 * 1024;
+// 一次读多个会话时的并发上限（禁止对 100 条任务同时发起尾读）。
+const READ_CONCURRENCY = 4;
+const LIST_LIMIT_MAX = 500;
+
+async function mapLimit(items, limit, run) {
+  const results = new Array(items.length);
+  let next = 0;
+  await Promise.all(Array.from({ length: Math.min(limit, items.length) }, async () => {
+    while (next < items.length) {
+      const index = next++;
+      results[index] = await run(items[index], index);
+    }
+  }));
+  return results;
+}
+
+const sameFile = (entry, info) => entry && info && entry.ino === info.ino && entry.dev === info.dev;
+// offset 之前最后 64 字节：追加读取时核对，识别同一 inode 上的原地改写。
+const ANCHOR_BYTES = 64;
+const anchorOf = (previous, consumed) => {
+  const joined = previous ? Buffer.concat([previous, consumed]) : consumed;
+  return Buffer.from(joined.subarray(Math.max(0, joined.length - ANCHOR_BYTES)));
+};
+
 export class CodexSessions {
-  constructor({ codexHome = defaultCodexHome(), now = Date.now } = {}) {
+  constructor({ codexHome = defaultCodexHome(), now = Date.now, statCache = createStatCache({ ttlMs: 0, now }), watchImpl, sweepMs } = {}) {
     this.codexHome = codexHome;
     this.now = now;
+    this.statCache = statCache;
+    this.watchOptions = { ...(watchImpl ? { watchImpl } : {}), ...(sweepMs ? { sweepMs } : {}) };
     this.paths = new Map();
     this.misses = new Map();
-    this.index = { mtimeMs: -1, size: -1, titles: new Map() };
+    this.indexPath = join(codexHome, "session_index.jsonl");
+    this.index = { identity: null, titles: new Map(), order: [] };
     this.stateDb = join(codexHome, ".codex-global-state.sqlite");
     this.stateJson = join(codexHome, ".codex-global-state.json");
     this.statePaths = [this.stateDb, this.stateDb + "-wal", this.stateJson];
     this.state = parseBindings([]);
-    // rollout 路径 → { offset: 已读到的字节, state: 计划状态 }；多个长轮询并发时排队读，避免重复计入事件。
-    this.plans = new Map();
-    this.planQueue = Promise.resolve();
+    // rollout 路径 → 增量摘要 { dev, ino, size, mtimeMs, offset, lifecycle, partial, plan? }：status 与 plan 共用一次读取，
+    // 文件身份不变时零读取，追加时只读新增的完整行；同一路径的推进串行，避免重复计入事件。
+    this.summaries = new Map();
+    this.advancing = new Map();
+    this.traces = new Map();
+    this.traceBytes = 0;
   }
-
 
   // 新会话自动加入看板用，与 AntigravitySessions 同一接口：是否是用户在桌面端自己新开的会话、创建时间。
   isUserSession(meta) { return isDesktopUserSession(meta); }
   createdAt(meta) { return threadCreatedAt(meta?.id); }
+  isValidId(id) { return typeof id === "string" && THREAD_ID_PATTERN.test(id); }
 
   /**
    * 统一新会话发现接口：封装 rollout 目录扫描、session_meta 解析与 isDesktopUserSession 过滤。
@@ -509,6 +576,7 @@ export class CodexSessions {
     }
     return entries;
   }
+
   // 同一轮看板刷新会并发查多个任务，共用一次读取。SQLite 的 WAL 提交也要唤醒长轮询。
   async bindings() {
     if (!this.loadingBindings) {
@@ -518,7 +586,7 @@ export class CodexSessions {
   }
 
   async loadBindings() {
-    const [db, wal, json] = await Promise.all(this.statePaths.map(fileStamp));
+    const [db, wal, json] = await Promise.all(this.statePaths.map(async (path) => fileIdentity(await this.statCache.stat(path))));
     const stamp = [db, wal, json].join("|");
     if (stamp === this.state.stamp) return this.state;
     if (db !== "-") {
@@ -615,7 +683,8 @@ export class CodexSessions {
     const id = await this.canonicalId(rawId);
     const cached = this.paths.get(id);
     if (cached) {
-      try { await stat(cached); return cached; } catch { this.paths.delete(id); }
+      if (await this.statCache.stat(cached).catch(() => null)) return cached;
+      this.paths.delete(id);
     }
     if ((this.misses.get(id) ?? 0) > this.now()) return null;
     const sessions = join(this.codexHome, "sessions");
@@ -640,32 +709,140 @@ export class CodexSessions {
     } catch { return false; }
   }
 
-  /**
-   * 会话当前状态：running / asking / idle / stopped / interrupted / stalled / archived / missing。
-   * turnAt 为最后一个回合事件的时间，用来判断用户是否已经看过这次结果。
-   */
-  async status(id) {
-    const path = await this.locate(id);
-    if (!path) return { status: (await this.isArchived(id)) ? "archived" : "missing", updatedAt: null, turnAt: null, activity: null, summary: null };
-    const info = await stat(path);
-    let last = null;
+  // ---- 增量摘要（status 与 plan 共用） ----
+
+  /** 取路径的增量摘要并推进到文件当前末尾；同一路径串行（并发的看板刷新不会重复计入事件）。info 是本轮 stat 的结果。 */
+  #summary(path, info, { plan = false } = {}) {
+    const run = (this.advancing.get(path) ?? Promise.resolve()).then(async () => {
+      const entry = await this.#advance(path, info);
+      if (plan && !entry.plan) await this.#ensurePlan(path, entry);
+      return entry;
+    });
+    const settled = run.catch(() => {});
+    this.advancing.set(path, settled);
+    void settled.then(() => { if (this.advancing.get(path) === settled) this.advancing.delete(path); });
+    return run;
+  }
+
+  async #advance(path, info) {
+    let entry = this.summaries.get(path);
+    if (entry && sameFile(entry, info) && entry.size === info.size && entry.mtimeMs === info.mtimeMs) {
+      this.summaries.delete(path);
+      this.summaries.set(path, entry);
+      return entry;
+    }
     if (isZstdPath(path)) {
-      const decompressed = await readZstdBuffer(path, info.size);
-      if (decompressed) {
-        for (const [index, bytes] of TAIL_BYTES.entries()) {
-          const final = index === TAIL_BYTES.length - 1;
-          const tail = decompressed.subarray(Math.max(0, decompressed.length - bytes)).toString("utf8");
-          last = lastLifecycle(tail, { inTurn: final && bytes < decompressed.length });
-          if (last || bytes >= decompressed.length) break;
-        }
-      }
+      // 压缩归档整体不可追加：身份变化时整份解压重建。
+      entry = { dev: info.dev, ino: info.ino, size: info.size, mtimeMs: info.mtimeMs, zstd: true, ...await this.#zstdSummary(path, info.size) };
     } else {
-      for (const [index, bytes] of TAIL_BYTES.entries()) {
-        const final = index === TAIL_BYTES.length - 1;
-        last = lastLifecycle(await readTail(path, info.size, bytes), { inTurn: final && bytes < info.size });
-        if (last || bytes >= info.size) break;
+      // 追加：连同 offset 之前的一小段锚点一起读，锚点对不上说明文件被原地改写（同一 inode），按重建处理。
+      const appended = entry && sameFile(entry, info) && info.size >= entry.offset && info.size - entry.offset <= TAIL_BYTES.at(-1)
+        ? await this.#readAppended(path, entry, info.size) : null;
+      if (!appended) {
+        // 首次、轮转（inode 变了）、截断、原地改写或新增内容超过最大窗口：从尾部窗口重建。
+        entry = { dev: info.dev, ino: info.ino, size: info.size, mtimeMs: info.mtimeMs, ...await this.#tailSummary(path, info.size) };
+      } else {
+        const { text, used } = completeLines(appended, false);
+        applyLifecycleText(entry.lifecycle, text);
+        if (entry.plan) applyPlanEvents(entry.plan, parsePlanEvents(text));
+        const offset = entry.offset + used;
+        entry = { ...entry, offset, anchor: anchorOf(entry.anchor, appended.subarray(0, used)), size: info.size, mtimeMs: info.mtimeMs };
       }
     }
+    this.summaries.delete(path);
+    this.summaries.set(path, entry);
+    while (this.summaries.size > SUMMARY_CACHE_LIMIT) this.summaries.delete(this.summaries.keys().next().value);
+    return entry;
+  }
+
+  // 读 [offset, size) 的新增字节；先核对 offset 之前的锚点（原地改写时对不上，返回 null 由调用方重建）。
+  async #readAppended(path, entry, size) {
+    const anchor = entry.anchor ?? Buffer.alloc(0);
+    const bytes = await readRange(path, entry.offset - anchor.length, size);
+    if (!bytes.subarray(0, anchor.length).equals(anchor)) return null;
+    return bytes.subarray(anchor.length);
+  }
+
+  // 尾部窗口按 128KB → 2MB 逐步加大，直到看到回合事件；之后的追加从 offset 接着读。
+  async #tailSummary(path, size) {
+    let lifecycle = createLifecycleState();
+    let start = 0;
+    let used = 0;
+    let buffer = Buffer.alloc(0);
+    for (const bytes of TAIL_BYTES) {
+      start = Math.max(0, size - bytes);
+      buffer = await readRange(path, start, size);
+      const lines = completeLines(buffer, start > 0);
+      used = lines.used;
+      lifecycle = applyLifecycleText(createLifecycleState(), lines.text);
+      if (lifecycle.last || start === 0) break;
+    }
+    return { lifecycle, offset: start + used, anchor: anchorOf(null, buffer.subarray(0, used)), partial: start > 0, plan: null };
+  }
+
+  async #zstdSummary(path, size) {
+    const decompressed = await readZstdBuffer(path, size);
+    if (!decompressed) return { lifecycle: createLifecycleState(), offset: size, partial: false, plan: null, decompressedSize: 0 };
+    let lifecycle = createLifecycleState();
+    let partial = false;
+    for (const bytes of TAIL_BYTES) {
+      const start = Math.max(0, decompressed.length - bytes);
+      lifecycle = applyLifecycleText(createLifecycleState(), decompressed.subarray(start).toString("utf8"));
+      partial = start > 0;
+      if (lifecycle.last || start === 0) break;
+    }
+    return { lifecycle, offset: size, partial, plan: null };
+  }
+
+  /** 计划需要更大的窗口找回合开头（2MB → 16MB），只在第一次要计划时补读一次，之后随追加增量更新。 */
+  async #ensurePlan(path, entry) {
+    if (entry.zstd) {
+      const decompressed = await readZstdBuffer(path, entry.size);
+      let state = createPlanState();
+      if (decompressed) {
+        for (const window of PLAN_WINDOWS) {
+          const start = Math.max(0, decompressed.length - window);
+          const { text } = completeLines(decompressed.subarray(start), start > 0);
+          const events = parsePlanEvents(text);
+          if (start === 0 || window === PLAN_WINDOWS.at(-1) || events.some((event) => event.type === "turn")) {
+            state = applyPlanEvents(createPlanState(), events);
+            break;
+          }
+        }
+      }
+      entry.plan = state;
+      return state;
+    }
+    let state = createPlanState();
+    for (const window of PLAN_WINDOWS) {
+      const start = Math.max(0, entry.offset - window);
+      const { text } = completeLines(await readRange(path, start, entry.offset), start > 0);
+      const events = parsePlanEvents(text);
+      if (start === 0 || window === PLAN_WINDOWS.at(-1) || events.some((event) => event.type === "turn")) {
+        state = applyPlanEvents(createPlanState(), events);
+        break;
+      }
+    }
+    entry.plan = state;
+    return state;
+  }
+
+  async #resolve(id) {
+    const path = await this.locate(id);
+    if (!path) return { path: null, info: null };
+    const info = await this.statCache.stat(path).catch(() => null);
+    return { path: info ? path : null, info };
+  }
+
+  /**
+   * 会话当前状态：running / asking / idle / stopped / interrupted / stalled / archived / missing。
+   * turnAt 为最后一个回合事件的时间，用来判断用户是否已经看过这次结果。文件身份不变时零读取。
+   */
+  async status(id) {
+    const { path, info } = await this.#resolve(id);
+    if (!path) return { status: (await this.isArchived(id)) ? "archived" : "missing", updatedAt: null, turnAt: null, activity: null, summary: null };
+    const entry = await this.#summary(path, info);
+    const last = finishLifecycle(entry.lifecycle, { inTurn: entry.partial });
     const updatedAt = Math.round(info.mtimeMs);
     const base = { updatedAt, activity: last?.activity ?? null, summary: last?.summary ?? null };
     if (!last) return { ...base, status: "idle", turnAt: updatedAt };
@@ -673,25 +850,24 @@ export class CodexSessions {
     return { ...base, status: last.status, turnAt: last.at ?? updatedAt };
   }
 
-  /** 单个会话最近几个回合的 Trace；长回合开头可能早于尾部窗口，按 2MB → 8MB 逐步加大。 */
+  /** 会话当前的计划（Codex 自带 update_plan 的最新快照，带每步起止时间）；没有或已过期时为 null。 */
+  async plan(id) {
+    const { path, info } = await this.#resolve(id);
+    if (!path) return null;
+    const entry = await this.#summary(path, info, { plan: true });
+    return currentPlan(entry.plan);
+  }
+
+  /** 单个会话最近几个回合的 Trace；长回合开头可能早于尾部窗口，按 2MB → 8MB 逐步加大。文件身份不变时命中缓存。 */
   async trace(id) {
-    const path = await this.locate(id);
+    const { path, info } = await this.#resolve(id);
     if (!path) return { model: null, contextWindow: null, turns: [], updatedAt: null };
-    const info = await stat(path);
-    let trace = null;
-    if (isZstdPath(path)) {
-      const decompressed = await readZstdBuffer(path, info.size);
-      if (!decompressed) return { model: null, contextWindow: null, turns: [], updatedAt: Math.round(info.mtimeMs) };
-      for (const bytes of [2 * 1024 * 1024, 8 * 1024 * 1024]) {
-        trace = parseTrace(decompressed.subarray(Math.max(0, decompressed.length - bytes)).toString("utf8"));
-        if (trace.turns.length >= MAX_TRACE_TURNS || bytes >= decompressed.length) break;
-      }
-    } else {
-      for (const bytes of [2 * 1024 * 1024, 8 * 1024 * 1024]) {
-        trace = parseTrace(await readTail(path, info.size, bytes));
-        if (trace.turns.length >= MAX_TRACE_TURNS || bytes >= info.size) break;
-      }
-    }
+    const key = `${info.dev}:${info.ino}:${info.size}:${info.mtimeMs}`;
+    const cached = this.traces.get(path);
+    // 「进行中」回合超时转 stalled 取决于当前时间：缓存的是解析结果，收尾按本次时间重新判断。
+    const parsed = cached?.key === key ? cached.trace : await this.#parseTrace(path, info);
+    if (cached?.key !== key) this.#cacheTrace(path, key, parsed);
+    const trace = structuredClone(parsed);
     const updatedAt = Math.round(info.mtimeMs);
     const last = trace.turns.at(-1);
     // 很久没有写入的「进行中」回合当作已中断，和看板的 stalled 判断一致。
@@ -703,98 +879,172 @@ export class CodexSessions {
     return { ...trace, updatedAt };
   }
 
-  /** 会话当前的计划（Codex 自带 update_plan 的最新快照，带每步起止时间）；没有或已过期时为 null。 */
-  plan(id) {
-    const run = this.planQueue.then(() => this.readPlan(id));
-    this.planQueue = run.catch(() => {});
-    return run;
+  async #parseTrace(path, info) {
+    let trace = null;
+    if (isZstdPath(path)) {
+      const decompressed = await readZstdBuffer(path, info.size);
+      if (!decompressed) return { model: null, contextWindow: null, turns: [] };
+      for (const bytes of [2 * 1024 * 1024, 8 * 1024 * 1024]) {
+        trace = parseTrace(decompressed.subarray(Math.max(0, decompressed.length - bytes)).toString("utf8"));
+        if (trace.turns.length >= MAX_TRACE_TURNS || bytes >= decompressed.length) break;
+      }
+      return trace;
+    }
+    for (const bytes of [2 * 1024 * 1024, 8 * 1024 * 1024]) {
+      trace = parseTrace(await readTail(path, info.size, bytes));
+      if (trace.turns.length >= MAX_TRACE_TURNS || bytes >= info.size) break;
+    }
+    return trace;
   }
 
-  async readPlan(id) {
-    const path = await this.locate(id);
-    if (!path) return null;
-    let info;
-    try { info = await stat(path); } catch { return null; }
-    if (isZstdPath(path)) {
-      const key = `${info.mtimeMs}:${info.size}`;
-      let entry = this.plans.get(path);
-      if (!entry || entry.stamp !== key) {
-        const decompressed = await readZstdBuffer(path, info.size);
-        if (!decompressed) return null;
-        let state = createPlanState();
-        for (const window of PLAN_WINDOWS) {
-          const start = Math.max(0, decompressed.length - window);
-          const { text } = completeLines(decompressed.subarray(start), start > 0);
-          const events = parsePlanEvents(text);
-          if (start === 0 || window === PLAN_WINDOWS.at(-1) || events.some((event) => event.type === "turn")) {
-            state = applyPlanEvents(createPlanState(), events);
-            break;
-          }
-        }
-        entry = { stamp: key, state };
-        this.plans.set(path, entry);
-        while (this.plans.size > PLAN_CACHE_LIMIT) this.plans.delete(this.plans.keys().next().value);
-      }
-      return currentPlan(entry.state);
+  #cacheTrace(path, key, trace) {
+    const bytes = Buffer.byteLength(JSON.stringify(trace));
+    const previous = this.traces.get(path);
+    if (previous) { this.traceBytes -= previous.bytes; this.traces.delete(path); }
+    if (bytes > TRACE_CACHE_BYTES) return;
+    this.traces.set(path, { key, trace, bytes });
+    this.traceBytes += bytes;
+    while (this.traceBytes > TRACE_CACHE_BYTES) {
+      const [oldest, value] = this.traces.entries().next().value;
+      this.traces.delete(oldest);
+      this.traceBytes -= value.bytes;
     }
-    const size = info.size;
-    let entry = this.plans.get(path);
-    // 文件被截短，或新增内容比最大窗口还多：从尾部重新找起。
-    if (entry && (size < entry.offset || size - entry.offset > PLAN_WINDOWS.at(-1))) entry = null;
-    if (!entry) {
-      for (const window of PLAN_WINDOWS) {
-        const start = Math.max(0, size - window);
-        const { text, used } = completeLines(await readRange(path, start, size), start > 0);
-        const events = parsePlanEvents(text);
-        if (start === 0 || window === PLAN_WINDOWS.at(-1) || events.some((event) => event.type === "turn")) {
-          entry = { offset: start + used, state: applyPlanEvents(createPlanState(), events) };
-          break;
-        }
+  }
+
+  /**
+   * 一次读多个会话（SessionSource v2）：共享同一次绑定读取，并发上限 4。返回 Map<id, 条目>；
+   * 条目为 `{ canonical, aliases, status, plan, projectId, title }`，单个会话读不到时为 `{ error }`（不影响其它会话）。
+   */
+  async readMany(ids, { includePlan = true, signal } = {}) {
+    const [titles] = await Promise.all([this.titles(), this.bindings()]);
+    const results = await mapLimit(ids, READ_CONCURRENCY, async (id) => {
+      signal?.throwIfAborted();
+      try {
+        const canonical = await this.canonicalId(id);
+        const [status, plan, aliases, projectId] = await Promise.all([
+          this.status(id), includePlan ? this.plan(id).catch(() => null) : null, this.aliases(id), this.projectOf(id)
+        ]);
+        return [id, { canonical, aliases, status, plan, projectId, title: titles.get(canonical) ?? titles.get(id) ?? null }];
+      } catch (error) {
+        return [id, { error: { code: typeof error?.code === "string" ? error.code : "SOURCE_UNAVAILABLE", retryable: error?.retryable !== false } }];
       }
-      this.plans.set(path, entry);
-      while (this.plans.size > PLAN_CACHE_LIMIT) this.plans.delete(this.plans.keys().next().value);
-    } else if (size > entry.offset) {
-      const { text, used } = completeLines(await readRange(path, entry.offset, size), false);
-      applyPlanEvents(entry.state, parsePlanEvents(text));
-      entry.offset += used;
+    });
+    return new Map(results);
+  }
+
+  /**
+   * 会话分页（SessionSource v2）：session_index.jsonl 里有名字的会话按最近在前；archived 时列 archived_sessions。
+   * cursor 是上一页给出的不透明字符串。返回 `{ sessions: [{ threadId, title, archived }], nextCursor }`。
+   */
+  async list({ cursor = null, limit = 50, archived = false, signal } = {}) {
+    const size = Math.min(Math.max(1, Number(limit) || 50), LIST_LIMIT_MAX);
+    const offset = cursor === null ? 0 : Number.parseInt(String(cursor), 10);
+    if (!Number.isSafeInteger(offset) || offset < 0) throw Object.assign(new Error("cursor 无效"), { code: "INVALID_ARGUMENT" });
+    let all;
+    if (archived) {
+      let names = [];
+      try { names = await readdir(join(this.codexHome, "archived_sessions")); } catch {}
+      const titles = await this.titles();
+      all = names.filter(isRolloutName).sort().reverse()
+        .map((name) => name.match(/-([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\.jsonl/i)?.[1])
+        .filter(Boolean).map((threadId) => ({ threadId, title: titles.get(threadId) ?? null, archived: true }));
+    } else {
+      await this.titles();
+      all = [...this.index.order].reverse().map((threadId) => ({ threadId, title: this.index.titles.get(threadId) ?? null, archived: false }));
     }
-    return currentPlan(entry.state);
+    signal?.throwIfAborted();
+    const sessions = all.slice(offset, offset + size);
+    return { sessions, nextCursor: offset + size < all.length ? String(offset + size) : null };
   }
 
   /** 单个会话记录文件的指纹，Trace 长轮询用。 */
   async stamp(id) {
     const path = await this.locate(id);
     if (!path) return "-";
-    try { const info = await stat(path); return `${info.mtimeMs}:${info.size}`; } catch { return "x"; }
+    try {
+      const info = await this.statCache.stat(path);
+      return info ? `${info.mtimeMs}:${info.size}` : "-";
+    } catch { return "x"; }
   }
 
-  /** 看板涉及文件的 mtime/size 指纹；长轮询据此判断是否需要重新计算。 */
+  /** 看板涉及文件的 mtime/size 指纹；长轮询据此判断是否需要重新计算。被订阅时只用事件与兜底扫描维护的身份，零 stat。 */
   async fingerprint(ids) {
-    const watched = [
-      join(this.codexHome, "session_index.jsonl"),
-      ...this.statePaths,
-      ...await Promise.all(ids.map((id) => this.locate(id)))
-    ];
-    return (await Promise.all(watched.map((path) => path ? fileStamp(path) : "-"))).join("|");
+    const watched = await this.#watchedPaths(ids);
+    return (await Promise.all(watched.map(async (path) => {
+      try { return fileIdentity(await this.statCache.stat(path)); } catch { return "x"; }
+    }))).join("|");
   }
 
+  async #watchedPaths(ids) {
+    const located = await Promise.all(ids.map((id) => this.locate(id).catch(() => null)));
+    return [this.indexPath, ...this.statePaths, ...located.filter(Boolean)];
+  }
+
+  /**
+   * 订阅会话变化（SessionSource v2）：按所在目录 fs.watch 会话记录、会话名索引与全局状态库，
+   * 另有低频 stat 兜底；回调 onDirty({ ids })（ids 为受影响的会话，索引 / 绑定变化时为 null 表示全部）。
+   * 返回 `{ update(ids), dispose() }`。订阅期间空闲零读取、零 stat（只有兜底扫描）。
+   */
+  subscribe(ids, onDirty) {
+    let disposed = false;
+    let byPath = new Map();
+    const shared = new Set([this.indexPath, ...this.statePaths]);
+    const watcher = watchFiles({
+      paths: [...shared],
+      statCache: this.statCache,
+      ...this.watchOptions,
+      onDirty: (paths) => {
+        if (disposed) return;
+        const affected = new Set();
+        let all = false;
+        for (const path of paths) {
+          if (shared.has(path)) all = true;
+          for (const id of byPath.get(path) ?? []) affected.add(id);
+        }
+        onDirty({ ids: all ? null : [...affected] });
+      }
+    });
+    const update = async (next) => {
+      const located = await Promise.all([...next].map(async (id) => [id, await this.locate(id).catch(() => null)]));
+      if (disposed) return;
+      byPath = new Map();
+      for (const [id, path] of located) {
+        if (!path) continue;
+        if (!byPath.has(path)) byPath.set(path, []);
+        byPath.get(path).push(id);
+      }
+      watcher.update([...shared, ...byPath.keys()]);
+    };
+    const ready = update(ids);
+    return {
+      ready,
+      update: (next) => update(next),
+      dispose() { disposed = true; watcher.dispose(); }
+    };
+  }
 
   /** session_index.jsonl 中每个会话最新的名字（Codex 智能起名或用户 rename）。 */
   async titles() {
-    const path = join(this.codexHome, "session_index.jsonl");
     let info;
-    try { info = await stat(path); } catch { return new Map(); }
-    if (info.mtimeMs === this.index.mtimeMs && info.size === this.index.size) return this.index.titles;
+    try { info = await this.statCache.stat(this.indexPath); } catch { info = null; }
+    if (!info) return new Map();
+    const identity = fileIdentity(info);
+    if (identity === this.index.identity) return this.index.titles;
     if (info.size > INDEX_FILE_LIMIT) return this.index.titles;
     const titles = new Map();
-    for (const line of (await readFile(path, "utf8")).split("\n")) {
+    const order = [];
+    for (const line of (await readFile(this.indexPath, "utf8")).split("\n")) {
       if (!line) continue;
       try {
         const { id, thread_name: name } = JSON.parse(line);
-        if (typeof id === "string" && typeof name === "string" && name.trim()) titles.set(id, name.trim().slice(0, 200));
+        if (typeof id === "string" && typeof name === "string" && name.trim()) {
+          if (titles.has(id)) order.splice(order.indexOf(id), 1);
+          titles.set(id, name.trim().slice(0, 200));
+          order.push(id);
+        }
       } catch {}
     }
-    this.index = { mtimeMs: info.mtimeMs, size: info.size, titles };
+    this.index = { identity, titles, order };
     return titles;
   }
 }

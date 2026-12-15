@@ -41,6 +41,7 @@ async function mapLimit(items, limit, run) {
   return results;
 }
 
+const WATCH_LINGER_MS = 10_000;
 const clamp = (value, min, max) => Math.min(Math.max(Number(value) || 0, min), max);
 
 export function createTaskBoardController({
@@ -72,6 +73,10 @@ export function createTaskBoardController({
     logger,
     now,
     readSessionsStamp: () => source.fingerprint(watchedIds),
+    // 数据源支持订阅时事件驱动（空闲零读取），否则由 hub 轮询变化指纹。
+    subscribeSessions: typeof source.subscribe === "function" ? (ids, onDirty) => source.subscribe(ids, onDirty) : null,
+    // 页面拿到新视图后马上重新订阅：最后一个等待者离开后监听再保留一会儿，订阅与身份缓存不必反复重建。
+    lingerMs: WATCH_LINGER_MS,
     ...watchOptions
   });
   let projectionSeq = 0;
@@ -114,15 +119,46 @@ export function createTaskBoardController({
     try { return (await source.titles?.()) ?? new Map(); } catch { return new Map(); }
   }
 
+  // 数据源一次读多个会话（SessionSource v2 readMany）的结果 → 快照；单个会话读不到时沿用最后一次可信快照并标记 degraded。
+  function snapshotFromEntry(record, entry) {
+    const id = record.threadId;
+    if (!entry || entry.error) {
+      const last = trusted.get(id);
+      const degraded = { code: entry?.error?.code ?? "SOURCE_UNAVAILABLE", retryable: entry?.error?.retryable !== false };
+      return { snapshot: last ? { ...last, degraded } : normalizeSessionSnapshot({ threadId: id, raw: null, degraded }), canonical: id };
+    }
+    const project = record.projectId ? null : entry.projectId;
+    const snapshot = normalizeSessionSnapshot({
+      threadId: id, aliases: entry.aliases ?? [], raw: entry.status, plan: supportsPlan ? entry.plan : null, title: entry.title ?? null,
+      project: typeof project === "string" && project ? { id: project, label: project } : null,
+      ...(entry.status?.degraded ? { degraded: entry.status.degraded } : {})
+    });
+    trusted.set(id, snapshot);
+    return { snapshot, canonical: entry.canonical ?? id };
+  }
+
+  async function readSnapshots(records, signal) {
+    if (typeof source.readMany === "function") {
+      let many = null;
+      try { many = await source.readMany(records.map((record) => record.threadId), { includePlan: supportsPlan, signal }); }
+      catch (error) { if (signal?.aborted) throw error; many = new Map(); }
+      return records.map((record) => snapshotFromEntry(record, many.get(record.threadId) ?? { error: { code: "SOURCE_UNAVAILABLE" } }));
+    }
+    const titles = await titlesMap();
+    return mapLimit(records, SNAPSHOT_CONCURRENCY, (record) => snapshotOf(record, titles));
+  }
+
   /** 看板文档 → 视图。archived 为 true 时列看板归档，否则列活跃任务；query 按名字 / 标题 / id 过滤。 */
   async function buildView(document, { archived = false, query = null, signal, viewSeq, captureSessions = false } = {}) {
     const records = document.tasks.filter((task) => (task.archivedAt !== null) === archived);
-    if (!archived) watchedIds = records.map((record) => record.threadId);
+    if (!archived) {
+      watchedIds = records.map((record) => record.threadId);
+      hub.setSessionIds(watchedIds);
+    }
     // 读快照之前记下会话指纹：之后的任何变化都能被 watch 按这个基线发现。
     const ids = watchedIds;
     const sessionsStamp = captureSessions && !archived ? await Promise.resolve().then(() => source.fingerprint(ids)).catch(() => undefined) : undefined;
-    const titles = await titlesMap();
-    const results = await mapLimit(records, SNAPSHOT_CONCURRENCY, (record) => snapshotOf(record, titles));
+    const results = await readSnapshots(records, signal);
     signal?.throwIfAborted();
     const { kept, duplicates } = dedupeByCanonical(records.map((record, index) => ({ ...record, index })), results.map((result) => result.canonical));
     let tasks = kept.map(({ index, ...record }) => projectTask(record, results[index].snapshot));

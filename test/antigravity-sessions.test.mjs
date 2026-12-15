@@ -153,6 +153,11 @@ test("会话状态：等你处理、进行中、卡住、已结束（回复摘�
     { [ids.idle]: transcript.slice(0, 5), [ids.running]: transcript }
   );
   try {
+    // 看板一次读全部任务：一条查询带回这些会话的摘要（索引不带 raw_summary，只解码要读的会话）。
+    const many = await sessions.readMany([...Object.values(ids), OTHER]);
+    assert.equal(queries(), 1);
+    assert.equal(many.get(ids.idle).title, "看目录");
+    assert.equal(many.get(OTHER).status.status, "missing");
     assert.deepEqual(await sessions.status(ids.asking), { status: "asking", updatedAt: T0 + 30_000, turnAt: T0 + 20_000, activity: "在等你处理", summary: "允许访问网络" });
     assert.deepEqual(await sessions.status(ids.running), { status: "running", updatedAt: T0 + 30_000, turnAt: T0 + 30_000, activity: "正在改 service", summary: null });
     assert.equal((await sessions.status(ids.stalled)).status, "stalled");
