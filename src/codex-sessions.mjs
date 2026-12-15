@@ -3,6 +3,7 @@ import { homedir } from "node:os";
 import { isAbsolute, join } from "node:path";
 import { promisify } from "node:util";
 import zlib from "node:zlib";
+import { querySqlite } from "./sqlite.mjs";
 import { applyPlanEvents, createPlanState, currentPlan, parsePlanEvents, planFromMessage } from "./codex-plan.mjs";
 
 const zstdDecompressAsync = typeof zlib.zstdDecompress === "function" ? promisify(zlib.zstdDecompress) : null;
@@ -414,6 +415,64 @@ async function readTail(path, size, bytes) {
   } finally { await handle.close(); }
 }
 
+const LOCAL_CLIENT_KEY = "thread-client-id-v1:local%3A";
+const BINDINGS_SQL = `SELECT key, value FROM settings
+  WHERE key IN ('client-thread-bindings-v1', 'thread-project-assignments')
+     OR key GLOB '${LOCAL_CLIENT_KEY}*'`;
+
+async function fileStamp(path) {
+  try {
+    const { mtimeMs, size, ino } = await stat(path);
+    return `${ino}:${mtimeMs}:${size}`;
+  } catch { return "-"; }
+}
+
+function parseBindings(scopes) {
+  const real = new Map();
+  const client = new Map();
+  const projects = new Map();
+  const entries = (value) => value && typeof value === "object" && !Array.isArray(value) ? Object.entries(value) : [];
+  const bind = (key, id) => {
+    if (typeof key !== "string" || !key.startsWith(CLIENT_PREFIX)) return;
+    const temp = key.slice(CLIENT_PREFIX.length);
+    if (!THREAD_ID_PATTERN.test(temp) || typeof id !== "string" || !THREAD_ID_PATTERN.test(id)) return;
+    if (real.has(temp) || client.has(id)) return;
+    real.set(temp, id);
+    client.set(id, temp);
+  };
+  for (const scope of scopes) {
+    for (const [key, id] of entries(scope?.["client-thread-bindings-v1"])) bind(key, id);
+    for (const [key, value] of entries(scope?.["thread-project-assignments"])) {
+      const projectId = value?.projectId;
+      if (!THREAD_ID_PATTERN.test(key) || typeof projectId !== "string" || !projectId || projectId.length > 1024) continue;
+      projects.set(key, projectId);
+    }
+  }
+  // 正向表会淘汰较早的会话，只用本地反向记录补缺，不覆盖现有绑定。
+  for (const scope of scopes) {
+    for (const [key, value] of entries(scope)) {
+      if (key.startsWith(LOCAL_CLIENT_KEY)) bind(value, key.slice(LOCAL_CLIENT_KEY.length));
+    }
+  }
+  return { real, client, projects };
+}
+
+async function readSqliteBindings(path) {
+  const rows = await querySqlite(path, BINDINGS_SQL, { useNodeSqlite: true });
+  const scopes = [];
+  for (const { key, value } of rows) {
+    try { scopes.push({ [key]: JSON.parse(value) }); } catch { /* 单条坏数据不影响其他窗口。 */ }
+  }
+  if (!scopes.length) throw new Error("没有可读的 Codex 会话设置");
+  return parseBindings(scopes);
+}
+
+async function readJsonBindings(path) {
+  if ((await stat(path)).size > STATE_FILE_LIMIT) throw new Error("Codex 全局设置过大");
+  const root = JSON.parse(await readFile(path, "utf8"));
+  return parseBindings([root, ...Object.values(root ?? {})]);
+}
+
 export class CodexSessions {
   constructor({ codexHome = defaultCodexHome(), now = Date.now } = {}) {
     this.codexHome = codexHome;
@@ -421,7 +480,10 @@ export class CodexSessions {
     this.paths = new Map();
     this.misses = new Map();
     this.index = { mtimeMs: -1, size: -1, titles: new Map() };
-    this.state = { mtimeMs: -1, size: -1, real: new Map(), client: new Map(), projects: new Map() };
+    this.stateDb = join(codexHome, ".codex-global-state.sqlite");
+    this.stateJson = join(codexHome, ".codex-global-state.json");
+    this.statePaths = [this.stateDb, this.stateDb + "-wal", this.stateJson];
+    this.state = parseBindings([]);
     // rollout 路径 → { offset: 已读到的字节, state: 计划状态 }；多个长轮询并发时排队读，避免重复计入事件。
     this.plans = new Map();
     this.planQueue = Promise.resolve();
@@ -431,43 +493,32 @@ export class CodexSessions {
   // 新会话自动加入看板用，与 AntigravitySessions 同一接口：是否是用户在桌面端自己新开的会话、创建时间。
   isUserSession(meta) { return isDesktopUserSession(meta); }
   createdAt(meta) { return threadCreatedAt(meta?.id); }
-  /**
-   * 新建会话在本次运行中，侧栏条目一直用客户端临时 id（local:client-new-thread:<uuid>），
-   * 真实会话 id 在发出第一条消息后才分配；两者的绑定由 Codex 存在 .codex-global-state.json 的
-   * client-thread-bindings-v1 里。旧版放在 electron-persisted-atom-state 下，26.1111 起按窗口放在
-   * electron-owner-atoms:<hash> 下；这里在根和每个顶层对象里都找一遍，换命名空间时不至于失效。
-   * 同一个文件里还有 thread-project-assignments（会话 id → { projectId }），侧栏按这个不透明的项目 id 分组。
-   * 返回 { real: 客户端 id → 真实 id, client: 真实 id → 客户端 id, projects: 会话 id → 项目 id }，按文件变化缓存。
-   */
+  // 同一轮看板刷新会并发查多个任务，共用一次读取。SQLite 的 WAL 提交也要唤醒长轮询。
   async bindings() {
-    const path = join(this.codexHome, ".codex-global-state.json");
-    let info;
-    try { info = await stat(path); } catch { return this.state; }
-    if (info.mtimeMs === this.state.mtimeMs && info.size === this.state.size) return this.state;
-    if (info.size > STATE_FILE_LIMIT) return this.state;
-    const real = new Map();
-    const client = new Map();
-    const projects = new Map();
-    try {
-      const root = JSON.parse(await readFile(path, "utf8"));
-      const scopes = [root, ...Object.values(root ?? {})].filter((value) => value && typeof value === "object" && !Array.isArray(value));
-      const entriesOf = (key) => scopes.flatMap((scope) => {
-        const value = scope[key];
-        return value && typeof value === "object" && !Array.isArray(value) ? Object.entries(value) : [];
-      });
-      for (const [key, value] of entriesOf("client-thread-bindings-v1")) {
-        const clientId = key.startsWith(CLIENT_PREFIX) ? key.slice(CLIENT_PREFIX.length) : null;
-        if (!THREAD_ID_PATTERN.test(clientId ?? "") || typeof value !== "string" || !THREAD_ID_PATTERN.test(value)) continue;
-        real.set(clientId, value);
-        client.set(value, clientId);
+    if (!this.loadingBindings) {
+      this.loadingBindings = this.loadBindings().finally(() => { this.loadingBindings = null; });
+    }
+    return this.loadingBindings;
+  }
+
+  async loadBindings() {
+    const [db, wal, json] = await Promise.all(this.statePaths.map(fileStamp));
+    const stamp = [db, wal, json].join("|");
+    if (stamp === this.state.stamp) return this.state;
+    if (db !== "-") {
+      try {
+        this.state = { ...await readSqliteBindings(this.stateDb), stamp, sqlite: true };
+        return this.state;
+      } catch {
+        // 库被占用时沿用最近的成功结果，下次重试，不让迁移前的 JSON 覆盖新绑定。
+        if (this.state.sqlite) return this.state;
       }
-      for (const [key, value] of entriesOf("thread-project-assignments")) {
-        const projectId = value?.projectId;
-        if (!THREAD_ID_PATTERN.test(key) || typeof projectId !== "string" || !projectId || projectId.length > 1024) continue;
-        projects.set(key, projectId);
-      }
-    } catch { return this.state; }
-    this.state = { mtimeMs: info.mtimeMs, size: info.size, real, client, projects };
+    }
+    if (json !== "-") {
+      try {
+        this.state = { ...await readJsonBindings(this.stateJson), stamp: db === "-" ? stamp : null };
+      } catch { /* 旧版写入过程中保留上次快照。 */ }
+    }
     return this.state;
   }
 
@@ -703,17 +754,12 @@ export class CodexSessions {
 
   /** 看板涉及文件的 mtime/size 指纹；长轮询据此判断是否需要重新计算。 */
   async fingerprint(ids) {
-    const parts = [];
     const watched = [
       join(this.codexHome, "session_index.jsonl"),
-      join(this.codexHome, ".codex-global-state.json"),
+      ...this.statePaths,
       ...await Promise.all(ids.map((id) => this.locate(id)))
     ];
-    for (const path of watched) {
-      if (!path) { parts.push("-"); continue; }
-      try { const info = await stat(path); parts.push(`${info.mtimeMs}:${info.size}`); } catch { parts.push("x"); }
-    }
-    return parts.join("|");
+    return (await Promise.all(watched.map((path) => path ? fileStamp(path) : "-"))).join("|");
   }
 
 

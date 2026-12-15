@@ -4,6 +4,7 @@
 
 ## Unreleased
 
+- 修复新版 Codex 将会话映射迁入 SQLite 后，任务看板无法识别当前会话的问题。侧栏恢复任务色条，已读回复会清除「新回复」，已加入的会话不再提示重复加入。兼容旧版 JSON。
 - Paseo 插件拆到独立仓库 [foriLLL/paseo-agent-companion](https://github.com/foriLLL/paseo-agent-companion)（npm 包 `paseo-agent-companion`，按 Paseo 插件库规范：英文默认、中文翻译、图标与截图、`OVERVIEW.md`），本仓库不再包含 `paseo-plugin/`。公开版不带红果，红果仍只在 Codex 注入版里。
 - 共享核心改为 npm 包 `@agent-companion/core`（`packages/companion-core/`）：插件按精确版本依赖，不再在安装时用 Bun 构建、也不再内嵌 openhongguo 运行时；包里附带打进产物的第三方许可证（hls.js、undici）。CI 的 Paseo 插件 job 换成核对这个包的 `core-package` job。
 - `@agent-companion/core` 0.8.1：不再打进 Codex 注入版专用的设置面板（含「通过代理启动」）与额度服务的「跟随 Codex 启动代理」逻辑。卡片外壳改为由运行时传入设置面板（`configureSettings({ createSettingsPanel })`），额度服务拆成通用的 `createCodexUsageService`（`cards/usage/codex-usage.mjs`）与 Codex 版包装（`cards/usage/service.mjs`），构建时发现这些模块就失败。Codex / Antigravity 注入版行为不变。

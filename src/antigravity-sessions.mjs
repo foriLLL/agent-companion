@@ -1,10 +1,10 @@
-import { execFile } from "node:child_process";
 import { open, stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, isAbsolute, join } from "node:path";
-import { pathToFileURL } from "node:url";
-import { promisify } from "node:util";
 import { STALLED_AFTER_MS, endsWithQuestion, firstLine } from "./codex-sessions.mjs";
+import { querySqlite } from "./sqlite.mjs";
+
+export { querySqlite };
 
 // 只读 Antigravity 本机会话数据，接口与 CodexSessions 一致，任务看板换个数据源就能用：
 // - conversation_summaries.db：Hub 侧栏用的会话摘要（标题、运行状态、等你处理的步骤、任务进度），
@@ -12,7 +12,6 @@ import { STALLED_AFTER_MS, endsWithQuestion, firstLine } from "./codex-sessions.
 // - brain/<id>/.system_generated/logs/transcript.jsonl：会话步骤记录，Trace 与回复摘要用。
 // 不连语言服务器（要 CSRF token），不写任何文件。
 
-const execFileAsync = promisify(execFile);
 const CONVERSATION_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const TRANSCRIPT_TAIL = [512 * 1024, 4 * 1024 * 1024];
 const MAX_TRACE_TURNS = 6;
@@ -321,75 +320,6 @@ const parseLines = (lines) => lines.flatMap((line) => { try { return [JSON.parse
 
 async function fileStamp(path) {
   try { const info = await stat(path); return `${info.mtimeMs}:${info.size}`; } catch { return "-"; }
-}
-
-function sqliteBinary(platform = process.platform) {
-  return platform === "darwin" ? "/usr/bin/sqlite3" : "sqlite3";
-}
-
-let cachedNodeSqlite = undefined;
-async function loadNodeSqlite() {
-  if (cachedNodeSqlite !== undefined) return cachedNodeSqlite;
-  try {
-    const mod = await import("node:sqlite");
-    cachedNodeSqlite = typeof mod?.DatabaseSync === "function" ? mod.DatabaseSync : null;
-  } catch {
-    cachedNodeSqlite = null;
-  }
-  return cachedNodeSqlite;
-}
-
-function sqliteImmutableUri(filePath) {
-  if (/^[A-Za-z]:[\\/]|^\\\\/.test(String(filePath))) {
-    return `${pathToFileURL(filePath).href}?mode=ro&immutable=1`;
-  }
-  return `file:${encodeURI(filePath)}?mode=ro&immutable=1`;
-}
-
-async function queryViaNodeSqlite(DatabaseSync, filePath, sql, platform) {
-  const execute = (target) => {
-    const db = new DatabaseSync(target, { readOnly: true });
-    try {
-      return db.prepare(sql).all().map((row) => ({ ...row }));
-    } finally {
-      db.close();
-    }
-  };
-  try {
-    return execute(filePath);
-  } catch (error) {
-    // 建不了 -wal/-shm 时 node:sqlite 报 CANTOPEN(14)，或在 prepare 时报 READONLY_CANTINIT(1544，低 8 位为 8)。
-    const primary = Number(error?.errcode) & 0xff;
-    if (primary !== 14 && primary !== 8 && !/\(14\)|unable to open|CANTOPEN/i.test(String(error?.message ?? error))) throw error;
-    return execute(sqliteImmutableUri(filePath, platform));
-  }
-}
-
-// 库是 WAL 模式；Hub 关着、没有 -wal/-shm 时，只读连接建不了 shm 会报 CANTOPEN(14)，退回 immutable=1 快照读。
-// Windows 没有自带 sqlite3 命令行，用 Node 内置的 node:sqlite（Node 22.13+）；macOS / Linux 保持原来的 sqlite3 CLI：
-// 异步子进程不占 agent 主线程，Bun 编译的 .app / Linux 版也没有 node:sqlite。node:sqlite 不可用时同样退回 CLI。
-export async function querySqlite(path, sql, {
-  execFileImpl, binary, platform = process.platform,
-  useNodeSqlite = platform === "win32" && execFileImpl === undefined && binary === undefined
-} = {}) {
-  if (useNodeSqlite) {
-    const DatabaseSync = await loadNodeSqlite();
-    if (DatabaseSync) return queryViaNodeSqlite(DatabaseSync, path, sql, platform);
-  }
-  const runExec = execFileImpl ?? execFileAsync;
-  const bin = binary ?? sqliteBinary(platform);
-  const run = (target) => runExec(bin, ["-readonly", "-json", target, sql], {
-    timeout: 5000,
-    maxBuffer: 16 * 1024 * 1024,
-    ...(platform === "win32" ? { windowsHide: true } : {})
-  });
-  let stdout;
-  try { ({ stdout } = await run(path)); }
-  catch (error) {
-    if (!/\(14\)|unable to open/i.test(String(error?.stderr ?? error?.message ?? error))) throw error;
-    ({ stdout } = await run(sqliteImmutableUri(path, platform)));
-  }
-  return stdout.trim() ? JSON.parse(stdout) : [];
 }
 
 const SUMMARY_SQL = `SELECT conversation_id AS id, title, status, source, workspace_uris AS workspaces,

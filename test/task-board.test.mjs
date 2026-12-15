@@ -457,6 +457,78 @@ test("归档后撤销放回的任务带 keepArchived 存回看板；其它值不
   assert.equal("keepArchived" in (await taskBoard.load()).tasks[0], false);
 });
 
+async function stateDatabase(home) {
+  const { DatabaseSync } = await import("node:sqlite");
+  const db = new DatabaseSync(join(home, ".codex-global-state.sqlite"));
+  db.exec("CREATE TABLE settings (scope TEXT, key TEXT, value TEXT, PRIMARY KEY (scope, key)) WITHOUT ROWID");
+  return db;
+}
+
+test("SQLite 绑定优先于迁移前的 JSON，自动加入和侧栏临时 id 对应同一条已读任务", async (t) => {
+  const { call, taskBoard, opened } = await serviceFixture(t);
+  const home = join(dirname(taskBoard.path), "codex");
+  const temp = "52c64417-e96b-46fc-b3ef-2e698cbd06d0";
+  const key = `client-new-thread:${temp}`;
+  await writeFile(join(home, ".codex-global-state.json"), JSON.stringify({ "client-thread-bindings-v1": { [key]: OTHER } }));
+  const db = await stateDatabase(home);
+  try {
+    const put = db.prepare("INSERT INTO settings VALUES(?,?,?)");
+    put.run("electron-owner-atoms:1", "client-thread-bindings-v1", JSON.stringify({ [key]: ID }));
+    put.run("electron-owner-atoms:2", "client-thread-bindings-v1", "{");
+    put.run("global", "thread-project-assignments", JSON.stringify({ [ID]: { projectId: "desktop" } }));
+  } finally { db.close(); }
+  await call("add", { threadId: ID });
+  await taskBoard.mutate((tasks) => tasks.map((task) => ({ ...task, seenAt: 1 })));
+  const { tasks: [task] } = await call("list");
+  assert.deepEqual([task.aliases, task.projectId, task.unread], [[temp], "desktop", true]);
+  assert.equal((await call("add", { threadId: temp })).tasks.length, 1);
+  await call("open", { threadId: temp });
+  assert.deepEqual(opened, [ID]);
+  assert.equal((await call("seen", { threadId: task.threadId, at: task.turnAt })).tasks[0].unread, false);
+});
+
+test("SQLite 中只有 WAL 变化时也能唤醒看板，反向索引只补本机缺失的绑定", async (t) => {
+  const { call, taskBoard } = await serviceFixture(t);
+  const home = join(dirname(taskBoard.path), "codex");
+  const temp = "55df1b41-eb1f-4317-a606-7543ae182ba0";
+  const db = await stateDatabase(home);
+  try {
+    db.exec("PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0");
+    const put = db.prepare("INSERT INTO settings VALUES('electron-owner-atoms:test',?,?)");
+    put.run("client-thread-bindings-v1", "{}");
+    put.run(`thread-client-id-v1:remote%3A${ID}`, JSON.stringify(`client-new-thread:${OTHER}`));
+    const initial = await call("add", { threadId: ID });
+    assert.deepEqual(initial.tasks[0].aliases, []);
+    const watching = call("watch", { since: initial.sig, waitMs: 6000 });
+    await new Promise((resolve) => setTimeout(resolve, 80));
+    put.run(`thread-client-id-v1:local%3A${ID}`, JSON.stringify(`client-new-thread:${temp}`));
+    const next = await watching;
+    assert.deepEqual(next.tasks[0].aliases, [temp]);
+    assert.notEqual(next.sig, initial.sig);
+  } finally { db.close(); }
+});
+
+test("SQLite 不可读时兼容旧 JSON，数据库恢复后更新，短暂故障不回退旧绑定", async (t) => {
+  const home = await withDir(t);
+  const sessions = new CodexSessions({ codexHome: home });
+  const key = "client-new-thread:temporary-123";
+  const dbPath = join(home, ".codex-global-state.sqlite");
+  await writeFile(join(home, ".codex-global-state.json"), JSON.stringify({ "client-thread-bindings-v1": { [key]: OTHER } }));
+  await writeFile(dbPath, "bad db");
+  assert.equal(await sessions.canonicalId("temporary-123"), OTHER);
+  await rm(dbPath);
+  const db = await stateDatabase(home);
+  try {
+    const put = db.prepare("INSERT INTO settings VALUES('global',?,?)");
+    put.run("client-thread-bindings-v1", JSON.stringify({ [key]: ID }));
+    put.run(`thread-client-id-v1:local%3A${OTHER}`, JSON.stringify(key));
+  } finally { db.close(); }
+  assert.equal(await sessions.canonicalId("temporary-123"), ID);
+  assert.deepEqual(await sessions.aliases(OTHER), []);
+  await writeFile(dbPath, "unavailable");
+  assert.equal(await sessions.canonicalId("temporary-123"), ID);
+});
+
 test("Codex 写入 .codex-global-state.json 绑定或项目归属后，长轮询立即返回新标题与归属", async (t) => {
   const CLIENT = "66df1b41-eb1f-4317-a606-7543ae182ba0";
   const { call, taskBoard } = await serviceFixture(t);

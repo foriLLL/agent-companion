@@ -16,7 +16,7 @@ const root = path.dirname(path.dirname(new URL(import.meta.url).pathname));
 // data: URL 无法解析相对导入，先把同目录下的相对导入递归换成 data: URL。
 const moduleUrl = async (file) => {
   let source = await readFile(path.join(root, file), "utf8");
-  for (const [statement, specifier] of source.matchAll(/from "(\.\/[^"]+)"/g)) {
+  for (const [statement, specifier] of source.matchAll(/from "(\.\.?\/[^"]+)"/g)) {
     source = source.replace(statement, `from "${await moduleUrl(path.join(path.dirname(file), specifier))}"`);
   }
   return `data:text/javascript;base64,${Buffer.from(source).toString("base64")}`;
@@ -24,7 +24,7 @@ const moduleUrl = async (file) => {
 
 const port = await reserveLoopbackPort();
 const profile = await mkdtemp(path.join(os.tmpdir(), "companion-task-board-"));
-const chrome = spawn("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome", [
+const chrome = spawn(process.env.CHROME || "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome", [
   "--headless=new", "--disable-gpu", "--no-first-run", "--no-default-browser-check", "--window-size=1280,760",
   "--force-device-scale-factor=2",
   "--remote-debugging-address=127.0.0.1", `--remote-debugging-port=${port}`, `--user-data-dir=${profile}`, "about:blank"
@@ -59,6 +59,9 @@ try {
     await writeFile(path.join(shotDir, name), Buffer.from(data, "base64"));
   };
 
+  // about:blank 默认是怪异模式，非链接条目单独匹配 :hover 会失败。与 Codex 一样使用标准模式。
+  const { frameTree } = await connection.send("Page.getFrameTree");
+  await connection.send("Page.setDocumentContent", { frameId: frameTree.frame.id, html: "<!doctype html><html><body></body></html>" });
   await evaluate(`(async () => {
     const [{ createCodexThreads }, { mount }, { createEffects }, { createOverlayLayer }, { createAttentionLayer }] = await Promise.all([
       import(${JSON.stringify(await moduleUrl("src/renderer/adapters/codex-threads.mjs"))}),
@@ -215,6 +218,11 @@ try {
     globalThis.storedRecent = ['01a18216-3b02-7db0-b394-999999999999'];
     globalThis.visits = [];
     globalThis.unsee = (id) => { tasks.find((task) => task.threadId === id).seenAt = 1; };
+    globalThis.bindAlias = (id, temp) => {
+      tasks.find((task) => task.threadId === id).aliases = [temp];
+      revision += 1;
+      bump();
+    };
     globalThis.seed = (entries) => { for (const entry of entries) methods.add(entry); };
     const rpc = async (method, params = {}) => { rpcCalls.push(method); return structuredClone(await methods[method](params)); };
 
@@ -310,8 +318,27 @@ try {
   await waitFor(`card.querySelectorAll('.task').length === 5`, "刷新出 5 个任务");
   // 当前会话 a3 的新回复视为已读；需要人处理的排最前（没看过的触发同速脉冲），其次进行中，再是已回复；
   // 未读只改图标，不改位置：看过之后条目不移动。
-  await evaluate(`unsee(ids.a3); handle.visibilityChanged({ visible: true })`);
-  await waitFor(`rpcCalls.includes('seen') && ${task("a3")}?.querySelector('.state').dataset.icon === 'reply'`, "停在当前会话即已读");
+  // 新建会话在项目、最近两处都显示临时 id，看板已按真实 id 自动加入。绑定晚到时无需点开第二次。
+  await evaluate(`(() => {
+    const active = document.querySelector('[data-app-action-sidebar-thread-active=true]');
+    active.dataset.appActionSidebarThreadId = 'local:client-new-thread:temporary-123';
+    const recent = active.cloneNode(true);
+    recent.dataset.appActionSidebarThreadActive = 'false';
+    active.after(recent);
+    unsee(ids.a3);
+    handle.visibilityChanged({ visible: true });
+  })()`);
+  const aliasRows = `[...document.querySelectorAll('[data-app-action-sidebar-thread-id="local:client-new-thread:temporary-123"]')]`;
+  await waitFor(`${$(".add")}.hidden === false && ${task("a3")}.hasAttribute("data-unread")`, "未绑定时不凭相同标题误标已读");
+  await evaluate(`bindAlias(ids.a3, "temporary-123")`);
+  await waitFor(`${aliasRows}.length === 2 && ${aliasRows}.every(row => row.getAttribute("data-agent-companion-task") === "0")
+    && ${$(".add")}.hidden && rpcCalls.includes("seen") && ${task("a3")}?.querySelector(".state").dataset.icon === "reply"`,
+    "绑定后两处侧栏都显示色条，当前会话已读且不会提示重复加入");
+  await evaluate(`(() => {
+    const [active, recent] = ${aliasRows};
+    recent.remove();
+    active.dataset.appActionSidebarThreadId = 'local:' + ids.a3;
+  })()`);
   assert.deepEqual(await evaluate(`[...card.querySelectorAll('.task')].map((item) => item.querySelector('.state').dataset.icon)`), ["ask", "alert", "spin", "unread", "reply"], "按状态分档排序，与未读无关");
   assert.equal(await evaluate(`${task("bHidden")}.hasAttribute('data-urgent')`), true, "没看过的提问触发提醒脉冲");
   assert.equal(await evaluate(`${task("s1")}.hasAttribute('data-urgent')`), false, "看过的中断不再闪烁");
@@ -458,7 +485,8 @@ try {
   await evaluate(`document.documentElement.dataset.theme = 'dark'`);
   await screenshot("task-board-8-plan-trace-dark.png");
   await evaluate(`delete document.documentElement.dataset.theme`);
-  await connection.send("Input.dispatchMouseEvent", { type: "mouseMoved", x: 600, y: 700 });
+  // 有计划时 Trace 可能覆盖窗口中下部，移到浮层预留的窗口边距。
+  await connection.send("Input.dispatchMouseEvent", { type: "mouseMoved", x: 2, y: 2 });
   await waitFor(`!card.querySelector('.peek').matches(':popover-open') && !card.querySelector('[data-peek]')`, "移出后关闭浮层");
 
   // 底部条目：先滚动到可视，再播放指向动画，最后打开。
