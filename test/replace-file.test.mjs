@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { replaceFile } from "../src/platform/replace-file.mjs";
+import { replaceFile } from "../src/core/fs/replace-file.mjs";
 
 const failing = (codes) => {
   const calls = [];

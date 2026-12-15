@@ -7,7 +7,7 @@ import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { changelogSection } from "./changelog.mjs";
 import { companionDataDir } from "./platform/paths.mjs";
-import { replaceFile } from "./platform/replace-file.mjs";
+import { replaceFile } from "./core/fs/replace-file.mjs";
 
 // 自动更新：版本以 GitHub 上打了 vX.Y.Z tag 的正式 Release 为准。
 // - Homebrew（macOS）：发现新版本后在后台 brew update + brew upgrade，等卡片里没有媒体在播时

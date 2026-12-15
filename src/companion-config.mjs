@@ -7,8 +7,8 @@ import { randomUUID } from "node:crypto";
 import { dirname, join } from "node:path";
 import { promisify } from "node:util";
 import { companionDataDir } from "./platform/paths.mjs";
-import { replaceFile } from "./platform/replace-file.mjs";
-import { withFileLock } from "./platform/file-lock.mjs";
+import { replaceFile } from "./core/fs/replace-file.mjs";
+import { withFileLock } from "./core/fs/file-lock.mjs";
 
 const execFileAsync = promisify(execFile);
 

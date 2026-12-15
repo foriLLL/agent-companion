@@ -3,8 +3,8 @@
 // 需要平台在运行时提供的能力（数据目录、会话数据源、媒体拦截等）不在这里，
 // 由 createService(api) 的 api 参数注入，见 cards/README.md。
 export { rpcError } from "../src/platform/services/errors.mjs";
-export { replaceFile } from "../src/platform/replace-file.mjs";
-export { withFileLock } from "../src/platform/file-lock.mjs";
+export { replaceFile } from "../src/core/fs/replace-file.mjs";
+export { withFileLock } from "../src/core/fs/file-lock.mjs";
 export { searchPathCandidates, isPathInside, companionDataDir, legacyCompanionDataDir, resolveHostStorageSuffix } from "../src/platform/paths.mjs";
 export { createSecretStore, SecretStoreError } from "../src/platform/secret-store.mjs";
 export {

@@ -21,7 +21,8 @@ Antigravity（预览，macOS / Windows）与 T3 Code 和 Codex 走同一条桌�
 ## 目录结构
 - `src/core/` — 纯平台底座，只依赖自身与 `node:` 内置模块（`test/core-import-boundaries.test.mjs` 检查）：
   `capabilities.mjs` 能力词汇与能力↔实现一致性、`host-contract.mjs` 宿主描述符与注册表、
-  `host-runtime.mjs` `Map<hostId, HostRuntime>` 生命周期编排、`runtime-state.mjs` 按 `hosts[hostId]` 隔离的运行状态与串行写入器
+  `host-runtime.mjs` `Map<hostId, HostRuntime>` 生命周期编排、`runtime-state.mjs` 按 `hosts[hostId]` 隔离的运行状态与串行写入器、
+  `fs/` 跨进程文件锁与原子替换、`board/` 任务看板契约（`contracts.mjs`）与跨进程事务存储（`store.mjs`）
 - `src/adapters/` — 宿主适配器（`index.mjs` Node 注册表、`renderer.mjs` 渲染端注册表、`codex/` `antigravity/` `t3-code/`），
   `shared/desktop/` 是三个桌面宿主共用的进程层：`snapshot.mjs` 统一 `DesktopSnapshot`、`controller.mjs` 自动重开状态机、
   `host-supervisor.mjs` 监管器、`host-driver.mjs` 按适配器字段（`desktop.*`）组装的 HostDriver、`native-bridge.mjs` 原生助手、

@@ -4,7 +4,7 @@ import { homedir, tmpdir } from "node:os";
 import { isAbsolute, join, resolve } from "node:path";
 import { promisify } from "node:util";
 import { isPathInside } from "../paths.mjs";
-import { replaceFile } from "../replace-file.mjs";
+import { replaceFile } from "../../core/fs/replace-file.mjs";
 import { buildCardRenderer } from "./build.mjs";
 import { RENDERER_BUNDLE, RENDERER_SOURCE, readCardPackage } from "./catalog.mjs";
 

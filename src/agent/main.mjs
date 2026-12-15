@@ -20,7 +20,7 @@ import { createHostSession } from "./session.mjs";
 import { createAgentFileLogger } from "./logger.mjs";
 import { startMainThreadWatchdog } from "./watchdog.mjs";
 import { companionDataDir } from "../platform/paths.mjs";
-import { replaceFile } from "../platform/replace-file.mjs";
+import { replaceFile } from "../core/fs/replace-file.mjs";
 import { createUpdater, defaultUpdateStatePath, detectInstall, RESTART_EXIT_CODE } from "../updater.mjs";
 import { CardCatalog, defaultCardRoots } from "../platform/cards/catalog.mjs";
 

@@ -5,7 +5,7 @@ import { homedir, userInfo } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { promisify } from "node:util";
 import { companionDataDir } from "../platform/paths.mjs";
-import { replaceFile } from "../platform/replace-file.mjs";
+import { replaceFile } from "../core/fs/replace-file.mjs";
 
 const execFileAsync = promisify(execFile);
 

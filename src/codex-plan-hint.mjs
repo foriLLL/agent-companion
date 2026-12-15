@@ -3,7 +3,7 @@ import { chmod, lstat, mkdir, readFile, realpath, stat, unlink, writeFile } from
 import { basename, dirname, join } from "node:path";
 import { defaultCodexHome } from "./codex-sessions.mjs";
 import { PLAN_HINT_START, PLAN_HINT_END, PLAN_HINT_BODY, PLAN_TOOL_MARKER, PLAN_TOOL_SNIPPET } from "./codex-plan-hint-text.mjs";
-import { replaceFile } from "./platform/replace-file.mjs";
+import { replaceFile } from "./core/fs/replace-file.mjs";
 
 export { PLAN_HINT_START, PLAN_HINT_END, PLAN_HINT_BODY, PLAN_TOOL_MARKER, PLAN_TOOL_SNIPPET } from "./codex-plan-hint-text.mjs";
 

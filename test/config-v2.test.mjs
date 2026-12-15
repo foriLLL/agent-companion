@@ -9,7 +9,7 @@ import { CompanionConfig, normalizeCompanionConfigV2, toLegacyCompanionConfig } 
 import { CARD_MANIFESTS } from "../src/card-registry.mjs";
 import { watchCompanionConfig } from "../src/platform/config/watcher.mjs";
 import { assertMode } from "./helpers/permissions.mjs";
-import { replaceFile } from "../src/platform/replace-file.mjs";
+import { replaceFile } from "../src/core/fs/replace-file.mjs";
 
 const createConfig = options => new CompanionConfig({ execFileImpl: async () => ({ stdout: "" }), ...options });
 

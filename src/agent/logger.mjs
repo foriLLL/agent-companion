@@ -2,7 +2,7 @@ import { appendFile, chmod, mkdir, stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import { format } from "node:util";
-import { replaceFile } from "../platform/replace-file.mjs";
+import { replaceFile } from "../core/fs/replace-file.mjs";
 
 export const AGENT_LOG_MAX_BYTES = 5 * 1024 * 1024;
 

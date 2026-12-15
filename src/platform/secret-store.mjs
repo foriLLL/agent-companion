@@ -3,7 +3,7 @@ import { createHash } from "node:crypto";
 import { chmod, mkdir, readFile, unlink, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { promisify } from "node:util";
-import { replaceFile } from "./replace-file.mjs";
+import { replaceFile } from "../core/fs/replace-file.mjs";
 
 const execFileAsync = promisify(execFile);
 

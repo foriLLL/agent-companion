@@ -5,7 +5,7 @@ import { dirname, join } from "node:path";
 import { mergeHostState as mergeCoreHostState, readHostState as readCoreHostState } from "./core/runtime-state.mjs";
 import { companionDataDir } from "./platform/paths.mjs";
 import { decodeLegacyRuntimeState, encodeLegacyRuntimeState, legacyTopLevelPort } from "./platform/legacy-runtime-state.mjs";
-import { replaceFile } from "./platform/replace-file.mjs";
+import { replaceFile } from "./core/fs/replace-file.mjs";
 
 export { mergeHandledKeys } from "./core/runtime-state.mjs";
 
