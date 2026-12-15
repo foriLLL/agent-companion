@@ -130,10 +130,11 @@ test("probeMediaCapabilities 探测浏览器原生编解码支持并生成安全
 
 test("attachHlsPlayer 优先 loopback 直连，清单网络失败时无缝降级一次到 RPC Loader", () => {
   const prevLocation = globalThis.location;
-  globalThis.location = { protocol: "http:" };
+  // 页面协议不再参与判断：即使是 app://，宿主声明 direct 就直连 loopback（反之 http 页面不声明也不直连，见下面两例）。
+  globalThis.location = { protocol: "app:" };
   try {
     const scope = makeFakeScope(() => ({ data: "#EXTM3U\n", encoding: "utf8" }));
-    const { attachHlsPlayer } = createHlsPlayer(scope, makeFakeUi());
+    const { attachHlsPlayer } = createHlsPlayer(scope, makeFakeUi(), { transport: "direct" });
     const { FakeHls, instances } = makeFakeHlsClass();
     const video = makeFakeVideo();
     video.currentTime = 12;
@@ -182,7 +183,7 @@ test("attachHlsPlayer 优先 loopback 直连，清单网络失败时无缝降级
 
 test("attachHlsPlayer 在 BUFFER_FULL_ERROR 时主动折半缓冲并自愈，不直接崩溃", () => {
   const prevLocation = globalThis.location;
-  globalThis.location = { protocol: "app:" };
+  globalThis.location = { protocol: "http:" };
   try {
     const scope = makeFakeScope(() => ({ data: "#EXTM3U\n", encoding: "utf8" }));
     const { attachHlsPlayer } = createHlsPlayer(scope, makeFakeUi());
@@ -232,7 +233,7 @@ test("attachHlsPlayer 在 BUFFER_FULL_ERROR 时主动折半缓冲并自愈，不
 
 test("RPC Loader 正确解码 utf8 清单与 base64 分片，并在 404/abort 时映射状态", async () => {
   const prevLocation = globalThis.location;
-  globalThis.location = { protocol: "app:" };
+  globalThis.location = { protocol: "http:" };
   try {
     const rpcCalls = [];
     const scope = makeFakeScope((method, params) => {
@@ -295,4 +296,38 @@ test("RPC Loader 正确解码 utf8 清单与 base64 分片，并在 404/abort �
   } finally {
     globalThis.location = prevLocation;
   }
+});
+
+test("共享 HLS 懒加载：没有显式 HlsClass 时经 ctx.media.loadHls 首次播放才加载；加载期间 destroy 取消挂载；加载失败给出可重试错误", async () => {
+  const scope = makeFakeScope(() => ({ data: "#EXTM3U\n", encoding: "utf8" }));
+  const { FakeHls, instances } = makeFakeHlsClass();
+  let loads = 0;
+  let release;
+  const media = { transport: "intercept", loadHls: ({ signal }) => { loads += 1; return new Promise((resolve) => { release = () => resolve(FakeHls); signal?.addEventListener("abort", () => {}); }); } };
+  const { attachHlsPlayer } = createHlsPlayer(scope, makeFakeUi(), media);
+  assert.equal(loads, 0, "创建播放器不加载 HLS");
+  const options = { proxyUrl: "http://127.0.0.1:5000/hls/11111111-1111-4111-8111-111111111111/x/index.m3u8", sourceUrl: "https://agent-companion.local/hls/pb-1/index.m3u8", isLocalFmp4: true, rpcMethod: "playback.hls.fetch", playbackId: "pb-1" };
+  const player = attachHlsPlayer(makeFakeVideo(), options);
+  assert.equal(loads, 1);
+  assert.equal(player.getDiagnostics().transport, "loading");
+  release();
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(instances.length, 1);
+  assert.equal(typeof instances[0].config.loader, "function", "intercept 宿主不直连 loopback，走 RPC Loader");
+  assert.equal(player.getDiagnostics().transport, "rpc");
+  player.destroy();
+
+  const cancelled = attachHlsPlayer(makeFakeVideo(), options);
+  cancelled.destroy();
+  release();
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(instances.length, 1, "加载期间 destroy：不再挂载");
+
+  const failures = [];
+  const broken = createHlsPlayer(scope, makeFakeUi(), { transport: "rpc", loadHls: () => Promise.reject(Object.assign(new Error("x"), { code: "RPC_LOAD_UNAVAILABLE" })) });
+  broken.attachHlsPlayer(makeFakeVideo(), { ...options, onFailure: (error) => failures.push(error) });
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(failures[0].code, "HLS_UNAVAILABLE");
+  assert.equal(failures[0].retryable, true);
+  assert.throws(() => createHlsPlayer(scope, makeFakeUi()).attachHlsPlayer(makeFakeVideo(), options), { code: "HLS_UNAVAILABLE" }, "既没有显式 HlsClass 也没有 ctx.media 时明确报错");
 });

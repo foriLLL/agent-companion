@@ -3,10 +3,10 @@ import { CompanionConfig } from "../companion-config.mjs";
 import { createInjectionArtifact } from "../injection.mjs";
 import { CdpInjector } from "../transports/cdp/injector.mjs";
 
-// 卡片目录 → 这个宿主的注入产物：平台 + 宿主里全部卡片的 manifest 与界面代码。
+// 卡片目录 → 这个宿主的注入产物：Renderer Core + 本宿主 Adapter + 宿主里全部卡片的 manifest 与界面代码。
 export function cardsArtifact(cards, host) {
   const manifests = cards.manifests(host);
-  return createInjectionArtifact({ manifests, renderers: manifests.map(({ id }) => cards.renderer(id)).filter(Boolean) });
+  return createInjectionArtifact({ manifests, renderers: manifests.map(({ id }) => cards.renderer(id)).filter(Boolean), host });
 }
 
 // 一个宿主页面连接的运行时：平台与卡片服务（AgentCompanionService）+ CDP 注入器。

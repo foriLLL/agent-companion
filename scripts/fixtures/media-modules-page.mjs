@@ -130,6 +130,25 @@ async function handle(method, params) {
   if (method.endsWith("playback.progress") || method.endsWith("playback.stop")) return {};
   throw new Error(`未实现夹具方法 ${method}`);
 }
+// 平台的 ctx.media：宿主声明的媒体传输（夹具页面可直连 loopback）+ 共享 HLS（每个页面只加载一次）。
+let hlsScriptLoads = 0;
+let hlsLoading = null;
+const media = Object.freeze({
+  transport: "direct",
+  loadHls({ signal } = {}) {
+    signal?.throwIfAborted();
+    hlsLoading ??= new Promise((resolve, reject) => {
+      globalThis.__companionAsset = resolve;
+      const script = document.createElement("script");
+      script.src = "/media-hls.js";
+      script.onerror = () => reject(new Error("media-hls 加载失败"));
+      hlsScriptLoads += 1;
+      document.head.append(script);
+    });
+    return hlsLoading;
+  }
+});
+
 function context(card) {
   const controller = new AbortController();
   const effects = createEffects({ signal: controller.signal, onError: (error) => errors.push(error.message) });
@@ -154,7 +173,7 @@ function context(card) {
     return { id: requestId, promise, cancel };
   };
   rpc.cancel = (requestId) => requested.get(requestId)?.();
-  return { root, signal: controller.signal, effects, rpc, settings: {}, reportError: (error) => errors.push(error.message), isVisible: () => !host.hidden, requestOpen: () => { host.hidden = false; }, controller, host };
+  return { root, signal: controller.signal, effects, rpc, media, settings: {}, reportError: (error) => errors.push(error.message), isVisible: () => !host.hidden, requestOpen: () => { host.hidden = false; }, controller, host };
 }
 
 async function run() {
@@ -545,6 +564,8 @@ async function run() {
   await delay(100);
   assert(calls.length === afterDispose && embyContext.root.childNodes.length === 0, "旧 API 不复活已卸载实例");
   assert(errors.length === 0, `没有未隔离异常：${errors.join(", ")}`);
-  return { checks, rpcCalls: calls.length, errors };
+  assert(hlsScriptLoads === 1, `两张媒体卡、多次播放只加载一次共享 HLS（实际 ${hlsScriptLoads} 次）`);
+  checks.push("共享 HLS 每个页面只加载一次");
+  return { checks, rpcCalls: calls.length, errors, hlsLoads: hlsScriptLoads };
 }
 globalThis.__mediaResult = run().then((result) => ({ ok: true, ...result }), (error) => ({ ok: false, error: error.stack, calls: calls.slice(-12), errors, checks }));

@@ -13,7 +13,7 @@ const execFileAsync = promisify(execFile);
 /**
  * 把卡片的 renderer.mjs（ESM，导出 mount 与可选的 settings）打包成页面里运行的 renderer.js：
  * 一个自执行脚本，结尾调用 __companionDefine(模块)。平台注入时用自己的函数包住它，
- * 卡片代码因此不接触任何页面全局，也不需要知道自己的 id。
+ * 卡片代码因此不接触任何页面全局，也不需要知道自己的 id。产物统一生产压缩（页面里只跑压缩后的代码）。
  *
  * 打包器依次找：当前就是 Bun 运行时（单文件后端）→ 仓库开发依赖里的 bun → PATH 里的 bun。
  */
@@ -33,7 +33,7 @@ export function findBunExecutable({ env = process.env, platform = process.platfo
 
 async function bundle(entry, { cwd, bunExecutable }) {
   if (typeof globalThis.Bun?.build === "function") {
-    const result = await globalThis.Bun.build({ entrypoints: [resolve(cwd, entry)], root: cwd, target: "browser", format: "iife" });
+    const result = await globalThis.Bun.build({ entrypoints: [resolve(cwd, entry)], root: cwd, target: "browser", format: "iife", minify: true });
     if (!result.success) throw new Error(result.logs.map((log) => String(log.message ?? log)).join("\n") || "打包失败");
     return result.outputs[0].text();
   }
@@ -45,7 +45,7 @@ async function bundle(entry, { cwd, bunExecutable }) {
   const temporary = await mkdtemp(join(tmpdir(), "companion-card-out-"));
   try {
     const output = join(temporary, RENDERER_BUNDLE);
-    await execFileAsync(bun, ["build", entry, "--target=browser", "--format=iife", "--outfile", output], {
+    await execFileAsync(bun, ["build", entry, "--target=browser", "--format=iife", "--minify", "--outfile", output], {
       cwd, maxBuffer: 16 * 1024 * 1024, windowsHide: true
     });
     return await readFile(output, "utf8");

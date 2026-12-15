@@ -48,6 +48,8 @@ export function isCodexMainProcess(command, executable) {
 export const codexDescriptor = validateHostDescriptor({
   id: "codex",
   displayName: "Codex",
+  // 媒体传输：Codex 主页面是 app://，CSP 禁止连接 127.0.0.1：直放片源经 CDP 拦截，HLS 经 RPC。
+  media: { transport: "intercept" },
   capabilities: {
     sessions: true,
     sessionTrace: true,

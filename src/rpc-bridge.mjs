@@ -2,6 +2,11 @@ export const RPC_BINDING_NAME = "__AGENT_COMPANION_RPC__";
 export const RPC_CANCEL_METHOD = "rpc.cancel";
 // 传输层自检：页面经 binding 发出、后台收到、回包投递回页面，整条链路走一遍，不进入任何业务服务。
 export const RPC_PING_METHOD = "rpc.ping";
+// 按需送页面代码：页面经 rpc.load 请求共享资源（{ kind: "asset", id, hash }）或卡片界面（{ kind: "card", id }），
+// bridge 只执行注入产物里预构建、已登记且哈希一致的代码（loadCode 解析，解析不到一律拒绝），执行完才回包。
+export const RPC_LOAD_METHOD = "rpc.load";
+const LOAD_ID = /^[a-z][a-z0-9-]{0,63}$/;
+const LOAD_HASH = /^[0-9a-f]{16,64}$/;
 // Subtitle burn-in may need to download a track and wait up to 40 seconds for
 // FFmpeg's first fragmented-MP4 initialization box. Keep the bridge deadline
 // above that end-to-end path; renderer requests still cancel shorter methods.
@@ -239,6 +244,7 @@ export class CdpRpcBridge {
   #verifiedContexts = new Map();
   #targetId;
   #mediaTransport;
+  #loadCode;
   #logger;
   #timeoutMs;
   #bindingName;
@@ -257,6 +263,7 @@ export class CdpRpcBridge {
     handler,
     targetId = null,
     mediaTransport = undefined,
+    loadCode = null,
     logger = console,
     timeoutMs = DEFAULT_RPC_TIMEOUT_MS,
     bindingName = RPC_BINDING_NAME,
@@ -280,6 +287,7 @@ export class CdpRpcBridge {
     this.#disposeContext = normalizedHandler.disposeContext;
     this.#targetId = targetId;
     this.#mediaTransport = mediaTransport;
+    this.#loadCode = typeof loadCode === "function" ? loadCode : null;
     this.#logger = logger;
     this.#timeoutMs = timeoutMs;
     this.#bindingName = bindingName;
@@ -377,6 +385,10 @@ export class CdpRpcBridge {
 
     if (request.method === RPC_PING_METHOD) {
       await this.#sendResponse(executionContextId, { id: request.id, ok: true, result: { pong: true } });
+      return;
+    }
+    if (request.method === RPC_LOAD_METHOD) {
+      await this.#handleLoad(executionContextId, request);
       return;
     }
 
@@ -493,6 +505,26 @@ export class CdpRpcBridge {
       if (entry.generation < request.generation || (disposing && entry.generation === request.generation)) {
         entry.controller.abort(new RpcBridgeError("RPC_CANCELLED", "卡片实例已替换或关闭"));
       }
+    }
+  }
+
+  // 在请求方所在的执行上下文里执行预构建代码；参数、登记与哈希任一不符都拒绝，不执行任何东西。
+  async #handleLoad(executionContextId, request) {
+    const { kind, id, hash } = request.params ?? {};
+    const valid = (kind === "asset" || kind === "card") && LOAD_ID.test(id ?? "") && (hash === undefined || LOAD_HASH.test(hash));
+    const expression = valid ? this.#loadCode?.({ kind, id, hash }) ?? null : null;
+    if (typeof expression !== "string") {
+      await this.#sendResponse(executionContextId, { id: request.id, ok: false, error: sanitizeRpcError(new RpcBridgeError("RPC_LOAD_UNAVAILABLE", "请求的页面代码不可用")) });
+      return;
+    }
+    try {
+      const evaluation = await this.#connection.send("Runtime.evaluate", {
+        expression, contextId: executionContextId, returnByValue: true, awaitPromise: false, userGesture: false
+      });
+      if (evaluation?.exceptionDetails) throw new RpcBridgeError("RPC_LOAD_FAILED", "页面代码执行失败");
+      await this.#sendResponse(executionContextId, { id: request.id, ok: true, result: { loaded: true, status: evaluation?.result?.value?.status ?? null } });
+    } catch (error) {
+      await this.#sendResponse(executionContextId, { id: request.id, ok: false, error: sanitizeRpcError(error) });
     }
   }
 

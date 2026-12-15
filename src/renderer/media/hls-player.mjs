@@ -1,5 +1,3 @@
-import Hls from "hls.js";
-
 const LOOPBACK_UUID = "[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}";
 const LOOPBACK_HLS_PATH = new RegExp(`^/hls/${LOOPBACK_UUID}/.+`, "i");
 const INTERCEPT_MEDIA_PATH = new RegExp(`^/\\d{1,5}/hls/${LOOPBACK_UUID}/.+`, "i");
@@ -93,8 +91,16 @@ function resourceNameFromUrl(rawUrl) {
   }
 }
 
-export function createHlsPlayer(scope, ui) {
+/**
+ * 统一 hls.js 播放器工厂。media 来自平台的 ctx.media：
+ * - transport：宿主适配器声明的媒体传输策略（direct 可直连 loopback 媒体代理，intercept / rpc 一律经 RPC Loader）；
+ *   不给时按最保守的 rpc 处理，不再按页面协议猜测宿主；
+ * - loadHls({ signal })：共享的 hls.js（每个页面只加载一次，首次播放时才加载）。
+ * 第三方自包含卡片可以在 attachHlsPlayer 的 HlsClass 里直接传自己打包的 hls.js。
+ */
+export function createHlsPlayer(scope, ui, media = {}) {
   const { requestRpc, cancelRpc, listen, unlisten, createObjectURL, revokeObjectURL, isDisposed } = scope;
+  const transport = ["direct", "intercept", "rpc"].includes(media?.transport) ? media.transport : "rpc";
   const { rpcError, toRpcError, responseBytes } = ui;
   const fatalMessage = typeof ui.t === "function"
     ? ui.t("视频流播放失败，请返回后重试", "Video stream failed. Go back and try again.")
@@ -226,12 +232,38 @@ export function createHlsPlayer(scope, ui) {
   };
 
   // 统一 hls.js 播放器（覆盖 Emby 远程 HLS、Emby 本地 LocalHlsSession、红果短剧）：
-  // - 允许 loopback 的宿主优先直连 127.0.0.1（零 CDP 流量），失败时自动无感降级一次到 RPC Loader；
-  // - Codex（app://）直接走 RPC Loader；
+  // - 传输策略为 direct 的宿主优先直连 127.0.0.1（零 CDP 流量），失败时自动无感降级一次到 RPC Loader；
+  // - intercept / rpc 的宿主（例如 Codex 的 app:// 页面不能连 loopback）直接走 RPC Loader；
   // - 内置前后缓冲驱逐（backBufferLength + frontBufferFlushThreshold + maxBufferSize）与
   //   BUFFER_FULL_ERROR 自动缩容自愈，彻底消除 SourceBuffer 配额崩溃。
-  const attachHlsPlayer = (video, {
-    HlsClass = Hls,
+  // 没有显式 HlsClass 时先加载共享 hls.js（异步），返回的句柄立即可用：加载期间 destroy 会取消挂载。
+  const attachHlsPlayer = (video, options) => {
+    if (options?.HlsClass) return attachWithClass(video, options);
+    if (typeof media?.loadHls !== "function") throw rpcError("HLS_UNAVAILABLE", "当前 Renderer 无法启动 HLS 播放器");
+    const controller = new AbortController();
+    let inner = null;
+    let destroyed = false;
+    media.loadHls({ signal: controller.signal }).then((HlsClass) => {
+      if (destroyed || isDisposed()) return;
+      try { inner = attachWithClass(video, { ...options, HlsClass }); }
+      catch (error) { options?.onFailure?.(toRpcError(error)); }
+    }, (error) => {
+      if (destroyed || controller.signal.aborted || isDisposed()) return;
+      options?.onFailure?.(rpcError("HLS_UNAVAILABLE", `HLS 播放器加载失败，请稍后重试（${error?.code ?? "LOAD_FAILED"}）`, true));
+    });
+    return {
+      destroy() {
+        if (destroyed) return;
+        destroyed = true;
+        controller.abort();
+        inner?.destroy();
+      },
+      getDiagnostics: () => inner?.getDiagnostics() ?? { mode: options?.isLocalFmp4 ? "local-hls" : "hls", transport: "loading" }
+    };
+  };
+
+  const attachWithClass = (video, {
+    HlsClass,
     proxyUrl = null,
     sourceUrl,
     isLocalFmp4 = false,
@@ -344,8 +376,7 @@ export function createHlsPlayer(scope, ui) {
 
     const mountInstance = (resumeSeconds) => {
       if (destroyed || isDisposed()) return;
-      const protocol = typeof location !== "undefined" ? location.protocol : "";
-      const safeProxyUrl = protocol === "app:" ? null : requireLoopbackMediaUrl(proxyUrl);
+      const safeProxyUrl = transport === "direct" ? requireLoopbackMediaUrl(proxyUrl) : null;
       const useProxy = Boolean(safeProxyUrl) && !proxyFallbackUsed;
       diagnostics.transport = useProxy ? "loopback" : "rpc";
       diagnostics.proxyFallback = proxyFallbackUsed;

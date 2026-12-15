@@ -37,6 +37,8 @@ export function isAntigravityMainProcess(command, executable) {
 export const antigravityDescriptor = validateHostDescriptor({
   id: "antigravity",
   displayName: "Antigravity",
+  // 媒体传输：页面可以直连 127.0.0.1 的媒体代理（失败时自动降级到 RPC）。
+  media: { transport: "direct" },
   capabilities: {
     sessions: true,
     sessionTrace: true,

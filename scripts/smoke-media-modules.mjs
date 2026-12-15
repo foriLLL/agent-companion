@@ -51,6 +51,9 @@ try {
   }
   assert.ok(localHls["index.m3u8"] && localHls["init.mp4"] && localHls["seg_0.m4s"]);
   await writeFile(path.join(temporary, "fixture.json"), JSON.stringify({ localHls }));
+  // 共享 HLS：页面用的就是预构建、压缩后的 media-hls 资源（与 CDP 按需送达的是同一份代码）。
+  const { RENDERER_ASSETS } = await import(new URL("../src/renderer-assets.generated.mjs", import.meta.url).href);
+  await writeFile(path.join(temporary, "media-hls.js"), RENDERER_ASSETS["media-hls"].source);
   await writeFile(path.join(temporary, "page.mjs"), await readFile(path.join(root, "scripts/fixtures/media-modules-page.mjs")));
   server = createServer(async (request, response) => {
     try {

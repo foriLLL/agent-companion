@@ -1,9 +1,11 @@
-import { buildInjectionSource, buildConfigUpdateSource, cardDefineSource, enabledRenderers, BRIDGE_KEY, PLATFORM_ARTIFACT } from "../../injection.mjs";
+import {
+  buildInjectionSource, buildConfigUpdateSource, buildStaticSource, bootstrapSource, resolveLoadCode, BRIDGE_KEY, PLATFORM_ARTIFACT
+} from "../../injection.mjs";
 import { attachMediaIntercept } from "../../platform/media/media-intercept.mjs";
 import { normalizeRuntimeConfig } from "../../platform/config/runtime-config.mjs";
 import { CdpRpcBridge, DEFAULT_RPC_TIMEOUT_MS } from "../../rpc-bridge.mjs";
 import { CdpConnection } from "./connection.mjs";
-import { hostTargets, listCdpTargets, waitForHostTargets } from "./targets.mjs";
+import { browserWebSocketUrl, hostTargets, listCdpTargets, waitForHostTargets } from "./targets.mjs";
 
 // 会话自愈：WebSocket 仍是 OPEN 不代表 RPC 还通（binding 失效、回包投递失败、连接半开）。
 // 定期从页面发一次 rpc.ping 走完整条链路；连续失败就拆掉会话，下一轮扫描重新连接、注册 binding 并挂载。
@@ -14,6 +16,11 @@ const PROBE_TIMEOUT_MS = 3_000;
 const MAX_SESSION_FAILURES = 2;
 const RESET_BACKOFF_BASE_MS = 1_000;
 const RESET_BACKOFF_MAX_MS = 30_000;
+// 扫描节奏：有新页面、会话异常或在重连时 1.5 秒一轮；全部健康时以浏览器的 Target 事件为主，
+// 兜底扫描放宽到 12 秒（浏览器级事件不可用时保持 1.5 秒）。
+const ACTIVE_SCAN_MS = 1_500;
+const IDLE_SCAN_MS = 12_000;
+const EVENT_SCAN_DELAY_MS = 150;
 
 const MEDIA_PLAYING_SOURCE = `(() => {
   const playing = globalThis.__AGENT_COMPANION__?.runtime?.getDiagnostics?.()?.attention?.playing;
@@ -28,6 +35,7 @@ export class CdpInjector {
   #host;
   #sessions = new Map();
   #scanTimer = null;
+  #targetEvents = null;
   #cleanedAuxiliaryTargets = new Set();
   #newDocumentScripts = new Map();
   #logger;
@@ -46,6 +54,8 @@ export class CdpInjector {
   #maxFailures;
   // targetId → { attempts, notBefore }：会话被拆后重连的退避，探活成功才清零。
   #resets = new Map();
+  #activeScanMs;
+  #idleScanMs;
 
   constructor(port, {
     logger = console,
@@ -65,6 +75,8 @@ export class CdpInjector {
     probeIntervalMs = PROBE_INTERVAL_MS,
     probeTimeoutMs = PROBE_TIMEOUT_MS,
     maxSessionFailures = MAX_SESSION_FAILURES,
+    activeScanMs = ACTIVE_SCAN_MS,
+    idleScanMs = IDLE_SCAN_MS,
     host,
     // 注入产物（平台 + 卡片目录），见 injection.mjs 的 createInjectionArtifact；卡片目录变化时经 setArtifact 换新。
     artifact = PLATFORM_ARTIFACT
@@ -84,6 +96,8 @@ export class CdpInjector {
     this.#probeIntervalMs = probeIntervalMs;
     this.#probeTimeoutMs = probeTimeoutMs;
     this.#maxFailures = maxSessionFailures;
+    this.#activeScanMs = activeScanMs;
+    this.#idleScanMs = idleScanMs;
     this.#artifact = artifact;
     this.#config = normalizeRuntimeConfig(config ?? { cards, placement, cardOrder, order, revision, enabled }, artifact.manifests);
   }
@@ -144,24 +158,44 @@ export class CdpInjector {
     return true;
   }
 
-  #buildMountSource(config = this.#config) {
-    const source = buildInjectionSource("mount", { config, host: this.#host.id, artifact: this.#artifact });
+  #withPrelude(source) {
     return this.#runtimePrelude ? `${this.#runtimePrelude}\n;${source}` : source;
   }
 
+  #buildMountSource(config = this.#config, { deferCards = true } = {}) {
+    return this.#withPrelude(buildInjectionSource("mount", { config, host: this.#host.id, artifact: this.#artifact, deferCards }));
+  }
+
+  /**
+   * 新文档（导航、刷新）脚本分两段登记：代码段（Core + 本宿主 Adapter + 首屏卡片）只随产物变化重新登记；
+   * 配置段只是一行启动调用，配置变化时只替换它，不再把整份平台源码重新发一遍。两段按登记顺序执行。
+   */
   async #registerNewDocument(connection, target, config, force = false) {
-    // 导航脚本里带着平台、启用卡片的界面代码和配置，任何一项变化都要重新登记。
-    const configKey = JSON.stringify([this.#artifact.hash, config]);
-    const previous = this.#newDocumentScripts.get(target.id);
-    if (!force && previous?.configKey === configKey) return;
-    if (previous?.identifier) {
+    const previous = this.#newDocumentScripts.get(target.id) ?? {};
+    const codeKey = this.#artifact.hash;
+    const configKey = JSON.stringify(config);
+    const remove = async (identifier) => {
       // CDP 重连后旧注册可能已被浏览器撤销，允许此时重新登记。
-      await connection.send("Page.removeScriptToEvaluateOnNewDocument", { identifier: previous.identifier }).catch(() => {});
-      this.#newDocumentScripts.delete(target.id);
+      if (identifier) await connection.send("Page.removeScriptToEvaluateOnNewDocument", { identifier }).catch(() => {});
+    };
+    const next = { ...previous };
+    if (force || previous.codeKey !== codeKey) {
+      await remove(previous.codeId);
+      await remove(previous.configId);
+      next.codeId = (await connection.send("Page.addScriptToEvaluateOnNewDocument", {
+        source: this.#withPrelude(buildStaticSource("mount", { artifact: this.#artifact, config, host: this.#host.id }))
+      }))?.identifier ?? null;
+      next.codeKey = codeKey;
+      next.configKey = null;
     }
-    // 仅替换导航脚本注册；当前文档不会执行 bundle。
-    const registered = await connection.send("Page.addScriptToEvaluateOnNewDocument", { source: this.#buildMountSource(config) });
-    if (registered?.identifier) this.#newDocumentScripts.set(target.id, { identifier: registered.identifier, configKey });
+    if (next.configKey !== configKey) {
+      if (next.configKey !== null) await remove(previous.configId);
+      next.configId = (await connection.send("Page.addScriptToEvaluateOnNewDocument", {
+        source: bootstrapSource("mount", { artifact: this.#artifact, config, host: this.#host.id })
+      }))?.identifier ?? null;
+      next.configKey = configKey;
+    }
+    this.#newDocumentScripts.set(target.id, next);
   }
 
   async #evaluate(connection, expression, options) {
@@ -217,16 +251,59 @@ export class CdpInjector {
     await this.#runScan();
     signal?.throwIfAborted();
     if (this.#stopped) return;
-    // 注意：不要 unref 这个定时器——它是常驻进程保持事件循环存活的关键。
-    this.#scanTimer = setInterval(() => {
-      this.#runScan().catch((error) => this.#logger.warn(`[agent-companion] 扫描失败：${error.message}`));
-    }, 1_500);
+    void this.#watchTargets();
+    this.#scheduleScan();
+  }
+
+  // 下一轮扫描：有事件时提前；否则健康时放宽到 idleScanMs。
+  // 注意：不要 unref 这个定时器——它是常驻进程保持事件循环存活的关键。
+  #scheduleScan(delay = null) {
+    if (this.#stopped) return;
+    const wait = delay ?? (this.#isSettled() ? this.#idleScanMs : this.#activeScanMs);
+    if (this.#scanTimer) {
+      if (delay === null || this.#scanTimer.dueAt <= Date.now() + wait) return;
+      clearTimeout(this.#scanTimer.handle);
+    }
+    const handle = setTimeout(() => {
+      this.#scanTimer = null;
+      this.#runScan().catch((error) => this.#logger.warn(`[agent-companion] 扫描失败：${error.message}`))
+        .finally(() => this.#scheduleScan());
+    }, wait);
+    this.#scanTimer = { handle, dueAt: Date.now() + wait };
+  }
+
+  // 全部健康：浏览器级 Target 事件在线、每个会话都通、没有退避中的重连。
+  #isSettled() {
+    if (!this.#targetEvents?.isOpen || this.#resets.size > 0 || this.#sessions.size === 0) return false;
+    return [...this.#sessions.values()].every((session) => session.failures === 0 && session.connection.isOpen);
+  }
+
+  // 浏览器级 Target 事件：新窗口、页面关闭、导航时立即补一轮扫描。连接不上时退回 1.5 秒轮询。
+  async #watchTargets() {
+    if (this.#targetEvents || this.#stopped) return;
+    const url = await browserWebSocketUrl(this.#port);
+    if (!url || this.#stopped) return;
+    const connection = new CdpConnection(url);
+    try {
+      await connection.connect();
+      if (this.#stopped) { connection.close(); return; }
+      for (const method of ["Target.targetCreated", "Target.targetDestroyed", "Target.targetInfoChanged"]) {
+        connection.on(method, () => this.#scheduleScan(EVENT_SCAN_DELAY_MS));
+      }
+      connection.on("close", () => { if (this.#targetEvents === connection) this.#targetEvents = null; this.#scheduleScan(this.#activeScanMs); });
+      await connection.send("Target.setDiscoverTargets", { discover: true });
+      this.#targetEvents = connection;
+    } catch {
+      connection.close();
+    }
   }
 
   stop() {
     this.#stopped = true;
-    if (this.#scanTimer) clearInterval(this.#scanTimer);
+    if (this.#scanTimer) clearTimeout(this.#scanTimer.handle);
     this.#scanTimer = null;
+    this.#targetEvents?.close();
+    this.#targetEvents = null;
     for (const { connection, rpcBridge } of this.#sessions.values()) {
       rpcBridge?.detach();
       connection.close();
@@ -280,18 +357,14 @@ export class CdpInjector {
           const bridge = globalThis[${JSON.stringify(BRIDGE_KEY)}];
           return { artifactHash: bridge?.artifactHash ?? null,
             mounted: bridge?.runtime?.isMounted?.() === true,
-            config: bridge?.runtime?.getConfig?.() ?? null,
-            cards: bridge?.runtime?.getDefinedCards?.() ?? null };
+            config: bridge?.runtime?.getConfig?.() ?? null };
         })()`, { timeoutMs: this.#healthTimeoutMs });
         if (this.#stopped) return;
         await this.#registerNewDocument(session.connection, session.target, config);
         if (this.#stopped) return;
         const health = check.result?.value;
         if (health?.artifactHash === this.#artifact.hash && health?.mounted === true) {
-          // 新启用的卡片界面还没送到页面：先补送，再推配置，运行时收到后按配置挂载。
-          await this.#defineMissingCards(session.connection, config, health.cards);
-          if (this.#stopped) return;
-          // 页面可能刚执行了旧导航脚本；不能仅相信 Node 侧上次推送的配置。
+          // 卡片界面由页面按需拉取（rpc.load）：这里只推配置。页面可能刚执行了旧导航脚本，不能仅相信 Node 侧上次推送的配置。
           if (JSON.stringify(health.config) !== JSON.stringify(config)) {
             await this.#evaluate(session.connection, buildConfigUpdateSource(config));
           }
@@ -359,17 +432,6 @@ export class CdpInjector {
     }
   }
 
-  async #defineMissingCards(connection, config, defined) {
-    if (!defined || typeof defined !== "object") return;
-    for (const renderer of enabledRenderers(this.#artifact, config)) {
-      if (defined[renderer.id] === renderer.hash) continue;
-      const evaluation = await this.#evaluate(connection, cardDefineSource(renderer));
-      const status = evaluation.result?.value?.status;
-      if (status !== "defined") this.#logger.warn(`[agent-companion] 卡片 ${renderer.id} 界面送达失败：${status ?? "无结果"}`);
-      else this.#logger.info(`[agent-companion] 已加载卡片界面：${renderer.id}`);
-    }
-  }
-
   // 在页面里经 rpc-client 发 rpc.ping，等后台回包；不通时抛错，由调用方计入失败次数。
   async #probe(connection) {
     const evaluation = await this.#evaluate(connection, `(() => {
@@ -426,7 +488,8 @@ export class CdpInjector {
 
   async #apply(connection, target, action, installOnNewDocument) {
     const config = this.#config;
-    const expression = action === "mount" ? this.#buildMountSource(config) : buildInjectionSource(action);
+    // 一次性注入没有常驻 bridge 可供按需拉取：一次送全部已启用卡片。
+    const expression = action === "mount" ? this.#buildMountSource(config, { deferCards: installOnNewDocument }) : buildInjectionSource(action);
     await connection.send("Page.enable");
     await connection.send("Runtime.enable");
 
@@ -439,6 +502,8 @@ export class CdpInjector {
         handler: this.#rpcHandler,
         targetId: target.id,
         mediaTransport: mediaIntercept?.active ? "intercept" : undefined,
+        // 页面按需拉取的卡片界面与共享资源：只认当前产物里预构建、已登记（共享资源还要哈希一致）的代码。
+        loadCode: (request) => resolveLoadCode(this.#artifact, request),
         logger: this.#logger,
         timeoutMs: this.#rpcTimeoutMs
       });

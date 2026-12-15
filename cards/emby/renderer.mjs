@@ -29,7 +29,8 @@ export function mount(ctx) {
   const { rpc, requestRpc, cancelRpc, listen, unlisten, setTimeout, clearTimeout, setInterval, clearInterval, requestAnimationFrame, queueMicrotask, createObjectURL, revokeObjectURL, isDisposed } = scope;
   const ui = createMediaUi(scope, { locale });
   const { makeElement, makeToolbarIcon, makeFullscreenButton, rpcError, toRpcError, decodeBase64, responseBytes } = ui;
-  const hlsPlayer = createHlsPlayer(scope, ui);
+  // 共享 HLS 播放器（首次播放时才加载、每个页面只加载一次）与宿主声明的媒体传输策略都来自平台的 ctx.media。
+  const hlsPlayer = createHlsPlayer(scope, ui, ctx.media);
   const shadow = ctx.root;
   shadow.innerHTML = `<style>${cardStyles}</style><section class="panel emby-card" data-card="emby" aria-label="${t("Emby 媒体库", "Emby Library")}"><div class="emby-app" aria-live="polite"></div></section>`;
   const embyApp = shadow.querySelector(".emby-app");

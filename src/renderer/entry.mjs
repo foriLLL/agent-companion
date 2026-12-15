@@ -1,12 +1,45 @@
-import { requireRendererHost } from "../adapters/renderer.mjs";
 import { cleanupLegacyGlobals } from "./legacy-globals.mjs";
+import { createRendererHostRegistry } from "./host-registry.mjs";
 import { createCardRuntime } from "./runtime/card-runtime.mjs";
 
 const BRIDGE_KEY = "__AGENT_COMPANION__";
+const ASSETS_KEY = "__AGENT_COMPANION_ASSETS__";
 let pending = null;
 // 送到这个页面的卡片界面：id → { hash, module }。平台代码里不含任何卡片，
-// 每张卡片的 renderer.js 由注入器包上 register / defineCard 调用后单独送来。
+// 每张卡片的 renderer.js 由注入器包上 register / defineCard 调用后单独送来（或运行时按需拉取）。
 const cards = new Map();
+// 宿主 Adapter 包在 Core 之后执行，把当前宿主的渲染端条目登记到这里；入口按注入时给出的宿主 id 取用。
+const hosts = createRendererHostRegistry();
+// 共享资源（例如 media-hls）按内容哈希缓存在页面全局：整页重新注入（新运行时）也不重复加载同一份代码。
+const assets = (globalThis[ASSETS_KEY] ??= { values: new Map(), loading: new Map() });
+
+function registerHost(entry) {
+  return hosts.registerHost(entry, { override: true }).id;
+}
+
+// 共享资源送达：后台校验哈希后执行资源代码，代码把导出值交到这里。
+export function defineAsset(id, hash, value) {
+  if (typeof id !== "string" || typeof hash !== "string" || value === undefined) return { status: "invalid", id };
+  assets.values.set(hash, value);
+  return { status: "defined", id };
+}
+
+/**
+ * 按哈希取共享资源：每个页面同一哈希只加载一次（并发调用共享同一个 Promise），首次需要时才经 load() 拉取。
+ * load(id, hash) 由运行时提供（经 RPC 请后台送来资源代码）。
+ */
+export function loadAsset(id, hash, load) {
+  if (assets.values.has(hash)) return Promise.resolve(assets.values.get(hash));
+  let promise = assets.loading.get(hash);
+  if (!promise) {
+    promise = Promise.resolve().then(() => load(id, hash)).then(() => {
+      if (!assets.values.has(hash)) throw Object.assign(new Error(`共享资源 ${id} 没有送达`), { code: "ASSET_UNAVAILABLE" });
+      return assets.values.get(hash);
+    }).finally(() => assets.loading.delete(hash));
+    assets.loading.set(hash, promise);
+  }
+  return promise;
+}
 
 function validCard(id, hash, module) {
   return typeof id === "string" && /^[a-z][a-z0-9-]*$/.test(id) && (hash === null || typeof hash === "string")
@@ -28,7 +61,7 @@ function defineCard(id, hash, module) {
   return { status: accepted ? "defined" : "registered", id };
 }
 
-function bootstrap({ action = "mount", config = {}, host, artifactHash, version, manifests = [] } = {}) {
+function bootstrap({ action = "mount", config = {}, host, artifactHash, version, manifests = [], assets: assetHashes = {} } = {}) {
   const previous = globalThis[BRIDGE_KEY];
   if (action === "unmount") {
     pending?.();
@@ -40,7 +73,7 @@ function bootstrap({ action = "mount", config = {}, host, artifactHash, version,
   }
   if (!document.body) {
     pending?.();
-    const ready = () => { pending = null; bootstrap({ action, config, host, artifactHash, version, manifests }); };
+    const ready = () => { pending = null; bootstrap({ action, config, host, artifactHash, version, manifests, assets: assetHashes }); };
     document.addEventListener("DOMContentLoaded", ready, { once: true });
     pending = () => document.removeEventListener("DOMContentLoaded", ready);
     return { status: "scheduled", version };
@@ -73,12 +106,13 @@ function bootstrap({ action = "mount", config = {}, host, artifactHash, version,
   let rebuildingForLocale = false;
   // 入口是渲染端唯一认识宿主注册表的地方：按注入时给出的宿主 id 取适配器交给运行时（未知宿主抛 UNKNOWN_HOST）。
   const runtime = createCardRuntime({
-    manifests, renderers, rendererHashes, config, artifactHash, host: requireRendererHost(host), restoreUi,
+    manifests, renderers, rendererHashes, config, artifactHash, host: hosts.requireHost(host), restoreUi,
+    assets: assetHashes, loadAsset,
     onLocaleChange(nextConfig) {
       if (rebuildingForLocale || globalThis[BRIDGE_KEY]?.runtime !== runtime) return;
       rebuildingForLocale = true;
       // 切换界面语言时就地重建运行时，沿用 restoreUi 保持抽屉和设置页打开状态。
-      bootstrap({ action: "mount", config: nextConfig, host, artifactHash: `${artifactHash}:rebuild:${Date.now()}`, version, manifests });
+      bootstrap({ action: "mount", config: nextConfig, host, artifactHash: `${artifactHash}:rebuild:${Date.now()}`, version, manifests, assets: assetHashes });
       if (globalThis[BRIDGE_KEY]) globalThis[BRIDGE_KEY].artifactHash = artifactHash;
     }
   });
@@ -96,7 +130,8 @@ function bootstrap({ action = "mount", config = {}, host, artifactHash, version,
     card: (id) => runtime.getCardApi(id)
   };
   globalThis[BRIDGE_KEY] = bridge;
-  return { status: config.enabled === false || runtime.getDiagnostics().shell.count === 0 ? "cards-disabled" : "mounted", placement: runtime.getPlacement(), version };
+  // first-visible 卡片在卡片区第一次可见时才拉取：挂载时还没有卡片占位不代表卡片关闭，只按总开关判断。
+  return { status: config.enabled === false ? "cards-disabled" : "mounted", placement: runtime.getPlacement(), version };
 }
 
 globalThis.__AGENT_COMPANION_RENDERER__?.cancelPending?.();
@@ -104,5 +139,7 @@ globalThis.__AGENT_COMPANION_RENDERER__ = {
   bootstrap,
   register,
   defineCard,
+  registerHost,
+  defineAsset,
   cancelPending() { pending?.(); pending = null; }
 };

@@ -21,6 +21,19 @@ export async function listCdpTargets(port, { fetchImpl = fetch, signal } = {}) {
   return targets;
 }
 
+/** 浏览器级 CDP 端点（/json/version 的 webSocketDebuggerUrl），用于订阅 Target 事件；拿不到时为 null。 */
+export async function browserWebSocketUrl(port, { fetchImpl = fetch, signal } = {}) {
+  if (!Number.isInteger(port) || port < 1 || port > 65_535) return null;
+  try {
+    const response = await fetchImpl(`http://127.0.0.1:${port}/json/version`, {
+      signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(REQUEST_TIMEOUT_MS)]) : AbortSignal.timeout(REQUEST_TIMEOUT_MS)
+    });
+    if (!response.ok) return null;
+    const url = (await response.json())?.webSocketDebuggerUrl;
+    return typeof url === "string" && url ? url : null;
+  } catch { return null; }
+}
+
 /** 宿主描述符 → CDP 目标匹配规格；描述符没有提供 CDP 目标匹配时抛 UNSUPPORTED（该宿主不走 CDP 传输）。 */
 export function cdpTargetSpec(descriptor) {
   if (typeof descriptor?.isAppTarget !== "function" || typeof descriptor?.filterMainTargets !== "function") {

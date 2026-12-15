@@ -45,6 +45,15 @@ function normalizePlanHintMeta(raw) {
   });
 }
 
+// 媒体传输策略：页面怎样拿到播放数据——direct（可直连 loopback 媒体代理）、intercept（页面不能连 loopback，
+// 直放片源经 CDP 网络拦截，HLS 经 RPC）、rpc（全部经 RPC）。由适配器声明，播放器不再按页面协议猜测。
+export const MEDIA_TRANSPORTS = Object.freeze(["rpc", "intercept", "direct"]);
+
+function normalizeMediaMeta(raw) {
+  const transport = MEDIA_TRANSPORTS.includes(raw?.transport) ? raw.transport : "rpc";
+  return Object.freeze({ transport });
+}
+
 function normalizeQuotaMeta(raw) {
   if (!raw || typeof raw !== "object") return null;
   // rpc / backend：后台实现；host / renderer：页面实现。归一为 rpc / host 两个取值。
@@ -95,6 +104,7 @@ export function validateHostDescriptor(input) {
     storageSuffix,
     ...(planHint ? { planHint } : {}),
     ...(quota ? { quota } : {}),
+    media: normalizeMediaMeta(input.media),
     notifications,
     linuxNotifications
   });

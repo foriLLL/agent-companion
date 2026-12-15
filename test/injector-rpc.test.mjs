@@ -268,7 +268,7 @@ test("enabled=false 时仍挂载新页面的设置入口，已有 runtime 通过
   assert.equal(disabledSocket.health.mounted, true);
   assert.equal(disabledSocket.health.config.enabled, false);
   assert.equal(disabledSocket.calls.filter(({ method }) => method === "Runtime.addBinding").length, 1);
-  assert.equal(disabledSocket.scripts.size, 1, "禁用时导航也保留入口");
+  assert.equal(disabledSocket.scripts.size, 2, "禁用时导航也保留入口（代码段 + 配置段）");
   cdpTargets = [mainTarget, { ...mainTarget, id: "new-page" }];
   await disabledInjector.scanNow();
   assert.equal(AutoReplyWebSocket.instances.length, 2, "禁用期间新开的页面仍挂载");
@@ -352,36 +352,56 @@ test("v2 settings、未知卡片与顺序完整透传，配置变化不重跑 bu
   assert.deepEqual(socket.health.config, normalizeRuntimeConfig(next, CARD_MANIFESTS));
   assert.equal(mountCalls(socket).length, 1);
   assert.equal(configCalls(socket).length, 1);
-  assert.equal(socket.scripts.size, 1, "旧导航脚本已移除");
-  const registered = [...socket.scripts.values()][0];
+  assert.equal(socket.scripts.size, 2, "旧的配置段已移除，代码段保留（配置变化不重发平台源码）");
+  const registered = [...socket.scripts.values()].find((source) => source.includes("bootstrap("));
   const payload = JSON.parse(registered.slice(registered.lastIndexOf("bootstrap(") + "bootstrap(".length, -1));
   assert.deepEqual(payload.config, socket.health.config);
   assert.equal(socket.calls.filter(({ method }) => method === "Runtime.addBinding").length, 1);
 });
 
-test("只送启用卡片的界面；之后启用的卡片单独补送，不整体重新注入；卡片目录变化才整体重建", async (t) => {
+test("首屏只送启用的 immediate 卡片；其余由页面按需拉取（rpc.load），bridge 只执行产物里登记过的代码；卡片目录变化才整体重建", async (t) => {
   const initial = { revision: 1, cards: { emby: { enabled: false, settings: {} } } };
-  const { injector, socket } = await runningInjector(t, { config: initial });
+  const { injector, socket } = await runningInjector(t, { config: initial, rpcHandler: async () => ({ ok: true }) });
   const mount = mountCalls(socket)[0].params.expression;
-  assert.ok(mount.includes('.register("tasks", "hash-tasks"'), "启用的卡片随整页注入");
+  assert.ok(mount.includes('.register("tasks", "hash-tasks"'), "启用的 immediate 卡片随整页注入");
   assert.ok(!mount.includes('.register("emby"') && !mount.includes("/* emby */"), "关闭的卡片不送代码");
+  assert.ok(!mount.includes('.register("hongguo"') && !mount.includes("/* hongguo */"), "first-visible 卡片不随首屏注入");
+  assert.ok(!mount.includes("__companionAsset"), "共享 HLS 不随首屏注入");
   const defines = () => socket.calls.filter(({ method, params }) => method === "Runtime.evaluate" && params.expression.includes(".defineCard("));
   injector.setConfig({ config: { ...initial, revision: 2, cards: { emby: { enabled: true, settings: {} } } } });
   await injector.scanNow();
+  assert.equal(defines().length, 0, "后台不再主动补送：卡片区可见时页面自己拉取");
+  assert.equal(mountCalls(socket).length, 1, "启用卡片不重建页面");
+
+  // 页面按需拉取：bridge 在请求方的执行上下文里执行预构建代码，执行完才回包。
+  const load = (id, params) => new Promise((resolve) => {
+    const responses = [];
+    const sent = socket.calls.length;
+    socket.emitMessage({ method: "Runtime.bindingCalled", params: { name: RPC_BINDING_NAME, executionContextId: 7, payload: JSON.stringify({ id, method: "rpc.load", params }) } });
+    const check = () => {
+      const reply = socket.calls.slice(sent).find(({ method, params: call }) => method === "Runtime.callFunctionOn" && JSON.stringify(call).includes(id));
+      if (reply) resolve({ reply: JSON.stringify(reply.params), responses }); else setTimeout(check, 5);
+    };
+    check();
+  });
+  const loaded = await load("page-load-1", { kind: "card", id: "emby" });
   assert.equal(defines().length, 1);
   assert.ok(defines()[0].params.expression.includes("/* emby */"));
-  assert.equal(mountCalls(socket).length, 1, "补送不重建页面");
-  assert.equal(socket.health.config.cards.emby.enabled, true);
-  await injector.scanNow();
-  assert.equal(defines().length, 1, "已送达的不重复送");
-  const script = [...socket.scripts.values()][0];
-  assert.ok(script.includes('.register("emby"'), "导航脚本带上新启用的卡片");
+  assert.equal(defines()[0].params.contextId, 7, "在请求方的执行上下文里执行");
+  assert.match(loaded.reply, /"ok":true/);
+  const rejected = await load("page-load-2", { kind: "card", id: "not-a-card" });
+  assert.match(rejected.reply, /RPC_LOAD_UNAVAILABLE/, "产物里没有的卡片一律拒绝");
+  const asset = BUILTIN_ARTIFACT.assets.get("media-hls");
+  const wrongHash = await load("page-load-3", { kind: "asset", id: "media-hls", hash: "0".repeat(64) });
+  assert.match(wrongHash.reply, /RPC_LOAD_UNAVAILABLE/, "共享资源哈希不一致一律拒绝");
+  await load("page-load-4", { kind: "asset", id: "media-hls", hash: asset.hash });
+  assert.ok(socket.calls.some(({ method, params }) => method === "Runtime.evaluate" && params.expression.includes(`.defineAsset("media-hls", "${asset.hash}"`)), "哈希一致的预构建 HLS 送进页面");
 
   injector.setArtifact(createInjectionArtifact({ manifests: CARD_MANIFESTS,
-    renderers: CARD_MANIFESTS.map(({ id }) => ({ id, hash: id === "emby" ? "hash-emby-2" : `hash-${id}`, code: `/* ${id} */` })) }));
+    renderers: CARD_MANIFESTS.map(({ id }) => ({ id, hash: id === "tasks" ? "hash-tasks-2" : `hash-${id}`, code: `/* ${id} */` })) }));
   await injector.scanNow();
   assert.equal(mountCalls(socket).length, 2, "卡片代码更新后整体重新注入");
-  assert.equal(socket.health.cards.emby, "hash-emby-2");
+  assert.equal(socket.health.cards.tasks, "hash-tasks-2");
 });
 
 test("健康配置一致时不重复更新、注入或注册导航脚本", async (t) => {
@@ -390,7 +410,7 @@ test("健康配置一致时不重复更新、注入或注册导航脚本", async
   await injector.scanNow();
   assert.equal(mountCalls(socket).length, 1);
   assert.equal(configCalls(socket).length, 0);
-  assert.equal(socket.calls.filter(({ method }) => method === "Page.addScriptToEvaluateOnNewDocument").length, 1);
+  assert.equal(socket.calls.filter(({ method }) => method === "Page.addScriptToEvaluateOnNewDocument").length, 2, "代码段与配置段各登记一次");
 });
 
 test("页面重载执行旧配置时，即使 Node 已推送也重新 applyConfig", async (t) => {
@@ -404,7 +424,9 @@ test("页面重载执行旧配置时，即使 Node 已推送也重新 applyConfi
   assert.deepEqual(socket.health.config, desired);
   assert.equal(configCalls(socket).length, 2, "当前页面真实配置是最终依据");
   assert.equal(mountCalls(socket).length, 1);
-  assert.equal(socket.calls.filter(({ method }) => method === "Page.addScriptToEvaluateOnNewDocument").length, 2, "重载修正不再次注册相同配置");
+  const registrations = socket.calls.filter(({ method }) => method === "Page.addScriptToEvaluateOnNewDocument");
+  assert.equal(registrations.length, 3, "配置变化只重登记配置段；重载修正不再次注册相同配置");
+  assert.ok(registrations[2].params.source.length < 20_000, "配置段只是一行启动调用，不含平台源码");
 });
 
 test("artifact 不匹配或 runtime 丢失才重新运行 bundle", async (t) => {
@@ -424,7 +446,7 @@ test("停用后导航脚本也携带 enabled=false，重载不会重新启用卡
   const { injector, socket } = await runningInjector(t);
   injector.setConfig({ enabled: false });
   await injector.scanNow();
-  const script = [...socket.scripts.values()][0];
+  const script = [...socket.scripts.values()].find((source) => source.includes("bootstrap("));
   const payload = JSON.parse(script.slice(script.lastIndexOf("bootstrap(") + "bootstrap(".length, -1));
   assert.equal(payload.config.enabled, false);
   socket.health = { artifactHash: ARTIFACT_HASH, mounted: true, config: payload.config };
@@ -476,7 +498,7 @@ test("CDP 重连重新登记导航脚本并撤销已知旧注册", async (t) => 
   const reconnected = AutoReplyWebSocket.instances.at(-1);
   assert.notEqual(reconnected, socket);
   assert.equal(reconnected.calls.find(({ method }) => method === "Page.removeScriptToEvaluateOnNewDocument")?.params.identifier, oldIdentifier);
-  assert.equal(reconnected.scripts.size, 1);
+  assert.equal(reconnected.scripts.size, 2);
   assert.equal(mountCalls(reconnected).length, 1);
 });
 
@@ -597,7 +619,7 @@ test("会话被拆后按退避重连：重新注册 binding、导航脚本并挂
   const second = AutoReplyWebSocket.instances.at(-1);
   assert.notEqual(second, socket);
   assert.equal(second.calls.filter(({ method }) => method === "Runtime.addBinding").length, 1);
-  assert.equal(second.calls.filter(({ method }) => method === "Page.addScriptToEvaluateOnNewDocument").length, 1);
+  assert.equal(second.calls.filter(({ method }) => method === "Page.addScriptToEvaluateOnNewDocument").length, 2);
   assert.equal(mountCalls(second).length, 1);
 
   // 新会话仍然不通：退避翻倍。

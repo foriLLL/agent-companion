@@ -100,7 +100,14 @@ manifest：
 `isVisible()`、`requestOpen()`、`setHeader({ title?, summary?, tone?, collapsedOnly? })`（可选，向平台吸顶标题栏同步标题/摘要；宿主显示标题条时 `:host([data-has-slot-bar])` 命中，卡片可借此隐藏重复大标题），以及按 `capabilities` 提供的 `storage`、`rpc`、`threads`、`overlay`、`attention`、`host`。
 `mount` 可以返回 `{ updateSettings, visibilityChanged, dispose }`。动态内容用 `textContent`，不要拼进 `innerHTML`。
 `cards build` 把它和它 import 的文件、
-npm 依赖一起打成一个 IIFE；平台注入时用自己的函数接住 `__companionDefine`，卡片代码看不到也不需要任何页面全局。
+npm 依赖一起打成一个压缩的 IIFE；平台注入时用自己的函数接住 `__companionDefine`，卡片代码看不到也不需要任何页面全局。
+`lifecycle.start` 为 `first-visible` 的卡片不随整页注入：卡片区第一次可见时页面才按需拉取它的界面代码。
+
+播放类卡片用 `ctx.media`（所有卡片都有，不需要声明能力）：`ctx.media.transport` 是宿主适配器声明的媒体传输策略
+（`direct` 可直连 loopback 媒体代理、`intercept` 直放片源经 CDP 拦截、`rpc` 全部经 RPC），`ctx.media.loadHls({ signal })`
+返回平台共享的 hls.js（每个页面只加载一次、首次播放时才加载，卡片不必自己打包 hls.js）。
+`sdk/renderer-media.mjs` 的播放器直接接收它：`createHlsPlayer(scope, ui, ctx.media)`；
+仍想自包含的第三方卡片可以在 `attachHlsPlayer(video, { HlsClass })` 里传自己打包的 hls.js。
 
 卡片可以往 Companion 设置里加自己的一节：`renderer.mjs` 导出 `settings(kit)`，返回 `{ render() }`，
 用 `kit.checkbox` / `kit.choice` / `kit.button` / `kit.confirmation` 生成与设置页其它部分一致的控件，

@@ -58,6 +58,8 @@ export function isT3CodeMainProcess(command, executable) {
 export const t3CodeDescriptor = validateHostDescriptor({
   id: "t3-code",
   displayName: "T3 Code",
+  // 媒体传输：页面可以直连 127.0.0.1 的媒体代理（失败时自动降级到 RPC）。
+  media: { transport: "direct" },
   capabilities: {
     sessions: true,
     sessionTrace: true,

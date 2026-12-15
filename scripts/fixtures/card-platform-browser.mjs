@@ -653,7 +653,7 @@ export async function settingsLayout() {
 }
 
 export async function settingsBundle() {
-  const { RENDERER_SOURCE, RENDERER_ARTIFACT_HASH } = await import("/src/renderer-embedded.generated.mjs");
+  const { RENDERER_CORE, RENDERER_ADAPTERS, RENDERER_ARTIFACT_HASH } = await import("/src/renderer-embedded.generated.mjs");
   const config = { version: 2, revision: 3, enabled: false, placement: "standalone-button", cards: {}, order: [], launch: { proxy: { enabled: false, port: 7890 } }, agent: { autoRelaunch: true } };
   const sent = [];
   const previousBinding = globalThis.__AGENT_COMPANION_RPC__;
@@ -666,7 +666,9 @@ export async function settingsBundle() {
     throw Error(`unexpected ${request.method}`);
   };
   try {
-    (0, eval)(RENDERER_SOURCE);
+    // 按宿主拆分构建：Renderer Core + 当前宿主（Codex）这一个 Adapter。
+    (0, eval)(RENDERER_CORE.source);
+    (0, eval)(RENDERER_ADAPTERS.codex.source);
     const renderer = globalThis.__AGENT_COMPANION_RENDERER__;
     const result = renderer.bootstrap({ config, host: "codex", artifactHash: RENDERER_ARTIFACT_HASH, version: "fixture" });
     equal(result.status, "cards-disabled", "bundle disabled 状态");
@@ -695,8 +697,8 @@ export async function settingsBundle() {
   }
 }
 
-// 注入器实际送进页面的代码：平台 bundle 不含卡片，只有启用的 proxy 随整页 register；
-// 之后在设置里启用 usage，由 defineCard 补送并挂载，不重建运行时。
+// 注入器实际送进页面的代码：平台 bundle 不含卡片，启用的 first-visible 卡片（proxy）也不随整页注入，
+// 卡片区第一次可见时由页面经 rpc.load 拉取；之后在设置里启用 usage，同样按需拉取并挂载，不重建运行时。
 export async function cardBundles() {
   const injection = await (await fetch("/fixture-injection.json")).json();
   const sent = [];
@@ -704,6 +706,12 @@ export async function cardBundles() {
   globalThis.__AGENT_COMPANION_RPC__ = raw => {
     const request = JSON.parse(raw);
     sent.push(request);
+    // 模拟 bridge 处理 rpc.load：只执行注入产物里登记过的卡片代码。
+    if (request.method === "rpc.load") {
+      const code = request.params.kind === "card" ? injection.loads[request.params.id] : null;
+      if (!code) return Promise.reject(Object.assign(Error("unavailable"), { code: "RPC_LOAD_UNAVAILABLE" }));
+      return Promise.resolve({ loaded: true, status: (0, eval)(code).status });
+    }
     if (request.method === "companion.update.status") return Promise.resolve(structuredClone(UPDATE_STATUS));
     if (request.method === "proxy.status") return Promise.resolve({ enabled: false, port: 7890, reachable: false });
     if (request.method === "companion.settings.get") {
@@ -717,16 +725,17 @@ export async function cardBundles() {
     equal(result.status, "mounted", "整页注入状态");
     const bridge = globalThis.__AGENT_COMPANION__;
     const runtime = bridge.runtime;
-    equal(Object.keys(runtime.getDefinedCards()), ["proxy"], "只送启用卡片的界面");
+    equal(Object.keys(runtime.getDefinedCards()), [], "first-visible 卡片不随整页注入");
     equal(bridge.artifactHash, injection.hash, "页面记录的产物身份");
     bridge.setOpen(true);
+    await until(() => Object.keys(runtime.getDefinedCards()).join() === "proxy", "卡片区可见后按需拉取启用的卡片");
+    equal(sent.filter(item => item.method === "rpc.load").map(item => item.params.id), ["proxy"], "只拉启用的卡片");
     await until(() => runtime.getDiagnostics().cards.proxy?.active === true, "proxy 卡片挂载");
     await until(() => sent.some(item => item.method === "proxy.status" && item.cardId === "proxy"), "proxy 卡片经平台 RPC 调自己的后台");
     assert(!runtime.getDiagnostics().cards.usage, "未送达的卡片不该占位");
     runtime.applyConfig({ ...injection.config, revision: 2, cards: { ...injection.config.cards, usage: { enabled: true, settings: {} } } });
-    const defined = (0, eval)(injection.define);
-    equal(defined.status, "defined", "补送卡片交给运行中的运行时");
-    await until(() => runtime.getDiagnostics().cards.usage?.active === true, "usage 卡片补送后挂载");
+    await until(() => runtime.getDiagnostics().cards.usage?.active === true, "usage 卡片按需拉取后挂载");
+    equal(sent.filter(item => item.method === "rpc.load").map(item => item.params.id), ["proxy", "usage"], "新启用的卡片按需拉取一次");
     assert(globalThis.__AGENT_COMPANION__.runtime === runtime, "补送卡片重建了运行时");
     equal(runtime.getDefinedCards().usage, injection.usageHash, "补送卡片的界面版本");
     const generation = runtime.getDiagnostics().cards.usage.generation;
@@ -751,7 +760,7 @@ export async function cardBundles() {
     await until(() => panel().querySelector(".cc-settings-message").textContent === "已卸载 插件演示", "重建后接着显示原来的提示");
     await until(() => next.runtime.getDiagnostics().cards.proxy?.active === true, "重建后 proxy 卡片挂载");
     equal(next.runtime.getDiagnostics().errors.length, 0, "重建后出错");
-    return { artifact: injection.hash.slice(0, 16), available: injection.cards.length, registered: 1, definedLater: "usage", remountKeepsUi: true };
+    return { artifact: injection.hash.slice(0, 16), available: injection.cards.length, pulled: ["proxy", "usage"], remountKeepsUi: true };
   } finally {
     globalThis.__AGENT_COMPANION_RENDERER__?.bootstrap({ action: "unmount" });
     delete globalThis.__AGENT_COMPANION_RENDERER__;

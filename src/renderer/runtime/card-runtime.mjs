@@ -61,12 +61,15 @@ function isRendererHost(host) {
   return Boolean(host && typeof host === "object" && host.descriptor && typeof host.adapterFactory === "function");
 }
 
-// renderers：已送到页面的卡片界面模块（id → 模块），rendererHashes 是它们的内容哈希。启用一张还没送来的卡片时，
-// 注入器之后再经 defineCard 送来，到了就挂载；没送到的卡片不占位。
+// renderers：已送到页面的卡片界面模块（id → 模块），rendererHashes 是它们的内容哈希。
+// 启用了但还没送来的卡片由运行时按需拉取（rpc.load）：immediate 卡片立即拉，first-visible 卡片等卡片区第一次可见
+// （设置页也在卡片区里）再拉；到了就经 defineCard 挂载，没送到的卡片不占位。
+// assets / loadAsset：共享资源的哈希表与按哈希加载函数（入口提供，每个页面同一哈希只加载一次），供 ctx.media.loadHls 用。
 // host：渲染端宿主条目 `{ descriptor, adapterFactory, threadsFactory?, hostApiFactory? }`，由入口从注册表解析后交进来；
 // 运行时本身不认识任何具体宿主，也不做宿主查找。
 export function createCardRuntime({
   manifests: allManifests, renderers = {}, rendererHashes = {}, config: initialConfig = {}, artifactHash, host,
+  assets = {}, loadAsset = null,
   shellFactory = createCardShell,
   adapterFactory,
   threadsFactory,
@@ -216,6 +219,48 @@ export function createCardRuntime({
     (error) => report(error, { phase: "attention" })
   );
 
+  // 媒体：传输策略由宿主适配器声明（播放器不再按页面协议猜测）；HLS 播放器是共享资源，首次播放时才加载，
+  // 每个页面只加载一次。任何卡片都可用（不暴露宿主数据），第三方自包含卡片照旧自带 hls.js。
+  const mediaTransport = hostDescriptor.media?.transport ?? "rpc";
+  const loadShared = (id) => {
+    const hash = assets?.[id];
+    if (typeof hash !== "string" || typeof loadAsset !== "function") {
+      return Promise.reject(Object.assign(new Error(`共享资源 ${id} 不可用`), { code: "ASSET_UNAVAILABLE" }));
+    }
+    return loadAsset(id, hash, (assetId, assetHash) => rpcClient.load({ kind: "asset", id: assetId, hash: assetHash }));
+  };
+  const media = Object.freeze({
+    transport: mediaTransport,
+    loadHls({ signal } = {}) {
+      signal?.throwIfAborted();
+      const loading = loadShared("media-hls");
+      if (!signal) return loading;
+      return new Promise((resolve, reject) => {
+        const abort = () => reject(signal.reason);
+        signal.addEventListener("abort", abort, { once: true });
+        loading.then(resolve, reject).finally(() => signal.removeEventListener("abort", abort));
+      });
+    }
+  });
+
+  // 按需拉取卡片界面：同一张卡片同时只拉一次；失败时下次需要再试。
+  const requested = new Set();
+  function requestCard(id) {
+    if (disposed || modules.has(id) || requested.has(id) || typeof rpcClient.load !== "function") return;
+    requested.add(id);
+    rpcClient.load({ kind: "card", id })
+      .catch((error) => { if (!disposed && error?.code !== "ABORTED") report(error, { cardId: id, phase: "load" }); })
+      .finally(() => requested.delete(id));
+  }
+  // 启用了但还没送来的卡片：immediate 立即拉；其余等卡片区第一次可见再拉。
+  function requestMissing() {
+    if (disposed || !config.enabled) return;
+    for (const manifest of manifests) {
+      if (!config.cards[manifest.id]?.enabled || modules.has(manifest.id)) continue;
+      if (manifest.lifecycle.start === "immediate" || visibility.visible) requestCard(manifest.id);
+    }
+  }
+
   // 页面 ctx 能力 = 声明 ∩ 宿主支持（v2 的 optionalCapabilities 只在宿主支持时授予）。
   const capabilitiesOf = (manifest) => new Set(effectiveCardCapabilities(manifest, hostDescriptor.capabilities).renderer);
 
@@ -256,6 +301,7 @@ export function createCardRuntime({
           ...(hasStorage ? { storage: makeStorage(manifest, signal) } : {}),
           ...(hasRpc ? { rpc: rpcClient.scoped(manifest.id, generation, signal) } : {}),
           effects,
+          media,
           reportError: (error) => report(error, { cardId: manifest.id, phase: "card" }),
           isVisible: () => visibility.visible,
           ...(can("threads") ? { threads } : {}),
@@ -294,6 +340,7 @@ export function createCardRuntime({
   function visibilityChanged(state) {
     visibility = typeof state === "boolean" ? { visible: state, placement: config.placement } : state;
     shell.setVisible?.(visibility.visible);
+    if (visibility.visible) requestMissing();
     for (const record of records.values()) {
       record.effects?.setSuspended?.(record.manifest.lifecycle.hidden === "suspend" && !visibility.visible);
       if (visibility.visible) start(record);
@@ -349,6 +396,7 @@ export function createCardRuntime({
         record.lifecycle.update(record.settings).catch((error) => report(error, { cardId: manifest.id }));
       }
     }
+    requestMissing();
     shell.reorder(config.order);
     shell.setEmptyState?.({ enabled: config.enabled, count: records.size });
     adapter.setPlacement(config.placement);

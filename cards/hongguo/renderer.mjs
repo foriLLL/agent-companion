@@ -31,7 +31,8 @@ export function mount(ctx) {
   const { rpc, requestRpc, cancelRpc, listen, unlisten, setTimeout, clearTimeout, requestAnimationFrame, queueMicrotask, createObjectURL, revokeObjectURL, isDisposed } = scope;
   const ui = createMediaUi(scope, { locale });
   const { makeElement, makeToolbarIcon, makeFullscreenButton, rpcError, toRpcError, decodeBase64, responseBytes } = ui;
-  const hlsPlayer = createHlsPlayer(scope, ui);
+  // 共享 HLS 播放器（首次播放时才加载、每个页面只加载一次）与宿主声明的媒体传输策略都来自平台的 ctx.media。
+  const hlsPlayer = createHlsPlayer(scope, ui, ctx.media);
   const shadow = ctx.root;
   shadow.innerHTML = `<style>${cardStyles}</style><section class="panel hg-panel" data-card="hongguo" aria-label="${t("红果短剧播放器", "Hongguo Player")}"><div class="hg-app" aria-live="polite"></div></section>`;
   const hongguoApp = shadow.querySelector(".hg-app");

@@ -137,6 +137,31 @@ export function createRpcClient({ binding = () => globalThis.__AGENT_COMPANION_R
     });
   }
 
+  // 按需拉取页面代码（共享资源或卡片界面）：后台 bridge 校验后把代码送进本页面执行，执行完才回包。
+  // 同 ping 一样不经过任何业务服务；失败时抛错，由调用方决定重试。
+  function load(params, timeoutMs = 30_000) {
+    const id = `${prefix}-load-${++sequence}`;
+    return new Promise((resolve, reject) => {
+      let settled = false;
+      let timer;
+      const finish = (error, result) => {
+        if (settled) return;
+        settled = true;
+        pending.delete(id);
+        clearTimeout(timer);
+        if (error) reject(error); else resolve(result);
+      };
+      pending.set(id, { finish, internal: true, abort: () => finish(rpcError("ABORTED", "请求已取消")) });
+      timer = setTimeout(() => finish(rpcError("RPC_TIMEOUT", "rpc.load 请求超时", true)), timeoutMs);
+      try {
+        const send = binding();
+        if (typeof send !== "function") throw rpcError("BRIDGE_UNAVAILABLE", "播放器后台尚未连接", true);
+        const result = send(JSON.stringify({ id, method: "rpc.load", params }));
+        if (result !== undefined) Promise.resolve(result).then((value) => finish(null, value), (error) => finish(error ?? rpcError("RPC_ERROR", "请求失败")));
+      } catch (error) { finish(error); }
+    });
+  }
+
   const connection = {
     isConnected: () => connected,
     // listener(connected: boolean) 只在状态变化时调用；返回取消订阅函数。
@@ -148,7 +173,7 @@ export function createRpcClient({ binding = () => globalThis.__AGENT_COMPANION_R
   };
 
   return {
-    scoped, receiveRpc, ping, connection,
+    scoped, receiveRpc, ping, load, connection,
     // 连接检查的 ping 属于客户端内部，不计入业务在途请求。
     diagnostics: () => ({ pending: [...pending.values()].filter(request => !request.internal).length, connected }),
     dispose() {

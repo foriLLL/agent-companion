@@ -1,6 +1,5 @@
 import assert from "node:assert/strict";
 import { execFile, spawn } from "node:child_process";
-import { createHash } from "node:crypto";
 import { createServer } from "node:http";
 import { cp, mkdir, mkdtemp, readdir, readFile, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -16,6 +15,7 @@ const repoRoot = rootArgument >= 0 ? path.resolve(process.argv[rootArgument + 1]
 const { CompanionConfig } = await import(pathToFileURL(path.join(repoRoot, "src/companion-config.mjs")));
 const { packageBuiltinCards } = await import(pathToFileURL(path.join(repoRoot, "scripts/package-cards.mjs")));
 const { buildCardRenderer } = await import(pathToFileURL(path.join(repoRoot, "src/platform/cards/build.mjs")));
+const { buildRendererModules } = await import(pathToFileURL(path.join(repoRoot, "scripts/generate-renderer.mjs")));
 const { CardCatalog } = await import(pathToFileURL(path.join(repoRoot, "src/platform/cards/catalog.mjs")));
 const { CdpConnection } = await import(pathToFileURL(path.join(repoRoot, "src/transports/cdp/connection.mjs")));
 const { reserveLoopbackPort } = await import(pathToFileURL(path.join(repoRoot, "src/launcher.mjs")));
@@ -101,11 +101,8 @@ try {
   assert.deepEqual(catalog.problems, [], "打包的卡片都能被卡片目录读取");
   CARD_MANIFESTS = catalog.manifests("codex");
   assert.ok(CARD_MANIFESTS.some((manifest) => manifest.id === FIXTURE_ID), "夹具卡进入卡片目录");
-  const rendererPath = path.join(temporary, "renderer.js");
-  await exec(bun, ["build", path.join(snapshot, "src/renderer/entry.mjs"), "--target=browser", "--format=iife", "--outfile", rendererPath]);
-  const renderer = await readFile(rendererPath, "utf8");
-  const artifactHash = createHash("sha256").update(renderer).digest("hex");
-  await writeFile(path.join(snapshot, "src/renderer-embedded.generated.mjs"), `export const RENDERER_ARTIFACT_HASH = ${JSON.stringify(artifactHash)};\nexport const RENDERER_SOURCE = ${JSON.stringify(renderer)};\n`);
+  // 与 npm run generate:renderer 同一套构建：压缩的 Renderer Core、各宿主 Adapter 与共享 HLS。
+  const { hash: artifactHash } = await buildRendererModules({ repoRoot: snapshot, bunExecutable: bun });
   const fixtureSource = (await readFile(path.join(scriptRoot, "fixtures/compiled-platform-backend.mjs"), "utf8")).replaceAll("__SOURCE_ROOT__", snapshot);
   const fixturePath = path.join(temporary, "backend-fixture.mjs");
   const executable = path.join(temporary, "backend-fixture");

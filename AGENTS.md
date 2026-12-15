@@ -56,7 +56,9 @@ Antigravity（预览，macOS / Windows）与 T3 Code 和 Codex 走同一条桌�
 - `cards/` — 内置卡片，与用户安装的插件同一种包（规范见 `cards/README.md`）：emby、hongguo
   （`hongguo-sdk-client.mjs` 封装 openhongguo，wasm 运行时从卡片目录 / `Resources/openhongguo` / 仓库依赖动态 import）、
   proxy、tasks、usage；`sdk/` 是卡片可引入的公共库（媒体管线等），随卡片一起打包
-- `src/` — 共用核心逻辑。入口 `cli.mjs`；`injection.mjs` 组装注入产物（平台 bundle + 启用卡片的 `renderer.js`）；
+- `src/` — 共用核心逻辑。入口 `cli.mjs`；`injection.mjs` 组装注入产物（压缩的 Renderer Core + 当前宿主这一个 Adapter +
+  首屏 immediate 卡片；first-visible 卡片与共享资源 media-hls 由页面经 `rpc.load` 按需拉取，bridge 只执行产物里登记过、哈希一致的代码；
+  新文档脚本分代码段 / 配置段登记，配置变化只换配置段）；
   `src/platform/media/` 媒体层（`hls-proxy.mjs` 是 Emby HLS 的 127.0.0.1 本地代理）；
   `daemon.mjs` 看门狗；`rpc-bridge.mjs` 页面 RPC 通道；`runtime-state.mjs` 运行时状态文件，
   旧版顶层字段的解码与镜像只在 `src/platform/legacy-runtime-state.mjs`
@@ -210,8 +212,9 @@ Codex 每次升级都可能改掉类名、data 属性、DOM 层级和打包方�
   库是 WAL，Hub 运行中实时写入；没有 `-wal/-shm` 时只读打开会 CANTOPEN(14)，退回 `immutable=1`。
   不连语言服务器的 API（要从它的进程里取 CSRF token，等同于取凭证）。开发与测试不得连接用户正在运行的 Antigravity：
   agent 只在真实进程入口（`cli.mjs`）开启 Antigravity 宿主，测试一律用假进程快照
-- `src/*.generated.mjs`、`src/card-registry.mjs`、`cards/*/renderer.js` 由 `npm run generate:renderer`
-  生成（`pretest` 自动执行），不要手改
+- `src/*.generated.mjs`（`renderer-embedded` 是 Core 与各宿主 Adapter，`renderer-assets` 是共享 HLS）、`src/card-registry.mjs`、
+  `cards/*/renderer.js` 由 `npm run generate:renderer` 生成（`pretest` 自动执行，全部生产压缩），不要手改；
+  体积预算 `node scripts/check-artifact-budget.mjs`，后台基准 `node scripts/bench-board.mjs`，页面基准 `node scripts/bench-renderer.mjs`
 - **卡片插件**：插件以用户权限运行、没有沙箱，平台不做签名或审核（vim / zsh 插件式，GitHub topic `agent-companion-card`）。
   关闭的插件不能运行任何代码：界面只在启用时注入，服务只在启用后 import。`.app` / Linux 版里内置卡片放在后端同级的
   `cards/`（`scripts/package-cards.mjs`，服务打成自包含的单文件），Linux install.sh 的归属检查按 `PACKAGED_CARD_FILES`；

@@ -1,56 +1,13 @@
-import { RENDERER_CAPABILITY_IMPLEMENTATIONS } from "../core/capabilities.mjs";
-import { assertCapabilityImplementations, createHostRegistry, validateHostDescriptor } from "../core/host-contract.mjs";
-import { antigravityDescriptor } from "./antigravity/descriptor.mjs";
-import { createAntigravityAdapter } from "./antigravity/renderer-layout.mjs";
-import { createAntigravityHostApi } from "./antigravity/renderer-quota.mjs";
-import { createAntigravityThreads } from "./antigravity/renderer-threads.mjs";
-import { codexDescriptor } from "./codex/descriptor.mjs";
-import { createCodexAdapter } from "./codex/renderer-layout.mjs";
-import { createCodexThreads } from "./codex/renderer-threads.mjs";
-import { t3CodeDescriptor } from "./t3-code/descriptor.mjs";
-import { createT3CodeAdapter } from "./t3-code/renderer-layout.mjs";
-import { createT3CodeThreads } from "./t3-code/renderer-threads.mjs";
+import { antigravityRendererEntry } from "./antigravity/renderer-entry.mjs";
+import { codexRendererEntry } from "./codex/renderer-entry.mjs";
+import { t3CodeRendererEntry } from "./t3-code/renderer-entry.mjs";
+import { createRendererHostRegistry } from "../renderer/host-registry.mjs";
 
 /**
- * 渲染端宿主注册表（纯浏览器安全，不含任何 node:* 依赖）。
- * 每个注册项包含 descriptor、adapterFactory、threadsFactory、hostApiFactory。
+ * 全部宿主的渲染端注册表（测试、诊断与 Node 侧工具用）。页面里不会加载它：按宿主拆分构建后，
+ * 每个页面只有 Renderer Core（src/renderer/host-registry.mjs）+ 当前宿主的 Adapter 包（<宿主>/renderer-bundle.mjs）。
  */
-
-function createCodexHostApi() {
-  return Object.freeze({
-    id: codexDescriptor.id,
-    displayName: codexDescriptor.displayName,
-    capabilities: codexDescriptor.capabilities,
-    quotaTitle: codexDescriptor.quota?.title ?? null
-  });
-}
-
-function validateRendererEntry(entry) {
-  if (!entry || typeof entry !== "object") throw new TypeError("渲染端宿主适配器必须是对象");
-  const descriptor = validateHostDescriptor(entry.descriptor);
-  if (typeof entry.adapterFactory !== "function") {
-    throw new TypeError(`宿主 ${descriptor.id} 缺少 adapterFactory`);
-  }
-  assertCapabilityImplementations(descriptor, entry, RENDERER_CAPABILITY_IMPLEMENTATIONS);
-  const threadsFactory = typeof entry.threadsFactory === "function" ? entry.threadsFactory : null;
-  const hostApiFactory = typeof entry.hostApiFactory === "function"
-    ? entry.hostApiFactory
-    : () => Object.freeze({
-      id: descriptor.id,
-      displayName: descriptor.displayName,
-      capabilities: descriptor.capabilities,
-      quotaTitle: descriptor.quota?.title ?? null
-    });
-  return Object.freeze({
-    id: descriptor.id,
-    descriptor,
-    adapterFactory: entry.adapterFactory,
-    threadsFactory,
-    hostApiFactory
-  });
-}
-
-const registry = createHostRegistry({ validate: validateRendererEntry });
+const registry = createRendererHostRegistry();
 
 export function registerRendererHost(entry, options) {
   return registry.registerHost(entry, options);
@@ -76,22 +33,10 @@ export function unregisterRendererHost(id) {
   return registry.unregisterHost(id);
 }
 
-registerRendererHost({
-  descriptor: codexDescriptor,
-  adapterFactory: createCodexAdapter,
-  threadsFactory: createCodexThreads,
-  hostApiFactory: createCodexHostApi
+export const RENDERER_HOST_ENTRIES = Object.freeze({
+  codex: codexRendererEntry,
+  antigravity: antigravityRendererEntry,
+  "t3-code": t3CodeRendererEntry
 });
 
-registerRendererHost({
-  descriptor: antigravityDescriptor,
-  adapterFactory: createAntigravityAdapter,
-  threadsFactory: createAntigravityThreads,
-  hostApiFactory: createAntigravityHostApi
-});
-
-registerRendererHost({
-  descriptor: t3CodeDescriptor,
-  adapterFactory: createT3CodeAdapter,
-  threadsFactory: createT3CodeThreads
-});
+for (const entry of Object.values(RENDERER_HOST_ENTRIES)) registerRendererHost(entry);
