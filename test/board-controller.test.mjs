@@ -142,6 +142,28 @@ test("v1 迁移期间旧写入器改了 v1 文件：复核文件身份后按新�
   assert.deepEqual((await filesIn(other)).filter((name) => !name.endsWith(".lock")), ["task-board.json"]);
 });
 
+// Stage 2 CR P2-4：发布备份（异步 hard-link）之后、发布 v2 之前再复核一次 v1 身份。
+test("v1 迁移：备份发布之后、v2 发布之前旧写入器改了 v1：撤回本次备份并按新内容重迁，备份仍是真正迁移的那份原文", async (t) => {
+  const dataDir = await tempDir(t);
+  const source = fakeSource();
+  for (const id of [A, B]) source.set(id, {});
+  const original = JSON.stringify({ version: 1, revision: 2, tasks: [{ threadId: A, customName: "旧名字", color: 1, addedAt: 10 }] });
+  const rewritten = JSON.stringify({ version: 1, revision: 7, tasks: [{ threadId: A, customName: "发布前一刻改的名字", color: 1, addedAt: 10 }, { threadId: B, color: 2, addedAt: 20 }] });
+  const { paths, store: base } = createTestBoard(t, { dataDir, source });
+  let publishes = 0;
+  const store = new BoardStore({ paths, isValidId: base.isValidId, testHooks: { async beforePublish({ attempt }) {
+    publishes += 1;
+    if (attempt === 1) await writeFile(paths.legacy, rewritten);
+  } } });
+  await writeFile(paths.legacy, original);
+  await store.transact((draft) => { draft.tasks[0].pinned = true; return { changed: true }; });
+  assert.equal(publishes, 2, "第一次在最终复核时放弃，第二次按新内容发布");
+  assert.equal(await readFile(paths.backup, "utf8"), rewritten, "第一次刚发布的备份已撤回，备份是真正迁移的那份原文");
+  const saved = JSON.parse(await readFile(paths.board, "utf8"));
+  assert.deepEqual(saved.tasks.map((task) => [task.threadId, task.customName]), [[A, "发布前一刻改的名字"], [B, null]]);
+  assert.equal(await readFile(paths.legacy, "utf8"), rewritten, "v1 原文件原样保留");
+});
+
 test("损坏、未知新版本、超过 1 MiB 与权限异常一律 BOARD_CORRUPT 拒写，文件保持原样", async (t) => {
   const { controller, paths } = await fixture(t);
   const cases = [

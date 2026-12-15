@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { chmod, link, mkdir, open, stat, unlink } from "node:fs/promises";
+import { chmod, link, lstat, mkdir, open, stat, unlink } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
 import { withFileLock } from "../fs/file-lock.mjs";
 import { replaceFile } from "../fs/replace-file.mjs";
@@ -349,9 +349,12 @@ export class BoardStore {
 
   /**
    * v1 → v2 迁移的发布：先把耗时的部分全部做完——v1 原文备份与 v2 文档各自写好同目录 0600 临时文件并 fsync，
-   * 再在最终发布前一刻复核 v1 文件身份（inode / mtime / size）。v1 文件不受本锁保护（旧版本写入器不认它），
-   * 期间被改过就丢弃两份临时文件、返回 false 由调用方按新内容重来，绝不把旧内容迁走。
+   * 再复核 v1 文件身份（inode / mtime / size）；发布备份（hard-link）之后、发布 v2 文档（rename）之前再复核一次，
+   * 两次复核之间的异步 link 也不会留出窗口。v1 文件不受本锁保护（旧版本写入器不认它），期间被改过就丢弃临时文件、
+   * 返回 false 由调用方按新内容重来，绝不把旧内容迁走。
    * 备份写入的就是本次读取、校验并迁移的那份字节；备份已存在时不覆盖（hard-link 独占发布，保留最早的那份）。
+   * 并发边界：旧写入器不参与本锁，最后一次复核与 rename 之间（一次系统调用的间隔）它仍可能写入 v1；这次写入不会丢——
+   * v1 原文件始终原样保留，迁移后的 v2 只是不包含它（与旧版本自己的读改写竞态同级），不能靠锁消除。
    */
   async #migrate(legacy, text, attempt) {
     const staged = [];
@@ -360,8 +363,19 @@ export class BoardStore {
       staged.push(await stageFile(this.paths.board, text, this.randomUUIDImpl));
       await this.testHooks?.beforeMigrate?.({ attempt, staged: [...staged] });
       if (await fileStamp(this.paths.legacy) !== legacy.stamp) return false;
-      try { await link(staged[0], this.paths.backup); }
+      let linked = false;
+      try { await link(staged[0], this.paths.backup); linked = true; }
       catch (error) { if (error?.code !== "EEXIST") throw error; }
+      await this.testHooks?.beforePublish?.({ attempt });
+      // 最终发布前再复核一次：备份的 hard-link 是异步的，期间旧写入器可能改过 v1。变了就撤回本次刚发布的备份
+      // （只在它仍是我们这次的那个 inode 时才删），下一轮按新内容重来，备份始终是真正迁移的那份原文。
+      if (await fileStamp(this.paths.legacy) !== legacy.stamp) {
+        if (linked) {
+          const [published, ours] = await Promise.all([lstat(this.paths.backup).catch(() => null), lstat(staged[0]).catch(() => null)]);
+          if (published && ours && published.ino === ours.ino && published.dev === ours.dev) await unlink(this.paths.backup).catch(() => {});
+        }
+        return false;
+      }
       await publishStaged(staged[1], this.paths.board);
       staged.pop();
       return true;
