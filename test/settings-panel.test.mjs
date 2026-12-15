@@ -1469,3 +1469,54 @@ test("runtime：按需拉取卡片带 artifact 与 hash；失败时放一个带�
   assert.equal(inner.diagnostics().count, 1, "占位已撤下");
   await runtime.dispose();
 });
+
+// Stage 2 终审 P1-12：后台回复「已执行」但运行时并没有收下这张卡片（登记失败）时，同样按加载失败放可重试占位。
+test("runtime：rpc.load 成功返回但卡片模块没有登记到运行时，按加载失败放带「重试」的占位；重试后登记成功才换成卡片", async () => {
+  const document = makeDocument();
+  const loads = [];
+  let register = false;
+  let runtime = null;
+  const client = createRpcClient({ binding: () => (raw) => {
+    const request = JSON.parse(raw);
+    if (request.method !== "rpc.load") return Promise.resolve({});
+    loads.push(request.params);
+    if (register) runtime.defineCard("alpha", { mount() { return {}; } }, "h-alpha");
+    return Promise.resolve({ loaded: true, status: register ? "defined" : "registered" });
+  } });
+  const shell = createCardShell({ document, locale: "en" });
+  const backend = { getItem: () => null, setItem() {} };
+  const manifest = { ...catalog[0], titles: { en: "Alpha EN" }, layout: { minHeight: 0 }, state: { scope: "target", version: 1 },
+    lifecycle: { start: "first-visible", hidden: "retain" }, capabilities: [] };
+  let onVisibility = null;
+  const errors = [];
+  runtime = createCardRuntime({ host: requireRendererHost("codex"),
+    manifests: [manifest], renderers: {}, cardHashes: { alpha: "h-alpha" }, artifactHash: "art-1", sourceArtifactHash: "art-1",
+    config: { ...initialConfig(), locale: "en", cards: { alpha: { enabled: true, settings: {} } } },
+    shellFactory: () => shell, rpcClient: client, localStorage: backend, sessionStorage: backend,
+    onError: (error) => errors.push(error),
+    adapterFactory: ({ host, onVisibilityChange }) => {
+      document.body.append(host);
+      onVisibility = onVisibilityChange;
+      return { setPlacement() {}, setHasCards() {}, setOpen() {}, dispose() {}, getDiagnostics: () => ({ mode: "fixture" }) };
+    }
+  });
+  onVisibility({ visible: true, reason: "popover" });
+  await turn();
+  await turn();
+  await turn();
+  assert.equal(loads.length, 1);
+  assert.equal(runtime.getDiagnostics().cards.alpha, undefined, "没有登记就不算挂载");
+  const placeholder = shell.get("alpha");
+  assert.ok(placeholder, "后台说执行了但运行时没收下：同样放失败占位");
+  const retry = descendants(placeholder.outer).find((item) => item.tagName === "button" && item.textContent === "Retry");
+  assert.ok(retry, "占位里有重试按钮");
+  register = true;
+  retry.click();
+  await turn();
+  await turn();
+  await turn();
+  assert.equal(loads.length, 2, "重试再拉一次");
+  assert.ok(runtime.getDiagnostics().cards.alpha, "登记成功后挂载为正式卡片");
+  assert.equal(shell.diagnostics().count, 1, "占位已撤下");
+  await runtime.dispose();
+});

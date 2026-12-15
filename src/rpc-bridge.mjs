@@ -12,6 +12,8 @@ export const RPC_LOAD_METHOD = "rpc.load";
 const LOAD_ID = CARD_ID_PATTERN;
 const LOAD_HASH = /^[0-9a-f]{16,64}$/;
 const LOAD_TOKEN = /^[A-Za-z0-9_.:-]{1,128}$/;
+// 页面登记函数的结果：defined（交给运行时挂载）/ registered（随整页注入登记）才算送达；invalid、missing 都是失败。
+const LOADED_STATUSES = new Set(["defined", "registered"]);
 // Subtitle burn-in may need to download a track and wait up to 40 seconds for
 // FFmpeg's first fragmented-MP4 initialization box. Keep the bridge deadline
 // above that end-to-end path; renderer requests still cancel shorter methods.
@@ -528,7 +530,10 @@ export class CdpRpcBridge {
         expression, contextId: executionContextId, returnByValue: true, awaitPromise: false, userGesture: false
       });
       if (evaluation?.exceptionDetails) throw new RpcBridgeError("RPC_LOAD_FAILED", "页面代码执行失败");
-      await this.#sendResponse(executionContextId, { id: request.id, ok: true, result: { loaded: true, status: evaluation?.result?.value?.status ?? null } });
+      // 执行了不等于登记成功：代码没调用登记函数（missing）或模块不合格（invalid）都按加载失败回复，页面据此放重试占位。
+      const status = evaluation?.result?.value?.status ?? null;
+      if (!LOADED_STATUSES.has(status)) throw new RpcBridgeError("RPC_LOAD_FAILED", "页面代码没有登记");
+      await this.#sendResponse(executionContextId, { id: request.id, ok: true, result: { loaded: true, status } });
     } catch (error) {
       await this.#sendResponse(executionContextId, { id: request.id, ok: false, error: sanitizeRpcError(error) });
     }

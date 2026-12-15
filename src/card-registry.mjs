@@ -2,7 +2,7 @@
 // 内置卡片的 manifest 快照：运行时从卡片目录发现卡片，这里只作缺省值（一次性命令、测试）。
 import { validateCatalog } from "./platform/registry/manifest.mjs";
 
-export const CARD_REGISTRY_HASH = "46b79ba7ec390373748d2ae0e400086d07edaab05086173a90d83101e708a451";
+export const CARD_REGISTRY_HASH = "d25d3ee6eb613701a1009600456d7d2eaedefa1dfa2f40586acb8dec3bf5e06b";
 
 export const CARD_MANIFESTS = validateCatalog([
   {
@@ -31,6 +31,9 @@ export const CARD_MANIFESTS = validateCatalog([
       "proxyLaunch"
     ],
     "apiVersion": 2,
+    "titles": {
+      "en": "Proxy Status"
+    },
     "serviceCapabilities": [
       "hostControl"
     ]
@@ -63,6 +66,9 @@ export const CARD_MANIFESTS = validateCatalog([
       "quota"
     ],
     "apiVersion": 2,
+    "titles": {
+      "en": "Usage"
+    },
     "optionalServiceCapabilities": [
       "quota",
       "hostControl"
@@ -97,6 +103,10 @@ export const CARD_MANIFESTS = validateCatalog([
       "sessions"
     ],
     "apiVersion": 2,
+    "titles": {
+      "en": "Task Board"
+    },
+    "hasSettings": true,
     "optionalCapabilities": [
       "threads"
     ],
@@ -132,6 +142,9 @@ export const CARD_MANIFESTS = validateCatalog([
       "storage"
     ],
     "apiVersion": 2,
+    "titles": {
+      "en": "Hongguo"
+    },
     "serviceCapabilities": [
       "mediaIntercept"
     ]
@@ -161,6 +174,9 @@ export const CARD_MANIFESTS = validateCatalog([
       "storage"
     ],
     "apiVersion": 2,
+    "titles": {
+      "en": "Emby"
+    },
     "serviceCapabilities": [
       "mediaIntercept"
     ]

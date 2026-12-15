@@ -73,6 +73,9 @@ function catalogCard(card) {
     ...(manifest.apiVersion ? { apiVersion: manifest.apiVersion } : {}),
     ...(manifest.description ? { description: manifest.description } : {}),
     ...(manifest.homepage ? { homepage: manifest.homepage } : {}),
+    // 与运行时 manifest（registry/manifest.mjs）一致：轻量元数据随清单生成，未送到页面的卡片也有本地化标题与设置入口。
+    ...(manifest.titles ? { titles: { ...manifest.titles } } : {}),
+    ...(manifest.hasSettings === true ? { hasSettings: true } : {}),
     ...(manifest.optionalCapabilities ? { optionalCapabilities: [...manifest.optionalCapabilities] } : {}),
     ...(manifest.serviceCapabilities ? { serviceCapabilities: [...manifest.serviceCapabilities] } : {}),
     ...(manifest.optionalServiceCapabilities ? { optionalServiceCapabilities: [...manifest.optionalServiceCapabilities] } : {}),

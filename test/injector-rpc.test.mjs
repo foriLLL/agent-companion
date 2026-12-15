@@ -766,3 +766,22 @@ test("新文档代码段的更新键跟踪 immediate 卡片集合：启用 / 关
   await injector.scanNow();
   assert.equal(registrations().length, after + 1, "只改设置（immediate 卡片集合不变）只换配置段");
 });
+
+// Stage 2 终审 P1-11：扫描已经读过旧配置之后 setConfig，这次变更不能被当前扫描吞掉。
+test("扫描进行中配置变了：当前扫描结束后立即补扫一轮，同一次 scanNow 返回时页面已是新配置", async (t) => {
+  const initial = { revision: 1, cards: { emby: { enabled: false, settings: {} } } };
+  const { injector, socket } = await runningInjector(t, { config: initial });
+  assert.equal(socket.health.config.revision, 1);
+  let changed = false;
+  AutoReplyWebSocket.onSend = (message) => {
+    // 健康检查发出时，本轮扫描已经取走了当时的配置：这时改配置。
+    if (changed || message.method !== "Runtime.evaluate" || !message.params.expression.includes("getConfig")) return;
+    changed = true;
+    injector.setConfig({ config: { ...initial, revision: 2, cards: { emby: { enabled: true, settings: {} } } } });
+  };
+  t.after(() => { AutoReplyWebSocket.onSend = null; });
+  await injector.scanNow();
+  assert.equal(changed, true);
+  assert.equal(socket.health.config.revision, 2, "补扫已在同一次扫描里完成，不用等下一轮定时扫描");
+  assert.equal(socket.health.config.cards.emby.enabled, true);
+});

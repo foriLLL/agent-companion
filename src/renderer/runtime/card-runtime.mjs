@@ -304,6 +304,11 @@ export function createCardRuntime({
     requested.add(id);
     const hash = typeof cardHashes?.[id] === "string" ? cardHashes[id] : undefined;
     rpcClient.load({ kind: "card", id, ...(hash ? { hash } : {}), ...(typeof sourceArtifactHash === "string" ? { artifact: sourceArtifactHash } : {}) })
+      .then(() => {
+        // 后台回复执行成功还不够：本运行时确实登记了这张卡片的模块（defineCard 已收下）才算送到，否则按加载失败放重试占位。
+        if (disposed || modules.has(id)) return;
+        throw Object.assign(new Error(`卡片 ${id} 的界面代码没有送达`), { code: "RPC_LOAD_FAILED" });
+      })
       .catch((error) => {
         if (disposed || error?.code === "ABORTED") return;
         report(error, { cardId: id, phase: "load" });

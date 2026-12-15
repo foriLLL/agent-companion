@@ -21,6 +21,8 @@ const RESET_BACKOFF_MAX_MS = 30_000;
 const ACTIVE_SCAN_MS = 1_500;
 const IDLE_SCAN_MS = 12_000;
 const EVENT_SCAN_DELAY_MS = 150;
+// 扫描期间配置 / 产物又变了时，结束后立即补扫的最多轮数（再多交给定时扫描）。
+const MAX_IMMEDIATE_RESCANS = 4;
 
 const MEDIA_PLAYING_SOURCE = `(() => {
   const playing = globalThis.__AGENT_COMPANION__?.runtime?.getDiagnostics?.()?.attention?.playing;
@@ -35,6 +37,9 @@ export class CdpInjector {
   #host;
   #sessions = new Map();
   #scanTimer = null;
+  // 配置 / 产物的变更版本：扫描开始时记下，结束时发现变过（扫描过程中 setConfig / setArtifact）就立即补扫，
+  // 不让「本轮扫描已经读过旧值」把这次变更吞掉。
+  #changeVersion = 0;
   #targetEvents = null;
   #cleanedAuxiliaryTargets = new Set();
   #newDocumentScripts = new Map();
@@ -112,6 +117,7 @@ export class CdpInjector {
   setArtifact(artifact) {
     this.#artifact = artifact;
     this.#config = normalizeRuntimeConfig(this.#config, artifact.manifests);
+    this.#changeVersion += 1;
     this.#wakeScan();
   }
 
@@ -163,6 +169,7 @@ export class CdpInjector {
     }, this.#artifact.manifests);
     if (next.revision !== null && this.#config.revision !== null && next.revision < this.#config.revision) return false;
     this.#config = next;
+    this.#changeVersion += 1;
     this.#wakeScan();
     return true;
   }
@@ -329,11 +336,18 @@ export class CdpInjector {
 
   // 串行化扫描：单次扫描可能因为多次 CDP 往返而超过 1.5s 的间隔，
   // 若不加锁，重叠扫描会重复注入并泄漏 WebSocket 连接与 RPC bridge。
+  // 扫描过程中配置或产物变了（变更版本号前进）：当前扫描读到的可能是旧值，结束后立即补扫；连续补扫有上限，
+  // 超过时交给很快到期的定时扫描，不在这里无限循环。
   #runScan() {
     if (this.#scanning) return this.#scanning;
     this.#scanning = (async () => {
-      if (this.#stopped) return;
-      await this.#scan();
+      for (let round = 0; round < MAX_IMMEDIATE_RESCANS; round += 1) {
+        if (this.#stopped) return;
+        const version = this.#changeVersion;
+        await this.#scan();
+        if (this.#changeVersion === version) return;
+      }
+      if (this.#running && !this.#stopped) this.#scheduleScan(EVENT_SCAN_DELAY_MS);
     })().finally(() => {
       this.#scanning = null;
     });

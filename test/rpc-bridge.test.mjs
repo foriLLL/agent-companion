@@ -570,3 +570,27 @@ test("平坦大 Base64 响应走零拷贝快速通道，累计 deliveryCount 且
   assert.equal(connection.responses[1].response.error.code, "RPC_RESPONSE_TOO_LARGE");
   bridge.detach();
 });
+
+// Stage 2 终审 P1-12：页面代码执行了但没有登记（invalid / missing）不能回「加载成功」。
+test("rpc.load：代码执行后登记结果是 invalid / missing / 缺失时按 RPC_LOAD_FAILED 回复；defined / registered 才算送达", async () => {
+  for (const [status, ok] of [["invalid", false], ["missing", false], [null, false], ["defined", true], ["registered", true]]) {
+    const connection = new FakeConnection();
+    const send = connection.send.bind(connection);
+    connection.send = async (method, params = {}) => {
+      if (method === "Runtime.evaluate" && params.expression === "/* card alpha */") {
+        connection.calls.push({ method, params });
+        return { result: { value: status === null ? undefined : { status, id: "alpha" } } };
+      }
+      return send(method, params);
+    };
+    const bridge = new CdpRpcBridge(connection, { handler: async () => ({}), targetId: "main", loadCode: () => "/* card alpha */" });
+    await bridge.attach();
+    emitRequest(connection, { id: `load-${status}`, method: "rpc.load", params: { kind: "card", id: "alpha", hash: "h-alpha", artifact: "art-1" } });
+    await waitFor(() => connection.responses.length === 1);
+    const { response } = connection.responses[0];
+    assert.equal(response.ok, ok, `status=${status}`);
+    if (ok) assert.deepEqual(response.result, { loaded: true, status });
+    else assert.equal(response.error.code, "RPC_LOAD_FAILED", `status=${status}`);
+    bridge.detach();
+  }
+});
