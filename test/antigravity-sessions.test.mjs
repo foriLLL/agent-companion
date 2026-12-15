@@ -257,3 +257,27 @@ test("Antigravity 宿主的任务服务：不碰 Codex 计划提示，深链打�
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+// ---- Stage 1 CR 第 2 轮回归 ----
+
+test("长时间没有进展（stalled）的会话：最新回合保留 stalled，经看板契约到 Trace 渲染都显示「没动静」，不当成成功", async () => {
+  const { normalizeSessionTrace } = await import("../src/core/board/contracts.mjs");
+  const { turnOutcome } = await import("../cards/tasks/trace.mjs");
+  const stalledRaw = msg(field(3, time(T0 - 20 * 60_000)), field(5, 2));
+  const idleRaw = msg(field(3, time(T0 + 30_000)), field(5, 1));
+  const STALLED = "11111111-0000-4000-8000-000000000000";
+  const IDLE = "22222222-0000-4000-8000-000000000000";
+  const { dir, sessions } = await fixture(() => [row(STALLED, stalledRaw), row(IDLE, idleRaw)], { [STALLED]: transcript.slice(0, 5), [IDLE]: transcript.slice(0, 5) });
+  try {
+    assert.equal((await sessions.status(STALLED)).status, "stalled");
+    const raw = await sessions.trace(STALLED);
+    assert.equal(raw.turns.at(-1).status, "stalled", "适配器层保留 stalled");
+    assert.notEqual(raw.turns.at(-1).end, null, "已收尾：不再画成进行中");
+    const contract = normalizeSessionTrace(raw, { threadId: STALLED });
+    assert.equal(contract.turns.at(-1).status, "stalled", "契约层不映射成 completed");
+    assert.equal(turnOutcome(contract.turns.at(-1).status), "stalled", "渲染层显示没动静");
+    // 对照：正常结束的会话仍是成功。
+    const done = normalizeSessionTrace(await sessions.trace(IDLE), { threadId: IDLE });
+    assert.deepEqual([done.turns.at(-1).status, turnOutcome(done.turns.at(-1).status)], ["completed", "done"]);
+  } finally { await rm(dir, { recursive: true, force: true }); }
+});

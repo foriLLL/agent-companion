@@ -1,5 +1,8 @@
 import { skillInstallerFor } from "../installer/lifecycle.mjs";
-import { errorPayload } from "./board.mjs";
+import { errorPayload } from "./cli-errors.mjs";
+
+// Skill 命令自己的错误码（结果本来就是用户本机的 Skill 目录，消息照样去掉绝对路径）。
+const SKILL_ERROR_CODES = Object.freeze(["SKILLS_MANIFEST_CORRUPT", "SKILL_TARGET_UNSAFE", "UNKNOWN_HOST", "INVALID_ARGUMENT", "UNSUPPORTED", "FILE_LOCKED"]);
 
 /**
  * `agent-companion skills status|install|sync|uninstall [--host <宿主> …|--all] [--json]`：
@@ -70,7 +73,7 @@ export async function runSkillsCommand(argv, dependencies = {}) {
     stdout(json ? `${JSON.stringify(result)}\n` : `${humanText(command, result)}\n`);
     return { exitCode: 0, result };
   } catch (error) {
-    const payload = errorPayload(error);
+    const payload = errorPayload(error, { codes: SKILL_ERROR_CODES });
     if (json) stdout(`${JSON.stringify({ error: payload })}\n`);
     stderr(`agent-companion skills：${payload.code}：${payload.message}\n`);
     if (dependencies.stdout === undefined) process.exitCode = 1;

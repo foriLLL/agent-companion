@@ -1,3 +1,4 @@
+import { sessionSourceFactory } from "../../core/host-contract.mjs";
 import { resolveAntigravitySkillTargets } from "./skills.mjs";
 import { antigravityDescriptor } from "./descriptor.mjs";
 import { AntigravitySessions } from "./sessions.mjs";
@@ -7,5 +8,5 @@ export const antigravityBoardHost = Object.freeze({
   descriptor: antigravityDescriptor,
   resolveSkillTargets: resolveAntigravitySkillTargets,
   sessionSource: AntigravitySessions,
-  createSessions: (options) => new AntigravitySessions(options)
+  createSessions: sessionSourceFactory(AntigravitySessions)
 });

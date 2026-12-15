@@ -8,7 +8,8 @@ import { CompanionConfig, defaultCompanionConfigPath } from "../companion-config
 import { ACTIONS_ENTRY, MANIFEST_ENTRY, defaultCardRoots } from "../platform/cards/roots.mjs";
 import { companionDataDir } from "../platform/paths.mjs";
 import { CARD_API_VERSION, effectiveCardCapabilities, matchesHost, validateManifest } from "../platform/registry/manifest.mjs";
-import { errorPayload, hostInfoOf, resolveHost } from "./board.mjs";
+import { hostInfoOf, resolveHost } from "./board.mjs";
+import { errorPayload } from "./cli-errors.mjs";
 
 /**
  * `agent-companion action <cardId> <action> [参数] [--host <宿主>] [--json]`：执行任意卡片按 Card Action 协议声明的动作。
@@ -74,9 +75,10 @@ export async function runActionCommand(argv, dependencies = {}) {
       return { exitCode: cardId ? 0 : 1 };
     }
     const describing = actionName === "--describe" || actionName === undefined;
-    // 全局参数先单独解析（重复 / 缺值 / 空值直接报错），宿主上下文在加载任何卡片代码之前确定。
-    const { values: globals, rest: actionArgs } = parseGlobalArgs(describing ? argv.slice(2) : rest, GLOBALS);
-    if (describing && actionArgs.length > 0) throw cliError("INVALID_ARGUMENT", `--describe 不接受参数 ${actionArgs[0]}`);
+    // 全局参数先预解析（重复 / 缺值 / 空值直接报错），宿主上下文在加载任何卡片代码之前确定；
+    // 动作参数拿到声明后再按原始 argv 与全局参数一次解析，保留参数边界。
+    const { values: globals, rest: describeArgs } = parseGlobalArgs(describing ? argv.slice(2) : rest, GLOBALS);
+    if (describing && describeArgs.length > 0) throw cliError("INVALID_ARGUMENT", `--describe 不接受参数 ${describeArgs[0]}`);
     const dataDir = dependencies.dataDir ?? companionDataDir(undefined, { env });
     const card = await locateCard(cardId, dependencies.roots ?? defaultCardRoots({ env, dataDir }));
     const apiVersion = card.manifest.apiVersion ?? 1;
@@ -102,7 +104,7 @@ export async function runActionCommand(argv, dependencies = {}) {
     } else {
       const spec = actions.get(actionName);
       if (!spec) throw cliError("UNSUPPORTED", `卡片 ${cardId} 没有动作 ${actionName}`);
-      const { params } = parseActionArgv(spec, actionArgs);
+      const { params } = parseActionArgv(spec, rest, { globals: GLOBALS });
       const granted = effectiveCardCapabilities(card.manifest, boardHost.descriptor.capabilities).service;
       const api = { apiVersion: 2, card: { id: cardId }, host: boardHost.id, hostInfo: hostInfoOf(boardHost) };
       if (granted.includes("board") && spec.requires.includes("board")) {

@@ -9,7 +9,7 @@ import { listRendererHosts, registerRendererHost, unregisterRendererHost } from 
 import { AgentCompanionService } from "../src/agent-companion-service.mjs";
 import { CARD_MANIFESTS } from "../src/card-registry.mjs";
 import { NODE_CAPABILITY_IMPLEMENTATIONS, SESSION_SOURCE_CAPABILITY_METHODS, satisfiesRequires } from "../src/core/capabilities.mjs";
-import { validateHostDescriptor } from "../src/core/host-contract.mjs";
+import { sessionSourceFactory, validateHostDescriptor } from "../src/core/host-contract.mjs";
 import { CardCatalog } from "../src/platform/cards/catalog.mjs";
 import { CARD_API_VERSION, SERVICE_CAPABILITIES, effectiveCardCapabilities, matchesHost, validateManifest } from "../src/platform/registry/manifest.mjs";
 import { createCardApi, createHostApi } from "../src/platform/services/card-api.mjs";
@@ -339,4 +339,50 @@ test("经卡片目录加载的 v2 卡片：没声明 rpc 时服务照常登记�
   assert.equal(service.registry.has("silent"), true);
   await assert.rejects(service.handleRpc("silent.ping", {}, { cardId: "silent", generation: 1, targetId: "t", executionContextId: 1 }), { code: "RPC_FORBIDDEN" });
   assert.equal(await service.handleRpc("talker.ping", {}, { cardId: "talker", generation: 1, targetId: "t", executionContextId: 1 }), "pong");
+});
+
+// ---- Stage 1 CR 第 2 轮回归 ----
+
+test("会话数据源校验与实际工厂同源：类生成的工厂按类校验；手写工厂校验实际产出的实例，类与实例脱节直接拒绝", () => {
+  const declared = { sessions: true, sessionTrace: true, sessionPlan: true, sessionDiscovery: true };
+  const descriptor = validateHostDescriptor({ id: "conf-factory", displayName: "x", capabilities: declared });
+  class Complete { canonicalId() {} aliases() {} status() {} fingerprint() {} stamp() {} trace() {} plan() {} listRecentUserSessions() {} }
+  class Other extends Complete {}
+  const partial = { canonicalId() {}, aliases() {}, status() {}, fingerprint() {}, stamp() {} };
+  // 原型齐全、工厂产出的却是缺方法的另一套实现：旧实现只看原型会放行。
+  assert.throws(() => registerHost({ ...descriptor, descriptor, sessionSource: Complete, createSessions: () => partial }), { code: "CAPABILITY_NOT_IMPLEMENTED" });
+  assert.throws(() => validateBoardHost({ descriptor, sessionSource: Complete, createSessions: () => partial, resolveSkillTargets() {} }), { code: "CAPABILITY_NOT_IMPLEMENTED" });
+  // 生成工厂的类与声明的 sessionSource 不一致。
+  assert.throws(() => registerHost({ ...descriptor, descriptor, sessionSource: Other, createSessions: sessionSourceFactory(Complete) }), { code: "CAPABILITY_NOT_IMPLEMENTED", missing: ["sessions.sessionSource"] });
+  // 手写工厂按参数返回不同实现：注册后每次产出的实例同样校验。
+  const registered = registerHost({ ...descriptor, descriptor, createSessions: (options) => (options?.degraded ? partial : new Complete()) });
+  try {
+    assert.ok(registered.createSessions() instanceof Complete);
+    assert.throws(() => registered.createSessions({ degraded: true }), { code: "CAPABILITY_NOT_IMPLEMENTED" });
+  } finally { unregisterHost("conf-factory"); }
+  // 只给类：工厂由类生成，产出的就是被校验的那个类的实例。
+  const fromClass = registerHost({ ...descriptor, descriptor, sessionSource: Complete });
+  try { assert.ok(fromClass.createSessions() instanceof Complete); } finally { unregisterHost("conf-factory"); }
+  // 真实宿主：完整适配器与控制面宿主的工厂都产出声明的数据源类实例。
+  for (const host of [...listBoardHosts(), ...listHosts().filter((adapter) => adapter.sessionSource)]) {
+    assert.ok(host.createSessions() instanceof host.sessionSource, host.id);
+  }
+});
+
+test("v2 卡片把 rpc 写在 optionalCapabilities：页面与后台用同一个有效能力集合，后台不再误报 RPC_FORBIDDEN", async () => {
+  const manifest = validateManifest({
+    id: "opt-rpc", title: "x", version: 1, defaultEnabled: true, defaultOrder: 1, apiVersion: 2,
+    layout: { height: "content", minHeight: 0, scroll: "outer" }, lifecycle: { hidden: "retain", start: "immediate" },
+    state: { scope: "global", version: 1 }, capabilities: [], optionalCapabilities: ["rpc"]
+  });
+  const host = validateHostDescriptor({ id: "opt-host", displayName: "x", capabilities: {} });
+  assert.ok(effectiveCardCapabilities(manifest, host.capabilities).renderer.includes("rpc"), "页面侧授予 rpc");
+  assert.equal(rpcPermission(manifest), "granted", "后台侧同样授予");
+  const registry = new ServiceRegistry({ manifests: [manifest], modules: { "opt-rpc": { createService: () => ({ methods: { ping: async () => "pong" } }) } }, loadConfig: async () => ({ enabled: true, cards: {} }), logger: quiet });
+  assert.equal(await registry.handleRpc("opt-rpc.ping", {}, { cardId: "opt-rpc", generation: 1, targetId: "t", executionContextId: 1 }), "pong");
+  await registry.dispose();
+  const { optionalCapabilities, ...rest } = manifest;
+  const without = validateManifest(rest);
+  assert.deepEqual(optionalCapabilities, ["rpc"]);
+  assert.equal(rpcPermission(without), "denied");
 });

@@ -1,6 +1,6 @@
 import { NODE_CAPABILITY_IMPLEMENTATIONS } from "../core/capabilities.mjs";
 import {
-  assertCapabilityImplementations, assertSessionSourceImplementation, createHostRegistry, sessionSourceShape, validateHostDescriptor
+  assertCapabilityImplementations, createHostRegistry, resolveSessionSourceFactory, validateHostDescriptor
 } from "../core/host-contract.mjs";
 import { antigravityHostAdapter } from "./antigravity/index.mjs";
 import { codexHostAdapter } from "./codex/index.mjs";
@@ -18,10 +18,12 @@ export function validateNodeHostAdapter(adapter) {
     throw new TypeError("宿主适配器必须是对象");
   }
   const descriptor = validateHostDescriptor(adapter.descriptor ?? adapter);
-  assertCapabilityImplementations(descriptor, adapter, NODE_CAPABILITY_IMPLEMENTATIONS);
-  assertSessionSourceImplementation(descriptor, () => sessionSourceShape(adapter));
+  // 会话数据源工厂与被校验对象同源：之后运行的就是这里校验过的实现。
+  const createSessions = resolveSessionSourceFactory(descriptor, adapter);
+  const resolved = createSessions ? { ...adapter, createSessions } : adapter;
+  assertCapabilityImplementations(descriptor, resolved, NODE_CAPABILITY_IMPLEMENTATIONS);
   return Object.freeze({
-    ...adapter,
+    ...resolved,
     ...descriptor,
     descriptor
   });

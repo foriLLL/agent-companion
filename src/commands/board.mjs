@@ -4,12 +4,14 @@ import { boardActions } from "../core/board/actions.mjs";
 import { createTaskBoardController } from "../core/board/controller.mjs";
 import { BoardStore, boardPaths } from "../core/board/store.mjs";
 import { companionDataDir } from "../platform/paths.mjs";
+import { errorPayload } from "./cli-errors.mjs";
 
 /**
  * `agent-companion board …`：任务看板的轻量控制面。一次执行一次退出，不需要后台服务，不连 CDP，
  * 也不启动、注入或重启任何宿主；读操作（hosts / list / get / sessions）不写盘。
  *
  * 输出：带 --json 时 stdout 只有一行机器可读 JSON（成功为结果，失败为 { error }），诊断信息全部走 stderr。
+ * 对外不含本机绝对路径：看板文件状态只给格式与计数，错误经 cli-errors.mjs 的白名单脱敏。
  * 退出码：成功 0，失败 1。
  */
 
@@ -45,7 +47,7 @@ export function hostInfoOf(boardHost) {
   return { id, displayName, capabilities, storageSuffix };
 }
 
-/** 某个宿主的看板文件状态（只读）。 */
+/** 某个宿主的看板文件状态（只读；不含文件路径）。 */
 async function boardStatus(boardHost, dataDir) {
   const { descriptor } = boardHost;
   const paths = boardPaths({ dataDir, storageSuffix: descriptor.storageSuffix });
@@ -53,10 +55,10 @@ async function boardStatus(boardHost, dataDir) {
   try {
     const document = await store.read();
     const active = document.tasks.filter((task) => task.archivedAt === null).length;
-    return { path: paths.board, exists: document.source !== "empty", format: document.source === "empty" ? "none" : document.source,
+    return { exists: document.source !== "empty", format: document.source === "empty" ? "none" : document.source,
       revision: document.revision, active, archived: document.tasks.length - active };
   } catch (error) {
-    return { path: paths.board, exists: true, format: "corrupt", error: { code: error.code ?? "BOARD_CORRUPT", message: error.message } };
+    return { exists: true, format: "corrupt", error: errorPayload(error) };
   }
 }
 
@@ -124,15 +126,6 @@ function humanText(action, result) {
   return result.changed ? `已更新 ${what}，revision ${result.revision}` : `没有变化：${what}，revision ${result.revision}`;
 }
 
-export function errorPayload(error) {
-  return {
-    code: typeof error?.code === "string" ? error.code : "CLI_ERROR",
-    message: error?.message ?? String(error),
-    ...(error?.candidates ? { candidates: error.candidates } : {}),
-    ...(error?.revision !== undefined ? { revision: error.revision } : {})
-  };
-}
-
 /**
  * 执行一条 board 命令。dependencies 只供测试替换：stdout / stderr、env、dataDir、hosts（宿主 id → { createSessions }）。
  * 返回 { exitCode, result? }，并设置 process.exitCode（真实进程入口）。
@@ -166,9 +159,9 @@ export async function runBoardCommand(argv, dependencies = {}) {
     } else {
       const spec = boardActions.get(command);
       if (!spec) throw cliError("UNSUPPORTED", `未知的 board 命令：${command}（见 agent-companion board --help）`);
-      // 全局参数先单独解析：重复 / 缺值 / 空值的 --host、--json 直接报错，不静默取第一个。
-      const { values: globals, rest: actionArgs } = parseGlobalArgs(rest, GLOBALS);
-      const { params } = parseActionArgv(spec, actionArgs);
+      // 全局参数与动作参数按原始 argv 一次解析，保留参数边界：`--query --host codex release` 里 --query 缺值直接报错，
+      // 不会在摘掉 --host 后把 release 误当成 --query 的取值。重复 / 缺值 / 空值一律报错，不静默取第一个。
+      const { params, globals } = parseActionArgv(spec, rest, { globals: GLOBALS });
       const boardHost = await resolveHost(globals.get("--host") ?? null, { env, dataDir });
       const override = dependencies.hosts?.[boardHost.id];
       controller = createTaskBoardController({

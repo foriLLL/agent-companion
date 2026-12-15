@@ -193,6 +193,28 @@ async function skillDirKind(path) {
   return info.isDirectory() && !info.isSymbolicLink() ? "directory" : "foreign";
 }
 
+/**
+ * 卸载前确认登记的 Skill 目录仍归我们管：父目录必须是当前某个宿主解析出的受管根（规范化真实路径），
+ * 清单里任意位置的同名绝对目录一律不认（unmanaged）；目录本身是真实目录、且真实路径就是登记路径
+ * （任一级祖先——例如上级 skills/——被换成指向共享副本的符号链接时真实路径会变，视为外来）。
+ * 返回 `{ kind: "unmanaged" | "missing" | "foreign" | "directory", identity? }`，identity 供删除时逐个复核。
+ */
+async function managedSkillDir(path, managedRoots) {
+  if (!managedRoots.has(dirname(path))) return { kind: "unmanaged" };
+  const info = await lstatOrNull(path);
+  if (!info) return { kind: "missing" };
+  if (info.isSymbolicLink() || !info.isDirectory()) return { kind: "foreign" };
+  if (await realpath(path).catch(() => null) !== path) return { kind: "foreign" };
+  return { kind: "directory", identity: { dev: info.dev, ino: info.ino } };
+}
+
+/** 删除前复核：Skill 目录仍是同一个真实目录（inode 未变、真实路径未变），没有被并发替换。 */
+async function sameSkillDir(path, identity) {
+  const info = await lstatOrNull(path);
+  if (!info || info.isSymbolicLink() || !info.isDirectory() || info.dev !== identity.dev || info.ino !== identity.ino) return false;
+  return await realpath(path).catch(() => null) === path;
+}
+
 /** 已安装目录相对清单的状态：missing / installed / outdated / modified / foreign。 */
 async function installState(record, skill, path) {
   const kind = await skillDirKind(path);
@@ -295,10 +317,22 @@ export function createSkillInstaller({
   /**
    * 写入一个目标的全部文件；中途失败时回滚本次写入：新建的文件删掉、覆盖的文件恢复原文、新建的目录删掉。
    * 目标路径上任何一级是符号链接都拒绝（不写穿到链接目标）。
+   * 更新已登记的安装时，新版本新增、但磁盘上已有同名文件（没登记过，是用户自己放的）：按外来文件保留，不覆盖也不登记，
+   * 卸载时也就不会删它。返回 `{ kept, rollback }`：kept 是这样保留下来的文件名；rollback 撤销本次写入
+   * （清单持久化失败时调用，保证磁盘上不留没记账的文件）。
    */
-  async function writeSkill(skill, path) {
+  async function writeSkill(skill, path, record) {
     const created = [];
     const journal = [];
+    const kept = [];
+    const registered = record?.files ?? {};
+    const rollback = async () => {
+      for (const { target, previous } of journal.splice(0).reverse()) {
+        if (previous) await writeAtomic(target, previous.content, previous.mode).catch(() => {});
+        else await rm(target, { force: true }).catch(() => {});
+      }
+      for (const dir of created.splice(0).reverse()) await rmdir(dir).catch(() => {});
+    };
     try {
       await ensureRealDirectory(dirname(path), path, created);
       for (const file of skill.files) {
@@ -306,30 +340,33 @@ export function createSkillInstaller({
         await ensureRealDirectory(path, dirname(target), created);
         const current = await lstatOrNull(target);
         if (current && (current.isSymbolicLink() || !current.isFile())) throw unsafeTarget(target, "是符号链接或不是普通文件");
+        if (current && !Object.hasOwn(registered, file.name)) { kept.push(file.name); continue; }
         journal.push({ target, previous: current ? { content: await readFile(target), mode: current.mode & 0o777 } : null });
         await testHooks?.beforeWrite?.({ skill: skill.name, path, file: file.name });
         await writeAtomic(target, file.content, 0o644);
       }
     } catch (error) {
-      for (const { target, previous } of journal.reverse()) {
-        if (previous) await writeAtomic(target, previous.content, previous.mode).catch(() => {});
-        else await rm(target, { force: true }).catch(() => {});
-      }
-      for (const dir of created.reverse()) await rmdir(dir).catch(() => {});
+      await rollback();
       throw error;
     }
+    return { kept, rollback };
   }
 
-  /** 只删我们写入且未被修改的普通文件；Skill 目录或任一级是符号链接时一个也不删（不删穿到链接目标）。 */
-  async function removeSkillFiles(record, path) {
-    if (await skillDirKind(path) !== "directory") return false;
+  /**
+   * 只删我们写入且未被修改的普通文件；Skill 目录或任一级是符号链接时一个也不删（不删穿到链接目标）。
+   * 每删一个文件 / 目录前复核 Skill 目录身份（identity 来自 managedSkillDir），期间被替换就停下。
+   */
+  async function removeSkillFiles(record, path, identity) {
     for (const [name, hash] of Object.entries(record.files)) {
+      if (!await sameSkillDir(path, identity)) return false;
       const file = await inspectManagedFile(path, name);
       if (file.kind === "file" && file.hash === hash) await unlink(join(path, ...name.split("/")));
     }
     // 只删我们留下的空目录，用户放进去的其它文件原样保留。
-    const dirs = [...new Set(Object.keys(record.files).map((name) => dirname(join(path, ...name.split("/")))))].sort((a, b) => b.length - a.length);
-    for (const dir of [...dirs, path]) {
+    // 由深到浅，Skill 目录本身最后（去重后它最短）。
+    const dirs = [...new Set([...Object.keys(record.files).map((name) => dirname(join(path, ...name.split("/")))), path])].sort((a, b) => b.length - a.length);
+    for (const dir of dirs) {
+      if (!await sameSkillDir(path, identity)) return false;
       if (dir === path || (await lstatOrNull(dir))?.isDirectory()) await rmdir(dir).catch(() => {});
     }
     return true;
@@ -343,6 +380,7 @@ export function createSkillInstaller({
       const persist = async () => {
         const text = JSON.stringify(manifest);
         if (text === saved) return;
+        await testHooks?.beforePersist?.({ manifest });
         await writeAtomic(manifestPath, `${JSON.stringify(manifest, null, 2)}\n`, 0o600);
         saved = text;
       };
@@ -429,26 +467,36 @@ export function createSkillInstaller({
           const state = await installState(record, skill, path);
           // 同步只跟上新版本，不替没要求安装的宿主登记归属。
           const owners = updateOnly ? [...(record?.owners ?? [])] : [...new Set([...(record?.owners ?? []), ...slot.owners])].sort();
-          const files = Object.fromEntries(skill.files.map(({ name, hash }) => [name, hash]));
           let action;
+          let written = null;
           if (state === "foreign") action = "skipped-foreign";
           else if (updateOnly && !record) action = "not-installed";
           else if (state === "modified") action = "kept-modified";
           else if (state === "installed") action = "unchanged";
           else {
-            await writeSkill(skill, path);
+            written = await writeSkill(skill, path, record);
             action = state === "missing" ? "installed" : "updated";
           }
-          if (["installed", "updated"].includes(action)) {
+          const previous = record ? { ...record } : null;
+          if (written) {
+            // 保留下来的外来同名文件不登记：清单只认我们实际写入的文件。
+            const files = Object.fromEntries(skill.files.filter(({ name }) => !written.kept.includes(name)).map(({ name, hash }) => [name, hash]));
             const next = { skill: skill.name, path, owners, version, contentHash: skill.contentHash, files, installedAt: now() };
             if (record) Object.assign(record, next);
             else manifest.installs.push(next);
           } else if (record && !["not-installed", "skipped-foreign"].includes(action)) {
             record.owners = owners;
           }
-          // 每个目标完成后立即落盘：后面的目标失败也不会留下没记账的文件。
-          await persist();
-          results.push({ skill: skill.name, path, hosts: [...slot.owners].sort(), action });
+          // 每个目标完成后立即落盘：后面的目标失败也不会留下没记账的文件。清单本身写不进去（例如 ENOSPC）时，
+          // 撤销这个目标本次写入的文件并把内存里的清单恢复原样，磁盘与清单仍严格一致。
+          try { await persist(); }
+          catch (error) {
+            await written?.rollback();
+            if (previous) { for (const key of Object.keys(record)) delete record[key]; Object.assign(record, previous); }
+            else if (written) manifest.installs = manifest.installs.filter((entry) => !(entry.skill === skill.name && entry.path === path));
+            throw error;
+          }
+          results.push({ skill: skill.name, path, hosts: [...slot.owners].sort(), action, ...(written?.kept.length ? { keptFiles: written.kept } : {}) });
         }
       }
       const cli = await syncCliEntry(manifest, persist);
@@ -456,10 +504,14 @@ export function createSkillInstaller({
     });
   }
 
-  /** 卸载：移除这些宿主的 owner；没有 owner 后只删除未被修改的、我们写入的文件（符号链接目录一律不删）。 */
+  /**
+   * 卸载：移除这些宿主的 owner；没有 owner 后只删除未被修改的、我们写入的文件（符号链接目录一律不删）。
+   * 删除前确认目录仍在受管根下、真实路径与祖先未被替换；不在任何受管根下的记录（清单被改成任意同名目录）只撤登记、不删文件。
+   */
   async function uninstall({ hosts: hostIds } = {}) {
     const selected = new Set(selectHosts(hostIds).map((host) => host.id));
     const skills = new Map((await bundle()).map((skill) => [skill.name, skill]));
+    const managedRoots = new Set((await plan()).roots.keys());
     return transaction(async (manifest, persist) => {
       const results = [];
       const keep = [];
@@ -471,13 +523,18 @@ export function createSkillInstaller({
           results.push({ skill: record.skill, path: record.path, action: "kept-shared", owners });
           continue;
         }
-        const state = await installState(record, skills.get(record.skill) ?? { contentHash: record.contentHash }, record.path);
+        const where = await managedSkillDir(record.path, managedRoots);
+        if (where.kind === "unmanaged" || where.kind === "foreign") {
+          results.push({ skill: record.skill, path: record.path, action: `kept-${where.kind}` });
+          continue;
+        }
+        const state = where.kind === "missing" ? "missing" : await installState(record, skills.get(record.skill) ?? { contentHash: record.contentHash }, record.path);
         if (state === "modified" || state === "foreign") {
           results.push({ skill: record.skill, path: record.path, action: state === "modified" ? "kept-modified" : "kept-foreign" });
           continue;
         }
-        if (state !== "missing") await removeSkillFiles(record, record.path);
-        results.push({ skill: record.skill, path: record.path, action: state === "missing" ? "already-removed" : "removed" });
+        const removed = state === "missing" || await removeSkillFiles(record, record.path, where.identity);
+        results.push({ skill: record.skill, path: record.path, action: state === "missing" ? "already-removed" : removed ? "removed" : "kept-foreign" });
       }
       manifest.installs = keep;
       await persist();

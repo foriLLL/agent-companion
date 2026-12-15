@@ -190,19 +190,32 @@ export function parseGlobalArgs(argv, globals = []) {
 /**
  * 把命令行参数解析成动作参数：位置参数按声明顺序（给了 skipWith 里的参数时跳过对应位置参数），
  * 其余是 `--flag value` / `--flag`（布尔）。重复、缺值、空值、不认识的参数一律报 INVALID_ARGUMENT。
- * 返回 { params, rest }：rest 是动作不认识、交给调用方处理的全局参数（例如 --host、--json）。
+ * globals（例如 --host、--json）与动作参数在**同一遍**里按原始 argv 解析，参数边界不会因先摘掉全局参数而错位：
+ * `--query --host codex release` 中 --query 后紧跟的是标志，报缺值，绝不把 release 当成 --query 的取值。
+ * 返回 { params, globals, rest }：globals 是 Map<flag, string | true>，rest 是同样内容的 argv 形式（兼容旧调用方）。
  */
 export function parseActionArgv(action, argv, { globals = [] } = {}) {
   const params = {};
-  const { values: globalValues, rest: remaining } = parseGlobalArgs(argv, globals);
-  const rest = [];
-  for (const [flag, value] of globalValues) rest.push(...(value === true ? [flag] : [flag, value]));
+  const globalValues = new Map();
   const flags = new Map(action.params.filter((param) => param.flag).map((param) => [`--${param.flag}`, param]));
   const values = [];
-  for (let index = 0; index < remaining.length; index += 1) {
-    const arg = remaining[index];
-    if (arg === "--") { values.push(...remaining.slice(index + 1)); break; }
+  for (let index = 0; index < argv.length; index += 1) {
+    const arg = argv[index];
+    if (arg === "--") { values.push(...argv.slice(index + 1)); break; }
     const [flag, inline] = splitFlag(arg);
+    const global = globals.find((entry) => entry.flag === flag);
+    if (global) {
+      if (globalValues.has(flag)) throw actionError("INVALID_ARGUMENT", `${flag} 重复给出`);
+      if (global.value) {
+        const { value, next } = flagValue(argv, index, flag, inline);
+        globalValues.set(flag, value);
+        index = next;
+      } else {
+        if (inline !== undefined) throw actionError("INVALID_ARGUMENT", `${flag} 不接受取值`);
+        globalValues.set(flag, true);
+      }
+      continue;
+    }
     const param = flags.get(flag);
     if (param) {
       if (Object.hasOwn(params, param.name)) throw actionError("INVALID_ARGUMENT", `${flag} 重复给出`);
@@ -210,7 +223,7 @@ export function parseActionArgv(action, argv, { globals = [] } = {}) {
         if (inline !== undefined) throw actionError("INVALID_ARGUMENT", `${flag} 不接受取值`);
         params[param.name] = true;
       } else {
-        const { value, next } = flagValue(remaining, index, flag, inline);
+        const { value, next } = flagValue(argv, index, flag, inline);
         params[param.name] = value;
         index = next;
       }
@@ -223,7 +236,9 @@ export function parseActionArgv(action, argv, { globals = [] } = {}) {
   const positional = action.params.filter((param) => param.positional && !(param.skipWith ?? []).some((name) => Object.hasOwn(params, name)));
   if (values.length > positional.length) throw actionError("INVALID_ARGUMENT", `动作 ${action.name} 多出了参数 ${values.slice(positional.length).join(" ")}`);
   values.forEach((value, index) => { params[positional[index].name] = value; });
-  return { params, rest };
+  const rest = [];
+  for (const [flag, value] of globalValues) rest.push(...(value === true ? [flag] : [flag, value]));
+  return { params, globals: globalValues, rest };
 }
 
 const API_CONTEXT = Object.freeze(["apiVersion", "card", "host", "hostInfo"]);

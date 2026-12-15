@@ -459,15 +459,22 @@ export function createTaskBoardController({
 
   /**
    * 执行一次看板修改；ifRevision 给出时乐观并发校验。返回 { revision, changed, ...操作结果 }。
-   * reconcile（宿主归档与重复条目归并）按准备阶段读到的 revision 提交：期间看板被改过就按新内容重新计算，
-   * 绝不按旧快照删除并发修改后的任务；调用方自己给了 ifRevision 时冲突照常报出。
+   * reconcile（宿主归档与重复条目归并）的提交始终绑定准备阶段读到的 revision：期间看板被改过就按新内容重新计算，
+   * 绝不按旧快照删除并发修改后的任务。调用方显式给了 ifRevision 时，先确认它就是准备阶段的 revision
+   * （不一致直接 REVISION_CONFLICT，不会出现「按 r5 准备、按 r6 提交」），冲突照常报出、不自动重试。
    */
   async function mutate(command, { ifRevision } = {}) {
     if (!command || !MUTATIONS.has(command.type)) throw boardError("UNSUPPORTED", `未知的看板操作 ${command?.type}`);
+    if (ifRevision !== undefined && (!Number.isSafeInteger(ifRevision) || ifRevision < 0)) throw boardError("INVALID_ARGUMENT", "ifRevision 必须是非负整数");
     for (let attempt = 1; ; attempt += 1) {
       const document = await store.read();
+      if (command.type === "reconcile" && ifRevision !== undefined && document.revision !== ifRevision) {
+        throw boardError("REVISION_CONFLICT", `看板已更新到 revision ${document.revision}，请重新读取后再修改`, {
+          revision: document.revision, expected: ifRevision
+        });
+      }
       const prepared = await prepare(command, document);
-      const pinned = command.type === "reconcile" && ifRevision === undefined ? document.revision : ifRevision;
+      const pinned = command.type === "reconcile" ? document.revision : ifRevision;
       let result;
       try {
         result = await store.transact((draft) => apply(draft, command.type, prepared), { ifRevision: pinned });

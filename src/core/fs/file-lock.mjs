@@ -28,6 +28,11 @@ const OCCUPIED_CODES = new Set(["EEXIST", "ENOTEMPTY", "ENOTDIR", "EISDIR", "EPE
 // 收尾或回收时可以安全忽略的错误：目标已不存在、已被他人接管（非空）、被换成了别的类型，或正被并发替换。
 const SETTLED_CODES = new Set(["ENOENT", "ENOTEMPTY", "EEXIST", "ENOTDIR", "EPERM", "EACCES", "EBUSY", "EINVAL"]);
 
+// 释放自己持有的锁 / guard 条目时可能是暂时性的错误（Windows 上文件正被杀毒或索引进程打开、句柄未及时关闭）：
+// 有限重试并在每次重试前复核身份，仍失败就明确上报（LOCK_RELEASE_FAILED），不能静默留下一把属于活进程、永远无人回收的锁。
+const TRANSIENT_RELEASE_CODES = new Set(["EPERM", "EACCES", "EBUSY"]);
+const RELEASE_RETRY_DELAYS_MS = Object.freeze([10, 30, 80, 200]);
+
 const DEFAULT_FS = Object.freeze({ link, lstat, mkdir, open, readdir, rename, rmdir, unlink });
 
 /** 进程是否存活：只有 ESRCH 能证明已退出；EPERM（别的用户的进程）与其它情况一律视为存活或未知。 */
@@ -44,9 +49,37 @@ function context(options = {}) {
     randomUUIDImpl: options.randomUUIDImpl ?? randomUUID,
     processState: options.processState ?? processState,
     now: options.now ?? Date.now,
+    releaseDelays: options.releaseDelays ?? RELEASE_RETRY_DELAYS_MS,
     // 测试用的交错点：在关键步骤之间挂起，验证任意交错都安全。
     step: options.hooks?.step ?? null
   };
+}
+
+const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+function releaseError(path, cause) {
+  return Object.assign(new Error("释放文件锁失败：锁仍由本进程持有，其他进程会一直等待，请检查文件权限或占用"), {
+    code: "LOCK_RELEASE_FAILED", path, cause
+  });
+}
+
+/**
+ * 删除**自己持有**的条目（主锁或 guard owner 条目）：每次尝试前复核身份（still(current) 为假表示已不是自己的，停止），
+ * 暂时性错误有限重试；目标已不存在视为已释放；重试用尽或遇到其它错误时抛 LOCK_RELEASE_FAILED。
+ */
+async function unlinkOwned(ctx, path, still) {
+  for (let attempt = 0; ; attempt += 1) {
+    const current = await lstatOrNull(ctx, path);
+    if (!current || !still(current)) return false;
+    try {
+      await ctx.fs.unlink(path);
+      return true;
+    } catch (error) {
+      if (error?.code === "ENOENT") return false;
+      if (!TRANSIENT_RELEASE_CODES.has(error?.code) || attempt >= ctx.releaseDelays.length) throw releaseError(path, error);
+      await delay(ctx.releaseDelays[attempt]);
+    }
+  }
 }
 
 async function step(ctx, name, details) {
@@ -171,10 +204,14 @@ export async function acquireRecoveryGuard(guardPath, options = {}) {
   return null;
 }
 
-/** 释放自己的 guard：只移除自己唯一的条目，目录为空时才删除（已被接管时 rmdir 失败，不会误删）。 */
+/**
+ * 释放自己的 guard：只移除自己唯一的条目（暂时性错误有限重试，仍失败抛 LOCK_RELEASE_FAILED），
+ * 目录为空时才删除（已被接管时 rmdir 失败，不会误删）。
+ */
 export async function releaseRecoveryGuard(guard, options = {}) {
   const ctx = options.ctx ?? context(options);
-  await ignore(ctx.fs.unlink(join(guard.path, guard.entry)));
+  // 条目名含本进程 pid 与唯一 token：仍是普通文件就是自己的。
+  await unlinkOwned(ctx, join(guard.path, guard.entry), (info) => info.isFile());
   await step(ctx, "guard:released", guard);
   await ignore(ctx.fs.rmdir(guard.path));
 }
@@ -204,7 +241,9 @@ export async function recoverDeadLock(lockPath, options = {}) {
 /**
  * 持有 <path>.lock 期间执行 operation。等待超过 timeoutMs 时抛 onTimeout() 返回的错误
  * （缺省为 code FILE_LOCKED 的 Error）。同一进程内的并发调用也通过同一把文件锁串行。
- * fs / pid / processState / hooks 只供测试模拟多进程交错。
+ * 释放锁失败（重试后仍 EPERM / EACCES / EBUSY 等）时：operation 成功则抛 LOCK_RELEASE_FAILED；
+ * operation 本身失败则仍抛它的错误，并在其上附 lockReleaseError，两者都不会被吞掉。
+ * fs / pid / processState / hooks / releaseDelays 只供测试模拟多进程交错与释放失败。
  */
 export async function withFileLock(path, operation, {
   timeoutMs = 3000,
@@ -219,6 +258,7 @@ export async function withFileLock(path, operation, {
   const started = Date.now();
   let lock;
   let own = null;
+  let failure = null;
   try {
     // 先完成 owner 记录，再以原子的 hard-link 发布锁；异常退出不会留下
     // 无法判断归属的空锁，同时兼容旧版本已经写好的 { pid } 锁文件。
@@ -238,9 +278,16 @@ export async function withFileLock(path, operation, {
     }
     await ctx.fs.unlink(candidate);
     return await operation();
+  } catch (error) {
+    failure = error;
+    throw error;
   } finally {
-    // 只删除自己发布的那个锁文件（inode 一致），绝不删除别人的锁。
-    try { if (own) await unlinkIfSame(ctx, lockPath, own); }
+    // 只删除自己发布的那个锁文件（inode 一致），绝不删除别人的锁；暂时性错误有限重试，仍失败明确上报。
+    try { if (own) await unlinkOwned(ctx, lockPath, (current) => current.isFile() && sameFile(current, own)); }
+    catch (releaseFailure) {
+      if (!failure || typeof failure !== "object") throw releaseFailure;
+      failure.lockReleaseError ??= releaseFailure;
+    }
     finally { await lock?.close(); if (lock) await ctx.fs.unlink(candidate).catch(() => {}); }
   }
 }

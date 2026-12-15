@@ -1,3 +1,4 @@
+import { sessionSourceFactory } from "../../core/host-contract.mjs";
 import { resolveCodexSkillTargets } from "./skills.mjs";
 import { codexDescriptor } from "./descriptor.mjs";
 import { CodexSessions } from "./sessions.mjs";
@@ -7,5 +8,5 @@ export const codexBoardHost = Object.freeze({
   descriptor: codexDescriptor,
   resolveSkillTargets: resolveCodexSkillTargets,
   sessionSource: CodexSessions,
-  createSessions: (options) => new CodexSessions(options)
+  createSessions: sessionSourceFactory(CodexSessions)
 });

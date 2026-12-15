@@ -114,7 +114,7 @@ export function assertCapabilityImplementations(descriptor, implementation, requ
 
 /**
  * 会话数据源的能力一致性：声明了 sessionTrace / sessionPlan / sessionDiscovery，数据源却缺对应方法时抛
- * CAPABILITY_NOT_IMPLEMENTED。source 可以是数据源实例，也可以是数据源类的原型（注册时不必实例化）。
+ * CAPABILITY_NOT_IMPLEMENTED。source 是数据源实例，或由 sessionSourceFactory 生成工厂的那个类的原型。
  */
 export function assertSessionSourceImplementation(descriptor, source) {
   const declared = Object.keys(SESSION_SOURCE_CAPABILITY_METHODS).some((name) => descriptor.capabilities[name] === true);
@@ -129,14 +129,52 @@ export function assertSessionSourceImplementation(descriptor, source) {
   }
 }
 
+const GENERATED_FACTORIES = new WeakMap();
+
 /**
- * 适配器的会话数据源形状：优先用声明的数据源类（sessionSource）的原型，免得注册时实例化；
- * 没有声明类时调用一次 createSessions() 取实例（只构造，不读任何数据）。
+ * 由数据源类生成工厂：工厂与类是同一个实现来源，注册时按类的原型校验就等于校验了每个产出实例。
  */
-export function sessionSourceShape(adapter) {
-  if (typeof adapter?.sessionSource === "function") return adapter.sessionSource.prototype;
-  if (typeof adapter?.createSessions !== "function") return null;
-  return adapter.createSessions();
+export function sessionSourceFactory(Source) {
+  if (typeof Source !== "function") throw new TypeError("sessionSourceFactory 需要数据源类");
+  const create = (options) => new Source(options);
+  GENERATED_FACTORIES.set(create, Source);
+  return create;
+}
+
+function sourceMismatch(descriptor) {
+  return Object.assign(new TypeError(`宿主 ${descriptor.id} 的 createSessions 与 sessionSource 不是同一个实现`), {
+    code: "CAPABILITY_NOT_IMPLEMENTED", hostId: descriptor.id, missing: ["sessions.sessionSource"]
+  });
+}
+
+/**
+ * 解析并校验适配器的会话数据源工厂，返回与被校验对象同源的工厂（没有数据源时为 null）：
+ * - 工厂由 sessionSourceFactory(类) 生成（或只给了 sessionSource 类）：按类的原型校验，免实例化；
+ *   同时声明的 sessionSource 必须就是生成工厂的那个类；
+ * - 手写工厂：注册时调用一次、校验**实际产出的实例**；声明了 sessionSource 类时实例必须属于该类；
+ *   返回的工厂对之后每次产出的实例做同样校验（不会出现「校验的是原型、运行的是另一套实现」）。
+ */
+export function resolveSessionSourceFactory(descriptor, adapter) {
+  const Source = typeof adapter?.sessionSource === "function" ? adapter.sessionSource : null;
+  const declared = typeof adapter?.createSessions === "function" ? adapter.createSessions : null;
+  const create = declared ?? (Source ? sessionSourceFactory(Source) : null);
+  if (!create) {
+    assertSessionSourceImplementation(descriptor, null);
+    return null;
+  }
+  const generated = GENERATED_FACTORIES.get(create);
+  if (generated) {
+    if (Source && Source !== generated) throw sourceMismatch(descriptor);
+    assertSessionSourceImplementation(descriptor, generated.prototype);
+    return create;
+  }
+  const check = (instance) => {
+    if (Source && !(instance instanceof Source)) throw sourceMismatch(descriptor);
+    assertSessionSourceImplementation(descriptor, instance);
+    return instance;
+  };
+  if (descriptor.capabilities.sessions) check(create());
+  return (options) => check(create(options));
 }
 
 /**

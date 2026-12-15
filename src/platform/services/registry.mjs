@@ -1,13 +1,16 @@
+import { effectiveCardCapabilities } from "../registry/manifest.mjs";
 import { rpcError } from "./errors.mjs";
 
 /**
- * 页面调用后台业务方法的权限，按 manifest 在登记时确定并保存在服务条目上（与页面 ctx.rpc 的门控同一条规则）：
- * - 带能力声明的卡片（Card API v2 与 v1 都一样）：capabilities 里有 rpc 才是 granted，否则 denied；
+ * 页面调用后台业务方法的权限，按 manifest 在登记时确定并保存在服务条目上，与页面 ctx.rpc 的门控用同一个有效能力集合
+ * （effectiveCardCapabilities 的 renderer：v2 的 capabilities 加上宿主支持的 optionalCapabilities；
+ * rpc 不依赖宿主，声明在 optionalCapabilities 里同样授予）：
+ * - 带能力声明的卡片（Card API v2 与 v1 都一样）：有效能力里有 rpc 才是 granted，否则 denied；
  * - 没有任何能力信息的旧式登记（只有 id 的内部桩 / 旧版页面兼容入口）：显式标记为 legacy，只对 v1 生效；
  *   apiVersion ≥ 2 却没有能力声明的一律 denied（不能把「不知道」当成「授权」）。
  */
 export function rpcPermission(manifest) {
-  if (Array.isArray(manifest?.capabilities)) return manifest.capabilities.includes("rpc") ? "granted" : "denied";
+  if (Array.isArray(manifest?.capabilities)) return effectiveCardCapabilities(manifest, null).renderer.includes("rpc") ? "granted" : "denied";
   return (manifest?.apiVersion ?? 1) >= 2 ? "denied" : "legacy";
 }
 

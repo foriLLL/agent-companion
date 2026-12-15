@@ -39,7 +39,8 @@ Antigravity（预览，macOS / Windows）与 T3 Code 和 Codex 走同一条桌�
   （Codex 与 Antigravity 共用 `~/.agents/skills`，T3 Code 按启用的 Provider Driver 解析），按真实路径去重，清单记录
   `{ path, owners, version, contentHash }`，用户改过的文件不覆盖，共享目录还有其他 owner 时不删；
   `agent install` / 启动只同步已装过的 Skill，`agent uninstall` 撤下（`agent-companion skills status|install|sync|uninstall`）；
-  按 lstat 拒绝写穿 / 删穿符号链接，批量操作逐个目标记账、失败回滚；有安装时在数据目录 `bin/agent-companion` 放受管 CLI 入口
+  按 lstat 拒绝写穿 / 删穿符号链接，删除前确认目录在受管根下且真实路径未变（上级被换成符号链接、清单被改成任意同名目录都不删），
+  批量操作逐个目标记账、清单写不进去时连同本目标的写入一起回滚，升级新增的文件遇到用户同名文件时保留不登记；有安装时在数据目录 `bin/agent-companion` 放受管 CLI 入口
 - `src/transports/cdp/` — CDP 传输：`targets.mjs` 目标发现、`connection.mjs` WebSocket 连接、`injector.mjs` 注入器（`CdpInjector`）
 - `src/agent/` — 组合入口：`main.mjs` 常驻运行时与单实例锁（按注册表遍历已启用宿主，没有主宿主分支）、`session.mjs` 注入会话
   （`createHostSession`）、`launch-agent.mjs` 安装/卸载/状态/重启命令、
@@ -73,7 +74,8 @@ Antigravity（预览，macOS / Windows）与 T3 Code 和 Codex 走同一条桌�
   `AGENT_COMPANION_CARDS_DIR`，不要动真实数据目录里的卡片）
 - 任务看板控制面：`node src/cli.mjs board hosts|list|get|sessions|add|rename|archive|unarchive|remove|restore|group|color|read|close|pin … [--host <宿主>] [--json]`
   （`src/commands/board.mjs`，一次执行一次退出；读操作不写盘、不启动或注入宿主；输出只经 `agent-view.mjs` 白名单，
-  不含原始推理、命令参数或路径）；任意卡片的动作：`node src/cli.mjs action <卡片 id> <动作> …`（版本与宿主资格在 import 卡片代码前校验，
+  不含原始推理、命令参数或路径；错误经 `src/commands/cli-errors.mjs` 按错误码白名单脱敏，数据源底层异常只给 `INTERNAL_ERROR`；
+  全局参数与动作参数按原始 argv 一次解析，不会错位）；任意卡片的动作：`node src/cli.mjs action <卡片 id> <动作> …`（版本与宿主资格在 import 卡片代码前校验，
   读动作只拿到接口的 `readOnly` 视图）。
   `src/cli.mjs` 按命令动态 import，控制面命令的导入图不含页面产物 / CDP / 媒体 / 宿主控制（`test/core-import-boundaries.test.mjs` 检查）
 - 原生冒烟：`node scripts/smoke-native.mjs`（默认档不抢焦点；`--interactive` 会激活窗口）

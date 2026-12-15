@@ -194,3 +194,83 @@ test("旧版本的文件 guard 与新式目录 guard 互斥：文件 guard 存�
   await mkdir(guardPath);
   assert.ok(await acquireRecoveryGuard(guardPath, { pid: 2002 }) ?? await acquireRecoveryGuard(guardPath, { pid: 2002 }), "空目录等同空闲");
 });
+
+// ---- Stage 1 CR 第 2 轮回归：释放自己持有的锁不吞 EPERM / EACCES / EBUSY ----
+
+import * as realFs from "node:fs/promises";
+
+/** 对指定路径的 unlink 先失败 failures 次（code），之后正常。 */
+function flakyFs(target, code, failures) {
+  let left = failures;
+  const calls = { unlink: 0 };
+  const fs = { ...realFs, unlink: async (path) => {
+    if (path === target()) {
+      calls.unlink += 1;
+      if (left > 0) { left -= 1; throw Object.assign(new Error(`${code}: busy`), { code }); }
+    }
+    return realFs.unlink(path);
+  } };
+  return { fs, calls };
+}
+
+test("释放主锁遇到暂时性 EPERM / EBUSY：有限重试并复核身份后删除；不会留下一把属于活进程的锁", async (t) => {
+  for (const code of ["EPERM", "EACCES", "EBUSY"]) {
+    const { path, lockPath } = await fixture(t);
+    const { fs, calls } = flakyFs(() => lockPath, code, 2);
+    assert.equal(await withFileLock(path, async () => "ok", { fs, releaseDelays: [1, 1, 1] }), "ok");
+    assert.equal(calls.unlink, 3, `${code}：两次失败后第三次成功`);
+    await assert.rejects(stat(lockPath), { code: "ENOENT" });
+  }
+});
+
+test("释放主锁持续失败：明确抛 LOCK_RELEASE_FAILED；操作本身失败时保留原错误并附 lockReleaseError", async (t) => {
+  const { path, lockPath } = await fixture(t);
+  const { fs } = flakyFs(() => lockPath, "EPERM", 100);
+  await assert.rejects(withFileLock(path, async () => "ok", { fs, releaseDelays: [1, 1] }), (error) => {
+    assert.equal(error.code, "LOCK_RELEASE_FAILED");
+    assert.equal(error.cause.code, "EPERM");
+    return true;
+  });
+  await stat(lockPath);
+  await rm(lockPath);
+  const original = Object.assign(new Error("写入冲突"), { code: "REVISION_CONFLICT" });
+  await assert.rejects(withFileLock(path, async () => { throw original; }, { fs, releaseDelays: [1] }), (error) => {
+    assert.equal(error, original, "操作的错误优先，不被释放错误覆盖");
+    assert.equal(error.lockReleaseError.code, "LOCK_RELEASE_FAILED");
+    return true;
+  });
+  // 不可重试的错误直接上报，不重试。
+  await rm(lockPath);
+  const { fs: hard, calls } = flakyFs(() => lockPath, "EIO", 100);
+  await assert.rejects(withFileLock(path, async () => "ok", { fs: hard, releaseDelays: [1, 1, 1] }), { code: "LOCK_RELEASE_FAILED" });
+  assert.equal(calls.unlink, 1);
+});
+
+test("释放主锁前复核身份：重试期间锁被换成别人的，停止删除", async (t) => {
+  const { path, lockPath } = await fixture(t);
+  let swapped = false;
+  const fs = { ...realFs, unlink: async (target) => {
+    if (target === lockPath && !swapped) {
+      swapped = true;
+      await realFs.rm(lockPath);
+      await writeOwner(lockPath, 3003);
+      throw Object.assign(new Error("EBUSY"), { code: "EBUSY" });
+    }
+    return realFs.unlink(target);
+  } };
+  assert.equal(await withFileLock(path, async () => "ok", { fs, releaseDelays: [1, 1] }), "ok");
+  assert.equal(await lockOwner(lockPath), 3003, "别人的新锁完好");
+});
+
+test("释放 guard 条目：暂时性错误重试后成功；持续失败抛 LOCK_RELEASE_FAILED 而不是静默留下活 guard", async (t) => {
+  const { guardPath } = await fixture(t);
+  const guard = await acquireRecoveryGuard(guardPath, { pid: 2001 });
+  const entry = () => join(guardPath, guard.entry);
+  const flaky = flakyFs(entry, "EBUSY", 2);
+  await releaseRecoveryGuard(guard, { fs: flaky.fs, releaseDelays: [1, 1, 1] });
+  await assert.rejects(stat(guardPath), { code: "ENOENT" });
+  const second = await acquireRecoveryGuard(guardPath, { pid: 2001 });
+  const stuck = flakyFs(() => join(guardPath, second.entry), "EPERM", 100);
+  await assert.rejects(releaseRecoveryGuard(second, { fs: stuck.fs, releaseDelays: [1] }), { code: "LOCK_RELEASE_FAILED" });
+  assert.equal((await readdir(guardPath)).length, 1);
+});

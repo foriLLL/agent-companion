@@ -429,3 +429,53 @@ test("reconcile 按准备阶段的 revision 提交：期间看板被改（保留
   const revision = (await store.read()).revision;
   await assert.rejects(controller.mutate({ type: "reconcile" }, { ifRevision: revision - 1 }), { code: "REVISION_CONFLICT" });
 });
+
+// ---- Stage 1 CR 第 2 轮回归 ----
+
+test("reconcile 显式 ifRevision 与准备阶段 revision 不一致：直接 REVISION_CONFLICT，绝不按旧快照在新 revision 上提交", async (t) => {
+  const source = aliasingSource();
+  const { controller, store } = await duplicatedBoard(t, source);
+  const prepared = (await store.read()).revision;
+  const original = source.status.bind(source);
+  let raced = false;
+  source.status = async (id) => {
+    // 准备阶段另一个进程移走了「先加入的」那条，看板前进到 prepared + 1。
+    if (!raced) { raced = true; await store.transact((draft) => { draft.tasks = draft.tasks.filter((task) => task.threadId !== TEMP); return { changed: true }; }); }
+    return original(id);
+  };
+  // 调用方给的 ifRevision 恰好等于并发写入后的新 revision：旧实现按 r 的快照准备、按 r+1 提交，会把剩下的唯一条目当重复删掉。
+  await assert.rejects(controller.mutate({ type: "reconcile" }, { ifRevision: prepared + 1 }), (error) => {
+    assert.equal(error.code, "REVISION_CONFLICT");
+    assert.equal(error.revision, prepared);
+    return true;
+  });
+  assert.equal(raced, false, "revision 不一致时连准备阶段都不进入");
+  source.status = original;
+  await store.transact((draft) => { draft.tasks = draft.tasks.filter((task) => task.threadId !== TEMP); return { changed: true }; });
+  const result = await controller.mutate({ type: "reconcile" }, { ifRevision: prepared + 1 });
+  assert.deepEqual(result.removed, [], "准备与提交绑定同一 revision：没有重复就不删");
+  assert.deepEqual((await controller.list()).tasks.map((task) => task.threadId), [REAL]);
+  await assert.rejects(controller.mutate({ type: "reconcile" }, { ifRevision: -1 }), { code: "INVALID_ARGUMENT" });
+});
+
+test("v1 迁移先准备好备份与 v2 临时文件，再在最终发布前复核 v1 身份：准备期间被改就丢弃临时文件按新内容重来", async (t) => {
+  const dataDir = await tempDir(t);
+  const source = fakeSource();
+  for (const id of [A, B]) source.set(id, {});
+  const original = JSON.stringify({ version: 1, revision: 2, tasks: [{ threadId: A, customName: "旧名字", color: 1, addedAt: 10 }] });
+  const rewritten = JSON.stringify({ version: 1, revision: 7, tasks: [{ threadId: A, customName: "准备期间改的名字", color: 1, addedAt: 10 }] });
+  const { paths, store: base } = createTestBoard(t, { dataDir, source });
+  const seen = [];
+  const store = new BoardStore({ paths, isValidId: base.isValidId, testHooks: { async beforeMigrate({ attempt, staged }) {
+    // 复核时两份临时文件都已写好并落盘：发布前只剩身份复核与原子发布。
+    seen.push([attempt, staged.length, (await Promise.all(staged.map((path) => stat(path)))).every((info) => info.isFile())]);
+    if (attempt === 1) await writeFile(paths.legacy, rewritten);
+  } } });
+  await writeFile(paths.legacy, original);
+  await store.transact((draft) => { draft.tasks[0].pinned = true; return { changed: true }; });
+  assert.deepEqual(seen, [[1, 2, true], [2, 2, true]]);
+  assert.equal(await readFile(paths.backup, "utf8"), rewritten);
+  const saved = JSON.parse(await readFile(paths.board, "utf8"));
+  assert.deepEqual([saved.revision, saved.tasks.map((task) => [task.customName, task.pinned])], [8, [["准备期间改的名字", true]]]);
+  assert.deepEqual((await filesIn(dataDir)).filter((name) => name.endsWith(".tmp")), [], "被丢弃的那轮临时文件全部清理");
+});

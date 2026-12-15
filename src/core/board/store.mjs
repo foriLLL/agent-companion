@@ -13,8 +13,8 @@ import { boardError } from "./contracts.mjs";
  * - `task-board{suffix}.json`：v1 看板，只读；首次有效写入时在锁内迁移到 v2，并另存一份冻结备份
  *   `task-board{suffix}.v1-backup.json`。v1 文件原样保留，回滚到旧版本时旧写入器只会改它，碰不到 v2 数据。
  *   迁移严格：缺少 tasks、结构非法一律 BOARD_CORRUPT；条目全部保留、绝不静默截断，迁移后的文档超出容量时拒绝迁移；
- *   备份写入的是本次读取并校验过的同一份原文字节，写入 v2 前复核 v1 文件身份（inode / mtime / size），
- *   期间被旧写入器改过就重新读取再迁移；
+ *   备份与 v2 文档先各自写好并 fsync 临时文件，最终发布前一刻复核 v1 文件身份（inode / mtime / size），
+ *   期间被旧写入器改过就丢弃临时文件、重新读取再迁移；
  * - `task-recent{suffix}.json`：最近打开的会话（Option+Tab 顺序），同样经跨进程文件锁写入。
  *
  * 事务红线：
@@ -224,25 +224,37 @@ async function fileStamp(path) {
 
 const MIGRATION_ATTEMPTS = 3;
 
-/** 同目录 0600 临时文件 → fsync → 原子替换；失败时删除临时文件。 */
-async function writeDurable(path, text, randomUUIDImpl) {
+/** 在 path 同目录写好 0600 临时文件并 fsync，返回临时文件路径（调用方负责发布或删除）。 */
+async function stageFile(path, content, randomUUIDImpl) {
   const directory = dirname(path);
   await mkdir(directory, { recursive: true, mode: 0o700 });
   const temporary = join(directory, `.${basename(path)}.${process.pid}-${randomUUIDImpl()}.tmp`);
   let handle;
   try {
     handle = await open(temporary, "wx", 0o600);
-    await handle.writeFile(text, "utf8");
+    await handle.writeFile(content);
     await handle.sync();
     await handle.close();
     handle = null;
-    await replaceFile(temporary, path);
-    await chmod(path, 0o600);
+    return temporary;
   } catch (error) {
     await handle?.close().catch(() => {});
     await unlink(temporary).catch(() => {});
     throw error;
   }
+}
+
+/** 已就绪的临时文件原子替换到目标位置。 */
+async function publishStaged(temporary, path) {
+  await replaceFile(temporary, path);
+  await chmod(path, 0o600);
+}
+
+/** 同目录 0600 临时文件 → fsync → 原子替换；失败时删除临时文件。 */
+async function writeDurable(path, text, randomUUIDImpl) {
+  const temporary = await stageFile(path, text, randomUUIDImpl);
+  try { await publishStaged(temporary, path); }
+  catch (error) { await unlink(temporary).catch(() => {}); throw error; }
 }
 
 function lockedError() {
@@ -321,39 +333,40 @@ export class BoardStore {
         const text = `${JSON.stringify(next, null, 2)}\n`;
         if (Buffer.byteLength(text) > BOARD_FILE_LIMIT) throw boardError("BOARD_TOO_LARGE", "看板文件将超过 1 MiB，已拒绝写入");
         if (source === "v1") {
-          await this.testHooks?.beforeMigrate?.({ attempt });
-          // v1 文件不受本锁保护（旧版本写入器不认它）：迁移前复核身份，期间被改过就按新内容重来，绝不把旧内容迁走。
-          if (await fileStamp(this.paths.legacy) !== legacy.stamp) {
+          if (!await this.#migrate(legacy, text, attempt)) {
             if (attempt >= MIGRATION_ATTEMPTS) {
               throw boardError("REVISION_CONFLICT", "旧版看板在迁移期间被反复修改，已放弃本次迁移，请稍后重试", { revision: current.revision });
             }
             continue;
           }
-          await this.#backupLegacy(legacy.bytes);
+        } else {
+          await writeDurable(this.paths.board, text, this.randomUUIDImpl);
         }
-        await writeDurable(this.paths.board, text, this.randomUUIDImpl);
         return { board: { ...next, source: "v2" }, changed: true, value: outcome.value };
       }
     }, { timeoutMs: this.lockTimeoutMs, randomUUIDImpl: this.randomUUIDImpl, onTimeout: lockedError });
   }
 
-  // 首次迁移前冻结一份 v1 原文：写入的就是本次读取、校验并迁移的那份字节；备份已存在时不覆盖（保留最早的那份）。
-  // 先写同目录 0600 临时文件并 fsync，再以 hard-link 独占发布（目标已存在时 EEXIST，不覆盖）。
-  async #backupLegacy(bytes) {
-    const directory = dirname(this.paths.backup);
-    const temporary = join(directory, `.${basename(this.paths.backup)}.${process.pid}-${this.randomUUIDImpl()}.tmp`);
-    let handle;
+  /**
+   * v1 → v2 迁移的发布：先把耗时的部分全部做完——v1 原文备份与 v2 文档各自写好同目录 0600 临时文件并 fsync，
+   * 再在最终发布前一刻复核 v1 文件身份（inode / mtime / size）。v1 文件不受本锁保护（旧版本写入器不认它），
+   * 期间被改过就丢弃两份临时文件、返回 false 由调用方按新内容重来，绝不把旧内容迁走。
+   * 备份写入的就是本次读取、校验并迁移的那份字节；备份已存在时不覆盖（hard-link 独占发布，保留最早的那份）。
+   */
+  async #migrate(legacy, text, attempt) {
+    const staged = [];
     try {
-      handle = await open(temporary, "wx", 0o600);
-      await handle.writeFile(bytes);
-      await handle.sync();
-      await handle.close();
-      handle = null;
-      try { await link(temporary, this.paths.backup); }
+      staged.push(await stageFile(this.paths.backup, legacy.bytes, this.randomUUIDImpl));
+      staged.push(await stageFile(this.paths.board, text, this.randomUUIDImpl));
+      await this.testHooks?.beforeMigrate?.({ attempt, staged: [...staged] });
+      if (await fileStamp(this.paths.legacy) !== legacy.stamp) return false;
+      try { await link(staged[0], this.paths.backup); }
       catch (error) { if (error?.code !== "EEXIST") throw error; }
+      await publishStaged(staged[1], this.paths.board);
+      staged.pop();
+      return true;
     } finally {
-      await handle?.close().catch(() => {});
-      await unlink(temporary).catch(() => {});
+      for (const temporary of staged) await unlink(temporary).catch(() => {});
     }
   }
 

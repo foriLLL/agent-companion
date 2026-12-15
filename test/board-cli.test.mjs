@@ -467,3 +467,84 @@ test("通用 action CLI：版本与宿主资格在 import 卡片代码之前校�
   assert.deepEqual(peek.json.board, ["get", "hostId", "hostInfo", "list", "recent", "session", "sessions", "supports", "trace", "watch"]);
   assert.equal((await run(["probe", "poke", "--host", "codex"])).json.mutate, "function", "写动作拿到完整控制面");
 });
+
+// ---- Stage 1 CR 第 2 轮回归 ----
+
+test("参数边界按原始 argv 一次解析：remove --query --host codex release 报缺值，绝不把 release 当成 --query 误删", async (t) => {
+  const { board, action } = await inProcess(t);
+  await board("add", T1, "--json");
+  assert.equal((await board("rename", T1, "release", "--json")).json.task.name, "release");
+  for (const argv of [
+    ["remove", "--query", "--host", "codex", "release", "--json"],
+    ["remove", "--query", "--json", "release"],
+    ["rename", "--query", "--host=codex", "release", "新名字", "--json"]
+  ]) {
+    const result = await board(...argv);
+    assert.deepEqual([result.exitCode, result.json.error.code], [1, "INVALID_ARGUMENT"], argv.join(" "));
+    assert.match(result.json.error.message, /--query 需要取值/);
+  }
+  const viaAction = await action("tasks", "remove", "--query", "--host", "codex", "release", "--json");
+  assert.deepEqual([viaAction.exitCode, viaAction.json.error.code], [1, "INVALID_ARGUMENT"], "action CLI 同一规则");
+  const after = await board("get", T1, "--json");
+  assert.equal(after.json.task.name, "release", "任务原样保留");
+  assert.equal((await board("remove", "--host", "codex", "--query", "release", "--json")).json.removed.task.threadId, T1, "参数完整时照常可用");
+});
+
+test("CLI 错误输出白名单脱敏：hosts 不暴露看板绝对路径；数据源底层异常（SQLite 路径、完整 SQL）只给 INTERNAL_ERROR", async (t) => {
+  const { runBoardCommand } = await import("../src/commands/board.mjs");
+  const { runActionCommand } = await import("../src/commands/action.mjs");
+  const dataDir = await tempDir(t, "board-redact-");
+  const dbPath = join(dataDir, "private", ".t3", "userdata", "state.sqlite");
+  const failing = Object.assign(new Error(`Command failed: /usr/bin/sqlite3 -readonly -json ${dbPath} SELECT payload_json FROM projection_threads WHERE thread_id = 'secret-thread'`), { code: 1, stderr: `Error: unable to open ${dbPath}` });
+  let broken = false;
+  const base = sensitiveSource();
+  const source = { ...base, async canonicalId(id) { if (broken) throw failing; return id; }, async trace() { throw failing; } };
+  const capture = async (runner, argv, extra = {}) => {
+    let out = "";
+    let err = "";
+    const result = await runner(argv, { stdout: (text) => { out += text; }, stderr: (text) => { err += text; }, env: { AGENT_COMPANION_BOARD_HOST: "codex" }, dataDir, hosts: { codex: { createSessions: () => source } }, ...extra });
+    return { ...result, out, err };
+  };
+  await capture(runBoardCommand, ["add", T1, "--json"]);
+  broken = true;
+  for (const [runner, argv, extra] of [
+    [runBoardCommand, ["get", T1, "--trace", "--json"]],
+    [runBoardCommand, ["add", T2, "--json"]],
+    [runActionCommand, ["tasks", "add", T2, "--json"], { configStore: { readV2: async () => null } }]
+  ]) {
+    const result = await capture(runner, argv, extra);
+    assert.equal(result.exitCode, 1, argv.join(" "));
+    assert.deepEqual(JSON.parse(result.out).error, { code: "INTERNAL_ERROR", message: "操作没有完成（内部错误，诊断信息已省略）" });
+    for (const text of [result.out, result.err]) {
+      assert.doesNotMatch(text, /sqlite3|SELECT|secret-thread|state\.sqlite/);
+      assert.equal(text.includes(dataDir), false, "不含本机路径");
+    }
+  }
+  // 看板文件损坏：hosts 只给格式与脱敏后的错误，不给路径。
+  await writeFile(join(dataDir, "task-board.v2.json"), "{not json");
+  const hosts = await capture(runBoardCommand, ["hosts", "--json"]);
+  assert.equal(hosts.exitCode, 0);
+  const codex = JSON.parse(hosts.out).hosts.find((host) => host.id === "codex");
+  assert.equal(codex.board.format, "corrupt");
+  assert.equal(codex.board.error.code, "BOARD_CORRUPT");
+  assert.equal(hosts.out.includes(dataDir), false);
+  for (const host of JSON.parse(hosts.out).hosts) assert.equal(Object.hasOwn(host.board, "path"), false, `${host.id} 不含 path`);
+});
+
+test("errorPayload：只认白名单错误码；消息去掉路径与 SQL；候选项只留标识与名字", async () => {
+  const { errorPayload, redactMessage } = await import("../src/commands/cli-errors.mjs");
+  assert.deepEqual(errorPayload(Object.assign(new Error("EACCES: /Users/a/b/c"), { code: "EACCES" })), { code: "INTERNAL_ERROR", message: "操作没有完成（内部错误，诊断信息已省略）" });
+  assert.deepEqual(errorPayload(new Error("boom")), { code: "INTERNAL_ERROR", message: "操作没有完成（内部错误，诊断信息已省略）" });
+  const ambiguous = errorPayload(Object.assign(new Error("匹配到 2 个任务"), {
+    code: "AMBIGUOUS_TASK", revision: 3, candidates: [
+      { threadId: T1, name: "a", archived: false, path: "/Users/x/y", raw: { token: "t" } },
+      { threadId: T2, name: "看 /Users/x/secret/repo 的问题", archived: true }
+    ]
+  }));
+  assert.deepEqual(ambiguous, { code: "AMBIGUOUS_TASK", message: "匹配到 2 个任务", revision: 3, candidates: [
+    { threadId: T1, name: "a", archived: false }, { threadId: T2, name: "看 <path> 的问题", archived: true }
+  ] });
+  assert.equal(redactMessage("读取 C:\\Users\\me\\AppData\\x.db 失败"), "读取 <path> 失败");
+  assert.equal(redactMessage("颜色 0-7，进度 1/2"), "颜色 0-7，进度 1/2", "单段斜杠不是路径");
+  assert.equal(errorPayload(Object.assign(new Error("坏了 /a/b/c"), { code: "SKILL_TARGET_UNSAFE" }), { codes: ["SKILL_TARGET_UNSAFE"] }).message, "坏了 <path>");
+});

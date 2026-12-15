@@ -280,7 +280,8 @@ export function parseAntigravityTrace(steps, { live = null } = {}) {
       };
       for (const segment of segments) segment.end ??= fallbackEnd(segment);
       item.end = Math.max(item.start, ...segments.map((segment) => segment.end));
-      item.status = latest && ["stopped", "interrupted"].includes(live?.status) ? live.status : "done";
+      // 最新回合按会话当前状态收尾：stalled（长时间没有进展）不是成功，保留原样，由契约映射成 stalled。
+      item.status = latest && ["stopped", "interrupted", "stalled"].includes(live?.status) ? live.status : "done";
       item.asking = latest && live?.status === "asking";
     } else {
       item.asking = Boolean(live?.waiting);
