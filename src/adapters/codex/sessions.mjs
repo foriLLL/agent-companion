@@ -164,6 +164,8 @@ export function createLifecycleState() {
     // 本回合 Codex 最近一次的进度说明；思考间隙显示它，比「思考中」更能看出做到哪了。
     note: null,
     pending: new Set(),
+    // 还在执行的工具调用（call_id → 描述）：并发工具里一个先返回时，活动仍显示其它还没返回的工具，而不是「思考中」。
+    calls: new Map(),
     // 异步提问（request_user_input_async）的工具输出立即返回 accepted，
     // 要等用户回答（send_user_message_question_reply 消息里带着 call_id）才算答完。call_id → 问题标题，用作摘要。
     asking: new Map(),
@@ -184,7 +186,8 @@ export function applyLifecycleText(state, text) {
       if (line.includes("_call_output\"")) {
         const callId = line.match(/"call_id":"([^"]+)"/)?.[1];
         if (callId && state.pending.delete(callId)) state.askedAt.delete(callId);
-        state.activity = "思考中";
+        if (callId) state.calls.delete(callId);
+        state.activity = state.calls.size ? [...state.calls.values()].at(-1) : "思考中";
         continue;
       }
       let record;
@@ -203,6 +206,7 @@ export function applyLifecycleText(state, text) {
         else if (asked === "sync") state.pending.add(payload.call_id);
         if (asked) state.askedAt.set(payload.call_id, Date.parse(record.timestamp));
         state.activity = describeTool(payload.name, payload.arguments ?? payload.input);
+        if (typeof payload.call_id === "string" && payload.call_id) state.calls.set(payload.call_id, state.activity);
       }
       continue;
     }
@@ -213,7 +217,8 @@ export function applyLifecycleText(state, text) {
     let status = record?.type === "event_msg" ? LIFECYCLE[payload?.type] : undefined;
     if (!status) continue;
     if (payload.type === "turn_aborted") status = abortStatus(payload);
-    if (status === "running") { state.pending.clear(); state.asking.clear(); state.askedAt.clear(); state.activity = "思考中"; state.note = null; }
+    if (status === "running") { state.pending.clear(); state.asking.clear(); state.askedAt.clear(); state.calls.clear(); state.activity = "思考中"; state.note = null; }
+    else state.calls.clear();
     if (status === "idle" && endsWithQuestion(payload.last_agent_message)) status = "asking";
     const at = Date.parse(record.timestamp);
     state.last = { status, at: Number.isFinite(at) ? at : null, summary: replySummary(payload.last_agent_message, status === "asking") };
@@ -265,6 +270,40 @@ export function toolLane(name, input) {
 const stampOf = (line) => Date.parse(line.match(/"timestamp":"([^"]+)"/)?.[1]);
 const MAX_TRACE_TURNS = 6;
 const UUID = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i;
+const EXACT_UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+// 子 Agent 工具协议里指向子会话的结构化字段（send_message / followup_task / wait / interrupt_agent 等的目标，spawn_agent 的返回）。
+const TARGET_FIELDS = ["id", "agent_id", "agentId", "target", "thread_id", "threadId", "child_thread_id", "new_thread_id"];
+const TARGET_PATTERN = new RegExp(`(?:^|[^A-Za-z0-9_])(?:${TARGET_FIELDS.join("|")}|ids)\\\\?["']?\\s*[:=]\\s*\\[?\\s*\\\\?["'](${UUID.source})`, "i");
+
+function structuredTarget(value) {
+  if (!value || typeof value !== "object") return null;
+  for (const field of TARGET_FIELDS) {
+    if (typeof value[field] === "string" && EXACT_UUID.test(value[field])) return value[field].toLowerCase();
+  }
+  if (Array.isArray(value.ids)) {
+    const first = value.ids.find((item) => typeof item === "string" && EXACT_UUID.test(item));
+    if (first) return first.toLowerCase();
+  }
+  return null;
+}
+
+/**
+ * 子 Agent 工具调用指向的已有子会话：只认工具协议里的结构化目标字段（JSON 参数，或 exec 编排代码里 `tools.xxx({ id: "…" })`
+ * 的字面量），不从消息正文里随便抓第一个 UUID。spawn_agent 新建子会话，参数里没有目标，子会话 id 以它的返回为准。
+ */
+export function agentCallTarget(name, input) {
+  const text = typeof input === "string" ? input : JSON.stringify(input ?? "");
+  const action = text.match(/tools\.(\w+)\(/)?.[1] ?? name;
+  if (action === "spawn_agent") return null;
+  let parsed = input;
+  if (typeof input === "string") { try { parsed = JSON.parse(input); } catch { parsed = null; } }
+  return structuredTarget(parsed) ?? text.match(TARGET_PATTERN)?.[1]?.toLowerCase() ?? null;
+}
+
+/** spawn_agent 等工具输出里的子会话 id：先认结构化字段（agent_id / thread_id …），没有时才取输出开头的 UUID。 */
+export function agentOutputTarget(head) {
+  return head.match(TARGET_PATTERN)?.[1]?.toLowerCase() ?? head.match(UUID)?.[0]?.toLowerCase() ?? null;
+}
 
 /** 工具输出开头 → 失败细分：exit（命令非零退出）/ error（脚本报错）/ timeout / rejected（被拒绝执行）；成功为 null。 */
 export function toolFailure(head) {
@@ -361,8 +400,11 @@ export function parseTrace(text) {
       const failure = toolFailure(head);
       segment.failed = failure !== null;
       if (failure) segment.failure = failure;
-      // 子代理工具的输出带着子会话（线程）id：Trace 据此关联子 Agent。
-      if (segment.lane === "agent" && !segment.childThreadId) segment.childThreadId = head.match(UUID)?.[0]?.toLowerCase();
+      // 子代理工具的输出带着子会话（线程）id：Trace 据此关联子 Agent（结构化字段优先）。
+      if (segment.lane === "agent" && !segment.childThreadId) {
+        const child = agentOutputTarget(head);
+        if (child) segment.childThreadId = child;
+      }
       if (!pending.size) cursor = Math.max(cursor, at);
       continue;
     }
@@ -382,10 +424,10 @@ export function parseTrace(text) {
       const lane = toolLane(payload.name, input);
       // 并发工具按调用 id（call_id）各自配对：结束一个不影响其它仍在执行的调用。
       const segment = push({ kind: "tool", lane, start: at, end: null, label, failed: false, ...(payload.call_id ? { invocationId: String(payload.call_id) } : {}) });
-      // 给已有子代理发消息 / 等它：参数里就有子会话 id。
+      // 给已有子代理发消息 / 等它：参数里的结构化目标字段就是子会话 id（spawn_agent 的子会话以返回为准）。
       if (lane === "agent") {
-        const child = (typeof input === "string" ? input : JSON.stringify(input ?? "")).match(UUID)?.[0];
-        if (child) segment.childThreadId = child.toLowerCase();
+        const child = agentCallTarget(payload.name, input);
+        if (child) segment.childThreadId = child;
       }
       if (payload.call_id) pending.set(payload.call_id, segment);
     }
@@ -516,6 +558,8 @@ async function mapLimit(items, limit, run) {
 }
 
 const sameFile = (entry, info) => entry && info && entry.ino === info.ino && entry.dev === info.dev;
+// 会话记录文件的身份：摘要、Trace 缓存、Trace 戳与指纹共用（设备 + inode + 大小 + 修改时间）。
+const rolloutIdentity = (info) => fileIdentity(info);
 // offset 之前最后 64 字节：追加读取时核对，识别同一 inode 上的原地改写。
 const ANCHOR_BYTES = 64;
 const anchorOf = (previous, consumed) => {
@@ -532,6 +576,8 @@ export class CodexSessions {
     this.watchOptions = { ...(watchImpl ? { watchImpl } : {}), ...watchTiers };
     this.paths = new Map();
     this.misses = new Map();
+    // 订阅里的发现任务对还没找到会话记录的 id 定期重找：按日期目录找很便宜，整树遍历每个 id 每 MISS_CACHE_MS 最多一次。
+    this.walks = new Map();
     this.indexPath = join(codexHome, "session_index.jsonl");
     this.index = { identity: null, titles: new Map(), order: [] };
     this.stateDb = join(codexHome, ".codex-global-state.sqlite");
@@ -699,8 +745,9 @@ export class CodexSessions {
     return info ? { path, info } : { path: null, info: null };
   }
 
-  async #search(id) {
-    if ((this.misses.get(id) ?? 0) > this.now()) return null;
+  async #search(id, { retry = false } = {}) {
+    const now = this.now();
+    if (!retry && (this.misses.get(id) ?? 0) > now) return null;
     const sessions = join(this.codexHome, "sessions");
     const created = threadCreatedAt(id);
     let found = null;
@@ -710,10 +757,24 @@ export class CodexSessions {
         if (found) break;
       }
     }
-    found ??= await walk(sessions, id, 3);
-    if (found) this.paths.set(id, found);
-    else this.misses.set(id, this.now() + MISS_CACHE_MS);
+    if (!found && (!retry || (this.walks.get(id) ?? 0) <= now)) {
+      found = await walk(sessions, id, 3);
+      if (!found) this.walks.set(id, now + MISS_CACHE_MS);
+    }
+    if (found) { this.paths.set(id, found); this.misses.delete(id); this.walks.delete(id); }
+    else this.misses.set(id, now + MISS_CACHE_MS);
     return found;
+  }
+
+  /** 订阅用：规范 id 当前的会话记录路径（缓存的路径先确认还在；不在了或从没找到时重找，不受负缓存限制）。 */
+  async #relocate(id) {
+    const cached = this.paths.get(id);
+    if (cached) {
+      const info = await this.statCache.stat(cached).catch(() => null);
+      if (info) return cached;
+      this.paths.delete(id);
+    }
+    return this.#search(id, { retry: true });
   }
 
   async isArchived(rawId) {
@@ -749,8 +810,10 @@ export class CodexSessions {
       // 压缩归档整体不可追加：身份变化时整份解压重建。
       entry = { dev: info.dev, ino: info.ino, size: info.size, mtimeMs: info.mtimeMs, zstd: true, ...await this.#zstdSummary(path, info.size) };
     } else {
-      // 追加：连同 offset 之前的一小段锚点一起读，锚点对不上说明文件被原地改写（同一 inode），按重建处理。
-      const appended = entry && sameFile(entry, info) && info.size >= entry.offset && info.size - entry.offset <= TAIL_BYTES.at(-1)
+      // 只有同一个文件真正变长了才走追加：连同 offset 之前的一小段锚点一起读，锚点对不上说明文件被原地改写，按重建处理。
+      // 身份变了但没有变长（等长改写、截断后写回同样长度、touch）一律重建，绝不把它当成「追加了 0 字节」沿用旧摘要。
+      const grown = entry && sameFile(entry, info) && info.size > entry.size && info.size >= entry.offset;
+      const appended = grown && info.size - entry.offset <= TAIL_BYTES.at(-1)
         ? await this.#readAppended(path, entry, info.size) : null;
       if (!appended) {
         // 首次、轮转（inode 变了）、截断、原地改写或新增内容超过最大窗口：从尾部窗口重建。
@@ -879,7 +942,7 @@ export class CodexSessions {
   async trace(id) {
     const { path, info } = await this.#resolve(id);
     if (!path) return { model: null, contextWindow: null, turns: [], updatedAt: null };
-    const key = `${info.dev}:${info.ino}:${info.size}:${info.mtimeMs}`;
+    const key = rolloutIdentity(info);
     const cached = this.traces.get(path);
     // 「进行中」回合超时转 stalled 取决于当前时间：缓存的是解析结果，收尾按本次时间重新判断。
     const parsed = cached?.key === key ? cached.trace : await this.#parseTrace(path, info);
@@ -946,10 +1009,15 @@ export class CodexSessions {
         const canonical = real.get(id) ?? id;
         const located = await this.#resolve(id, canonical);
         const status = await this.#statusAt(id, located);
-        const plan = includePlan ? await this.#planAt(located).catch(() => null) : null;
+        // 计划读失败（不是「确认没有计划」）时给出 planError，控制面沿用上一次的计划。
+        let planError = null;
+        const plan = includePlan ? await this.#planAt(located).catch((error) => {
+          planError = { code: typeof error?.code === "string" ? error.code : "PLAN_UNAVAILABLE", retryable: error?.retryable !== false };
+          return null;
+        }) : null;
         const aliases = [real.get(id), client.get(id)].filter(Boolean);
         const projectId = projects.get(id) ?? projects.get(real.get(id)) ?? projects.get(client.get(id)) ?? null;
-        return [id, { canonical, aliases, status, plan, projectId, title: titles.get(canonical) ?? titles.get(id) ?? null }];
+        return [id, { canonical, aliases, status, plan, ...(planError ? { planError } : {}), projectId, title: titles.get(canonical) ?? titles.get(id) ?? null }];
       } catch (error) {
         return [id, { error: { code: typeof error?.code === "string" ? error.code : "SOURCE_UNAVAILABLE", retryable: error?.retryable !== false } }];
       }
@@ -982,13 +1050,13 @@ export class CodexSessions {
     return { sessions, nextCursor: offset + size < all.length ? String(offset + size) : null };
   }
 
-  /** 单个会话记录文件的指纹，Trace 长轮询用。 */
+  /** 单个会话记录文件的指纹，Trace 长轮询用：与摘要、Trace 缓存同一个文件身份（含设备与 inode，轮转、等长改写都会变）。 */
   async stamp(id) {
     const path = await this.locate(id);
     if (!path) return "-";
     try {
       const info = await this.statCache.stat(path);
-      return info ? `${info.mtimeMs}:${info.size}` : "-";
+      return info ? `${path}#${rolloutIdentity(info)}` : "-";
     } catch { return "x"; }
   }
 
@@ -1016,48 +1084,105 @@ export class CodexSessions {
 
   /**
    * 订阅会话变化（SessionSource v2）：按所在目录 fs.watch 会话记录、会话名索引与全局状态库，
-   * 另有低频 stat 兜底；回调 onDirty({ ids })（ids 为受影响的会话，索引 / 绑定变化时为 null 表示全部）。
-   * 返回 `{ update(ids), dispose() }`。订阅期间空闲零读取、零 stat（只有兜底扫描）。
+   * 另有分级 stat 轮询兜底；回调 onDirty({ ids })（ids 为受影响的会话，索引 / 绑定变化时为 null 表示全部）。
+   * 返回 `{ ready, update(ids), dispose() }`。订阅期间空闲零读取（只有 stat 轮询）。
+   *
+   * 路径映射会跟着变：全局绑定 / 会话名索引变化（客户端临时 id 绑上真实 id）、订阅的会话记录消失或轮转时
+   * 主动重建「真实路径 ↔ 会话 id」；还没找到会话记录的 id 由发现任务每 discoveryMs 重找一次（每轮最多
+   * DISCOVERY_BATCH 个，整树遍历每个 id 每分钟最多一次），找到后立即重建映射并通知。异步的重建带版本号，
+   * 旧的重建结果不会覆盖新的映射。
    */
-  subscribe(ids, onDirty) {
+  subscribe(ids, onDirty, { discoveryMs = this.watchOptions.discoveryMs ?? 2000 } = {}) {
     let disposed = false;
+    let current = [...ids];
     let byPath = new Map();
+    let unresolved = [];
+    let version = 0;
+    let discoveryTimer = null;
+    let discovering = false;
     const shared = new Set([this.indexPath, ...this.statePaths]);
+    const DISCOVERY_BATCH = 8;
+
+    const rebuild = async (next, { verify = false } = {}) => {
+      const mine = ++version;
+      current = [...next];
+      // 绑定可能刚变（临时 id → 真实 id）：先按当前绑定取规范 id。
+      const { real } = verify ? await this.bindings().catch(() => this.state) : this.state;
+      const located = await Promise.all(current.map(async (id) => {
+        const canonical = real.get(id) ?? id;
+        const path = verify ? await this.#relocate(canonical).catch(() => null)
+          : this.paths.get(canonical) ?? await this.locate(id).catch(() => null);
+        return [id, path];
+      }));
+      if (disposed || mine !== version) return false;
+      const previous = new Set(byPath.keys());
+      byPath = new Map();
+      unresolved = [];
+      for (const [id, path] of located) {
+        if (!path) { unresolved.push(id); continue; }
+        if (!byPath.has(path)) byPath.set(path, []);
+        byPath.get(path).push(id);
+      }
+      watcher.update([...shared, ...byPath.keys()]);
+      scheduleDiscovery();
+      return [...byPath.keys()].some((path) => !previous.has(path));
+    };
+
     const watcher = watchFiles({
       paths: [...shared],
       statCache: this.statCache,
       // 进行中 / 等你处理的会话高频检查；会话名索引、全局状态（绑定、项目归属）与最近活跃过的会话每秒检查；
-      // 久未活动的会话用剩下的额度轮流检查。
+      // 久未活动（含已经长时间没有进展的）会话用剩下的额度轮流检查。
       classify: (path) => (this.#active(path) ? "hot" : shared.has(path) || this.#recent(path) ? "warm" : "cold"),
       ...this.watchOptions,
       onDirty: (paths) => {
         if (disposed) return;
         const affected = new Set();
         let all = false;
+        let remap = false;
         for (const path of paths) {
-          if (shared.has(path)) all = true;
-          for (const id of byPath.get(path) ?? []) affected.add(id);
+          if (shared.has(path)) { all = true; remap = true; }
+          for (const id of byPath.get(path) ?? []) { affected.add(id); remap = true; }
         }
         onDirty({ ids: all ? null : [...affected] });
+        // 绑定 / 索引变了，或者订阅的会话记录变了（可能已消失、被轮转成压缩归档）：重新确认路径映射。
+        if (remap) void rebuild(current, { verify: true }).then((moved) => { if (moved && !disposed) onDirty({ ids: all ? null : [...affected] }); }, () => {});
       }
     });
-    const update = async (next) => {
-      // 刚投影过的会话路径都在缓存里：直接用，不再逐个 stat 确认（文件不在了，轮询会发现）。
-      const located = await Promise.all([...next].map(async (id) => [id, this.paths.get(this.state.real.get(id) ?? id) ?? await this.locate(id).catch(() => null)]));
-      if (disposed) return;
-      byPath = new Map();
-      for (const [id, path] of located) {
-        if (!path) continue;
-        if (!byPath.has(path)) byPath.set(path, []);
-        byPath.get(path).push(id);
+
+    function scheduleDiscovery() {
+      if (disposed || discoveryTimer || !unresolved.length) return;
+      discoveryTimer = setTimeout(discover, discoveryMs);
+      discoveryTimer.unref?.();
+    }
+
+    const discover = async () => {
+      discoveryTimer = null;
+      if (disposed || discovering || !unresolved.length) return;
+      discovering = true;
+      try {
+        const { real } = await this.bindings().catch(() => this.state);
+        const batch = unresolved.slice(0, DISCOVERY_BATCH);
+        // 轮转：下一轮从后面的 id 开始，保证每个未解析 id 都会轮到。
+        unresolved = [...unresolved.slice(DISCOVERY_BATCH), ...batch];
+        const found = [];
+        for (const id of batch) {
+          if (disposed) return;
+          if (await this.#relocate(real.get(id) ?? id).catch(() => null)) found.push(id);
+        }
+        if (found.length && !disposed && await rebuild(current)) onDirty({ ids: found });
+      } finally {
+        discovering = false;
+        scheduleDiscovery();
       }
-      watcher.update([...shared, ...byPath.keys()]);
     };
-    const ready = update(ids);
+
+    const ready = rebuild(ids);
     return {
       ready,
-      update: (next) => update(next),
-      dispose() { disposed = true; watcher.dispose(); }
+      update: (next) => rebuild(next),
+      get unresolved() { return [...unresolved]; },
+      dispose() { disposed = true; clearTimeout(discoveryTimer); discoveryTimer = null; watcher.dispose(); }
     };
   }
 
@@ -1069,9 +1194,12 @@ export class CodexSessions {
   }
 
   // 最近一次读到的回合状态：进行中、有未答复的提问都算活跃（Codex 写 rollout 时一直开着文件，macOS 上收不到写入事件）。
+  // 已经长时间没有写入的「进行中」会话（看板显示 stalled）不再占用 hot 额度，降到 warm / cold。
   #active(path) {
-    const lifecycle = this.summaries.get(path)?.lifecycle;
-    return Boolean(lifecycle && (lifecycle.last?.status === "running" || lifecycle.pending.size || lifecycle.asking.size));
+    const entry = this.summaries.get(path);
+    const lifecycle = entry?.lifecycle;
+    if (!lifecycle || !(lifecycle.last?.status === "running" || lifecycle.pending.size || lifecycle.asking.size)) return false;
+    return Number.isFinite(entry.mtimeMs) && this.now() - entry.mtimeMs <= STALLED_AFTER_MS;
   }
 
   /** session_index.jsonl 中每个会话最新的名字（Codex 智能起名或用户 rename）。 */

@@ -18,6 +18,11 @@ export { querySqlite };
 
 const CONVERSATION_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const TRANSCRIPT_TAIL = [512 * 1024, 4 * 1024 * 1024];
+// 摘要（回复、活动、companion-plan）冷启动时找回合开头的窗口：512 KiB 起步，没找到用户输入就逐步扩大。
+const DIGEST_WINDOWS = [512 * 1024, 4 * 1024 * 1024, 16 * 1024 * 1024];
+// 摘要里保留的最近步骤数（只留看板用得到的小字段）。
+const DIGEST_RECENT_STEPS = 40;
+const ANCHOR_BYTES = 64;
 const MAX_TRACE_TURNS = 6;
 const DAY_MS = 86_400_000;
 // CascadeRunStatus：IDLE 1 / RUNNING 2 / CANCELING 3 / BUSY 4。
@@ -205,14 +210,16 @@ const userRequest = (content) => {
   return (match ? match[1] : content ?? "").trim();
 };
 
-const callIdOf = (value) => {
-  const id = value?.id ?? value?.call_id ?? value?.tool_call_id ?? null;
-  return typeof id === "string" && id ? id.slice(0, 128) : null;
-};
+const asCallId = (id) => (typeof id === "string" && id ? id.slice(0, 128) : null);
+// 模型步骤里的工具调用：调用对象自己的 id。
+const callIdOf = (call) => asCallId(call?.id) ?? asCallId(call?.call_id) ?? asCallId(call?.tool_call_id);
+// 工具结果（GENERIC 步骤）对应的调用：只认 tool_call_id / call_id；步骤自己的 id 是步骤编号，不是调用 id，不能拿来配对。
+const resultCallIdOf = (step) => asCallId(step?.tool_call_id) ?? asCallId(step?.call_id);
 
 /**
- * 把 transcript 切成回合：用户输入开始一个回合；模型步骤带工具调用时，后面紧跟的 GENERIC 步骤是这些调用的结果。
- * 结果优先按调用 id（invocationId）配对；transcript 没有调用 id 时按顺序配对，并标记 estimated（时间是推算的）。
+ * 把 transcript 切成回合：用户输入开始一个回合；模型步骤带工具调用时，之后的 GENERIC 步骤是这些调用的结果。
+ * 同一回合里仍在执行的调用记在跨步骤的调用表里：结果带调用 id（tool_call_id / call_id）时只配对同 id 的调用
+ * （未知 id 不会拿走别的调用）；结果没有调用 id 时才按顺序估算（优先没有 id 的调用），并标记 estimated。
  * 步骤时间只有秒级，模型步骤只有开始时间：模型段的结束取同回合下一段的开始；回合最后一段回复没有下一段，
  * 最新回合用会话的最后修改时间，旧回合按输出 token 估一个时长（只用于画图）。
  * children：本会话的子会话 `[{ id, createdAt }]`，按时间关联到子 Agent 工具段（childThreadId）。
@@ -222,7 +229,9 @@ export function parseAntigravityTrace(steps, { live = null, children = [] } = {}
   const turns = [];
   let model = null;
   let turn = null;
+  // 本回合仍在等结果的调用（按发起顺序）；带 id 的另有 id → 段 的索引，跨模型步骤保留。
   let pending = [];
+  let byId = new Map();
   for (const step of steps) {
     const at = stepTime(step);
     if (!Number.isFinite(at)) continue;
@@ -230,14 +239,24 @@ export function parseAntigravityTrace(steps, { live = null, children = [] } = {}
       turn = { start: at, end: null, status: "running", ttftMs: null, asking: false, segments: [], notes: [], tokens: { input: 0, output: 0, reasoning: 0 } };
       turns.push(turn);
       pending = [];
+      byId = new Map();
       continue;
     }
     if (!turn) continue;
     if (step.type === "GENERIC" && pending.length) {
-      const callId = callIdOf(step);
-      const matched = callId ? pending.findIndex((segment) => segment.invocationId === callId) : -1;
-      const [segment] = pending.splice(Math.max(0, matched), 1);
-      if (matched < 0) segment.estimated = true;
+      const callId = resultCallIdOf(step);
+      let segment = null;
+      if (callId) {
+        // 显式调用 id：只配对同 id 的调用；对不上（例如调用在窗口之外）就不配，绝不拿走别的调用。
+        segment = byId.get(callId) ?? null;
+      } else {
+        // 没有调用 id 才估算：先配没有 id 的调用，都有 id 时退回最早的一个。
+        segment = pending.find((entry) => !entry.invocationId) ?? pending[0];
+        if (segment) segment.estimated = true;
+      }
+      if (!segment) continue;
+      pending = pending.filter((entry) => entry !== segment);
+      if (segment.invocationId) byId.delete(segment.invocationId);
       const { start, end } = toolTimes(step);
       segment.start = Math.max(segment.start, start);
       segment.end = Math.max(segment.start, end ?? start);
@@ -246,7 +265,6 @@ export function parseAntigravityTrace(steps, { live = null, children = [] } = {}
     }
     if (step.type !== "PLANNER_RESPONSE") continue;
     model = step.model ?? model;
-    pending = [];
     const output = Number(step.output_tokens) || 0;
     const input = (Number(step.input_tokens) || 0) + (Number(step.cache_read_tokens) || 0);
     if (input) turn.tokens.input = input;
@@ -256,12 +274,13 @@ export function parseAntigravityTrace(steps, { live = null, children = [] } = {}
     if (calls.length) {
       const labels = calls.map((call) => describeAntigravityTool(call.name, call.args));
       turn.segments.push({ kind: "call", lane: "model", start, end: null, label: `准备${labels[0]}`, tokens: { output, reasoning: 0, perSecond: null } });
-      pending = calls.map((call, index) => {
+      for (const [index, call] of calls.entries()) {
         const invocationId = callIdOf(call);
         const segment = { kind: "tool", lane: antigravityToolLane(call.name), start, end: null, label: labels[index], failed: false, calledAt: start, ...(invocationId ? { invocationId } : {}) };
         turn.segments.push(segment);
-        return segment;
-      });
+        pending.push(segment);
+        if (invocationId) byId.set(invocationId, segment);
+      }
     } else {
       const text = clip(step.content, 80);
       turn.segments.push({ kind: text ? "reply" : "think", lane: "model", start, end: null, label: text ?? "思考", tokens: { output, reasoning: 0, perSecond: null }, output });
@@ -276,7 +295,8 @@ export function parseAntigravityTrace(steps, { live = null, children = [] } = {}
     const latest = item === last;
     const segments = item.segments;
     segments.forEach((segment, index) => {
-      if (segment.end !== null) return;
+      // 工具段只由自己的结果结束（下面单独推算），不能被同一批里并发的另一个工具顶掉。
+      if (segment.end !== null || segment.kind === "tool") return;
       // 工具调用段：到这批第一个工具开始为止；其余模型段：到下一段开始为止。
       const next = segment.kind === "call"
         ? segments.slice(index + 1).find((other) => other.kind === "tool" && other.end !== null)
@@ -312,15 +332,20 @@ export function parseAntigravityTrace(steps, { live = null, children = [] } = {}
       delete segment.output;
     }
   }
-  // 子 Agent 关联：子会话按创建时间依次对上同一时间之后最近的子 Agent 工具段。
+  // 子 Agent 关联：子会话按创建时间依次对上时间窗口内的子 Agent 工具段——不早于发起调用（留秒级误差），
+  // 也不晚于这次调用结束（进行中的调用以下一次调用 / 回合结束为上界），晚得多的子会话不会被挂到更早的调用上。
   const unassigned = [...children].filter((child) => Number.isFinite(child.createdAt)).sort((a, b) => a.createdAt - b.createdAt);
   // 以发起调用的时刻为准（工具结果回来时 start 会被改成结果里的开始时间）。
-  for (const turn of turns) {
+  for (const [turnIndex, turn] of turns.entries()) {
+    const agentCalls = turn.segments.filter((segment) => segment.lane === "agent" && segment.kind === "tool");
+    const turnEnd = turn.end ?? turns[turnIndex + 1]?.start ?? Number.POSITIVE_INFINITY;
     for (const segment of turn.segments) {
       const calledAt = segment.calledAt;
       delete segment.calledAt;
       if (segment.lane !== "agent" || segment.kind !== "tool" || !unassigned.length) continue;
-      const index = unassigned.findIndex((child) => child.createdAt >= calledAt - CHILD_MATCH_SLACK_MS);
+      const nextCall = agentCalls[agentCalls.indexOf(segment) + 1];
+      const upper = Math.min(segment.end ?? turnEnd, nextCall?.calledAt ?? nextCall?.start ?? turnEnd, turnEnd) + CHILD_MATCH_SLACK_MS;
+      const index = unassigned.findIndex((child) => child.createdAt >= calledAt - CHILD_MATCH_SLACK_MS && child.createdAt <= upper);
       if (index >= 0) segment.childThreadId = unassigned.splice(index, 1)[0].id;
     }
   }
@@ -381,6 +406,57 @@ async function readTailLines(path, bytes, size) {
 
 const parseLines = (lines) => lines.flatMap((line) => { try { return [JSON.parse(line)]; } catch { return []; } });
 
+async function readRange(path, start, end) {
+  const handle = await open(path, "r");
+  try {
+    const buffer = Buffer.alloc(Math.max(0, end - start));
+    const { bytesRead } = await handle.read(buffer, 0, buffer.length, start);
+    return buffer.subarray(0, bytesRead);
+  } finally { await handle.close(); }
+}
+
+// 只取完整的行：窗口中途开始时丢掉第一段残行，末尾没写完的半行留到下次。used 为消费到的字节数。
+function completeLines(buffer, skipFirst) {
+  const from = skipFirst ? buffer.indexOf(10) + 1 : 0;
+  if (skipFirst && from === 0) return { lines: [], used: 0 };
+  const last = buffer.lastIndexOf(10);
+  if (last < from) return { lines: [], used: from };
+  return { lines: buffer.subarray(from, last + 1).toString("utf8").split("\n").filter(Boolean), used: last + 1 };
+}
+
+const sameFile = (entry, info) => Boolean(entry && info && entry.ino === info.ino && entry.dev === info.dev);
+
+// 摘要只留看板用得到的小字段：步骤类型、截短的回复、最后一个工具调用的名字与参数。
+function digestStep(step) {
+  const calls = Array.isArray(step?.tool_calls) ? step.tool_calls.filter((call) => typeof call?.name === "string") : [];
+  const lastCall = calls.at(-1);
+  return {
+    type: step?.type ?? null,
+    reply: step?.type === "PLANNER_RESPONSE" ? clip(step.content) : null,
+    call: lastCall ? { name: lastCall.name, args: lastCall.args ?? {} } : null
+  };
+}
+
+/** 增量摘要状态：喂入新步骤，回复 / 活动 / 计划随之推进（计划只在用户输入开始新回合时才会过期）。 */
+function feedDigest(state, steps) {
+  applyPlanEvents(state.plan, antigravityPlanEvents(steps));
+  for (const step of steps) {
+    if (!step || typeof step !== "object") continue;
+    state.recent.push(digestStep(step));
+    if (state.recent.length > DIGEST_RECENT_STEPS) state.recent.splice(0, state.recent.length - DIGEST_RECENT_STEPS);
+  }
+  return state;
+}
+
+function digestView(state) {
+  const lastCall = state.recent.slice(-8).findLast((step) => step.type === "PLANNER_RESPONSE")?.call;
+  return {
+    reply: state.recent.findLast((step) => step.type === "PLANNER_RESPONSE" && step.reply)?.reply ?? null,
+    activity: lastCall?.name ? describeAntigravityTool(lastCall.name, lastCall.args) : null,
+    plan: state.plan
+  };
+}
+
 // 分页索引：不带 raw_summary；只有本次要读的会话（targets）在同一条查询里带上 raw_summary。
 const INDEX_PAGE = 2000;
 const indexSql = (targets, offset) => `SELECT conversation_id AS id, title, status, source, workspace_uris AS workspaces,
@@ -394,6 +470,8 @@ const parseTime = (value) => {
 };
 
 const DIGEST_CACHE_LIMIT = 512;
+const CHECKLIST_CACHE_LIMIT = 512;
+const TASK_FILE_LIMIT = 256 * 1024;
 const TRACE_CACHE_LIMIT = 16;
 const READ_CONCURRENCY = 4;
 const MAX_PLAN_STEPS = 50;
@@ -407,6 +485,9 @@ async function mapLimit(items, limit, run) {
   }));
   return results;
 }
+
+// 用户会话资格（list 分页、新会话自动发现共用）：Hub 里的顶层会话，不含 CLI 与子会话；归档由调用方按摘要另外判断。
+const isTopLevelRow = (row) => Boolean(row) && !row.cli && !row.nested;
 
 function remember(map, key, value, limit) {
   map.delete(key);
@@ -432,6 +513,9 @@ export class AntigravitySessions {
     this.decoded = new Map();
     this.loading = null;
     this.digests = new Map();
+    this.advancing = new Map();
+    // brain/<id>/task.md 的解析结果（含「没有清单」），按文件身份缓存：没变时零读取。
+    this.checklists = new Map();
     this.traces = new Map();
   }
 
@@ -556,23 +640,94 @@ export class AntigravitySessions {
   }
 
   /**
-   * transcript 的摘要（按文件身份缓存，没变时零读取）：最近的回复、最近一次工具调用、companion-plan 计划状态。
+   * transcript 的摘要（回复、最近一次工具调用、companion-plan 计划状态），按文件身份与 offset 增量维护：
+   * - 文件身份不变：零读取；
+   * - 同一个文件变长：只读新增的完整行（先核对 offset 之前的锚点，原地改写时对不上就重建），计划在同一回合里一直保留，
+   *   只有新的用户输入开始新回合才会过期——长回合里追加几百 KB 的工具输出不会把计划挤出窗口；
+   * - 首次、轮转、截断、等长改写：从尾部重建，窗口 512 KiB → 4 MiB → 16 MiB 逐步扩大，直到看到回合开头（用户输入）。
+   * 同一会话的推进串行，并发的看板刷新不会重复计入步骤。
    */
   async #digest(id) {
+    const run = (this.advancing.get(id) ?? Promise.resolve()).then(() => this.#advanceDigest(id)).catch((error) => {
+      // stat 之后文件被删掉（会话被清理）：与文件不存在一样，不算读取失败。
+      if (error?.code !== "ENOENT" && error?.code !== "ENOTDIR") throw error;
+      this.statCache.invalidate(this.transcriptPath(id));
+      return this.#advanceDigest(id);
+    });
+    const settled = run.catch(() => {});
+    this.advancing.set(id, settled);
+    void settled.then(() => { if (this.advancing.get(id) === settled) this.advancing.delete(id); });
+    return run;
+  }
+
+  async #advanceDigest(id) {
     const path = this.transcriptPath(id);
     let info = null;
     try { info = await this.statCache.stat(path); } catch {}
     const identity = fileIdentity(info);
     const cached = this.digests.get(id);
-    if (cached?.identity === identity) return cached;
-    const steps = info ? parseLines((await readTailLines(path, TRANSCRIPT_TAIL[0], info.size)).lines) : [];
-    const lastCall = steps.slice(-8).findLast((step) => step.type === "PLANNER_RESPONSE")?.tool_calls?.at(-1);
-    return remember(this.digests, id, {
+    if (cached?.identity === identity) return remember(this.digests, id, cached, DIGEST_CACHE_LIMIT);
+    if (!info) return remember(this.digests, id, { identity, ...digestView(feedDigest({ plan: createPlanState(), recent: [] }, [])), state: null }, DIGEST_CACHE_LIMIT);
+
+    let state = null;
+    let offset = 0;
+    let anchor = Buffer.alloc(0);
+    const grown = cached?.state && sameFile(cached.state, info) && info.size > cached.state.size && info.size >= cached.state.offset
+      && info.size - cached.state.offset <= DIGEST_WINDOWS.at(-1);
+    if (grown) {
+      const previous = cached.state;
+      const bytes = await readRange(path, previous.offset - previous.anchor.length, info.size);
+      if (bytes.subarray(0, previous.anchor.length).equals(previous.anchor)) {
+        const appended = bytes.subarray(previous.anchor.length);
+        const { lines, used } = completeLines(appended, false);
+        // 推进的是这次的副本：读到一半失败时缓存里的旧摘要原样保留。
+        state = feedDigest({ plan: structuredClone(previous.plan), recent: [...previous.recent] }, parseLines(lines));
+        offset = previous.offset + used;
+        const joined = Buffer.concat([previous.anchor, appended.subarray(0, used)]);
+        anchor = Buffer.from(joined.subarray(Math.max(0, joined.length - ANCHOR_BYTES)));
+      }
+    }
+    if (!state) {
+      let start = 0;
+      let used = 0;
+      let buffer = Buffer.alloc(0);
+      let steps = [];
+      for (const window of DIGEST_WINDOWS) {
+        start = Math.max(0, info.size - window);
+        buffer = await readRange(path, start, info.size);
+        const lines = completeLines(buffer, start > 0);
+        used = lines.used;
+        steps = parseLines(lines.lines);
+        if (start === 0 || steps.some((step) => step?.type === "USER_INPUT")) break;
+      }
+      state = feedDigest({ plan: createPlanState(), recent: [] }, steps);
+      offset = start + used;
+      anchor = Buffer.from(buffer.subarray(Math.max(0, used - ANCHOR_BYTES), used));
+    }
+    const entry = {
       identity,
-      reply: clip(steps.slice(-40).findLast((step) => step.type === "PLANNER_RESPONSE" && step.content)?.content),
-      activity: lastCall?.name ? describeAntigravityTool(lastCall.name, lastCall.args) : null,
-      plan: applyPlanEvents(createPlanState(), antigravityPlanEvents(steps))
-    }, DIGEST_CACHE_LIMIT);
+      ...digestView(state),
+      state: { dev: info.dev, ino: info.ino, size: info.size, offset, anchor, plan: state.plan, recent: state.recent }
+    };
+    return remember(this.digests, id, entry, DIGEST_CACHE_LIMIT);
+  }
+
+  /**
+   * brain/<id>/task.md 的任务清单，按文件身份缓存解析结果（包括「文件不存在」「没有清单项」）：没变时零读取。
+   * 文件存在却读不出来（权限、占用）时抛出，由调用方当作读取失败（不是确认没有计划）。
+   */
+  async #checklist(id) {
+    const path = this.taskPath(id);
+    const info = await this.statCache.stat(path);
+    const identity = fileIdentity(info);
+    const cached = this.checklists.get(id);
+    if (cached?.identity === identity) return remember(this.checklists, id, cached, CHECKLIST_CACHE_LIMIT).value;
+    let value = null;
+    if (info?.isFile() && info.size <= TASK_FILE_LIMIT) {
+      value = parseTaskChecklist(await readFile(path, "utf8"), { updatedAt: Math.round(info.mtimeMs) });
+    }
+    remember(this.checklists, id, { identity, value }, CHECKLIST_CACHE_LIMIT);
+    return value;
   }
 
   /** 与 CodexSessions.status 同一套状态：running / asking / idle / stopped / interrupted / stalled / archived / missing。 */
@@ -612,15 +767,8 @@ export class AntigravitySessions {
   async plan(id) {
     const key = String(id).toLowerCase();
     if (!CONVERSATION_ID.test(key)) return null;
-    const path = this.taskPath(key);
-    let info = null;
-    try { info = await this.statCache.stat(path); } catch {}
-    if (info?.isFile() && info.size <= 256 * 1024) {
-      try {
-        const checklist = parseTaskChecklist(await readFile(path, "utf8"), { updatedAt: Math.round(info.mtimeMs) });
-        if (checklist) return checklist;
-      } catch {}
-    }
+    const checklist = await this.#checklist(key);
+    if (checklist) return checklist;
     const planned = currentPlan((await this.#digest(key)).plan);
     return planned ? { ...planned, source: "message" } : null;
   }
@@ -691,8 +839,13 @@ export class AntigravitySessions {
       signal?.throwIfAborted();
       try {
         const view = this.#view(String(id).toLowerCase());
-        const [status, plan] = await Promise.all([this.#status(view), includePlan ? this.plan(id).catch(() => null) : null]);
-        return [id, { canonical: id, aliases: [], status, plan, projectId: view?.workspaces[0] ?? null, title: this.#titleOf(view) }];
+        // 计划读失败（不是「确认没有计划」）时给出 planError，控制面沿用上一次的计划。
+        let planError = null;
+        const [status, plan] = await Promise.all([this.#status(view), includePlan ? this.plan(id).catch((error) => {
+          planError = { code: typeof error?.code === "string" ? error.code : "PLAN_UNAVAILABLE", retryable: error?.retryable !== false };
+          return null;
+        }) : null]);
+        return [id, { canonical: id, aliases: [], status, plan, ...(planError ? { planError } : {}), projectId: view?.workspaces[0] ?? null, title: this.#titleOf(view) }];
       } catch (error) {
         return [id, { error: { code: typeof error?.code === "string" ? error.code : "SOURCE_UNAVAILABLE", retryable: error?.retryable !== false } }];
       }
@@ -708,7 +861,7 @@ export class AntigravitySessions {
     const offset = cursor === null ? 0 : Number.parseInt(String(cursor), 10);
     if (!Number.isSafeInteger(offset) || offset < 0) throw Object.assign(new Error("cursor 无效"), { code: "INVALID_ARGUMENT" });
     await this.#load();
-    const all = [...this.index.rows.values()].filter((row) => !row.cli && !row.nested);
+    const all = [...this.index.rows.values()].filter(isTopLevelRow);
     const page = all.slice(offset, offset + size).map((row) => row.id);
     await this.#load(page);
     signal?.throwIfAborted();
@@ -765,9 +918,11 @@ export class AntigravitySessions {
     const since = this.now() - 2 * DAY_MS;
     await this.#load();
     // 先按索引里的修改时间粗筛（新建的会话一定是最近修改的），再只解码这些会话的摘要取创建时间。
-    const candidates = [...this.index.rows.values()].filter((row) => !row.cli && !row.nested && (row.modifiedAt ?? 0) >= since).map((row) => row.id);
+    // 资格与 list() 一致：顶层、非 CLI、Hub 没归档。
+    const candidates = [...this.index.rows.values()].filter((row) => isTopLevelRow(row) && (row.modifiedAt ?? 0) >= since).map((row) => row.id);
     await this.#load(candidates);
-    return candidates.map((id) => this.#view(id)).filter((view) => view && (view.summary?.createdAt ?? view.modifiedAt ?? 0) >= since);
+    return candidates.map((id) => this.#view(id))
+      .filter((view) => view && !view.summary?.annotations.archived && (view.summary?.createdAt ?? view.modifiedAt ?? 0) >= since);
   }
 
   /** 最近两天新建、在 Hub 里新开的顶层会话；返回会话 id（看板的 watcher 把它当作「路径」去重）。 */

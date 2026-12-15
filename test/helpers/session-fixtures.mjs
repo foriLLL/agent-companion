@@ -57,9 +57,10 @@ export const pbField = (number, value) => {
 export const pbMessage = (...fields) => Buffer.concat(fields);
 export const pbTime = (ms) => pbMessage(pbField(1, Math.floor(ms / 1000)), pbField(2, (ms % 1000) * 1e6));
 
-/** CascadeTrajectorySummary：标题、修改时间、运行状态（1 空闲 / 2 运行）、创建时间。 */
-export function antigravitySummary({ title = "", modifiedAt, status = 1, createdAt = modifiedAt }) {
-  return pbMessage(pbField(1, title), pbField(3, pbTime(modifiedAt)), pbField(5, status), pbField(7, pbTime(createdAt)));
+/** CascadeTrajectorySummary：标题、修改时间、运行状态（1 空闲 / 2 运行）、创建时间；archived 写进注解（字段 15.4）。 */
+export function antigravitySummary({ title = "", modifiedAt, status = 1, createdAt = modifiedAt, archived = false }) {
+  return pbMessage(pbField(1, title), pbField(3, pbTime(modifiedAt)), pbField(5, status), pbField(7, pbTime(createdAt)),
+    ...(archived ? [pbField(15, pbMessage(pbField(4, 1)))] : []));
 }
 
 export function createAntigravityDb(dataDir) {
@@ -74,8 +75,8 @@ export function createAntigravityDb(dataDir) {
     VALUES (?, ?, ?, 'CORTEX_TRAJECTORY_SOURCE_HUB', '["file:///work/repo"]', ?, ?, ?, ?)`);
   return {
     db,
-    put({ id, title = "", modifiedAt, status = 1, createdAt = modifiedAt, parent = "" }) {
-      const raw = antigravitySummary({ title, modifiedAt, status, createdAt });
+    put({ id, title = "", modifiedAt, status = 1, createdAt = modifiedAt, parent = "", archived = false }) {
+      const raw = antigravitySummary({ title, modifiedAt, status, createdAt, archived });
       upsert.run(id, title, status === 2 ? "CASCADE_RUN_STATUS_RUNNING" : "CASCADE_RUN_STATUS_IDLE",
         new Date(modifiedAt).toISOString().replace("T", " ").replace("Z", "+00:00"), raw, parent ? 1 : 0, parent);
     },

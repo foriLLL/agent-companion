@@ -7,8 +7,9 @@ import { basename, dirname } from "node:path";
  * - 看板目录 fs.watch（按文件名过滤，兼容原子 rename），事件 30ms 合并后复核：
  *   即使 mtime / size 看起来没变也重新读 revision；
  * - 1.5 秒一次轻量 stat 兜底（事件丢失、网络盘、休眠恢复）：身份戳没变时不读看板内容；
- * - 会话变化：数据源支持订阅（subscribeSessions，事件驱动 + 低频兜底）时只在事件到来时复核指纹，
- *   不支持时才按 sessionPollMs 轮询变化指纹（由控制面提供）；
+ * - 会话变化：数据源支持订阅（subscribeSessions，事件驱动 + 低频兜底）时主要在事件到来时复核指纹，
+ *   另按 subscribedPollMs 低频复核一次（订阅漏报时的兜底；指纹走订阅维护的身份缓存，空闲时不读内容）；
+ *   不支持订阅时按 sessionPollMs 轮询变化指纹（由控制面提供）；
  * - 最后一个等待者离开后监听再保留 lingerMs：页面拿到新视图立刻重新订阅，订阅与缓存不必反复重建；
  * - 本进程内的写入直接 bump。
  *
@@ -27,6 +28,7 @@ export function createBoardWatchHub({
   debounceMs = 30,
   statIntervalMs = 1500,
   sessionPollMs = 400,
+  subscribedPollMs = 5_000,
   lingerMs = 0,
   now = Date.now,
   logger = console
@@ -114,8 +116,10 @@ export function createBoardWatchHub({
   }
 
   function scheduleSessions() {
-    if (disposed || !running || subscription) return;
-    sessionTimer = setTimer(() => { sessionTimer = null; void checkSessions().finally(scheduleSessions); }, sessionPollMs);
+    if (disposed || !running) return;
+    const interval = subscription ? subscribedPollMs : sessionPollMs;
+    if (!Number.isFinite(interval) || interval <= 0) return;
+    sessionTimer = setTimer(() => { sessionTimer = null; void checkSessions().finally(scheduleSessions); }, interval);
     sessionTimer?.unref?.();
   }
 
