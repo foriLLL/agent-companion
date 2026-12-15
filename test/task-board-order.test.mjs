@@ -2,7 +2,7 @@
 // （seen 把 unread: true → false、Paseo 清掉「需要关注」）只改未读提醒，不能让任务在眼前换位置。
 import assert from "node:assert/strict";
 import test from "node:test";
-import { boardDisplayOrder, rankOf, urgencyOf, waitingOrder } from "../cards/tasks/renderer.mjs";
+import { boardDisplayOrder, isStaleBoardView, rankOf, urgencyOf, waitingOrder } from "../cards/tasks/renderer.mjs";
 
 const ids = (tasks) => tasks.map((task) => task.threadId);
 /** 模拟一次「点开 / 看过」：只把这个任务的 unread 置 false，后台给的顺序不变（seen 只改 seenAt）。 */
@@ -110,4 +110,19 @@ test("urgencyOf / waitingOrder：「下一个需要处理的」仍按未读优�
     "c-ask-old",
   ]);
   assert.deepEqual(ids(ordered), ids(boardDisplayOrder(CODEX)), "waitingOrder 不改看板顺序");
+});
+
+test("isStaleBoardView：同一运行时只按 viewSeq；换运行时按 epochAt，被取代的旧运行时迟到的视图（含 revision 0）一律丢弃", () => {
+  const view = (epoch, epochAt, viewSeq, revision) => ({ epoch, epochAt, viewSeq, revision });
+  const current = view("e1", 1000, 5, 7);
+  assert.equal(isStaleBoardView(null, current), false, "还没有视图时什么都接受");
+  assert.equal(isStaleBoardView(current, view("e1", 1000, 4, 9)), true, "同 epoch 的旧投影即使 revision 更大也丢弃");
+  assert.equal(isStaleBoardView(current, view("e1", 1000, 5, 7)), true, "同一个视图重复送达不重复处理");
+  assert.equal(isStaleBoardView(current, view("e1", 1000, 6, 0)), false, "同 epoch 更新的投影：文件被重置后的 revision 0 也接受");
+  const retired = new Set(["e0"]);
+  assert.equal(isStaleBoardView(current, view("e0", 2000, 99, 0), retired), true, "已被取代的旧运行时迟到的 revision 0 视图丢弃");
+  assert.equal(isStaleBoardView(current, view("e9", 500, 1, 7)), true, "更早开始的运行时（epochAt 更小）的视图丢弃");
+  assert.equal(isStaleBoardView(current, view("e2", 3000, 1, 7)), false, "后台重启后的新运行时：viewSeq 从头计数也接受");
+  assert.equal(isStaleBoardView({ revision: 7 }, { revision: 6 }), true, "旧版后台没有 epoch：按 revision 丢弃回退");
+  assert.equal(isStaleBoardView({ revision: 7 }, { revision: 8 }), false);
 });

@@ -16,6 +16,25 @@ export function shortcutHintText({ enabled = true, key = "alt", mac = true, loca
 
 // 撤销一批移出时的放回顺序：每个 index 是在前面几个移出之后记下的，必须按移出的逆序（后移出的先放回）
 // 才能各回原位；按 index 升序放回，后面的任务会被前面放回的挤错位置。entries 按移出顺序排列。
+/**
+ * 视图新旧判断（页面丢弃乱序迟到的旧视图）：
+ * - 同一后台运行时（epoch）内 viewSeq 在投影开始时分配、严格递增，只按它判断（revision 可能因文件重置合法回退）；
+ * - 换了运行时则按运行时开始时间（epochAt）比较，已被取代的旧运行时（retired）迟到的视图一律丢弃，
+ *   包括旧运行时读到的 revision 0 空看板；
+ * - 旧版后台没有 epoch：只能按 revision 丢弃回退的视图。
+ */
+export function isStaleBoardView(current, next, retired = new Set()) {
+  if (!current || !next) return false;
+  if (typeof next.epoch === "string" && typeof current.epoch === "string") {
+    if (next.epoch === current.epoch) {
+      return Number.isSafeInteger(next.viewSeq) && Number.isSafeInteger(current.viewSeq) && next.viewSeq <= current.viewSeq;
+    }
+    if (retired.has(next.epoch)) return true;
+    return Number.isFinite(next.epochAt) && Number.isFinite(current.epochAt) && next.epochAt < current.epochAt;
+  }
+  return Number.isSafeInteger(next.revision) && Number.isSafeInteger(current.revision) && next.revision < current.revision;
+}
+
 export function undoRestoreOrder(entries) {
   return [...entries].reverse();
 }
@@ -777,7 +796,9 @@ ${TRACE_STYLE}
     // 按条目复用节点：只有第二行变了就原地换文字，不重建条目，跳动、扫光和悬停状态都不被打断。
     const existing = new Map([...list.children].map((node) => [node.dataset.id, node]));
     const nodes = ordered.map((task) => {
-      const key = JSON.stringify([editing === task.threadId, picking === task.threadId, task.color, task.status, task.unread, displayName(task), tagOf(task)]);
+      // 分组标签与置顶标记在条目重建时才画：CLI / RPC 改了分组或置顶也要换节点，不能复用旧条目。
+      const key = JSON.stringify([editing === task.threadId, picking === task.threadId, task.color, task.status, task.unread, displayName(task), tagOf(task),
+        task.group ?? null, task.pinned === true]);
       const previous = existing.get(task.threadId);
       if (previous?.dataset.key === key) {
         const meta = previous.querySelector(".meta");
@@ -827,12 +848,12 @@ ${TRACE_STYLE}
     }
   }
 
+  const retiredEpochs = new Set();
+
   function accept(next) {
     if (signal.aborted || !next) return;
-    // 丢弃乱序迟到的旧视图：同一个后台运行时（epoch）里 viewSeq 只增不减；revision 回退同样丢弃，避免短暂回退旧标题或旧列表。
-    if (board && next.epoch === board.epoch && Number.isSafeInteger(next.viewSeq) && Number.isSafeInteger(board.viewSeq)
-      && next.viewSeq < board.viewSeq && next.revision <= board.revision) return;
-    if (board && Number.isSafeInteger(next.revision) && next.revision > 0 && Number.isSafeInteger(board.revision) && next.revision < board.revision) return;
+    if (isStaleBoardView(board, next, retiredEpochs)) return;
+    if (board && typeof board.epoch === "string" && next.epoch !== board.epoch) retiredEpochs.add(board.epoch);
     const previous = alertsArmed ? board : null;
     board = next;
     alertsArmed = watching !== null;
@@ -991,16 +1012,23 @@ ${TRACE_STYLE}
     return true;
   }
 
-  // 会话在宿主里归档后，由后台的归档策略移进看板归档（可恢复，不删除）；这里只在看到 archivePending 时请后台执行。
+  // 会话在宿主里归档后，由后台的归档策略移进看板归档（可恢复，不删除）；同一会话的重复条目同样由后台归并。
+  // 看到 archivePending 或视图的 reconcilePending 时请后台执行；同一份待归并状态只请求一次，避免后台无法归并时反复调用。
   // 只认宿主明确的 archived：missing 可能只是会话文件暂时找不到，不能据此归档。
   let reconciling = false;
+  let reconciledKey = null;
   async function reconcileArchived() {
     const targets = board?.tasks.filter((task) => task.archivePending) ?? [];
-    if (!targets.length || reconciling) return;
+    if ((!targets.length && board?.reconcilePending !== true) || reconciling) return;
+    const key = JSON.stringify([board.epoch ?? null, board.revision, targets.map((task) => task.threadId), board.reconcilePending === true]);
+    if (key === reconciledKey) return;
+    reconciledKey = key;
     reconciling = true;
     let next = null;
     try { next = await mutate("reconcile", {}); }
     finally { reconciling = false; }
+    // 失败（例如文件暂时被锁）时允许下一份视图再试一次。
+    if (!next) reconciledKey = null;
     if (signal.aborted || !next?.archived?.length) return;
     const archived = targets.filter((task) => next.archived.includes(task.threadId));
     if (!archived.length) return;

@@ -236,6 +236,8 @@ try {
       bump();
     };
     globalThis.seed = (entries) => { for (const entry of entries) methods.add(entry); };
+    // 模拟 CLI / 另一个窗口经控制面改了看板字段（分组、置顶）：revision + 1，挂起的 watch 随即返回。
+    globalThis.patchTask = (id, patch) => { Object.assign(tasks.find((task) => task.threadId === id), patch); revision += 1; bump(); };
     const rpc = async (method, params = {}) => { rpcCalls.push(method); return structuredClone(await methods[method](params)); };
 
     globalThis.errors = [];
@@ -396,6 +398,13 @@ try {
   await evaluate(`globalThis.liveNode = ${task("a24")}; activityOf[ids.a24] = '修改 renderer.mjs'; bump()`);
   await waitFor(`${task("a24")}.querySelector('.meta .label:not(.out)')?.textContent === '修改 renderer.mjs'`, "进度实时更新");
   assert.equal(await evaluate(`${task("a24")} === liveNode`), true, "条目节点被复用");
+  // CLI / RPC 改了分组与置顶：条目立即重建出分组标签与置顶标记，取消后同样立即消失。
+  await evaluate(`patchTask(ids.a10, { group: '本周交付' })`);
+  await waitFor(`${task("a10")}.querySelector('.group')?.textContent === '本周交付'`, "CLI 改分组后标签立即刷新");
+  await evaluate(`patchTask(ids.a10, { pinned: true })`);
+  await waitFor(`${task("a10")}.hasAttribute('data-board-pinned') && card.querySelector('.task')?.dataset.id === ids.a10`, "CLI 置顶后标记立即刷新并排到最前");
+  await evaluate(`patchTask(ids.a10, { group: null, pinned: false })`);
+  await waitFor(`!${task("a10")}.querySelector('.group') && !${task("a10")}.hasAttribute('data-board-pinned')`, "取消分组与置顶后立即恢复");
   await screenshot("task-board-1d-live.png");
   assert.equal(await evaluate(marked("a24")), "4");
   await screenshot("task-board-1-light.png");

@@ -230,6 +230,7 @@ export const TRACE_STYLE = `
   .trace-live[data-tone=done]{color:var(--ok);background:color-mix(in srgb,var(--ok) 11%,transparent);box-shadow:inset 0 0 0 1px color-mix(in srgb,var(--ok) 24%,transparent)}
   .trace-live[data-tone=human]{color:var(--attention);background:color-mix(in srgb,var(--attention) 12%,transparent);box-shadow:inset 0 0 0 1px color-mix(in srgb,var(--attention) 24%,transparent)}
   .trace-live[data-tone=idle]{color:var(--muted);background:color-mix(in srgb,currentColor 5%,transparent);box-shadow:inset 0 0 0 1px var(--line)}
+  .trace-live[data-tone=danger]{color:var(--danger);background:color-mix(in srgb,var(--danger) 10%,transparent);box-shadow:inset 0 0 0 1px color-mix(in srgb,var(--danger) 24%,transparent)}
   .trace-live svg .ray,.seg-bar svg .ray,.plan-mark svg .ray{opacity:.18;animation:ray .8s linear infinite}
   .stats{display:grid;grid-template-columns:repeat(4,1fr);border-radius:10px;
     background:color-mix(in srgb,currentColor 2.6%,transparent);box-shadow:inset 0 0 0 1px var(--line);overflow:hidden}
@@ -329,7 +330,7 @@ export const TRACE_STYLE = `
   .turn-end{position:absolute;top:8px;display:grid;place-items:center;width:18px;height:18px;border-radius:50%;color:var(--muted);
     background:color-mix(in srgb,currentColor 6%,transparent);box-shadow:inset 0 0 0 1px var(--line)}
   .turn-end[data-status=done]{color:var(--ok);background:color-mix(in srgb,var(--ok) 13%,transparent);box-shadow:inset 0 0 0 1px color-mix(in srgb,var(--ok) 30%,transparent)}
-  .turn-end[data-status=interrupted],.turn-end[data-status=stalled]{color:var(--danger);background:color-mix(in srgb,var(--danger) 10%,transparent);box-shadow:inset 0 0 0 1px color-mix(in srgb,var(--danger) 28%,transparent)}
+  .turn-end[data-status=interrupted],.turn-end[data-status=stalled],.turn-end[data-status=failed]{color:var(--danger);background:color-mix(in srgb,var(--danger) 10%,transparent);box-shadow:inset 0 0 0 1px color-mix(in srgb,var(--danger) 28%,transparent)}
   .trace-foot{display:flex;align-items:center;justify-content:space-between;gap:10px;min-height:16px;padding:0 3px;font-size:11.5px;color:var(--muted)}
   .trace-foot-detail{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
   .trace-foot[data-active] .trace-foot-detail{color:inherit;font-weight:500}
@@ -375,6 +376,16 @@ const clockSec = (ms) => new Date(ms).toLocaleTimeString("zh-CN", { hour12: fals
  * - 输出 token：tokens.output 为 null / 缺失表示宿主没有上报（如 Paseo 里经 ACP 接入的 Antigravity），显示「—」而不是 0。
  * - token 速度 = 本回合输出 token ÷ 模型用时；模型用时是模型泳道（思考 + 回复）已结束段的时长之和，不含工具与等你。
  */
+/**
+ * 回合结束状态 → 展示用的结果（标题、图标与样式共用）：completed（契约值）与 done（旧数据源）是成功，
+ * failed 失败，interrupted 中断，stopped 你停止的，stalled 长时间没有进展；未知取值按中断显示。
+ */
+export function turnOutcome(status) {
+  if (status === "completed" || status === "done") return "done";
+  if (status === "failed" || status === "stopped" || status === "stalled") return status;
+  return "interrupted";
+}
+
 export function turnStats(turn, current, t) {
   const tokens = turn.tokens ?? {};
   const output = Number.isFinite(tokens.output) ? Math.max(0, tokens.output) : null;
@@ -694,13 +705,21 @@ export function createTraceView({ rpc, effects, signal, threads, element, fail, 
         live.push({ kind: "status", node: text, segment: open, label: open?.kind === "tool" ? t("工具运行", "Running tool") : open ? kindText(open.kind) ?? t("进行中", "Running") : t("进行中", "Running") });
       }
     } else if (lastTurn.asking) { status.dataset.tone = "human"; status.textContent = t("▲ 需要你", "▲ Needs you"); }
-    else if (lastTurn.status === "done") {
-      status.dataset.tone = "done";
-      status.innerHTML = glyph(SEGMENT_ICONS.done, 11);
-      status.append(element("span", "", t("已完成 · {time}", "Done · {time}", { time: clock(lastTurn.end) })));
-    } else {
-      status.dataset.tone = "idle";
-      status.textContent = lastTurn.status === "stopped" ? t("已停止 · {time}", "Stopped · {time}", { time: clock(lastTurn.end) }) : t("已中断", "Interrupted");
+    else {
+      const outcome = turnOutcome(lastTurn.status);
+      const time = clock(lastTurn.end);
+      if (outcome === "done") {
+        status.dataset.tone = "done";
+        status.innerHTML = glyph(SEGMENT_ICONS.done, 11);
+        status.append(element("span", "", t("已完成 · {time}", "Done · {time}", { time })));
+      } else if (outcome === "stopped") {
+        status.dataset.tone = "idle";
+        status.textContent = t("已停止 · {time}", "Stopped · {time}", { time });
+      } else {
+        status.dataset.tone = "danger";
+        status.textContent = outcome === "failed" ? t("已失败 · {time}", "Failed · {time}", { time })
+          : outcome === "stalled" ? t("没动静 · {time}", "Stalled · {time}", { time }) : t("已中断 · {time}", "Interrupted · {time}", { time });
+      }
     }
     head.append(status);
 
@@ -934,9 +953,12 @@ export function createTraceView({ rpc, effects, signal, threads, element, fail, 
         rowOf.get("you").append(needs);
       } else if (turn.end !== null) {
         const end = element("span", "turn-end");
-        end.dataset.status = turn.status;
-        end.title = `${turn.status === "done" ? t("完成", "Done") : turn.status === "stopped" ? t("你停止了这个回合", "Stopped by you") : t("中断", "Interrupted")} · ${clockSec(turn.end)}`;
-        end.innerHTML = glyph(SEGMENT_ICONS[turn.status === "done" || turn.status === "stopped" ? turn.status : "failed"], 10);
+        const outcome = turnOutcome(turn.status);
+        end.dataset.status = outcome;
+        const label = { done: t("完成", "Done"), stopped: t("你停止了这个回合", "Stopped by you"), failed: t("失败", "Failed"),
+          stalled: t("长时间没有进展", "Stalled"), interrupted: t("中断", "Interrupted") }[outcome];
+        end.title = `${label} · ${clockSec(turn.end)}`;
+        end.innerHTML = glyph(SEGMENT_ICONS[outcome === "done" || outcome === "stopped" ? outcome : "failed"], 10);
         end.style.left = `${endX + 4}px`;
         rowOf.get("model").append(end);
       }

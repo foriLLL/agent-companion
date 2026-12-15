@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { buildTimelineLayout, packLaneSegments } from "../cards/tasks/trace.mjs";
+import { buildTimelineLayout, packLaneSegments, turnOutcome } from "../cards/tasks/trace.mjs";
+import { normalizeSessionTrace } from "../src/core/board/contracts.mjs";
 
 const toX = (ms) => ms / 100; // 10px/秒
 
@@ -137,4 +138,22 @@ test("turnStats：速度 = 输出 token ÷ 模型用时；token 没上报显示�
   assert.match(noModel[3][3], /还没有结束的模型段/);
   const ttft = turnStats({ ...base, ttftMs: 1500, tokens: { output: 10 } }, 20_000, t);
   assert.deepEqual([ttft[1][0], ttft[1][1]], ["1.5s", "首字"]);
+});
+
+test("turnOutcome：契约里的 completed 与旧数据源的 done 都显示为完成；failed / interrupted / stopped / stalled 各自区分", () => {
+  assert.equal(turnOutcome("completed"), "done");
+  assert.equal(turnOutcome("done"), "done");
+  assert.equal(turnOutcome("failed"), "failed");
+  assert.equal(turnOutcome("stopped"), "stopped");
+  assert.equal(turnOutcome("stalled"), "stalled");
+  assert.equal(turnOutcome("interrupted"), "interrupted");
+  assert.equal(turnOutcome("weird"), "interrupted");
+  // 三端数据源的成功回合（done）经契约归一后仍显示为完成，而不是中断。
+  const trace = normalizeSessionTrace({ turns: [
+    { start: 1, end: 2, status: "done", segments: [] },
+    { start: 3, end: 4, status: "failed", segments: [] },
+    { start: 5, end: 6, status: "stopped", segments: [] },
+    { start: 7, end: 8, status: "interrupted", segments: [] }
+  ] }, { threadId: "01a18216-3b02-7db0-b394-9543cce4d535" });
+  assert.deepEqual(trace.turns.map((turn) => turnOutcome(turn.status)), ["done", "failed", "stopped", "interrupted"]);
 });

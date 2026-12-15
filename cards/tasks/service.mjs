@@ -153,7 +153,8 @@ export function createService({ board, planHint = null } = {}) {
           return view(signal);
         });
       },
-      // 归档策略：宿主已归档的任务移进看板归档（可恢复），同一会话的重复条目合并。由页面在看到 archivePending 时调用。
+      // 归档策略：宿主已归档的任务移进看板归档（可恢复），同一会话的重复条目合并。由页面在看到 archivePending
+      // 或视图的 reconcilePending 时调用；控制面按准备阶段的 revision 提交，期间看板被改过就重新计算。
       async reconcile(input, { signal }) {
         params(input, []);
         return guard(async () => {
