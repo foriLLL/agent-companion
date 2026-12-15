@@ -22,5 +22,9 @@
   ],
   "requires": [
     "proxyLaunch"
+  ],
+  "apiVersion": 2,
+  "serviceCapabilities": [
+    "hostControl"
   ]
 }

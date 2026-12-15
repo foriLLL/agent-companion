@@ -86,19 +86,25 @@ export function createCodexPollingSnapshot({
   };
 }
 
-// Codex 额度：经 Codex CLI 的 app-server 读取；子进程跟随正在运行的 Codex 的启动代理，其次用「通过代理启动」的端口。
-export function createCodexQuotaService({ inspectProxy, loadConfig, launchEnvironment, ...options } = {}) {
+// 额度请求走的代理：优先跟随正在运行的 Codex 的启动代理，其次用设置里「通过代理启动」的端口，都没有时不设。
+export async function resolveCodexQuotaProxyPort({ inspectProxy, loadConfig }) {
+  try {
+    const { proxyPort } = (await inspectProxy?.()) ?? {};
+    if (proxyPort) return proxyPort;
+  } catch {}
+  try {
+    const proxy = (await loadConfig?.())?.launch?.proxy;
+    if (proxy?.enabled && proxy.port) return proxy.port;
+  } catch {}
+  return null;
+}
+
+// Codex 额度：经 Codex CLI 的 app-server 读取，app-server 的请求和 Codex 走同一个出口。
+export function createCodexQuotaService({ inspectProxy, loadConfig, launchEnvironment = (_port, env) => ({ ...env }), ...options } = {}) {
   return createCodexUsageService({
     ...options,
     async childEnvironment(baseEnv) {
-      let proxyPort = null;
-      try { proxyPort = (await inspectProxy?.())?.proxyPort ?? null; } catch {}
-      if (!proxyPort) {
-        try {
-          const proxy = (await loadConfig?.())?.launch?.proxy;
-          if (proxy?.enabled && proxy.port) proxyPort = proxy.port;
-        } catch {}
-      }
+      const proxyPort = await resolveCodexQuotaProxyPort({ inspectProxy, loadConfig });
       return { env: proxyPort ? launchEnvironment(proxyPort, baseEnv) : { ...baseEnv }, proxyPort };
     }
   });

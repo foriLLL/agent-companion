@@ -1,47 +1,30 @@
-import { CACHE_MS, MIN_REFRESH_MS, createCodexUsageService, readCodexRateLimits, resolveCodexCli } from "../../sdk/service.mjs";
+import { CACHE_MS, MIN_REFRESH_MS } from "../../sdk/service.mjs";
 
-// Codex 注入版的额度卡片服务。读取与缓存在 codex-usage.mjs（Paseo 插件的共享核心直接用那一层），
-// 这里只加 Codex 版特有的一步：app-server 的请求和 Codex 走同一个出口。
+// 额度卡片服务：额度从哪里读、怎么带代理全部由宿主适配器的额度服务决定（api.quota.create），
+// 卡片不认识任何具体宿主。宿主没有后台额度来源时（例如额度只在页面里读得到）返回不可用，绝不回退到别的宿主。
 export { CACHE_MS, MIN_REFRESH_MS };
 
-// 优先跟随正在运行的 Codex 的启动代理，其次用设置里「通过代理启动」的端口，都没有时继承后台服务自己的环境。
-export async function resolveProxyPort({ inspectCodexProxy, loadConfig }) {
-  try {
-    const { proxyPort } = await inspectCodexProxy();
-    if (proxyPort) return proxyPort;
-  } catch {}
-  try {
-    const proxy = (await loadConfig?.())?.launch?.proxy;
-    if (proxy?.enabled && proxy.port) return proxy.port;
-  } catch {}
-  return null;
+function unavailableService() {
+  return {
+    methods: {
+      async status(params) {
+        if (params !== undefined && params !== null && (typeof params !== "object" || Array.isArray(params))) throw new TypeError("参数无效");
+        return { ok: false, code: "QUOTA_UNAVAILABLE", error: "当前宿主没有可从后台读取的额度来源", limits: [] };
+      }
+    },
+    dispose() {}
+  };
 }
 
-// 平台提供：api.app.inspectProxy（正在运行的宿主的启动代理）、api.app.launchEnvironment（带代理的子进程环境）、
-// api.config.load（读配置里的启动代理）。
-export function createService({
-  app, codex, config, quota,
-  inspectCodexProxy = app?.inspectProxy ?? codex?.inspectProxy ?? (async () => ({})),
-  loadConfig = config?.load,
-  launchEnvironment = app?.launchEnvironment ?? codex?.launchEnvironment ?? ((_port, env) => ({ ...env })),
-  readImpl = readCodexRateLimits,
-  resolveCliImpl = resolveCodexCli,
-  env = process.env,
-  now = Date.now,
-  cacheMs = CACHE_MS,
-  minRefreshMs = MIN_REFRESH_MS
-} = {}) {
-  if (typeof quota?.create === "function") {
-    return quota.create({
-      app, config, inspectProxy: inspectCodexProxy, loadConfig, launchEnvironment,
-      readImpl, resolveCliImpl, env, now, cacheMs, minRefreshMs
-    });
-  }
-  return createCodexUsageService({
-    readImpl, resolveCliImpl, env, now, cacheMs, minRefreshMs,
-    async childEnvironment(baseEnv) {
-      const proxyPort = await resolveProxyPort({ inspectCodexProxy, loadConfig });
-      return { env: proxyPort ? launchEnvironment(proxyPort, baseEnv) : { ...baseEnv }, proxyPort };
-    }
+// 平台提供：api.quota（宿主额度服务工厂）、api.app（正在运行的宿主的启动代理与带代理的子进程环境）、api.config.load。
+// 其余参数只供测试替换读取实现。
+export function createService({ quota, app, config, ...overrides } = {}) {
+  if (typeof quota?.create !== "function") return unavailableService();
+  return quota.create({
+    app, config,
+    inspectProxy: app?.inspectProxy ?? (async () => ({})),
+    loadConfig: config?.load,
+    launchEnvironment: app?.launchEnvironment ?? ((_port, env) => ({ ...env })),
+    ...overrides
   });
 }

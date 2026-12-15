@@ -551,7 +551,8 @@ export class CdpRpcBridge {
     // 响应作为 CDP 调用参数传入，绝不拼进 JavaScript 源码。Runtime.evaluate 会让 V8
     // 为每个不同的大响应创建匿名脚本，视频 Base64 因此在 ScriptStore 中长期滞留。
     const evaluation = await this.#connection.send("Runtime.callFunctionOn", {
-      functionDeclaration: `function(response) { const bridge = globalThis[${JSON.stringify(this.#bridgeKey)}]; const sink = typeof bridge?.runtime?.receiveRpc === "function" ? bridge.runtime : bridge?.emby; if (typeof sink?.receiveRpc !== "function") return false; sink.receiveRpc(response); return true; }`,
+      // 只投递给平台运行时的公共入口；旧版页面会被注入器按产物身份整体换掉，不再兼容早期卡片自带的回调。
+      functionDeclaration: `function(response) { const sink = globalThis[${JSON.stringify(this.#bridgeKey)}]?.runtime; if (typeof sink?.receiveRpc !== "function") return false; sink.receiveRpc(response); return true; }`,
       executionContextId,
       arguments: [{ value: response }],
       awaitPromise: false,

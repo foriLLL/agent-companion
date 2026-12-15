@@ -39,6 +39,12 @@ export const antigravityDescriptor = validateHostDescriptor({
   displayName: "Antigravity",
   capabilities: {
     sessions: true,
+    sessionTrace: true,
+    // 摘要库里没有可信的结构化计划步骤（task_boundary 只是当前阶段），不声明计划能力。
+    sessionPlan: false,
+    sessionDiscovery: true,
+    mediaIntercept: true,
+    mediaRpc: true,
     quota: true,
     proxyLaunch: true,
     placement: false,

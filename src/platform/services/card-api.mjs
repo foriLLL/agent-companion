@@ -3,7 +3,7 @@ import { requireHost } from "../../adapters/index.mjs";
 import { isSafeSessionId } from "../../core/host-contract.mjs";
 import { registerMediaInterceptPort, toMediaInterceptUrl } from "../media/media-intercept.mjs";
 import { companionDataDir } from "../paths.mjs";
-import { CARD_API_VERSION } from "../registry/manifest.mjs";
+import { CARD_API_VERSION, effectiveCardCapabilities } from "../registry/manifest.mjs";
 import { rpcError } from "./errors.mjs";
 
 export { CARD_API_VERSION };
@@ -24,7 +24,7 @@ async function unsupportedOpen(displayName) {
  * - media.interceptor：CDP 媒体拦截端口登记表
  */
 export function createHostApi({
-  host = "codex", inspectCodexProxy, control = {}, platform = process.platform, execFileImpl,
+  host, inspectProxy, control = {}, platform = process.platform, execFileImpl,
   sessionsFactory
 } = {}) {
   const adapter = requireHost(host);
@@ -62,7 +62,7 @@ export function createHostApi({
     ? Object.freeze({ create: (options) => adapter.createQuotaService(options) })
     : undefined;
 
-  const inspectDefaultProxy = inspectCodexProxy ?? (typeof adapter.inspectProxy === "function" ? () => adapter.inspectProxy() : async () => ({ supported: false, running: null, proxyPort: null }));
+  const inspectDefaultProxy = inspectProxy ?? (typeof adapter.inspectProxy === "function" ? () => adapter.inspectProxy() : async () => ({ supported: false, running: null, proxyPort: null }));
   const launchEnvironment = typeof adapter.launchEnvironment === "function"
     ? (proxyPort, env) => adapter.launchEnvironment(proxyPort, env)
     : (_proxyPort, env) => ({ ...(env ?? process.env) });
@@ -107,32 +107,40 @@ export function createHostApi({
   });
 }
 
-/**
- * 某张卡片的后台服务拿到的运行时接口：createService(api)。
- * - apiVersion、card（id、version、包目录 dir、本卡专用数据目录 dataDir）；
- * - host：宿主 ID 字符串（v1 兼容）；hostInfo：{ id, displayName, capabilities, storageSuffix }；
- * - logger；config.load()：读取完整配置（只读）；
- * - 按宿主能力门控的 sessions / planHint / quota / app / codex（仅 Codex 宿主兼容层）与 media。
- * extras 只用于测试替换内部引擎，不属于公开接口。
- */
-export function createCardApi({ manifest, packageDir = null, hostApi = createHostApi(), logger = console, loadConfig, dataRoot, extras = {} }) {
+function cardApiBase({ manifest, packageDir, hostApi, logger, loadConfig, dataRoot, extras, apiVersion }) {
   const id = manifest.id;
-  const hostId = typeof hostApi.host === "string"
-    ? hostApi.host
-    : (hostApi.hostInfo?.id ?? hostApi.host?.id ?? "codex");
-  const hostInfo = hostApi.hostInfo
-    ?? (typeof hostApi.host === "object" && hostApi.host !== null ? hostApi.host : undefined);
-  return Object.freeze({
+  if (typeof hostApi?.host !== "string" || !hostApi.hostInfo) throw new TypeError("createCardApi 需要 createHostApi 构造的宿主接口");
+  return {
     ...extras,
-    apiVersion: CARD_API_VERSION,
+    apiVersion,
     card: Object.freeze({
       id, version: manifest.version ?? null, dir: packageDir,
       dataDir: join(dataRoot ?? companionDataDir(), "card-data", id)
     }),
-    host: hostId,
-    ...(hostInfo ? { hostInfo } : {}),
+    host: hostApi.host,
+    hostInfo: hostApi.hostInfo,
     logger,
-    config: Object.freeze({ load: typeof loadConfig === "function" ? () => loadConfig() : async () => null }),
+    config: Object.freeze({ load: typeof loadConfig === "function" ? () => loadConfig() : async () => null })
+  };
+}
+
+// v2 后台接口名 → createHostApi 上的实现与它在卡片 api 上的名字。
+const SERVICE_IMPLEMENTATIONS = Object.freeze({
+  sessions: ["sessions", "sessions"],
+  board: ["board", "board"],
+  planHint: ["planHint", "planHint"],
+  quota: ["quota", "quota"],
+  hostControl: ["app", "app"],
+  mediaIntercept: ["media", "media"]
+});
+
+/**
+ * v1 兼容工厂（apiVersion 缺省或 1 的卡片）：保留 0.7 之前的完整接口形状，包括 Codex 宿主下的 api.codex。
+ * 新卡片一律写 apiVersion: 2，不要再依赖这里的接口。
+ */
+export function createCardApiV1({ manifest, packageDir = null, hostApi, logger = console, loadConfig, dataRoot, extras = {} }) {
+  return Object.freeze({
+    ...cardApiBase({ manifest, packageDir, hostApi, logger, loadConfig, dataRoot, extras, apiVersion: 1 }),
     ...(hostApi.sessions ? { sessions: hostApi.sessions } : {}),
     ...(hostApi.planHint ? { planHint: hostApi.planHint } : {}),
     ...(hostApi.quota ? { quota: hostApi.quota } : {}),
@@ -140,4 +148,32 @@ export function createCardApi({ manifest, packageDir = null, hostApi = createHos
     ...(hostApi.app ? { app: hostApi.app } : {}),
     media: hostApi.media
   });
+}
+
+/**
+ * 某张卡片的后台服务拿到的运行时接口：createService(api)。
+ * - apiVersion、card（id、version、包目录 dir、本卡专用数据目录 dataDir）；
+ * - host：宿主 ID 字符串；hostInfo：{ id, displayName, capabilities, storageSuffix }；
+ * - logger；config.load()：读取完整配置（只读）；
+ * - v2 卡片只拿到 manifest 里声明过、且宿主支持的后台接口（serviceCapabilities / optionalServiceCapabilities）：
+ *   sessions、board（任务看板控制面）、planHint、quota、app（hostControl）、media（mediaIntercept）；
+ *   必需接口宿主声明了却没有实现时抛 CAPABILITY_NOT_IMPLEMENTED（服务初始化失败，调用返回 CARD_SERVICE_UNAVAILABLE）。
+ * - v1 卡片经 createCardApiV1 拿到旧版完整接口。
+ * extras 只用于测试替换内部引擎，不属于公开接口。
+ */
+export function createCardApi({ manifest, packageDir = null, hostApi, logger = console, loadConfig, dataRoot, extras = {} }) {
+  if ((manifest.apiVersion ?? 1) < 2) return createCardApiV1({ manifest, packageDir, hostApi, logger, loadConfig, dataRoot, extras });
+  const api = cardApiBase({ manifest, packageDir, hostApi, logger, loadConfig, dataRoot, extras, apiVersion: CARD_API_VERSION });
+  const { service } = effectiveCardCapabilities(manifest, hostApi.hostInfo.capabilities);
+  const required = new Set(manifest.serviceCapabilities ?? []);
+  for (const name of service) {
+    const [source, target] = SERVICE_IMPLEMENTATIONS[name];
+    if (hostApi[source]) api[target] = hostApi[source];
+    else if (required.has(name)) {
+      throw Object.assign(new TypeError(`宿主 ${hostApi.host} 没有提供卡片 ${manifest.id} 需要的后台接口 ${name}`), {
+        code: "CAPABILITY_NOT_IMPLEMENTED", hostId: hostApi.host, cardId: manifest.id, missing: [name]
+      });
+    }
+  }
+  return Object.freeze(api);
 }

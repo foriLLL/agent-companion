@@ -80,7 +80,10 @@ Antigravity（预览，macOS / Windows）与 T3 Code 和 Codex 走同一条桌�
   `layout`（`height`: `content` | `viewport`，`minHeight`，`scroll`: `inner` | `outer`）、
   `lifecycle`（`hidden`: `retain` | `suspend`，`start`: `immediate` | `first-visible`）、
   `state`（`scope`: `target` | `session` | `global`，`version`）、`capabilities`；可选 `hosts`（`codex` | `antigravity`，
-  缺省为全部宿主，只对某个宿主有意义的卡片才写）、`apiVersion`（需要的平台接口版本，当前 1）、`description`、`homepage`（https）。
+  缺省为全部宿主，只对某个宿主有意义的卡片才写）、`apiVersion`（需要的平台接口版本，当前最高 2，新卡片写 2）、`description`、`homepage`（https）。
+  Card API v2 另有 `optionalCapabilities`（宿主支持时才授予的页面能力，如 `threads`）、`serviceCapabilities` /
+  `optionalServiceCapabilities`（后台接口 `sessions` / `board` / `planHint` / `quota` / `hostControl` / `mediaIntercept`）：
+  后台 `createService(api)` 只拿到声明过且宿主支持的接口，宿主缺少必需能力时卡片不出现；v1 卡片经 `createCardApiV1` 拿旧版完整接口
 - `capabilities` 只声明用到的：`storage`（本地存档）、`rpc`（调用本卡的后台服务）、
   `threads`（宿主的会话列表：Codex 侧栏；Antigravity 只有当前会话与按 id 打开）、`overlay`（卡片区之外的顶层浮层）、`attention`（发提醒，可让平台暂停
   卡片里正在播放的媒体；`ctx.attention.notify({ key, tone, title, text, detail, color, pause, action })`，
@@ -101,7 +104,8 @@ Antigravity（预览，macOS / Windows）与 T3 Code 和 Codex 走同一条桌�
   `api` 是平台注入的运行时接口（`card.dir` / `card.dataDir`、`sessions`、`codex`、`media.interceptor`、`config.load()` 等，
   见 `src/platform/services/card-api.mjs`）。方法 `foo` 对外是 `<id>.foo`，页面里用 `ctx.rpc("foo", params)` 调用。
   每个方法都要校验参数、尊重 `context.signal`，按 `context.targetId` 归属资源并在 `disposeTarget` 里清理；
-  `scope: "global"` 的状态只能由后台服务写。内置卡片的服务一直加载；用户插件的服务只在启用后才 import。
+  `scope: "global"` 的状态只能由后台服务写。后台服务与有效启用集合对称：卡片（含内置）关闭时先收到配置收尾、再撤下并 dispose，
+  启用后才登记；用户插件的服务只在启用后才 import。所有 RPC 入口（含别名）经 `ServiceRegistry.authorize` 同一授权。
 - 卡片只引入自己目录里的文件、`sdk/`、`node:` 内置模块和 `dependencies` 里的包，不直接引入 `src/`
   （`test/card-registry.test.mjs` 检查）。平台需要知道某张卡片的地方一律走 manifest / 卡片目录，
   `src/` 里不要出现具体卡片的 id 或 import。
@@ -127,8 +131,9 @@ Codex 每次升级都可能改掉类名、data 属性、DOM 层级和打包方�
   新增一种宿主结构或后备方式时，在 `scripts/smoke-codex-adapter.mjs` 里加对应夹具（含「钩子全无」的场景）。
 - 与原生 Summary 完全一致（判档阈值、平移量、动画）只在最高一级保证；后备级只保证不压住对话、
   入口不丢、关闭后原样恢复。
-- **按宿主区分**：宿主描述符上的 `isAppTarget` / `filterMainTargets` 决定 CDP 注入哪些页面（`src/transports/cdp/targets.mjs`），`card-runtime.mjs` 的 `HOST_FACTORIES`
-  决定页面适配器与会话定位（`antigravity.mjs` / `antigravity-threads.mjs`），任务服务按 `host` 依赖选数据源
+- **按宿主区分**：宿主描述符上的 `isAppTarget` / `filterMainTargets` 决定 CDP 注入哪些页面（`src/transports/cdp/targets.mjs`），
+  渲染入口 `entry.mjs` 从 `src/adapters/renderer.mjs` 取宿主条目交给 `card-runtime.mjs`（运行时与 Shell 不认识任何宿主，
+  宿主模态遮罩经适配器 `isModalOpen()`，主题只走 `--cc-*` 变量），任务服务按 `host` 依赖选数据源
   （`CodexSessions` / `AntigravitySessions`，接口相同）和看板文件。只对某个宿主有意义的卡片在 manifest 里写 `hosts`。
   Antigravity 的锚点先认 `[data-testid="toggle-overview-panel"]`，找不到（如新建会话页）再退到右上角标题栏最右侧的原生图标按钮（`titlebar-trailing`），都找不到时退到右上角自有悬浮按钮（避开右下角发送按钮）；
   侧栏任务色标记先认 `[data-sidebar-row-id] [data-cascade-id]`（正文区的对话容器也带 `data-cascade-id`，不能单用），

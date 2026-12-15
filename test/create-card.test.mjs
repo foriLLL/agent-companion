@@ -74,7 +74,7 @@ test("五个陌生目录打包后由卡片目录发现，界面与服务都从�
   const catalog = new CardCatalog({ roots: [{ dir: cardsDir, source: "user" }] });
   await catalog.load();
   assert.deepEqual(catalog.list().map(card => card.id), ["alpha", "beta", "delta", "fifth", "gamma"]);
-  assert.ok(catalog.manifests().every(manifest => manifest.defaultEnabled === false && manifest.apiVersion === 1));
+  assert.ok(catalog.manifests().every(manifest => manifest.defaultEnabled === false && manifest.apiVersion === 2), "新卡片骨架声明 Card API v2");
   assert.deepEqual(catalog.list().filter(card => card.service).map(card => card.id), ["fifth"]);
   assert.deepEqual(catalog.get("fifth").manifest.capabilities, ["storage", "rpc"]);
   let defined;

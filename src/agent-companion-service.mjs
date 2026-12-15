@@ -1,6 +1,6 @@
 import { homedir } from "node:os";
 import { dirname } from "node:path";
-import { getHost } from "./adapters/index.mjs";
+import { requireHost } from "./adapters/index.mjs";
 import { CompanionConfig } from "./companion-config.mjs";
 import { CARD_MANIFESTS } from "./card-registry.mjs";
 import { readInstallRecords, removeCard } from "./platform/cards/manage.mjs";
@@ -55,21 +55,20 @@ function hostControl(platform) {
 
 export class AgentCompanionService {
   constructor({
-    configStore = new CompanionConfig(), inspectCodexProxy, logger = console, modules, manifests = CARD_MANIFESTS,
-    cards = null, platform = {}, host = "codex", hostApi = createHostApi({ host, inspectCodexProxy, control: hostControl(platform) }),
+    configStore = new CompanionConfig(), inspectProxy, logger = console, modules, manifests = CARD_MANIFESTS,
+    cards = null, platform = {}, host, hostApi = createHostApi({ host, inspectProxy, control: hostControl(platform) }),
     packageDirs = {}, dependencies = {},
     dataRoot = null
   } = {}) {
-    this.host = host;
-    const hostDescriptor = getHost(host)?.descriptor ?? null;
-    this.hostInfo = hostDescriptor
-      ? Object.freeze({
-        id: hostDescriptor.id,
-        displayName: hostDescriptor.displayName,
-        capabilities: hostDescriptor.capabilities,
-        ...(hostDescriptor.planHint ? { planHint: hostDescriptor.planHint } : {})
-      })
-      : (hostApi?.hostInfo ?? (typeof hostApi?.host === "object" ? hostApi.host : Object.freeze({ id: host, displayName: host, capabilities: Object.freeze({}) })));
+    // 宿主必须显式给出且已注册（未知宿主抛 UNKNOWN_HOST）；设置页需要的 planHint 文案同样来自描述符。
+    const hostDescriptor = requireHost(host).descriptor;
+    this.host = hostDescriptor.id;
+    this.hostInfo = Object.freeze({
+      id: hostDescriptor.id,
+      displayName: hostDescriptor.displayName,
+      capabilities: hostDescriptor.capabilities,
+      ...(hostDescriptor.planHint ? { planHint: hostDescriptor.planHint } : {})
+    });
     this.configStore = configStore;
     this.platform = platform;
     this.logger = logger;
@@ -160,11 +159,12 @@ export class AgentCompanionService {
     return card ? JSON.stringify([card.dir, card.manifest, card.service?.path ?? null, card.service?.mtimeMs ?? null]) : null;
   }
 
+  // 服务只为有效启用的卡片登记：内置卡片缺省按 manifest.defaultEnabled，用户卡片缺省关闭（manifests() 已改写）。
   #wanted(id, config) {
-    if (this.cards.isBuiltin(id)) return true;
+    if (config?.enabled === false) return false;
     const raw = config?.cards?.[id];
     const enabled = typeof raw === "boolean" ? raw : raw?.enabled;
-    return config?.enabled !== false && enabled === true;
+    return enabled ?? this.manifests.find((manifest) => manifest.id === id)?.defaultEnabled === true;
   }
 
   // 登记一张卡片的服务（并发调用只加载一次）。加载失败只影响这张卡片，调用时返回 CARD_SERVICE_UNAVAILABLE。
@@ -195,13 +195,13 @@ export class AgentCompanionService {
   }
 
   /**
-   * 按卡片目录与配置同步已登记的服务：撤下已卸载或换了代码的卡片，登记内置卡片和已启用的用户卡片。
-   * 卡片目录变化（setCards 之后）、配置变化与启动时调用。
+   * 按卡片目录与配置对称同步已登记的服务：撤下已卸载、换了代码或被关闭的卡片（中止并清理会话后 dispose），
+   * 登记有效启用的卡片。卡片目录变化、配置变化与启动时调用；返回本次新登记的卡片 id。
    */
   async syncCards(config) {
-    if (!this.cards || this.registry.closed) return;
+    if (!this.cards || this.registry.closed) return new Set();
     this.manifests = this.cards.manifests(this.hostInfo);
-    const ids = new Set(this.manifests.map(({ id }) => id));
+    const ids = new Set(this.manifests.filter(({ id }) => this.#wanted(id, config)).map(({ id }) => id));
     const jobs = [];
     for (const [id, current] of this.loaded) {
       if (ids.has(id) && current.key === this.#cardKey(id)) continue;
@@ -215,7 +215,9 @@ export class AgentCompanionService {
       jobs.push(unloading);
     }
     await Promise.allSettled(jobs);
-    await Promise.allSettled(this.manifests.filter(({ id }) => this.#wanted(id, config)).map(({ id }) => this.#load(id)));
+    const added = [...ids].filter((id) => !this.loaded.has(id));
+    await Promise.allSettled([...ids].map((id) => this.#load(id)));
+    return new Set(added.filter((id) => this.registry.has(id)));
   }
 
   async handleRpc(method, params = {}, context = {}) {
@@ -224,7 +226,8 @@ export class AgentCompanionService {
       const id = method.split(".")[0];
       if (this.cards?.has(id) && !this.loaded.has(id) && this.manifests.some((manifest) => manifest.id === id)) {
         const config = await this.loadConfig();
-        if (this.#wanted(id, config)) await this.#load(id);
+        if (!this.#wanted(id, config)) throw rpcError("CARD_DISABLED", "卡片已关闭");
+        await this.#load(id);
       } else if (this.loaded.has(id)) await this.loaded.get(id).loading;
       return this.registry.handleRpc(method, params, context);
     }
@@ -291,9 +294,12 @@ export class AgentCompanionService {
         throw rpcError("RPC_METHOD_NOT_FOUND", "未知平台 RPC 方法");
     }
   }
+  // 先把新配置交给现有服务（即将关闭的卡片借此收尾，例如撤掉写进宿主的提示），再按启用集合增删服务，
+  // 最后给刚登记的服务补一次配置。
   async applyConfig(config) {
-    await this.syncCards(config);
-    return this.registry.applyConfig(config);
+    await this.registry.applyConfig(config);
+    const added = await this.syncCards(config);
+    if (added.size > 0) await this.registry.applyConfig(config, { ids: added });
   }
   disposeContext(targetId, executionContextId) { return this.registry.disposeContext(targetId, executionContextId); }
   disposeTarget(targetId) { return this.registry.disposeTarget(targetId); }

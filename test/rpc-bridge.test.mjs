@@ -300,18 +300,27 @@ test("sanitizeRpcError 丢弃未知 code 与内部字段", () => {
 });
 
 
-test("新桥优先公共 runtime.receiveRpc，仍兼容旧前端 sink", async () => {
-  for (const sinkName of ["runtime", "emby"]) {
-    const connection = new FakeConnection();
-    connection.sinkName = sinkName;
-    const bridge = new CdpRpcBridge(connection, { handler: async () => "ok" });
-    await bridge.attach();
-    emitRequest(connection, { id: "sink", method: "connection.status" });
-    await waitFor(() => connection.responses.length === 1);
-    assert.equal(connection.responses[0].response.result, "ok");
-    assert.equal(connection.fallbackCalls, 0);
-    bridge.detach();
-  }
+test("响应只投递给平台运行时的公共 runtime.receiveRpc，不再回退到卡片自带的旧回调", async () => {
+  const connection = new FakeConnection();
+  connection.sinkName = "runtime";
+  const bridge = new CdpRpcBridge(connection, { handler: async () => "ok" });
+  await bridge.attach();
+  emitRequest(connection, { id: "sink", method: "connection.status" });
+  await waitFor(() => connection.responses.length === 1);
+  assert.equal(connection.responses[0].response.result, "ok");
+  assert.equal(connection.fallbackCalls, 0);
+  bridge.detach();
+
+  const legacy = new FakeConnection();
+  legacy.sinkName = "legacy";
+  const legacyBridge = new CdpRpcBridge(legacy, { handler: async () => "ok", logger: { warn() {} } });
+  await legacyBridge.attach();
+  emitRequest(legacy, { id: "sink", method: "connection.status" });
+  await waitFor(() => legacy.calls.some(({ method }) => method === "Runtime.callFunctionOn"));
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(legacy.responses.length, 0);
+  assert.equal(legacy.fallbackCalls, 0);
+  legacyBridge.detach();
 });
 
 test("新 RPC 元数据校验并使用 CDP target/context，拒绝 namespace/generation 伪造", async () => {

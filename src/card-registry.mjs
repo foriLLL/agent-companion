@@ -2,7 +2,7 @@
 // 内置卡片的 manifest 快照：运行时从卡片目录发现卡片，这里只作缺省值（一次性命令、测试）。
 import { validateCatalog } from "./platform/registry/manifest.mjs";
 
-export const CARD_REGISTRY_HASH = "7d0aa767bc54426af8e705b6410f60b34701c1d501b32e1408e2661e40bdcc4a";
+export const CARD_REGISTRY_HASH = "4e04027b30d89dd13e728b2aa11d6d63968ff224eff4796c59c6dfeac14d272b";
 
 export const CARD_MANIFESTS = validateCatalog([
   {
@@ -29,6 +29,10 @@ export const CARD_MANIFESTS = validateCatalog([
     ],
     "requires": [
       "proxyLaunch"
+    ],
+    "apiVersion": 2,
+    "serviceCapabilities": [
+      "hostControl"
     ]
   },
   {
@@ -57,6 +61,11 @@ export const CARD_MANIFESTS = validateCatalog([
     ],
     "requires": [
       "quota"
+    ],
+    "apiVersion": 2,
+    "optionalServiceCapabilities": [
+      "quota",
+      "hostControl"
     ]
   },
   {
@@ -81,12 +90,21 @@ export const CARD_MANIFESTS = validateCatalog([
     },
     "capabilities": [
       "rpc",
-      "threads",
       "overlay",
       "attention"
     ],
     "requires": [
       "sessions"
+    ],
+    "apiVersion": 2,
+    "optionalCapabilities": [
+      "threads"
+    ],
+    "serviceCapabilities": [
+      "sessions"
+    ],
+    "optionalServiceCapabilities": [
+      "planHint"
     ]
   },
   {
@@ -112,6 +130,10 @@ export const CARD_MANIFESTS = validateCatalog([
     "capabilities": [
       "rpc",
       "storage"
+    ],
+    "apiVersion": 2,
+    "serviceCapabilities": [
+      "mediaIntercept"
     ]
   },
   {
@@ -137,6 +159,10 @@ export const CARD_MANIFESTS = validateCatalog([
     "capabilities": [
       "rpc",
       "storage"
+    ],
+    "apiVersion": 2,
+    "serviceCapabilities": [
+      "mediaIntercept"
     ]
   }
 ]);

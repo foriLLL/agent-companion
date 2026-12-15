@@ -1,4 +1,3 @@
-import { getRendererHost, listRendererHosts } from "../../adapters/renderer.mjs";
 import { completeCardOrder } from "../../platform/config/runtime-config.mjs";
 import { createTranslator, localizeTitle } from "../platform/i18n.mjs";
 
@@ -54,22 +53,12 @@ export function createSettingsPanel({ document: doc, call, connection, onClose =
   let activeConfirmation = null;
   // Linux 由应用菜单入口加载卡片，不能自动重开或重启宿主。
   let menuReopen = false;
+  // 宿主信息只来自运行时交进来的描述符与后台 settings.get 返回的 hostInfo；面板自己不查宿主注册表。
   const resolveHostInfo = (candidate) => {
-    if (candidate && typeof candidate === "object" && typeof candidate.id === "string") {
-      const registered = getRendererHost(candidate.id)?.descriptor;
-      return {
-        ...(registered ?? {}),
-        ...candidate,
-        capabilities: candidate.capabilities ?? registered?.capabilities ?? {},
-        planHint: candidate.planHint ?? registered?.planHint ?? null
-      };
-    }
-    if (typeof candidate === "string" && candidate) {
-      return getRendererHost(candidate)?.descriptor ?? { id: candidate, displayName: candidate, capabilities: {} };
-    }
-    return null;
+    if (!candidate || typeof candidate !== "object" || typeof candidate.id !== "string") return null;
+    return { ...candidate, capabilities: candidate.capabilities ?? {}, planHint: candidate.planHint ?? null };
   };
-  let hostInfo = resolveHostInfo(initialHost) ?? listRendererHosts()[0]?.descriptor ?? { id: "", displayName: "", capabilities: {} };
+  let hostInfo = resolveHostInfo(initialHost) ?? { id: "", displayName: "", capabilities: {} };
   const hostName = () => hostInfo?.displayName || t("宿主应用", "Host App");
   const hostCapabilities = () => hostInfo?.capabilities ?? {};
   const hostPlanHint = () => hostInfo?.planHint ?? null;
@@ -382,21 +371,21 @@ export function createSettingsPanel({ document: doc, call, connection, onClose =
   const style = node("style");
   // 颜色优先取宿主设计变量（随明暗切换），缺失时回退到 currentColor 混色；更新与确认槽一律使用纯中性细边。
   style.textContent = `
-    .cc-settings { --fg:var(--cc-card-fg,var(--color-token-text-primary,currentColor));
-      --fg2:var(--color-token-text-secondary,color-mix(in srgb,currentColor 65%,transparent));
-      --fg3:var(--cc-card-fg-muted,var(--color-token-text-tertiary,color-mix(in srgb,currentColor 50%,transparent)));
-      --line:var(--color-token-border,var(--cc-card-border,color-mix(in srgb,currentColor 9%,transparent)));
-      --line2:var(--color-token-border-heavy,var(--cc-card-border-strong,color-mix(in srgb,currentColor 15%,transparent)));
+    .cc-settings { --fg:var(--cc-card-fg, currentColor);
+      --fg2:var(--cc-card-fg-secondary, color-mix(in srgb,currentColor 65%,transparent));
+      --fg3:var(--cc-card-fg-muted, color-mix(in srgb,currentColor 50%,transparent));
+      --line:var(--cc-card-border,color-mix(in srgb,currentColor 9%,transparent));
+      --line2:var(--cc-card-border-strong,color-mix(in srgb,currentColor 15%,transparent));
       --inset:color-mix(in srgb,currentColor 2.8%,transparent);
       --inset-strong:color-mix(in srgb,currentColor 5.5%,transparent);
-      --hover:var(--cc-card-hover,var(--color-token-list-hover-background,color-mix(in srgb,currentColor 6%,transparent)));
-      --surface:var(--color-token-main-surface-primary,var(--cc-card-bg,Canvas));
+      --hover:var(--cc-card-hover, color-mix(in srgb,currentColor 6%,transparent));
+      --surface:var(--cc-card-bg,Canvas);
       --accent:var(--cc-card-accent,var(--switch-track-color-checked,#3a83f7));
       --ok:var(--cc-ok,#238559);
       --warn:var(--cc-warn,#c76916);
       --danger:var(--cc-danger,#cf3832);
-      --focus:var(--cc-card-focus,var(--color-token-focus-border,#3a83f7));
-      --ease:var(--cubic-move,cubic-bezier(.65,0,.35,1));
+      --focus:var(--cc-card-focus, #3a83f7);
+      --ease:cubic-bezier(.65,0,.35,1);
       box-sizing:border-box;min-width:0;width:100%;margin:0 0 var(--cc-card-gap,12px);padding:14px 14px 12px;
       border:0;border-radius:var(--cc-card-radius,var(--hg-panel-radius,20px));
       background:var(--cc-card-surface,var(--hg-card-bg,var(--cc-card-bg,var(--surface))));color:var(--cc-card-fg,var(--fg));
@@ -445,21 +434,21 @@ export function createSettingsPanel({ document: doc, call, connection, onClose =
     .cc-handle:hover:not(:disabled) { color:var(--fg2);background:transparent; }
     .cc-list[data-sorting] .cc-handle { cursor:grabbing; }
     .cc-seg { display:grid;grid-template-columns:1fr 1fr;gap:2px;padding:2px;margin:0;border-radius:10px;
-      background:var(--color-background-segmented-form-track,color-mix(in srgb,currentColor 7%,transparent)); }
+      background:var(--cc-card-input-bg, color-mix(in srgb,currentColor 7%,transparent)); }
     .cc-seg.cc-seg-3 { grid-template-columns:repeat(3,1fr); }
     .cc-fieldset-seg .cc-group { border:0;background:transparent;border-radius:0; }
     .cc-seg label { position:relative;display:flex;align-items:center;justify-content:center;min-height:28px;
       padding:4px 8px;border-radius:8px;color:var(--fg2);cursor:pointer;transition:background-color .15s,color .15s; }
     .cc-seg label:hover { color:var(--fg); }
     .cc-seg label:has(input:checked) { color:var(--fg);font-weight:500;
-      background:var(--color-background-segmented-form-selected,var(--surface));
+      background:var(--cc-card-active, var(--surface));
       box-shadow:var(--shadow-mode-toggle-selected,0 2px 4px -1px #00000014),0 0 0 .5px var(--line); }
     .cc-seg label:has(input:focus-visible) { outline:2px solid var(--focus);outline-offset:1px; }
     .cc-seg input { position:absolute;inset:0;margin:0;opacity:0;cursor:pointer; }
     .cc-seg-inline { flex:none;grid-template-columns:repeat(3,auto); }
     .cc-seg-inline label { min-height:24px;padding:2px 10px;font-size:12px; }
     .cc-seg-inline label:has(input:disabled) { cursor:default;opacity:.5; }
-    .cc-settings input[type="text"] { width:72px;height:28px;padding:0 8px;border:1px solid var(--color-token-input-border,var(--line2));
+    .cc-settings input[type="text"] { width:72px;height:28px;padding:0 8px;border:1px solid var(--cc-card-border-strong, var(--line2));
       border-radius:8px;color:inherit;background:transparent;font:inherit;text-align:center;font-variant-numeric:tabular-nums; }
     .cc-settings input[type="text"]:focus { outline:none;border-color:var(--focus);box-shadow:0 0 0 3px color-mix(in srgb,var(--focus) 22%,transparent); }
     .cc-settings input[aria-invalid="true"] { border-color:#e5484d; }
@@ -469,8 +458,8 @@ export function createSettingsPanel({ document: doc, call, connection, onClose =
     .cc-settings button:hover:not(:disabled) { background:var(--hover); }
     .cc-settings button.cc-ghost { width:28px;padding:0;border-color:transparent;background:transparent;color:var(--fg3); }
     .cc-settings button.cc-ghost:hover:not(:disabled) { color:var(--fg); }
-    .cc-settings button.cc-primary { border-color:transparent;background:var(--cc-card-fg,var(--color-token-text-primary,CanvasText));color:var(--surface); }
-    .cc-settings button.cc-primary:hover:not(:disabled) { background:var(--cc-card-fg,var(--color-token-text-primary,CanvasText));opacity:.86; }
+    .cc-settings button.cc-primary { border-color:transparent;background:var(--cc-card-fg, CanvasText);color:var(--surface); }
+    .cc-settings button.cc-primary:hover:not(:disabled) { background:var(--cc-card-fg, CanvasText);opacity:.86; }
     .cc-settings button.cc-handle { width:28px;height:40px;padding:0;border:0;background:transparent;color:var(--fg3); }
     .cc-settings button.cc-handle:hover:not(:disabled) { background:transparent;color:var(--fg2); }
     .cc-settings :disabled { opacity:.5;cursor:default; }
@@ -1052,7 +1041,7 @@ export function createSettingsPanel({ document: doc, call, connection, onClose =
     statusText.textContent = t("后台服务运行中", "Background service running");
     statusRow.dataset.state = "ok";
     const hostId = hostInfo?.id ?? "";
-    const hostStatus = agent.hostStatus ?? agent.hosts?.[hostId] ?? (hostId ? agent[hostId] : null) ?? {};
+    const hostStatus = agent.hostStatus ?? agent.hosts?.[hostId] ?? {};
     const connectionState = hostStatus.attached
       ? t("已连接", "Connected")
       : hostStatus.running === true
@@ -1215,7 +1204,7 @@ export function createSettingsPanel({ document: doc, call, connection, onClose =
     if (settings.status === "fulfilled") {
       acceptConfig(settings.value.config);
       catalog = settings.value.catalog;
-      const nextHost = resolveHostInfo(settings.value.hostInfo ?? settings.value.host);
+      const nextHost = resolveHostInfo(settings.value.hostInfo);
       if (nextHost) hostInfo = nextHost;
       renderConfig();
     } else config = null;
@@ -1307,7 +1296,7 @@ export function createSettingsPanel({ document: doc, call, connection, onClose =
     setBusy(true);
     showMessage(t("正在请求重启…", "Requesting restart…"));
     try {
-      const result = await call("companion.codex.restart", { reason: "settings" });
+      const result = await call("companion.host.restart", { reason: "settings" });
       if (destroyed) return;
       if (!result.accepted) {
         const pair = RESTART_REFUSALS[result.reason] ?? ["请求未接受", "Request was rejected"];

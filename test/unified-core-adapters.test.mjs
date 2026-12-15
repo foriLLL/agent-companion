@@ -7,7 +7,7 @@ import { createService as createTasksService } from "../cards/tasks/service.mjs"
 import { TaskBoardStorage, TaskRecentStorage, isSafeSessionId } from "../cards/tasks/task-board-storage.mjs";
 import { mount as mountUsageCard } from "../cards/usage/renderer.mjs";
 import { getHost, registerHost, unregisterHost } from "../src/adapters/index.mjs";
-import { registerRendererHost, unregisterRendererHost } from "../src/adapters/renderer.mjs";
+import { registerRendererHost, requireRendererHost, unregisterRendererHost } from "../src/adapters/renderer.mjs";
 import { createHostSupervisor } from "../src/adapters/shared/desktop/host-supervisor.mjs";
 import { validateHostDescriptor } from "../src/core/host-contract.mjs";
 import { CardCatalog } from "../src/platform/cards/catalog.mjs";
@@ -224,7 +224,7 @@ test("card-runtime 严格按 capabilities 门控 ctx.rpc / ctx.storage，并在�
       return {};
     }
   }]));
-  const runtime = createCardRuntime({
+  const runtime = createCardRuntime({ host: requireRendererHost("codex"),
     manifests,
     renderers,
     config: { enabled: true, cards: Object.fromEntries(manifests.map((m) => [m.id, { enabled: true, settings: {} }])) },
@@ -258,7 +258,7 @@ test("card-runtime 严格按 capabilities 门控 ctx.rpc / ctx.storage，并在�
     validateManifest(baseManifest("needs-proxy", { requires: ["proxyLaunch"] }))
   ];
   const runtime2 = createCardRuntime({
-    host: "t3-code-ui",
+    host: requireRendererHost("t3-code-ui"),
     manifests: customManifests,
     renderers: {
       "needs-sessions": { mount() { mountedIds.push("needs-sessions"); return {}; } },
@@ -305,7 +305,8 @@ test("tasks 卡片通过 api.sessions.isValidId 与 listRecentUserSessions 支�
   const api = createCardApi({
     manifest: validateManifest(baseManifest("tasks", { capabilities: ["rpc"], requires: ["sessions"] })),
     hostApi: {
-      host: { id: "t3-code", displayName: "T3 Code", capabilities: { sessions: true, planHint: false }, storageSuffix: "-t3-code" },
+      host: "t3-code",
+      hostInfo: { id: "t3-code", displayName: "T3 Code", capabilities: { sessions: true, planHint: false }, storageSuffix: "-t3-code" },
       sessions: {
         source,
         isValidId: isSafeSessionId,

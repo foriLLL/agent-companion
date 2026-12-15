@@ -1,5 +1,5 @@
-import { getRendererHost, listRendererHosts, requireRendererHost } from "../../adapters/renderer.mjs";
-import { matchesHost } from "../../platform/registry/manifest.mjs";
+import { unknownHostError } from "../../core/host-contract.mjs";
+import { effectiveCardCapabilities, matchesHost } from "../../platform/registry/manifest.mjs";
 import { createCardLifecycle } from "../platform/lifecycle.mjs";
 import { createStore, resolveScopeId } from "../platform/storage.mjs";
 import { createRpcClient } from "../platform/rpc-client.mjs";
@@ -27,43 +27,46 @@ function safeBackend(name, onError) {
   }
 }
 
-// 兼容视图：从渲染端宿主注册表动态映射，不再写死双宿主表。
-export const HOST_FACTORIES = new Proxy(Object.create(null), {
-  get(_target, prop) {
-    if (typeof prop !== "string") return undefined;
-    const entry = getRendererHost(prop);
-    return entry ? Object.freeze({
-      adapterFactory: entry.adapterFactory,
-      threadsFactory: entry.threadsFactory,
-      hostApiFactory: entry.hostApiFactory
-    }) : undefined;
-  },
-  has(_target, prop) {
-    return typeof prop === "string" && Boolean(getRendererHost(prop));
-  },
-  ownKeys() {
-    return listRendererHosts().map((entry) => entry.id);
-  },
-  getOwnPropertyDescriptor(_target, prop) {
-    if (typeof prop !== "string") return undefined;
-    const entry = getRendererHost(prop);
-    if (!entry) return undefined;
-    return {
-      enumerable: true,
-      configurable: true,
-      value: Object.freeze({
-        adapterFactory: entry.adapterFactory,
-        threadsFactory: entry.threadsFactory,
-        hostApiFactory: entry.hostApiFactory
-      })
-    };
-  }
-});
+/**
+ * 按需创建、引用计数释放的共享资源（会话定位、宿主数据、提醒层）：第一个需要它的卡片挂上时才创建，
+ * 最后一个消费者撤下时 dispose；创建失败只报告一次错误，消费者拿到 null。
+ */
+function createSharedResource(create, onError) {
+  let value = null;
+  let users = 0;
+  let failed = false;
+  return {
+    acquire() {
+      users += 1;
+      if (!value && !failed) {
+        try { value = create(); } catch (error) { failed = true; onError(error); }
+      }
+      return value;
+    },
+    release() {
+      if (users === 0) return;
+      users -= 1;
+      if (users > 0) return;
+      const current = value;
+      value = null;
+      failed = false;
+      try { current?.dispose?.(); } catch (error) { onError(error); }
+    },
+    get current() { return value; },
+    get users() { return users; }
+  };
+}
+
+function isRendererHost(host) {
+  return Boolean(host && typeof host === "object" && host.descriptor && typeof host.adapterFactory === "function");
+}
 
 // renderers：已送到页面的卡片界面模块（id → 模块），rendererHashes 是它们的内容哈希。启用一张还没送来的卡片时，
 // 注入器之后再经 defineCard 送来，到了就挂载；没送到的卡片不占位。
+// host：渲染端宿主条目 `{ descriptor, adapterFactory, threadsFactory?, hostApiFactory? }`，由入口从注册表解析后交进来；
+// 运行时本身不认识任何具体宿主，也不做宿主查找。
 export function createCardRuntime({
-  manifests: allManifests, renderers = {}, rendererHashes = {}, config: initialConfig = {}, artifactHash, host = "codex",
+  manifests: allManifests, renderers = {}, rendererHashes = {}, config: initialConfig = {}, artifactHash, host,
   shellFactory = createCardShell,
   adapterFactory,
   threadsFactory,
@@ -76,12 +79,12 @@ export function createCardRuntime({
   // 有效界面语言变化时通知入口就地重建，让外壳、设置页与全部卡片同步切换语言。
   onLocaleChange = null
 }) {
-  // 未知宿主显式抛出 UNKNOWN_HOST，不再静默回退到任何默认宿主。
-  const registeredHost = requireRendererHost(host);
-  const hostDescriptor = registeredHost.descriptor;
-  const resolvedAdapterFactory = adapterFactory ?? registeredHost.adapterFactory;
-  const resolvedThreadsFactory = threadsFactory === undefined ? registeredHost.threadsFactory : threadsFactory;
-  const resolvedHostApiFactory = hostApiFactory === undefined ? registeredHost.hostApiFactory : hostApiFactory;
+  // 没有给出宿主条目（或只给了宿主 id）时显式抛出 UNKNOWN_HOST，不回退到任何默认宿主。
+  if (!isRendererHost(host)) throw unknownHostError(typeof host === "string" ? host : host?.id ?? null);
+  const hostDescriptor = host.descriptor;
+  const resolvedAdapterFactory = adapterFactory ?? host.adapterFactory;
+  const resolvedThreadsFactory = threadsFactory === undefined ? host.threadsFactory ?? null : threadsFactory;
+  const resolvedHostApiFactory = hostApiFactory === undefined ? host.hostApiFactory ?? null : hostApiFactory;
 
   // 同时按 manifest.hosts 与 manifest.requires 过滤：不适配当前宿主或其能力矩阵的卡片不出现。
   const manifests = allManifests.filter((manifest) => matchesHost(manifest, hostDescriptor));
@@ -124,11 +127,6 @@ export function createCardRuntime({
   let disposed = false;
   let disposal;
   let visibility = { visible: false, reason: "initial", placement: initialConfig.placement };
-  // 会话列表属于宿主原生界面，只由平台创建；没有声明 threads 能力的卡片拿不到它。
-  let threads = null;
-  let hostApi = null;
-  // 提醒层由所有卡片共享：平台监听每张卡片里的媒体播放，声明 attention 能力的卡片可以发提醒。
-  let attention = null;
 
   function report(error, details = {}) {
     failures.push({ message: error?.message || String(error), code: error?.code, ...details });
@@ -203,10 +201,46 @@ export function createCardRuntime({
     record.lifecycle.start(record.settings).catch((error) => report(error, { cardId: record.manifest.id, phase: "start" }));
   }
 
+  // 共享资源只为实际挂载的卡片创建：会话列表属于宿主原生界面（声明 threads 的卡片才拿得到），
+  // 宿主数据给声明 host 的卡片；提醒层同时监听每张卡片里的媒体播放，所以挂着任意一张卡片时都需要。
+  const sharedThreads = createSharedResource(
+    () => resolvedThreadsFactory?.({ document: shell.host.ownerDocument, onError: (error) => report(error, { phase: "threads" }) }) ?? null,
+    (error) => report(error, { phase: "threads" })
+  );
+  const sharedHostApi = createSharedResource(
+    () => resolvedHostApiFactory?.({ document: shell.host.ownerDocument }) ?? null,
+    (error) => report(error, { phase: "host" })
+  );
+  const sharedAttention = createSharedResource(
+    () => attentionFactory({ document: shell.host.ownerDocument, source: shell.host, locale, onError: (error) => report(error, { phase: "attention" }) }),
+    (error) => report(error, { phase: "attention" })
+  );
+
+  // 页面 ctx 能力 = 声明 ∩ 宿主支持（v2 的 optionalCapabilities 只在宿主支持时授予）。
+  const capabilitiesOf = (manifest) => new Set(effectiveCardCapabilities(manifest, hostDescriptor.capabilities).renderer);
+
+  function acquireShared(capabilities) {
+    const has = (capability) => capabilities.has(capability);
+    return {
+      threads: has("threads") ? sharedThreads.acquire() : null,
+      hostApi: has("host") ? sharedHostApi.acquire() : null,
+      attention: sharedAttention.acquire()
+    };
+  }
+
+  function releaseShared(record) {
+    const has = (capability) => record.capabilities.has(capability);
+    if (has("threads")) sharedThreads.release();
+    if (has("host")) sharedHostApi.release();
+    sharedAttention.release();
+  }
+
   function createRecord(manifest) {
-    const record = { manifest, settings: config.cards[manifest.id].settings, started: false, handle: null };
+    const record = { manifest, capabilities: capabilitiesOf(manifest), settings: config.cards[manifest.id].settings, started: false, handle: null };
     const modTitles = modules.get(manifest.id)?.module?.titles;
     record.slot = shell.add(modTitles ? { ...manifest, titles: modTitles } : manifest, () => retry(manifest.id));
+    record.shared = acquireShared(record.capabilities);
+    const { threads, hostApi, attention } = record.shared;
     record.unobserveMedia = attention?.observe(record.slot.root) ?? (() => {});
     record.lifecycle = createCardLifecycle({
       createContext({ signal, effects, settings }) {
@@ -214,8 +248,9 @@ export function createCardRuntime({
         effects.setSuspended?.(manifest.lifecycle.hidden === "suspend" && !visibility.visible);
         const generation = allocateGeneration();
         record.generation = generation;
-        const hasRpc = manifest.capabilities.includes("rpc");
-        const hasStorage = manifest.capabilities.includes("storage");
+        const can = (capability) => record.capabilities.has(capability);
+        const hasRpc = can("rpc");
+        const hasStorage = can("storage");
         return {
           root: record.slot.root, manifest, settings, locale, t,
           ...(hasStorage ? { storage: makeStorage(manifest, signal) } : {}),
@@ -223,14 +258,14 @@ export function createCardRuntime({
           effects,
           reportError: (error) => report(error, { cardId: manifest.id, phase: "card" }),
           isVisible: () => visibility.visible,
-          ...(manifest.capabilities.includes("threads") ? { threads } : {}),
+          ...(can("threads") ? { threads } : {}),
           // 宿主页面提供的数据与能力（ctx.host）。
-          ...(manifest.capabilities.includes("host") && hostApi ? { host: hostApi } : {}),
+          ...(can("host") && hostApi ? { host: hostApi } : {}),
           // 顶层浮层与本实例同生命周期：卸载、关闭或重试时随 effects 一起移除。
-          ...(manifest.capabilities.includes("overlay")
+          ...(can("overlay")
             ? { overlay: createOverlayLayer({ document: shell.host.ownerDocument, source: shell.host, cardId: manifest.id, effects }) } : {}),
           // 提醒随本实例撤回：卸载、关闭或重试时由 effects 清掉它发出的提醒和订阅。
-          ...(manifest.capabilities.includes("attention") && attention ? { attention: attention.forCard(manifest.id, effects) } : {}),
+          ...(can("attention") && attention ? { attention: attention.forCard(manifest.id, effects) } : {}),
           // 只有平台负责可见性；业务可以申请展开，不能操作原生 DOM。
           requestOpen: () => adapter?.setOpen(true),
           // 可选：更新平台吸顶标题栏的标题/摘要，便于折叠态或左侧定位提示展示关键状态。
@@ -266,30 +301,23 @@ export function createCardRuntime({
     }
   }
 
-  try { attention = attentionFactory({ document: shell.host.ownerDocument, source: shell.host, locale, onError: (error) => report(error, { phase: "attention" }) }); }
-  catch (error) { report(error, { phase: "attention" }); }
-  if (resolvedHostApiFactory && manifests.some((manifest) => manifest.capabilities.includes("host"))) {
-    try { hostApi = resolvedHostApiFactory({ document: shell.host.ownerDocument }); }
-    catch (error) { report(error, { phase: "host" }); }
-  }
-  if (resolvedThreadsFactory && manifests.some((manifest) => manifest.capabilities.includes("threads"))) {
-    try { threads = resolvedThreadsFactory({ document: shell.host.ownerDocument, onError: (error) => report(error, { phase: "threads" }) }); }
-    catch (error) { report(error, { phase: "threads" }); }
-  }
   const adapter = resolvedAdapterFactory({
     host: shell.host, placement: config.placement, hasCards: false, hasSettings, locale,
     onVisibilityChange: visibilityChanged,
     onError: (error) => report(error, { phase: "adapter" })
   });
+  // 宿主自己的模态遮罩只有适配器认得：外壳的定位条据此让位。
+  shell.setModalProbe?.(() => adapter.isModalOpen?.() === true);
 
   function remove(record, reason) {
     records.delete(record.manifest.id);
     record.unobserveMedia?.();
     const cleanup = record.lifecycle.dispose(reason);
     record.slot.remove();
+    releaseShared(record);
     // 生命周期释放走独立 RPC，不能被刚刚中止的业务 signal 一起取消。
     let release = Promise.resolve();
-    if (record.generation && record.manifest.capabilities.includes("rpc")) {
+    if (record.generation && record.capabilities.has("rpc")) {
       release = rpcClient.scoped(record.manifest.id, record.generation).request("lifecycle.dispose", {}, { timeoutMs: 5000 }).promise.catch((error) => {
         if (error.code !== "BRIDGE_UNAVAILABLE") report(error, { cardId: record.manifest.id, phase: "release" });
       });
@@ -361,8 +389,6 @@ export function createCardRuntime({
     platformController.abort();
     const jobs = [...records.values()].map((record) => remove(record, "unmounted"));
     adapter.dispose();
-    threads?.dispose();
-    attention?.dispose();
     shell.dispose();
     disposal = Promise.allSettled(jobs).then(() => rpcClient.dispose());
     return disposal;
@@ -388,7 +414,8 @@ export function createCardRuntime({
     getConfig: () => config,
     getUiState: () => (disposed ? null : { open: adapter.isOpen?.() === true, settings: shell.settingsState?.() ?? null }),
     getDiagnostics: () => ({ artifactHash, revision: config.revision, scopeId, disposed,
-      adapter: adapter.getDiagnostics(), shell: shell.diagnostics(), rpc: rpcClient.diagnostics(), attention: attention?.diagnostics() ?? null,
+      adapter: adapter.getDiagnostics(), shell: shell.diagnostics(), rpc: rpcClient.diagnostics(), attention: sharedAttention.current?.diagnostics() ?? null,
+      shared: { threads: sharedThreads.users, host: sharedHostApi.users, attention: sharedAttention.users },
       cards: Object.fromEntries([...records].map(([id, record]) => [id, record.lifecycle.diagnostics()])), errors: [...failures] })
   };
 }

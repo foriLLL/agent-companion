@@ -79,7 +79,9 @@ manifest：
 |---|---|
 | `id` | 小写字母开头的字母、数字或连字符，与目录名相同；不能是 `companion` |
 | `title` / `version` | 标题；卡片实现版本（正整数） |
-| `apiVersion` | 卡片需要的平台接口版本，当前为 `1`。比平台新的卡片不加载，`cards list` 会提示先更新 Agent Companion |
+| `apiVersion` | 卡片需要的平台接口版本，当前最高为 `2`（新卡片写 `2`）。比平台新的卡片不加载，`cards list` 会提示先更新 Agent Companion |
+| `optionalCapabilities` | （v2）宿主支持时才授予的页面能力，例如 `threads` 需要宿主能联动侧栏 |
+| `serviceCapabilities` / `optionalServiceCapabilities` | （v2）后台需要的接口：`sessions` / `board` / `planHint` / `quota` / `hostControl` / `mediaIntercept`。必需接口宿主不支持时卡片不出现；可选接口不支持时不出现在 `api` 上 |
 | `description` / `homepage` | 可选：一句话说明（≤200 字）；主页（只接受 `https://`） |
 | `defaultEnabled` / `defaultOrder` | 缺省开关（用户安装的卡片一律按关闭处理）与排序 |
 | `layout` | `height`: `content` \| `viewport`，`minHeight`（非负数），`scroll`: `outer` \| `inner`（`inner` 卡片由平台自动提供「边界停顿 + 二次续滑」外层接力，卡内 `position: fixed` / `popover` 浮层不参与接力）；可选 `collapsible`（布尔，缺省 `false`，设为 `true` 时启用平台吸顶折叠标题条；注意旧版平台会拒绝该字段，使用前请确认面向支持的 Agent Companion 版本） |
@@ -127,7 +129,7 @@ npm 依赖一起打成一个 IIFE；平台注入时用自己的函数接住 `__c
 
 | 字段 | 说明 |
 |---|---|
-| `apiVersion` | 平台接口版本 |
+| `apiVersion` | 平台接口版本（v1 卡片为 1，经兼容工厂拿到下表全部字段；v2 卡片只拿到声明过且宿主支持的接口） |
 | `card` | `id`、`version`、卡片目录 `dir`、本卡专用的数据目录 `dataDir`（`card-data/<id>`，`cards remove --purge` 时删除） |
 | `host` / `logger` | 当前宿主 id 字符串（如 `codex` / `antigravity` / `t3-code`，保持 API v1 兼容）；日志 |
 | `hostInfo` | 当前宿主描述符对象：`{ id, displayName, capabilities, storageSuffix }`，新卡片推荐读取该字段做能力判断 |
@@ -135,9 +137,10 @@ npm 依赖一起打成一个 IIFE；平台注入时用自己的函数接住 `__c
 | `sessions` | 宿主的会话数据源（需宿主支持 `sessions` 能力，任务看板用） |
 | `planHint` | 宿主计划提示写入接口（需宿主支持 `planHint` 能力）：`create(options)` |
 | `quota` | 宿主额度服务工厂（需宿主支持 `quota` 能力）：`create(options)` |
-| `codex` | 仅在 Codex 宿主下保留的 v1 兼容层：代理检测、带代理的子进程环境、全局指令里的计划提示（新卡片请优先使用 `app` / `planHint`） |
+| `board` | （v2）任务看板控制面 TaskBoardController（声明 `board` 时提供） |
+| `codex` | 仅 v1 卡片、仅在 Codex 宿主下保留的兼容层：代理检测、带代理的子进程环境、全局指令里的计划提示（新卡片请优先使用 `app` / `planHint`） |
 | `app` | 当前宿主应用控制（需宿主支持 `proxyLaunch` 能力）：`inspectProxy()`、`restartWithProxy({ proxyPort? })`、`launchEnvironment(proxyPort, env)`（破坏性操作仅正常退出，绝不强杀） |
-| `media.interceptor` | CDP 媒体拦截的端口登记表（播放类卡片用） |
+| `media.interceptor` | CDP 媒体拦截的端口登记表（播放类卡片用；v2 需声明 `mediaIntercept`） |
 
 服务由后台进程从卡片目录直接 import，只能引入自己目录里的文件和 `node:` 内置模块；需要 npm 依赖时自己先打包成
 单个文件（例如 `bun build service.mjs --target=node --format=esm`）。内置卡片还用到仓库 `sdk/` 里的公共库

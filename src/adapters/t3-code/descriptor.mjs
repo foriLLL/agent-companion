@@ -60,6 +60,11 @@ export const t3CodeDescriptor = validateHostDescriptor({
   displayName: "T3 Code",
   capabilities: {
     sessions: true,
+    sessionTrace: true,
+    sessionPlan: true,
+    sessionDiscovery: true,
+    mediaIntercept: true,
+    mediaRpc: true,
     quota: true,
     proxyLaunch: true,
     placement: false,

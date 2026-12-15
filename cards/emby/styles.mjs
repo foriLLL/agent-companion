@@ -20,7 +20,7 @@ export const cardStyles = `
           overflow: hidden;
           border: 0;
           border-radius: 0;
-          color: var(--cc-card-fg, var(--hg-panel-color, var(--color-token-text-primary, #1a1c1f)));
+          color: var(--cc-card-fg, var(--hg-panel-color, var(--cc-card-fg, #1a1c1f)));
           background: transparent;
           box-shadow: none;
           font-family: var(--cc-card-font, var(--hg-font-family, inherit));
@@ -67,8 +67,8 @@ export const cardStyles = `
         }
         .emby-card {
           --emby-accent: var(--cc-card-fg, currentColor);
-          --emby-focus: var(--cc-card-focus, var(--color-token-focus-border, #3a83f7));
-          --emby-ease: var(--cubic-move, cubic-bezier(.65, 0, .35, 1));
+          --emby-focus: var(--cc-card-focus, #3a83f7);
+          --emby-ease: cubic-bezier(.65, 0, .35, 1);
           position: relative;
           padding: 0;
           contain: layout paint;
@@ -172,7 +172,7 @@ export const cardStyles = `
           line-height: 16px;
         }
         .emby-muted {
-          color: var(--hg-header-color, var(--color-token-text-tertiary, rgba(26,28,31,.55)));
+          color: var(--hg-header-color, var(--cc-card-fg-muted, rgba(26,28,31,.55)));
         }
         .emby-empty {
           display: grid;
@@ -182,7 +182,7 @@ export const cardStyles = `
           border: 0;
           border-radius: 12px;
           background: var(--cc-card-hover, rgba(127,127,127,.07));
-          color: var(--hg-header-color, var(--color-token-text-tertiary, rgba(26,28,31,.55)));
+          color: var(--hg-header-color, var(--cc-card-fg-muted, rgba(26,28,31,.55)));
           font-size: 12px;
           text-align: center;
         }
@@ -472,7 +472,7 @@ export const cardStyles = `
         }
         .emby-poster-name { margin-top: 6px; font-size: 12px; font-weight: 500; line-height: 16px; }
         .emby-poster-meta {
-          color: var(--hg-header-color, var(--color-token-text-tertiary, rgba(26,28,31,.55)));
+          color: var(--hg-header-color, var(--cc-card-fg-muted, rgba(26,28,31,.55)));
           font-size: 11px;
           line-height: 15px;
         }
@@ -684,7 +684,7 @@ export const cardStyles = `
           display: block;
           overflow: hidden;
           margin-top: 2px;
-          color: var(--hg-header-color, var(--color-token-text-tertiary, rgba(26,28,31,.55)));
+          color: var(--hg-header-color, var(--cc-card-fg-muted, rgba(26,28,31,.55)));
           font-size: 10px;
           line-height: 15px;
           text-overflow: ellipsis;
@@ -718,7 +718,7 @@ export const cardStyles = `
           min-width: max-content;
           padding: 3px 9px;
           border-radius: 999px;
-          color: var(--hg-header-color, var(--color-token-text-tertiary, rgba(26,28,31,.65)));
+          color: var(--hg-header-color, var(--cc-card-fg-muted, rgba(26,28,31,.65)));
           background: var(--cc-card-hover, rgba(127,127,127,.08));
           font-size: 10px;
           line-height: 18px;
@@ -869,7 +869,7 @@ export const cardStyles = `
         }
         .emby-playback-kicker {
           overflow: hidden;
-          color: var(--hg-header-color, var(--color-token-text-tertiary, rgba(26,28,31,.55)));
+          color: var(--hg-header-color, var(--cc-card-fg-muted, rgba(26,28,31,.55)));
           font-size: 11px;
           line-height: 15px;
           text-overflow: ellipsis;
@@ -898,7 +898,7 @@ export const cardStyles = `
           overflow: hidden;
           padding: 1px 6px;
           border-radius: 5px;
-          color: var(--hg-header-color, var(--color-token-text-tertiary, rgba(26,28,31,.55)));
+          color: var(--hg-header-color, var(--cc-card-fg-muted, rgba(26,28,31,.55)));
           background: var(--cc-card-hover, rgba(127,127,127,.10));
           font-size: 10px;
           font-variant-numeric: tabular-nums;
@@ -913,7 +913,7 @@ export const cardStyles = `
           gap: 2px;
           padding: 2px;
           border-radius: 10px;
-          background: var(--color-background-segmented-form-default, rgba(127,127,127,.10));
+          background: var(--cc-card-input-bg, rgba(127,127,127,.10));
         }
         .emby-playback-episode-nav[hidden] { display: none; }
         .emby-episode-nav-button {
@@ -943,7 +943,7 @@ export const cardStyles = `
         .emby-episode-nav-button:hover:not(:disabled),
         .emby-episode-nav-button:focus-visible {
           outline: none;
-          background: var(--color-background-segmented-form-selected, var(--hg-panel-bg, rgba(255,255,255,.9)));
+          background: var(--cc-card-active, var(--hg-panel-bg, rgba(255,255,255,.9)));
           box-shadow: 0 0 0 .5px rgba(26,28,31,.08), 0 1px 2px rgba(0,0,0,.06);
         }
         .emby-episode-nav-button:disabled {
@@ -992,7 +992,7 @@ export const cardStyles = `
         .emby-playback-row svg:last-child {
           width: 13px;
           height: 13px;
-          color: var(--hg-header-color, var(--color-token-text-tertiary, rgba(26,28,31,.55)));
+          color: var(--hg-header-color, var(--cc-card-fg-muted, rgba(26,28,31,.55)));
           transition: transform 160ms var(--emby-ease);
         }
         .emby-playback-row[aria-expanded="true"] svg:last-child { transform: rotate(90deg); }
@@ -1001,7 +1001,7 @@ export const cardStyles = `
           min-width: 0;
           flex: 1;
           overflow: hidden;
-          color: var(--hg-header-color, var(--color-token-text-tertiary, rgba(26,28,31,.55)));
+          color: var(--hg-header-color, var(--cc-card-fg-muted, rgba(26,28,31,.55)));
           text-align: right;
           text-overflow: ellipsis;
           white-space: nowrap;
@@ -1017,7 +1017,7 @@ export const cardStyles = `
           padding: 4px;
           border-radius: 12px;
           color: var(--hg-panel-color, currentColor);
-          background: var(--hg-panel-bg, var(--color-token-main-surface-primary, #fff));
+          background: var(--hg-panel-bg, var(--cc-card-bg, #fff));
           border: 0;
           box-shadow: 0 0 0 .5px var(--cc-card-border-strong, var(--hg-divider, rgba(127,127,127,.18))), 0 12px 32px rgba(0,0,0,.16), 0 2px 8px rgba(0,0,0,.06);
           animation: emby-menu-in 120ms ease-out;
@@ -1071,13 +1071,13 @@ export const cardStyles = `
         }
         .emby-subtitle-meta {
           flex: 0 0 auto;
-          color: var(--hg-header-color, var(--color-token-text-tertiary, rgba(26,28,31,.55)));
+          color: var(--hg-header-color, var(--cc-card-fg-muted, rgba(26,28,31,.55)));
           font-size: 10px;
         }
         .emby-episode-picker[hidden] { display: none; }
         .emby-episode-picker .emby-section-title { margin-bottom: 6px; }
         .emby-episode-picker-button {
-          color: var(--hg-header-color, var(--color-token-text-tertiary, rgba(26,28,31,.55)));
+          color: var(--hg-header-color, var(--cc-card-fg-muted, rgba(26,28,31,.55)));
           font-size: 11px;
           font-variant-numeric: tabular-nums;
           font-weight: 400;
@@ -1096,7 +1096,7 @@ export const cardStyles = `
           min-height: 24px;
           padding: 2px 9px;
           border-radius: 999px;
-          color: var(--hg-header-color, var(--color-token-text-tertiary, rgba(26,28,31,.55)));
+          color: var(--hg-header-color, var(--cc-card-fg-muted, rgba(26,28,31,.55)));
           background: transparent;
           font: inherit;
           font-size: 11px;
@@ -1148,7 +1148,7 @@ export const cardStyles = `
         .emby-episode-picker-index {
           flex: 0 0 auto;
           min-width: 18px;
-          color: var(--hg-header-color, var(--color-token-text-tertiary, rgba(26,28,31,.55)));
+          color: var(--hg-header-color, var(--cc-card-fg-muted, rgba(26,28,31,.55)));
           font-size: 11px;
           font-variant-numeric: tabular-nums;
         }
@@ -1164,7 +1164,7 @@ export const cardStyles = `
           white-space: nowrap;
         }
         .emby-episode-picker-item[data-played="true"] {
-          color: var(--hg-header-color, var(--color-token-text-tertiary, rgba(26,28,31,.55)));
+          color: var(--hg-header-color, var(--cc-card-fg-muted, rgba(26,28,31,.55)));
         }
         .emby-episode-picker-item:hover,
         .emby-episode-picker-item:focus-visible {
@@ -1179,7 +1179,7 @@ export const cardStyles = `
         .emby-episode-picker-empty {
           grid-column: 1 / -1;
           padding: 8px 0;
-          color: var(--hg-header-color, var(--color-token-text-tertiary, rgba(26,28,31,.55)));
+          color: var(--hg-header-color, var(--cc-card-fg-muted, rgba(26,28,31,.55)));
           font-size: 11px;
         }
         .emby-subtitle-status {

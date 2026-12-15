@@ -208,6 +208,7 @@ export function createAntigravityAdapter({ host, placement = "standalone-button"
     setHostVariable("--hg-card-bg", cardSurface);
     setHostVariable("--cc-card-fg", fg);
     setHostVariable("--cc-card-fg-muted", muted);
+    setHostVariable("--cc-card-fg-secondary", `color-mix(in srgb, ${fg} 65%, transparent)`);
     setHostVariable("--cc-card-border", border);
     setHostVariable("--cc-card-border-strong", borderStrong);
     setHostVariable("--cc-card-input-bg", inputBg);

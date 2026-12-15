@@ -4,7 +4,8 @@ import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
 import { PassThrough } from "node:stream";
 import { codexCliCandidates, normalizeCodexRateLimits, readCodexRateLimits, resolveCodexCli } from "../cards/usage/codex-usage.mjs";
-import { createService, resolveProxyPort } from "../cards/usage/service.mjs";
+import { createService } from "../cards/usage/service.mjs";
+import { createCodexQuotaService, resolveCodexQuotaProxyPort as resolveProxyPort } from "../src/adapters/codex/index.mjs";
 import { barResetText, failedUsageData, remainingColor, remainingTone, resetText, shortResetText, shouldUseCompactGrid, shouldUseRings, usageSections, windowLabel } from "../cards/usage/renderer.mjs";
 import { antigravityGroupLabel, antigravityWindowLabel, antigravityWindowSeconds, createAntigravityHostApi, normalizeAntigravityQuota } from "../src/adapters/antigravity/renderer-quota.mjs";
 
@@ -86,7 +87,7 @@ test("中止信号：读取中中止立即结束子进程；已中止时不启�
   assert.equal(spawned, 0, "已中止时不启动");
 
   const signals = [];
-  const service = createService({
+  const service = createCodexQuotaService({
     resolveCliImpl: () => "/x/codex",
     readImpl: ({ signal }) => { signals.push(signal); return new Promise((_resolve, reject) => signal.addEventListener("abort", () => reject(new Error("aborted")), { once: true })); }
   });
@@ -128,19 +129,19 @@ test("额度整理：主额度在前、窗口从短到长，附带套餐、积�
 });
 
 test("代理跟随运行中的 Codex，其次是设置里开着的启动代理，都没有就不设", async () => {
-  assert.equal(await resolveProxyPort({ inspectCodexProxy: async () => ({ proxyPort: 7891 }), loadConfig: async () => ({ launch: { proxy: { enabled: true, port: 7890 } } }) }), 7891);
-  assert.equal(await resolveProxyPort({ inspectCodexProxy: async () => ({ proxyPort: null }), loadConfig: async () => ({ launch: { proxy: { enabled: true, port: 7890 } } }) }), 7890);
-  assert.equal(await resolveProxyPort({ inspectCodexProxy: async () => { throw new Error("ps"); }, loadConfig: async () => ({ launch: { proxy: { enabled: false, port: 7890 } } }) }), null);
+  assert.equal(await resolveProxyPort({ inspectProxy: async () => ({ proxyPort: 7891 }), loadConfig: async () => ({ launch: { proxy: { enabled: true, port: 7890 } } }) }), 7891);
+  assert.equal(await resolveProxyPort({ inspectProxy: async () => ({ proxyPort: null }), loadConfig: async () => ({ launch: { proxy: { enabled: true, port: 7890 } } }) }), 7890);
+  assert.equal(await resolveProxyPort({ inspectProxy: async () => { throw new Error("ps"); }, loadConfig: async () => ({ launch: { proxy: { enabled: false, port: 7890 } } }) }), null);
 });
 
 test("服务缓存 5 分钟、手动刷新至少隔 1 分钟，并发请求只起一个 app-server", async () => {
   let clock = 1_000_000;
   let reads = 0;
   const envs = [];
-  const service = createService({
-    inspectCodexProxy: async () => ({ proxyPort: null }),
+  const service = createCodexQuotaService({
+    inspectProxy: async () => ({ proxyPort: null }),
     loadConfig: async () => ({ launch: { proxy: { enabled: true, port: 7890 } } }),
-    // 平台经 api.codex.launchEnvironment 提供带代理的子进程环境。
+    // 平台经 api.app.launchEnvironment 提供带代理的子进程环境。
     launchEnvironment: buildCodexLaunchEnvironment,
     resolveCliImpl: () => "/x/codex",
     readImpl: async ({ env }) => { reads += 1; envs.push(env); return SAMPLE; },
@@ -175,8 +176,8 @@ test("服务缓存 5 分钟、手动刷新至少隔 1 分钟，并发请求只�
 test("读取失败时保留上次成功的数据并标记 stale；从没成功过时返回错误", async () => {
   let clock = 0;
   let fail = true;
-  const service = createService({
-    inspectCodexProxy: async () => ({ proxyPort: null }),
+  const service = createCodexQuotaService({
+    inspectProxy: async () => ({ proxyPort: null }),
     resolveCliImpl: () => "/x/codex",
     readImpl: async () => { if (fail) throw new Error("network down"); return SAMPLE; },
     now: () => clock
@@ -197,8 +198,26 @@ test("读取失败时保留上次成功的数据并标记 stale；从没成功�
   assert.match(stale.error, /network down/);
   assert.equal(stale.limits.length, 2);
 
-  const missing = createService({ resolveCliImpl: () => null, inspectCodexProxy: async () => ({}) });
+  const missing = createCodexQuotaService({ resolveCliImpl: () => null, inspectProxy: async () => ({}) });
   assert.equal((await missing.methods.status({}, { signal: new AbortController().signal })).code, "CODEX_CLI_NOT_FOUND");
+});
+
+test("额度卡片只经宿主额度服务读取：没有 api.quota 时返回不可用，绝不回退到别的宿主的 CLI", async () => {
+  const signal = new AbortController().signal;
+  const unavailable = createService({});
+  assert.deepEqual(await unavailable.methods.status({}, { signal }),
+    { ok: false, code: "QUOTA_UNAVAILABLE", error: "当前宿主没有可从后台读取的额度来源", limits: [] });
+  await assert.rejects(unavailable.methods.status([], { signal }), TypeError);
+  const received = [];
+  const delegated = createService({
+    quota: { create: (options) => { received.push(options); return { methods: { status: async () => ({ ok: true }) } }; } },
+    app: { inspectProxy: async () => ({ proxyPort: 7895 }), launchEnvironment: () => ({}) },
+    config: { load: async () => null },
+    readImpl: async () => SAMPLE
+  });
+  assert.deepEqual(await delegated.methods.status({}, { signal }), { ok: true });
+  assert.equal((await received[0].inspectProxy()).proxyPort, 7895);
+  assert.equal(typeof received[0].readImpl, "function");
 });
 
 test("界面连续读取失败时一直标记 stale，旧额度条不会看起来像是最新的", () => {

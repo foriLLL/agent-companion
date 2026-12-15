@@ -85,7 +85,7 @@ export function createCardShell({ document: doc = document, hostId = "agent-comp
     }
     .slot-head:has(.slot-action:not([hidden])) .slot-bar { padding-right:4px; }
     .slot[data-collapsed="true"] .slot-bar { padding-top:10px;padding-bottom:10px;padding-right:var(--cc-card-pad-x,16px); }
-    .slot-bar:focus-visible { outline:2px solid var(--cc-card-focus,var(--color-token-focus-border,#3a83f7));outline-offset:-2px; }
+    .slot-bar:focus-visible { outline:2px solid var(--cc-card-focus, #3a83f7);outline-offset:-2px; }
     .slot-action {
       flex:none;display:grid;place-items:center;width:22px;height:22px;padding:0;
       margin:3px calc(var(--cc-card-pad-x,16px) - 4px) 0 0;border:0;border-radius:6px;
@@ -94,7 +94,7 @@ export function createCardShell({ document: doc = document, hostId = "agent-comp
     }
     .slot-action[hidden], .slot[data-collapsed="true"] .slot-action { display:none; }
     .slot-action:hover:not(:disabled) { background:var(--cc-card-hover,color-mix(in srgb,currentColor 6%,transparent));color:var(--cc-card-fg,currentColor); }
-    .slot-action:focus-visible { outline:2px solid var(--cc-card-focus,var(--color-token-focus-border,#3a83f7));outline-offset:1px; }
+    .slot-action:focus-visible { outline:2px solid var(--cc-card-focus, #3a83f7);outline-offset:1px; }
     .slot-action:disabled { opacity:.5;cursor:default; }
     .slot-action svg { display:block;width:13px;height:13px;fill:none;stroke:currentColor;stroke-width:1.4;stroke-linecap:round;stroke-linejoin:round; }
     .slot-action[data-busy] svg { animation:slot-spin .75s linear infinite; }
@@ -148,12 +148,12 @@ export function createCardShell({ document: doc = document, hostId = "agent-comp
     .platform-bar p { margin:0 auto 0 0;font-size:12px;color:var(--cc-card-fg-muted,currentColor); }
     .settings-entry { position:relative;display:flex;align-items:center;justify-content:center;gap:4px;height:26px;padding:0 6px 0 8px;
       border:0;border-radius:8px;cursor:pointer;background:transparent;font:inherit;font-size:11.5px;line-height:1;white-space:nowrap;
-      color:var(--cc-card-fg-muted,var(--hg-header-color,var(--color-token-text-tertiary,color-mix(in srgb,currentColor 50%,transparent))));
+      color:var(--cc-card-fg-muted,var(--hg-header-color,var(--cc-card-fg-muted, color-mix(in srgb,currentColor 50%,transparent))));
       transition:background-color .14s,color .14s; }
     .settings-entry:hover, .settings-entry[aria-expanded="true"] {
-      background:var(--cc-card-hover,var(--color-token-list-hover-background,color-mix(in srgb,currentColor 7%,transparent)));
-      color:var(--cc-card-fg,var(--color-token-text-primary,currentColor)); }
-    .settings-entry:focus-visible { outline:2px solid var(--cc-card-focus,var(--color-token-focus-border,#3a83f7));outline-offset:2px; }
+      background:var(--cc-card-hover, color-mix(in srgb,currentColor 7%,transparent));
+      color:var(--cc-card-fg, currentColor); }
+    .settings-entry:focus-visible { outline:2px solid var(--cc-card-focus, #3a83f7);outline-offset:2px; }
     .settings-entry[data-update]::after { content:"";position:absolute;top:4px;right:3px;width:6px;height:6px;border-radius:50%;
       background:#e5484d;box-shadow:0 0 0 1.5px var(--cc-card-bg,Canvas); }
     .settings-entry svg { flex:none;width:15px;height:15px;fill:none;stroke:currentColor;stroke-width:1.15;stroke-linecap:round; }
@@ -281,11 +281,14 @@ export function createCardShell({ document: doc = document, hostId = "agent-comp
       });
   };
 
+  // 宿主模态判断由运行时在适配器就绪后接入（setModalProbe），外壳本身不认识任何宿主的遮罩。
+  let modalProbe = () => false;
   const nav = createCardNav({
     document: doc,
     host,
     stack,
     locale,
+    isModalOpen: () => modalProbe(),
     getItems: () => orderedVisibleSlots().map((entry) => ({
       id: entry.id,
       title: entry.headerTitle,
@@ -673,6 +676,10 @@ export function createCardShell({ document: doc = document, hostId = "agent-comp
       nav.scheduleSync();
     },
     syncNav: () => nav.sync(),
+    setModalProbe(probe) {
+      modalProbe = typeof probe === "function" ? probe : () => false;
+      nav.scheduleSync();
+    },
     isSettingsOpen: () => Boolean(settings && !settings.element.hidden),
     // 页面整体重新注入（例如卸载插件后卡片目录变化）时，新外框接着打开设置并显示原来的提示。
     settingsState: () => (settings && !settings.element.hidden ? { open: true, notice: settings.notice?.() ?? "" } : null),

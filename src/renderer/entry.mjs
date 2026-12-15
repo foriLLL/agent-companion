@@ -1,3 +1,5 @@
+import { requireRendererHost } from "../adapters/renderer.mjs";
+import { cleanupLegacyGlobals } from "./legacy-globals.mjs";
 import { createCardRuntime } from "./runtime/card-runtime.mjs";
 
 const BRIDGE_KEY = "__AGENT_COMPANION__";
@@ -26,26 +28,14 @@ function defineCard(id, hash, module) {
   return { status: accepted ? "defined" : "registered", id };
 }
 
-function cleanupLegacy() {
-  try { globalThis.__CODEX_HG__?.unmount?.(); } catch {}
-  delete globalThis.__CODEX_HG__;
-  for (const id of ["codex-hg-root", "codex-hg-rail"]) document.getElementById(id)?.remove();
-  // 改名前（Codex Companion）注入的 runtime：自动更新只重启 agent、不重启 Codex，页面里可能还留着它。
-  try { globalThis.__CODEX_COMPANION_RENDERER__?.cancelPending?.(); } catch {}
-  try { globalThis.__CODEX_COMPANION__?.unmount?.(); } catch {}
-  delete globalThis.__CODEX_COMPANION_RENDERER__;
-  delete globalThis.__CODEX_COMPANION__;
-  for (const id of ["codex-companion-root", "codex-companion-rail"]) document.getElementById(id)?.remove();
-}
-
-function bootstrap({ action = "mount", config = {}, host = "codex", artifactHash, version, manifests = [] } = {}) {
+function bootstrap({ action = "mount", config = {}, host, artifactHash, version, manifests = [] } = {}) {
   const previous = globalThis[BRIDGE_KEY];
   if (action === "unmount") {
     pending?.();
     pending = null;
     previous?.unmount?.();
     delete globalThis[BRIDGE_KEY];
-    cleanupLegacy();
+    cleanupLegacyGlobals();
     return { status: "unmounted", version };
   }
   if (!document.body) {
@@ -55,7 +45,7 @@ function bootstrap({ action = "mount", config = {}, host = "codex", artifactHash
     pending = () => document.removeEventListener("DOMContentLoaded", ready);
     return { status: "scheduled", version };
   }
-  cleanupLegacy();
+  cleanupLegacyGlobals();
   if (previous?.artifactHash === artifactHash && previous?.runtime?.isMounted()) {
     void previous.runtime.applyConfig(config);
     // 本轮随整页注入登记（register）的卡片也交给正在运行的运行时：它还没有的就地挂载，
@@ -81,8 +71,9 @@ function bootstrap({ action = "mount", config = {}, host = "codex", artifactHash
   const renderers = Object.fromEntries([...cards].map(([id, { module }]) => [id, module]));
   const rendererHashes = Object.fromEntries([...cards].map(([id, { hash }]) => [id, hash]));
   let rebuildingForLocale = false;
+  // 入口是渲染端唯一认识宿主注册表的地方：按注入时给出的宿主 id 取适配器交给运行时（未知宿主抛 UNKNOWN_HOST）。
   const runtime = createCardRuntime({
-    manifests, renderers, rendererHashes, config, artifactHash, host, restoreUi,
+    manifests, renderers, rendererHashes, config, artifactHash, host: requireRendererHost(host), restoreUi,
     onLocaleChange(nextConfig) {
       if (rebuildingForLocale || globalThis[BRIDGE_KEY]?.runtime !== runtime) return;
       rebuildingForLocale = true;

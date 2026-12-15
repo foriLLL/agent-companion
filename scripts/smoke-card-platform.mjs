@@ -48,7 +48,7 @@ const injectionConfig = {
 };
 const injection = {
   hash: artifact.hash, config: injectionConfig, cards: artifact.manifests.map(manifest => manifest.id),
-  mount: buildInjectionSource("mount", { config: injectionConfig, artifact }),
+  mount: buildInjectionSource("mount", { host: "codex", config: injectionConfig, artifact }),
   define: cardDefineSource(artifact.renderers.get("usage")), usageHash: artifact.renderers.get("usage").hash
 };
 const server = createServer(async (req, res) => {

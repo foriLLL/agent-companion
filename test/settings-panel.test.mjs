@@ -6,6 +6,9 @@ import { createCardRuntime } from "../src/renderer/runtime/card-runtime.mjs";
 import { createRpcClient } from "../src/renderer/platform/rpc-client.mjs";
 import { PLAN_HINT_BODY, PLAN_TOOL_SNIPPET } from "../src/codex-plan-hint-text.mjs";
 import { settings as tasksSettings } from "../cards/tasks/settings.mjs";
+import { requireRendererHost } from "../src/adapters/renderer.mjs";
+import { antigravityDescriptor } from "../src/adapters/antigravity/descriptor.mjs";
+import { codexDescriptor } from "../src/adapters/codex/descriptor.mjs";
 
 // 只实现面板用到的 DOM；布局、原生输入行为与 Shadow DOM 另由 Chromium 冒烟验证。
 class Element extends EventTarget {
@@ -95,7 +98,8 @@ function fixture(handler, { updates, ...options } = {}) {
     if (method === "companion.agent.status") return { available: false };
     throw Error(`unexpected ${method}`);
   };
-  const panel = createSettingsPanel({ document, call, onClose: () => { closed++; }, cardSettings: TASK_SETTINGS, ...options });
+  // 运行时总会把页面所在宿主的描述符交给设置面板；缺省按 Codex 页面测试。
+  const panel = createSettingsPanel({ document, call, onClose: () => { closed++; }, cardSettings: TASK_SETTINGS, host: codexDescriptor, ...options });
   document.body.append(panel.element);
   return { document, panel, calls, updateCalls, get closed() { return closed; } };
 }
@@ -544,7 +548,7 @@ test("重启必须面板内确认，取消不调用，确认期间禁用，失�
   byText(root, "确认重启").click();
   byText(root, "确认重启").click();
   assert.equal(f.calls.length, 3);
-  assert.deepEqual(f.calls.at(-1), { method: "companion.codex.restart", params: { reason: "settings" } });
+  assert.deepEqual(f.calls.at(-1), { method: "companion.host.restart", params: { reason: "settings" } });
   assert.equal(byText(root, "确认重启").disabled, true);
   gate.reject(Object.assign(Error("timeout"), { code: "RPC_TIMEOUT" }));
   await turn();
@@ -559,7 +563,7 @@ test("重启被拒与接受分别显示结果，不把 accepted:false 当成功"
   for (const accepted of [false, true]) {
     const f = fixture(method => {
       if (method === "companion.settings.get") return { config: initialConfig(), catalog };
-      if (method === "companion.agent.status") return { available: true, version: "1.2.3", codex: { attached: true, port: 51234, proxyPort: 7890 }, nativeHelper: "ok", lastEvent: null };
+      if (method === "companion.agent.status") return { available: true, version: "1.2.3", hostStatus: { id: "codex", attached: true, port: 51234, proxyPort: 7890, lastEvent: null }, nativeHelper: "ok" };
       return { accepted, reason: "busy" };
     });
     await f.panel.open();
@@ -576,7 +580,7 @@ test("重启被拒与接受分别显示结果，不把 accepted:false 当成功"
 test("Linux（reopen: menu）隐藏自动加载与原生助手，重启只提示从应用菜单重开", async () => {
   const f = fixture(method => {
     if (method === "companion.settings.get") return { config: initialConfig(), catalog };
-    if (method === "companion.agent.status") return { available: true, version: "1.2.3", codex: { attached: true, port: 51234 }, nativeHelper: "missing", lastEvent: null, reopen: "menu" };
+    if (method === "companion.agent.status") return { available: true, version: "1.2.3", hostStatus: { id: "codex", attached: true, port: 51234, lastEvent: null }, nativeHelper: "missing", reopen: "menu" };
     throw new Error(`不应调用 ${method}`);
   });
   await f.panel.open();
@@ -626,7 +630,7 @@ test("runtime 的平台 RPC 独立于业务卡片，总开关关闭仍保留外�
   const backend = { getItem: () => null, setItem() {} };
   const manifest = { ...catalog[0], layout: { minHeight: 0 }, state: { scope: "target", version: 1 }, lifecycle: { start: "immediate", hidden: "retain" }, capabilities: ["rpc"] };
   let disposed = 0, settingsAvailable;
-  const runtime = createCardRuntime({
+  const runtime = createCardRuntime({ host: requireRendererHost("codex"),
     manifests: [manifest], renderers: { alpha: { mount: () => ({ dispose() { disposed++; } }) } },
     config: initialConfig(), shellFactory: () => shell, rpcClient: client, localStorage: backend, sessionStorage: backend,
     adapterFactory: ({ host, hasSettings }) => {
@@ -823,7 +827,7 @@ test("runtime 把 rpc-client 的连接状态交给设置页", async () => {
   let options;
   shell.configureSettings = received => { options = received; return configure(received); };
   const backend = { getItem: () => null, setItem() {} };
-  const runtime = createCardRuntime({
+  const runtime = createCardRuntime({ host: requireRendererHost("codex"),
     manifests: [], renderers: {}, config: initialConfig(), shellFactory: () => shell, rpcClient: client,
     localStorage: backend, sessionStorage: backend,
     adapterFactory: ({ host }) => {
@@ -1115,7 +1119,7 @@ test("卡片首次打开存档时复制改名前 codex-companion.card.* 下的�
   const manifest = { ...catalog[0], layout: { minHeight: 0 }, state: { scope: "target", version: 1 },
     lifecycle: { start: "immediate", hidden: "retain" }, capabilities: ["storage"] };
   let read;
-  const runtime = createCardRuntime({
+  const runtime = createCardRuntime({ host: requireRendererHost("codex"),
     manifests: [manifest], renderers: { alpha: { mount: ctx => { read = ctx.storage.namespace().read(null); return {}; } } },
     config: initialConfig(), shellFactory: () => shell, rpcClient: client, localStorage: backend, sessionStorage: backend,
     adapterFactory: ({ host }) => {
@@ -1131,9 +1135,10 @@ test("卡片首次打开存档时复制改名前 codex-companion.card.* 下的�
 });
 
 test("Antigravity 宿主：隐藏只作用于 Codex 的设置，状态显示 Antigravity 连接", async () => {
-  const agent = { available: true, version: "0.4.0", nativeHelper: "ok", codex: { attached: false }, antigravity: { attached: true, port: 9339, proxyPort: 7890, lastEvent: { event: "reopened", at: 1795421974560 } } };
+  const antigravityStatus = { id: "antigravity", displayName: "Antigravity", attached: true, port: 9339, proxyPort: 7890, lastEvent: { event: "reopened", at: 1795421974560 } };
+  const agent = { available: true, version: "0.4.0", nativeHelper: "ok", hosts: { antigravity: antigravityStatus }, hostStatus: antigravityStatus };
   const withTasks = [...catalog, { id: "tasks", title: "任务看板", defaultEnabled: true, defaultOrder: 5 }];
-  const f = fixture(method => method === "companion.settings.get" ? { config: initialConfig(), catalog: withTasks, host: "antigravity" } : agent, { platform: "MacIntel" });
+  const f = fixture(method => method === "companion.settings.get" ? { config: initialConfig(), catalog: withTasks, host: "antigravity", hostInfo: antigravityDescriptor } : agent, { platform: "MacIntel" });
   await f.panel.open();
   const root = f.panel.element;
   const fieldset = (title) => descendants(root).find(item => item.tagName === "legend" && item.textContent === title)?.parentNode;
@@ -1190,7 +1195,7 @@ test("runtime：启用时还没送到的卡片不占位，defineCard 送到后�
   const base = { layout: { minHeight: 0 }, state: { scope: "target", version: 1 }, lifecycle: { start: "immediate", hidden: "retain" }, capabilities: [] };
   const manifests = [{ ...catalog[0], ...base }, { ...catalog[1], ...base }];
   const mounted = [];
-  const runtime = createCardRuntime({
+  const runtime = createCardRuntime({ host: requireRendererHost("codex"),
     manifests, renderers: { alpha: { mount: () => { mounted.push("alpha"); return {}; } } }, rendererHashes: { alpha: "a1" },
     config: { ...initialConfig(), cards: { alpha: { enabled: true, settings: {} }, beta: { enabled: true, settings: {} } } },
     shellFactory: () => shell, rpcClient: client, localStorage: backend, sessionStorage: backend,
@@ -1330,7 +1335,7 @@ test("页面整体重建（换注入产物）：新运行时接着打开抽屉�
     const sent = [];
     const client = createRpcClient({ binding: () => raw => { sent.push(JSON.parse(raw)); } });
     const shell = createCardShell({ document });
-    const runtime = createCardRuntime({
+    const runtime = createCardRuntime({ host: requireRendererHost("codex"),
       manifests: [], config: initialConfig(), shellFactory: () => shell, rpcClient: client, localStorage: backend, sessionStorage: backend, restoreUi,
       adapterFactory: ({ host }) => {
         document.body.append(host);

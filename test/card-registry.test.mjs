@@ -196,10 +196,15 @@ test("仓库内置卡片可被发现且能力符合冻结枚举", async () => {
   assert.deepEqual(discovered.cards.map((card) => card.manifest.defaultOrder), [0, 2, 5, 20, 40]);
   assert.deepEqual(discovered.cards.find((card) => card.manifest.id === "proxy").manifest.capabilities, ["rpc"]);
   assert.deepEqual(discovered.cards.find((card) => card.manifest.id === "usage").manifest.capabilities, ["rpc", "host"]);
-  assert.deepEqual(discovered.cards.find((card) => card.manifest.id === "tasks").manifest.capabilities, ["rpc", "threads", "overlay", "attention"]);
+  const tasks = discovered.cards.find((card) => card.manifest.id === "tasks").manifest;
+  assert.deepEqual(tasks.capabilities, ["rpc", "overlay", "attention"]);
+  assert.deepEqual(tasks.optionalCapabilities, ["threads"]);
+  assert.deepEqual(tasks.optionalServiceCapabilities, ["planHint"]);
   assert.deepEqual(discovered.cards.find((card) => card.manifest.id === "emby").manifest.capabilities, ["rpc", "storage"]);
   assert.deepEqual(discovered.cards.find((card) => card.manifest.id === "hongguo").manifest.capabilities, ["rpc", "storage"]);
   for (const card of discovered.cards) {
+    // 内置卡片全部声明 Card API v2：后台只拿到声明过的接口。
+    assert.equal(card.manifest.apiVersion, 2);
     // 代理与额度轮询在收起时暂停，其余卡片保留媒体或存档。
     assert.equal(card.manifest.lifecycle.hidden, ["proxy", "usage"].includes(card.manifest.id) ? "suspend" : "retain");
     // 任务看板一启动就要给侧栏会话上色，不等面板首次打开。

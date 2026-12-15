@@ -50,6 +50,11 @@ export const codexDescriptor = validateHostDescriptor({
   displayName: "Codex",
   capabilities: {
     sessions: true,
+    sessionTrace: true,
+    sessionPlan: true,
+    sessionDiscovery: true,
+    mediaIntercept: true,
+    mediaRpc: true,
     quota: true,
     proxyLaunch: true,
     placement: true,

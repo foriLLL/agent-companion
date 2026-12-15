@@ -18,7 +18,7 @@ export const cardStyles = `
           overflow: hidden;
           border: 0;
           border-radius: 0;
-          color: var(--cc-card-fg, var(--hg-panel-color, var(--color-token-text-primary, #1a1c1f)));
+          color: var(--cc-card-fg, var(--hg-panel-color, var(--cc-card-fg, #1a1c1f)));
           background: transparent;
           box-shadow: none;
           font-family: var(--cc-card-font, var(--hg-font-family, inherit));
@@ -95,7 +95,7 @@ export const cardStyles = `
         }
         .hg-icon-button:focus-visible, .hg-button:focus-visible, .hg-result:focus-visible,
         .hg-feature:focus-visible, .hg-episode:focus-visible {
-          box-shadow: inset 0 0 0 2px var(--cc-card-focus, var(--color-token-focus-border, #3a83f7));
+          box-shadow: inset 0 0 0 2px var(--cc-card-focus, #3a83f7);
         }
         .hg-icon-button:hover, .hg-icon-button:focus-visible { color: var(--cc-card-fg, currentColor); }
         .hg-scroll {
@@ -130,7 +130,7 @@ export const cardStyles = `
           transition: border-color 140ms ease, box-shadow 140ms ease;
         }
         .hg-search-input:focus {
-          border-color: var(--cc-card-focus, var(--color-token-focus-border, #3a83f7));
+          border-color: var(--cc-card-focus, #3a83f7);
           box-shadow: 0 0 0 2px color-mix(in srgb, var(--cc-card-focus, #3a83f7) 20%, transparent);
         }
         .hg-button {
@@ -153,7 +153,7 @@ export const cardStyles = `
           opacity: .86;
         }
         .hg-button.primary:focus-visible {
-          outline: 2px solid var(--cc-card-focus, var(--color-token-focus-border, #3a83f7));
+          outline: 2px solid var(--cc-card-focus, #3a83f7);
           outline-offset: 2px;
           box-shadow: none;
         }

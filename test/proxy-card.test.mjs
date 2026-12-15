@@ -92,10 +92,10 @@ const rpcContext = { cardId: "proxy", generation: 1, targetId: "t", executionCon
 const proxyConfig = { enabled: true, cards: { proxy: { enabled: true, settings: {} } }, launch: { proxy: { enabled: true, port: 7890 } } };
 
 test("代理卡通过平台 RPC 路由：Codex 会话没有平台控制时按进程参数检测、不能重启", async () => {
-  const service = new AgentCompanionService({
+  const service = new AgentCompanionService({ host: "codex",
     modules: BUILTIN_SERVICES,
     configStore: { loadV2: async () => proxyConfig },
-    inspectCodexProxy: async () => ({ running: false, proxyPort: null })
+    inspectProxy: async () => ({ running: false, proxyPort: null })
   });
   try {
     assert.deepEqual(await service.handleRpc("proxy.status", {}, rpcContext),
@@ -116,7 +116,7 @@ test("代理卡在 Antigravity 会话里用平台给的检测与重启（api.app
   const service = new AgentCompanionService({
     modules: BUILTIN_SERVICES, host: "antigravity", platform,
     configStore: { loadV2: async () => current },
-    inspectCodexProxy: async () => { throw new Error("不应检测 Codex"); }
+    inspectProxy: async () => { throw new Error("不应检测 Codex"); }
   });
   try {
     assert.deepEqual(await service.handleRpc("proxy.status", {}, rpcContext),

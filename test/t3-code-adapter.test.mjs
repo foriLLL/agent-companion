@@ -38,6 +38,7 @@ import { createCardApi, createHostApi } from "../src/platform/services/card-api.
 import { createCardRuntime } from "../src/renderer/runtime/card-runtime.mjs";
 import { createCardShell } from "../src/renderer/shell/card-shell.mjs";
 import { createRpcClient } from "../src/renderer/platform/rpc-client.mjs";
+import { requireRendererHost } from "../src/adapters/renderer.mjs";
 
 const turn = () => new Promise((resolve) => setImmediate(resolve));
 
@@ -545,7 +546,7 @@ test("CLI t3code [--restart] 参数解析与 openT3Code 温和重启流程", asy
   assert.equal(winSpawns[0].options?.env?.ELECTRON_RUN_AS_NODE, undefined);
 });
 
-test("createCardRuntime({ host: 't3-code' }) 按能力矩阵挂载 5 张内置卡", async () => {
+test("createCardRuntime({ host: t3-code 渲染端宿主 }) 按能力矩阵挂载 5 张内置卡", async () => {
   class FakeEl extends EventTarget {
     constructor(tag, doc) {
       super();
@@ -655,7 +656,7 @@ test("createCardRuntime({ host: 't3-code' }) 按能力矩阵挂载 5 张内置�
   }]));
   const backend = { getItem: () => null, setItem() {} };
   const runtime = createCardRuntime({
-    host: "t3-code",
+    host: requireRendererHost("t3-code"),
     manifests: CARD_MANIFESTS,
     renderers,
     config: {

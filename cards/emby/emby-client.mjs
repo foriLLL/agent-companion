@@ -60,7 +60,7 @@ export function embyAuthorizationHeader(deviceId) {
   const escape = (value) => String(value).replaceAll("\\", "\\\\").replaceAll('"', '\\"');
   return [
     `MediaBrowser Client="${escape(EMBY_CLIENT_NAME)}"`,
-    'Device="Codex Desktop"',
+    `Device="${escape(EMBY_CLIENT_NAME)}"`,
     `DeviceId="${escape(deviceId)}"`,
     `Version="${EMBY_CLIENT_VERSION}"`
   ].join(", ");

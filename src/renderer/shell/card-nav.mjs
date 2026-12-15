@@ -13,7 +13,8 @@ const MIN_LEFT_GUTTER_PX = 24;
 const READING_LINE_OFFSET_PX = 48;
 const PIN_SETTLE_IDLE_MS = 160;
 const PIN_SETTLE_MAX_MS = 1200;
-const MODAL_SELECTOR = '.codex-dialog-overlay, [aria-modal="true"], [role="alertdialog"], dialog[open], [data-radix-dialog-overlay], [data-base-ui-backdrop]';
+// 通用模态语义（ARIA、原生 dialog 与常见组件库遮罩）；宿主自己的模态遮罩由适配器的 isModalOpen() 判断。
+const MODAL_SELECTOR = '[aria-modal="true"], [role="alertdialog"], dialog[open], [data-radix-dialog-overlay], [data-base-ui-backdrop]';
 
 const STYLE = `
   :host {
@@ -144,6 +145,7 @@ export function createCardNav({
   stack,
   getItems,
   isSuppressed = () => false,
+  isModalOpen = () => false,
   onJump = () => {},
   locale = "zh-CN"
 } = {}) {
@@ -352,6 +354,7 @@ export function createCardNav({
 
   const hasHostModal = () => {
     if (host?.dataset?.modalYielded === "true" || host?.dataset?.modalScrim === "true") return true;
+    try { if (isModalOpen()) return true; } catch {}
     const candidates = doc.querySelectorAll?.(MODAL_SELECTOR);
     if (candidates) {
       for (const el of candidates) {

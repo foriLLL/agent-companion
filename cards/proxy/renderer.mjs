@@ -52,7 +52,7 @@ export function mount({ root, rpc, effects, signal, locale = "zh-CN" }) {
     .text-button{flex:none;height:24px;padding:0 9px;border:1px solid var(--cc-card-border-strong,color-mix(in srgb,currentColor 15%,transparent));border-radius:7px;font-size:11.5px;font-weight:500;white-space:nowrap;
       background:transparent;color:inherit}
     .text-button:hover:not(:disabled){background:var(--hover)}
-    .text-button.primary{border-color:transparent;background:var(--cc-card-fg,var(--color-token-text-primary,CanvasText));color:var(--cc-card-bg,var(--color-token-main-surface-primary,Canvas))}
+    .text-button.primary{border-color:transparent;background:var(--cc-card-fg, CanvasText);color:var(--cc-card-bg, Canvas)}
     .text-button.primary:hover:not(:disabled){opacity:.86}
     .ico{width:14px;height:14px;flex:none;fill:none;stroke:currentColor;stroke-width:1.85;stroke-linecap:round;stroke-linejoin:round}
     .confirm{display:grid;gap:7px;padding:9px 11px 10px 13px;border-top:1px solid var(--cc-card-border,color-mix(in srgb,currentColor 9%,transparent));

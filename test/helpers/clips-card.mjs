@@ -37,5 +37,5 @@ export function createServiceWithClips({ clipsService = {}, embyService, hongguo
     })
   };
   const engines = { ...(embyService ? { embyService } : {}), ...(hongguoService ? { hongguoService } : {}) };
-  return new AgentCompanionService({ ...options, manifests, modules: { ...BUILTIN_SERVICES, clips }, dependencies: { ...engines, ...dependencies } });
+  return new AgentCompanionService({ host: "codex", ...options, manifests, modules: { ...BUILTIN_SERVICES, clips }, dependencies: { ...engines, ...dependencies } });
 }

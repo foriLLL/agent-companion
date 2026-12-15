@@ -97,7 +97,7 @@ try {
   };
   const root = "document.getElementById('agent-companion-root-shell').shadowRoot";
   const app = `${root}.querySelector('#agent-companion-root').shadowRoot`;
-  await read(buildInjectionSource("mount", { placement: "standalone-button", cards: { emby: true } }));
+  await read(buildInjectionSource("mount", { host: "codex", config: { placement: "standalone-button", cards: { emby: true } } }));
   await waitFor("window.__AGENT_COMPANION__.card('emby').getState().view === 'home'");
   await read(`${root}.querySelector('button').click()`);
   const mapped = { ...mapEmbyItem(item, client), positionTicks: 900_000_000 };

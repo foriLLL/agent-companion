@@ -85,6 +85,7 @@ export function createT3CodeAdapter({
       shadow: `0 0 0 1px ${border}`,
       variables: {
         "--cc-card-border-strong": `color-mix(in srgb, ${fg} ${dark ? "16%" : "15%"}, transparent)`,
+        "--cc-card-fg-secondary": `color-mix(in srgb, ${fg} 65%, transparent)`,
         "--cc-card-input-bg": `color-mix(in srgb, ${fg} ${dark ? "4.5%" : "3.5%"}, transparent)`,
         "--cc-card-row-radius": "8px",
         "--cc-card-hover": hover,

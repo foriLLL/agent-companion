@@ -7,5 +7,7 @@
   "layout": { "height": "viewport", "minHeight": 320, "scroll": "inner", "collapsible": true },
   "lifecycle": { "hidden": "retain", "start": "first-visible" },
   "state": { "scope": "target", "version": 1 },
-  "capabilities": ["rpc", "storage"]
+  "capabilities": ["rpc", "storage"],
+  "apiVersion": 2,
+  "serviceCapabilities": ["mediaIntercept"]
 }

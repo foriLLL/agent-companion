@@ -5,6 +5,7 @@ import { createSettingsPanel } from "/src/renderer/shell/settings-panel.mjs";
 import { createRpcClient } from "/src/renderer/platform/rpc-client.mjs";
 import { CARD_MANIFESTS } from "/src/card-registry.mjs";
 import { settings as tasksSettings } from "/cards/tasks/settings.mjs";
+import { requireRendererHost } from "/src/adapters/renderer.mjs";
 
 const assert = (condition, message) => { if (!condition) throw new Error(message); };
 const equal = (actual, expected, message) => assert(JSON.stringify(actual) === JSON.stringify(expected), `${message}: ${JSON.stringify(actual)} != ${JSON.stringify(expected)}`);
@@ -103,7 +104,7 @@ function fixture({ manifests = CARD_MANIFESTS, config, renderers, nativeAdapter 
     };
     return adapter;
   };
-  const runtime = createCardRuntime({
+  const runtime = createCardRuntime({ host: requireRendererHost("codex"),
     manifests, renderers: renderers ?? Object.fromEntries(manifests.map(manifest => [manifest.id, { mount }])),
     config: config ?? { enabled: true, cards: Object.fromEntries(manifests.map(manifest => [manifest.id, { enabled: true, settings: {} }])) },
     shellFactory: () => { shell = createCardShell(); return shell; },
@@ -552,7 +553,7 @@ export async function settingsLayout() {
     if (method === "companion.settings.get") return { config, catalog: [{ id: "long-title", title: "LongUnbrokenCardTitle".repeat(5), defaultEnabled: true, defaultOrder: 0 }, { id: "tasks", title: "任务看板", defaultEnabled: true, defaultOrder: 5 }, ...(installed ? [plugin] : [])] };
     if (method === "companion.agent.status") return { available: false };
     if (method === "companion.update.status") return structuredClone(UPDATE_STATUS);
-    if (method === "companion.codex.restart") return { accepted: true };
+    if (method === "companion.host.restart") return { accepted: true };
     if (method === "companion.cards.remove") { installed = false; return { id: params.id, restoresBuiltin: false }; }
     const tasksPatch = params.patch.cards?.tasks ?? {};
     const tasks = { ...config.cards.tasks, ...tasksPatch, settings: { ...config.cards.tasks.settings, ...tasksPatch.settings } };
@@ -802,7 +803,7 @@ export async function scrollCollapseAndNav() {
       return { api: { ctx } };
     }
   }]));
-  const runtime = createCardRuntime({
+  const runtime = createCardRuntime({ host: requireRendererHost("codex"),
     manifests,
     renderers,
     config: { enabled: true, order: manifests.map((m) => m.id), cards: cardConfig(manifests.map((m) => m.id)) },
@@ -935,7 +936,7 @@ export async function scrollCollapseAndNav() {
     codexWrap.innerHTML = threadMarkup;
     document.body.append(codexWrap);
     let codexShell;
-    const codexRuntime = createCardRuntime({
+    const codexRuntime = createCardRuntime({ host: requireRendererHost("codex"),
       manifests,
       renderers,
       config: { enabled: true, placement: "standalone-button", order: manifests.map((m) => m.id), cards: cardConfig(manifests.map((m) => m.id)) },

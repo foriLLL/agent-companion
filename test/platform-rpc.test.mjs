@@ -25,7 +25,7 @@ const AGENT = {
 
 function createService(t, { embyService, ...options } = {}) {
   const service = new AgentCompanionService({
-    configStore: { loadV2: async () => CONFIG }, modules: {}, ...options,
+    host: "codex", configStore: { loadV2: async () => CONFIG }, modules: {}, ...options,
     ...(embyService ? { dependencies: { embyService } } : {})
   });
   t.after(() => service.dispose());
@@ -265,7 +265,7 @@ test("companion 卡片 id 在 manifest 校验与注入注册路径均被拒绝",
     modules: { companion: { createService: () => assert.fail("保留 id 不得初始化卡片服务") } }
   };
   assert.throws(() => new ServiceRegistry(options), /companion.*保留/);
-  assert.throws(() => new AgentCompanionService({ ...options, configStore: {} }), /companion.*保留/);
+  assert.throws(() => new AgentCompanionService({ ...options, host: "codex", configStore: {} }), /companion.*保留/);
 });
 
 test("平台 generation 升级取消旧请求并拒绝旧写入，原有卡片 RPC 与别名不受影响", async t => {

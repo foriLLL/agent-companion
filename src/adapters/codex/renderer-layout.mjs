@@ -416,6 +416,7 @@ export function createCodexAdapter({ host, placement = "standalone-button", onVi
     setHostVariable("--cc-card-surface", bg);
     setHostVariable("--cc-card-fg", fg);
     setHostVariable("--cc-card-fg-muted", muted);
+    setHostVariable("--cc-card-fg-secondary", token("--color-token-text-secondary") || `color-mix(in srgb, ${fg} 65%, transparent)`);
     setHostVariable("--cc-card-border", border);
     setHostVariable("--cc-card-border-strong", borderStrong);
     setHostVariable("--cc-card-input-bg", inputBg);
@@ -1535,6 +1536,8 @@ export function createCodexAdapter({ host, placement = "standalone-button", onVi
     },
     setOpen(value) { setCompanionOpen(Boolean(value)); },
     isOpen: () => !disposed && Boolean(lastVisibility?.visible),
+    // Codex 模态弹窗（侧聊关闭确认等）的遮罩：卡片区定位条据此让位。
+    isModalOpen: () => !disposed && Boolean(document.querySelector(".codex-dialog-overlay")),
     isPlaced: () => !disposed && (hasCards || hasSettings) && host.isConnected && placementMode !== "hidden",
     getDiagnostics: () => ({ placement, mode: placementMode, visible: !disposed && Boolean(lastVisibility?.visible), hasCards, hasSettings, disposed, fallbackActive, inlineEntryFallback, summaryUnsupported, moveFallbacks,
       nativeLayout: Boolean(nativeLayout), layoutSource: nativeLayoutSource ?? "builtin", displayMode, drawerSurface: ownedRail.dataset.surface ?? "none", dockShift,

@@ -53,14 +53,13 @@ export function cardDefineSource(renderer, { mode = "define" } = {}) {
 }
 
 // 注入身份只由构建产物决定。配置更新走 runtime.applyConfig，不重建业务实例。
-// options：{ config, host, artifact }；旧调用方可直接把配置作为 options 传入。
+// options：{ config, host, artifact }；旧调用方可直接把配置作为 options 传入。挂载时页面按 host 选宿主适配器。
 export function buildInjectionSource(action = "mount", options = {}) {
   if (!["mount", "unmount"].includes(action)) throw new TypeError(`不支持的注入动作：${action}`);
-  const host = options.host ?? "codex";
   const artifact = options.artifact ?? PLATFORM_ARTIFACT;
   const config = options.config ?? options;
   const value = {
-    action, config, ...(host === "codex" ? {} : { host }), artifactHash: artifact.hash, version: INJECTION_VERSION,
+    action, config, ...(typeof options.host === "string" ? { host: options.host } : {}), artifactHash: artifact.hash, version: INJECTION_VERSION,
     ...(action === "mount" ? { manifests: artifact.manifests } : {})
   };
   const cards = action === "mount" ? enabledRenderers(artifact, config).map((renderer) => `;${cardDefineSource(renderer, { mode: "register" })}\n`).join("") : "";

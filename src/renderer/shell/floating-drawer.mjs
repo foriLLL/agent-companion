@@ -4,11 +4,11 @@
  * 职责：
  * - 自有 Shadow DOM 悬浮入口按钮（无原生标题栏锚点时始终可用），支持可选原生锚点回调（resolveAnchor）；
  * - 固定右侧毛玻璃背板 + 抽屉容器（rail），绑定 ⌥⌘J / Ctrl+Alt+J 开关快捷键；
- * - 从 documentElement 的 CSS 变量同步明暗主题与设计令牌；
+ * - 明暗由 documentElement 的 class / data-theme / color-scheme 判断，设计令牌由适配器的 readTheme 提供；
  * - 完整实现 CardRuntime 约定的适配器契约：setOpen / isOpen / setPlacement / setHasCards / isPlaced / getDiagnostics / dispose。
  */
 
-const ICON = '<svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.15" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">'
+const DEFAULT_ICON = '<svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.15" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">'
   + '<rect x="2.25" y="2.25" width="4.75" height="4.75" rx="1.4"/><rect x="2.25" y="9" width="4.75" height="4.75" rx="1.4"/><rect x="9" y="9" width="4.75" height="4.75" rx="1.4"/>'
   + '<path d="M11.4 1.9c.2 1.55.8 2.15 2.35 2.35-1.55.2-2.15.8-2.35 2.35-.2-1.55-.8-2.15-2.35-2.35 1.55-.2 2.15-.8 2.35-2.35Z"/></svg>';
 
@@ -26,14 +26,18 @@ export function createFloatingDrawerAdapter({
   railId = "agent-companion-rail",
   entryId = "agent-companion-entry",
   resolveAnchor = null,
-  readTheme = null
+  // 主题令牌全部由宿主适配器提供（readTheme 返回 bg / fg / muted / border / focus …）；缺省时只用中性的明暗兜底色。
+  readTheme = null,
+  icon = DEFAULT_ICON,
+  // 开关快捷键：缺省 ⌥⌘J / Ctrl+Alt+J；宿主与原生快捷键冲突时由适配器换掉。
+  shortcut = { code: "KeyJ", label: { mac: "⌥⌘J", other: "Ctrl+Alt+J" } }
 } = {}) {
   if (!host?.shadowRoot) throw new TypeError("Floating drawer adapter requires a host with an open ShadowRoot");
   const document = host.ownerDocument;
   const window = document.defaultView;
   const isMac = /mac|darwin/i.test(String(window?.navigator?.userAgentData?.platform ?? window?.navigator?.platform ?? ""));
-  const toggleHint = isMac ? "⌥⌘J" : "Ctrl+Alt+J";
-  const isToggleShortcut = (event) => event.code === "KeyJ" && event.altKey && !event.shiftKey
+  const toggleHint = isMac ? shortcut.label.mac : shortcut.label.other;
+  const isToggleShortcut = (event) => event.code === shortcut.code && event.altKey && !event.shiftKey
     && (isMac ? (event.metaKey && !event.ctrlKey) : (event.ctrlKey && !event.metaKey));
   const reportError = (error) => { try { onError?.(error); } catch {} };
 
@@ -87,7 +91,7 @@ export function createFloatingDrawerAdapter({
     button{all:unset;box-sizing:border-box;width:34px;height:34px;border-radius:10px;display:grid;place-items:center;cursor:pointer;
       background:var(--hg-panel-bg,#fff);color:var(--hg-panel-color,#1f1f1f);box-shadow:var(--hg-panel-shadow,0 0 0 1px rgba(17,24,39,.1))}
     button:hover{filter:brightness(.96)} button[aria-expanded=true]{outline:2px solid color-mix(in srgb,currentColor 30%,transparent)}
-  </style><button type="button" aria-label="Agent Companion" title="Agent Companion  ${toggleHint}" aria-expanded="false">${ICON}</button>`;
+  </style><button type="button" aria-label="Agent Companion" title="Agent Companion  ${toggleHint}" aria-expanded="false">${icon}</button>`;
   const floatingButton = floatingRoot.querySelector("button");
   document.documentElement.append(floating);
 
@@ -109,11 +113,11 @@ export function createFloatingDrawerAdapter({
         ? false
         : Boolean(window.matchMedia?.("(prefers-color-scheme: dark)").matches);
     const custom = typeof readTheme === "function" ? (readTheme({ document, window, dark, token }) ?? {}) : {};
-    const bg = custom.bg || token("--card") || token("--popover") || token("--background") || (dark ? "#1e1f22" : "#fff");
-    const fg = custom.fg || token("--card-foreground") || token("--foreground") || (dark ? "#e8e8ea" : "#1f1f1f");
-    const muted = custom.muted || token("--muted-foreground") || (dark ? "#9aa0a6" : "#656c76");
-    const border = custom.border || token("--border") || (dark ? "rgba(255,255,255,.12)" : "rgba(17,24,39,.09)");
-    const focus = custom.focus || token("--ring") || "#3a83f7";
+    const bg = custom.bg || (dark ? "#1e1f22" : "#fff");
+    const fg = custom.fg || (dark ? "#e8e8ea" : "#1f1f1f");
+    const muted = custom.muted || (dark ? "#9aa0a6" : "#656c76");
+    const border = custom.border || (dark ? "rgba(255,255,255,.12)" : "rgba(17,24,39,.09)");
+    const focus = custom.focus || "#3a83f7";
     const font = custom.font || window.getComputedStyle(document.body)?.fontFamily || "system-ui, -apple-system, sans-serif";
     const radius = custom.radius || "14px";
     const shadow = custom.shadow || `0 0 0 1px ${border}`;

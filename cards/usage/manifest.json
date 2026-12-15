@@ -24,5 +24,10 @@
   ],
   "requires": [
     "quota"
+  ],
+  "apiVersion": 2,
+  "optionalServiceCapabilities": [
+    "quota",
+    "hostControl"
   ]
 }

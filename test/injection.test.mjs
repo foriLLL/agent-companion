@@ -66,7 +66,7 @@ test("重复注入的 DOMContentLoaded 等待只保留最新配置，卸载可�
   assert.equal(listeners.size, 0);
 });
 
-test("非 Codex 宿主把 host 带给页面入口，Codex 保持原样", () => {
+test("每个宿主都把 host 原样带给页面入口，没有宿主特判", () => {
   const run = (options) => {
     let received;
     const suffix = buildInjectionSource("mount", options).slice(RENDERER_SOURCE.length);
@@ -74,6 +74,6 @@ test("非 Codex 宿主把 host 带给页面入口，Codex 保持原样", () => {
     return received;
   };
   assert.equal(run({ config: {} }).host, undefined);
-  assert.equal(run({ config: {}, host: "codex" }).host, undefined);
+  assert.equal(run({ config: {}, host: "codex" }).host, "codex");
   assert.equal(run({ config: {}, host: "antigravity" }).host, "antigravity");
 });

@@ -73,6 +73,9 @@ function catalogCard(card) {
     ...(manifest.apiVersion ? { apiVersion: manifest.apiVersion } : {}),
     ...(manifest.description ? { description: manifest.description } : {}),
     ...(manifest.homepage ? { homepage: manifest.homepage } : {}),
+    ...(manifest.optionalCapabilities ? { optionalCapabilities: [...manifest.optionalCapabilities] } : {}),
+    ...(manifest.serviceCapabilities ? { serviceCapabilities: [...manifest.serviceCapabilities] } : {}),
+    ...(manifest.optionalServiceCapabilities ? { optionalServiceCapabilities: [...manifest.optionalServiceCapabilities] } : {}),
     entries: {
       renderer: card.entries.renderer,
       service: card.entries.service

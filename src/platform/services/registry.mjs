@@ -120,6 +120,28 @@ export class ServiceRegistry {
     return scope.cleaning;
   }
 
+  // 全部 RPC 入口（卡片方法、别名、生命周期释放）共用的授权：服务关闭、命名空间与路由所属卡片不符一律拒绝。
+  // 带卡片命名空间的调用只能走本卡的全名方法；不带命名空间的别名只留给旧版页面，也只能落到它实际指向的那张卡。
+  authorize(method, route, context) {
+    if (this.closed) throw rpcError("RPC_UNAVAILABLE", "卡片服务已关闭");
+    if (context.cardId !== undefined && (context.cardId !== route.entry.id || !method.startsWith(`${route.entry.id}.`))) {
+      throw rpcError("RPC_INVALID_REQUEST", "RPC 方法与卡片命名空间不匹配");
+    }
+  }
+
+  // 业务调用另外要求卡片仍处于启用状态；清理类方法（释放资源）不受开关限制。
+  async assertEnabled(route, signal) {
+    if (route.cleanup) return;
+    const config = await this.loadConfig?.();
+    if (signal.aborted) throw signal.reason;
+    const setting = config?.cards?.[route.entry.id];
+    const enabled = typeof setting === "boolean" ? setting : setting?.enabled ?? route.entry.defaultEnabled;
+    if (config?.enabled === false || enabled === false) {
+      await this.disposeCard(route.entry.id);
+      throw rpcError("CARD_DISABLED", "卡片已关闭");
+    }
+  }
+
   async handleRpc(method, params = {}, context = {}) {
     const route = this.routes.get(method);
     if (!route) {
@@ -128,8 +150,7 @@ export class ServiceRegistry {
       }
       throw rpcError("RPC_METHOD_NOT_FOUND", "未知 RPC 方法");
     }
-    if (this.closed) throw rpcError("RPC_UNAVAILABLE", "卡片服务已关闭");
-    if (context.cardId !== undefined && !method.startsWith(`${context.cardId}.`)) throw rpcError("RPC_INVALID_REQUEST", "RPC 方法与卡片命名空间不匹配");
+    this.authorize(method, route, context);
     const scope = this.scopeFor(route.entry, context);
     if (route.operation === "lifecycle.dispose") {
       this.retire(scope);
@@ -140,16 +161,7 @@ export class ServiceRegistry {
     const signal = route.cleanup ? (context.signal ?? new AbortController().signal)
       : context.signal ? AbortSignal.any([scope.controller.signal, context.signal]) : scope.controller.signal;
     if (signal.aborted) throw signal.reason;
-    if (!route.cleanup) {
-      const config = await this.loadConfig?.();
-      if (signal.aborted) throw signal.reason;
-      const setting = config?.cards?.[route.entry.id];
-      const enabled = typeof setting === "boolean" ? setting : setting?.enabled ?? route.entry.defaultEnabled;
-      if (config?.enabled === false || enabled === false) {
-        await this.disposeCard(route.entry.id);
-        throw rpcError("CARD_DISABLED", "卡片已关闭");
-      }
-    }
+    await this.assertEnabled(route, signal);
     try {
       const result = await route.handler(params, { ...context, cardId: route.entry.id, targetId: scope.targetKey, signal });
       if (signal.aborted) throw signal.reason;
@@ -167,11 +179,13 @@ export class ServiceRegistry {
     if (failure) throw failure.reason;
   }
 
-  async applyConfig(config) {
+  // ids 给出时只把配置交给这些卡片的服务（刚登记的服务补一次）；缺省交给全部服务。
+  async applyConfig(config, { ids = null } = {}) {
     const disabled = [...this.scopes.values()].filter(scope => config.enabled === false || config.cards?.[scope.entry.id]?.enabled === false || config.cards?.[scope.entry.id] === false);
     await this.cleanScopes(disabled);
-    // 需要跟着配置做本机动作的卡片服务（如任务看板维护 Codex 指令文件）；一张卡失败不影响其它卡。
+    // 需要跟着配置做本机动作的卡片服务（如任务看板维护宿主指令文件）；一张卡失败不影响其它卡。
     for (const entry of this.services.values()) {
+      if (ids && !ids.has(entry.id)) continue;
       if (typeof entry.service.applyConfig !== "function") continue;
       try { await entry.service.applyConfig(config); }
       catch (error) { this.logger.warn?.(`[agent-companion] 卡片 ${entry.id} 应用配置失败：${error?.code ?? error?.message ?? error}`); }

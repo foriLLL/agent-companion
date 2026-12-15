@@ -120,17 +120,18 @@ test("用户卡片的后台服务只在启用后才加载；内置卡片随启�
   const catalog = new CardCatalog({ roots: [{ dir: builtin, source: "builtin" }, { dir: user, source: "user" }], logger: quiet });
   await catalog.load();
   let config = { enabled: true, cards: {} };
-  const service = new AgentCompanionService({ cards: catalog, configStore: { loadV2: async () => config }, logger: quiet });
+  const service = new AgentCompanionService({ host: "codex", cards: catalog, configStore: { loadV2: async () => config }, logger: quiet });
   t.after(() => service.dispose());
   await service.syncCards(config);
   const context = card => ({ cardId: card, generation: 1, targetId: "t", executionContextId: 1 });
   const who = await service.handleRpc("alpha.who", {}, context("alpha"));
   assert.equal(who.id, "alpha");
-  assert.equal(who.api, CARD_API_VERSION);
+  assert.equal(who.api, 1, "没有声明 apiVersion 的卡片经 v1 兼容工厂拿到旧版接口");
+  assert.equal(CARD_API_VERSION, 2);
   assert.match(who.dataDir, /card-data[\\/]alpha$/);
   assert.equal(globalThis.__cardLoads, undefined, "关闭的插件不 import");
-  await assert.rejects(service.handleRpc("plugin.ping", {}, context("plugin")), { code: "RPC_METHOD_NOT_FOUND" });
-  assert.equal(globalThis.__cardLoads, undefined);
+  await assert.rejects(service.handleRpc("plugin.ping", {}, context("plugin")), { code: "CARD_DISABLED" });
+  assert.equal(globalThis.__cardLoads, undefined, "关闭的插件被调用时也不 import");
   assert.deepEqual(service.catalog.map(card => [card.id, card.source, card.defaultEnabled]), [["alpha", "builtin", true], ["plugin", "user", false]]);
   config = { enabled: true, cards: { plugin: { enabled: true, settings: {} } } };
   assert.equal(await service.handleRpc("plugin.ping", {}, context("plugin")), "pong", "启用后第一次调用时加载");
@@ -158,7 +159,7 @@ test("卡片服务换代码时撤下与按需加载并发：迟到的撤下不�
   let imports = 0;
   catalog.importService = async id => { if (++imports === 1) await gate; return importService(id); };
   const config = { enabled: true, cards: { plugin: { enabled: true, settings: {} } } };
-  const service = new AgentCompanionService({ cards: catalog, configStore: { loadV2: async () => config }, logger: quiet });
+  const service = new AgentCompanionService({ host: "codex", cards: catalog, configStore: { loadV2: async () => config }, logger: quiet });
   t.after(() => service.dispose());
   const context = { cardId: "plugin", generation: 1, targetId: "t", executionContextId: 1 };
   const first = service.syncCards(config);
@@ -189,7 +190,7 @@ test("加载中的服务被连续换代码两次：撤下与加载不互等，�
     subscribe: () => () => {}
   };
   const config = { version: 2, revision: 1, enabled: true, cards: { xcard: { enabled: true } } };
-  const service = new AgentCompanionService({ cards, configStore: { loadV2: async () => config }, logger: quiet });
+  const service = new AgentCompanionService({ host: "codex", cards, configStore: { loadV2: async () => config }, logger: quiet });
   t.after(() => service.dispose());
   const tick = () => new Promise(resolve => setTimeout(resolve, 10));
   const first = service.syncCards(config);
@@ -414,7 +415,7 @@ test("设置页卸载插件：列出来源；卸载删除目录、可选删除�
   const catalog = new CardCatalog({ roots: [{ dir: builtin, source: "builtin" }, { dir: user, source: "user" }], logger: quiet });
   await catalog.load();
   const configStore = memoryConfig({ plugin: { enabled: true, settings: { keep: 1 } }, beta: { enabled: true, settings: {} } });
-  const service = new AgentCompanionService({ cards: catalog, configStore, dataRoot, logger: quiet });
+  const service = new AgentCompanionService({ host: "codex", cards: catalog, configStore, dataRoot, logger: quiet });
   t.after(() => service.dispose());
   await service.syncCards(configStore.config);
   const platform = { cardId: "companion" };
@@ -478,7 +479,7 @@ test("卸载后关开关遇到配置冲突会重读重试；没有开着的卡�
     }
     return patch(value, options);
   };
-  const service = new AgentCompanionService({ cards: catalog, configStore, dataRoot: join(root, "data"), logger: quiet });
+  const service = new AgentCompanionService({ host: "codex", cards: catalog, configStore, dataRoot: join(root, "data"), logger: quiet });
   t.after(() => service.dispose());
   await service.handleRpc("companion.cards.remove", { id: "plugin" }, { cardId: "companion" });
   assert.equal(configStore.config.cards.plugin.enabled, false);

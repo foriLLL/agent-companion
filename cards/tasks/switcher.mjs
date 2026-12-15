@@ -173,9 +173,9 @@ const PANEL_STYLE = `
   .backdrop[hidden]{display:none}
   .panel{position:fixed;left:50%;top:46%;width:min(468px,calc(100vw - 48px));max-height:min(560px,calc(100vh - 96px));
     display:flex;flex-direction:column;padding:0;border-radius:min(var(--cc-card-radius,var(--hg-panel-radius,16px)),16px);overflow:hidden;transform:translate(-50%,-50%);
-    color:var(--cc-card-fg,var(--color-token-text-primary,CanvasText));
-    background:var(--cc-card-bg,var(--color-token-dropdown-background,Canvas));
-    box-shadow:0 0 0 .5px var(--cc-card-border,var(--color-token-border-heavy,color-mix(in srgb,currentColor 14%,transparent))),0 18px 50px rgba(0,0,0,.22),0 3px 10px rgba(0,0,0,.08);
+    color:var(--cc-card-fg, CanvasText);
+    background:var(--cc-card-bg, Canvas);
+    box-shadow:0 0 0 .5px var(--cc-card-border,var(--cc-card-border-strong, color-mix(in srgb,currentColor 14%,transparent))),0 18px 50px rgba(0,0,0,.22),0 3px 10px rgba(0,0,0,.08);
     font-family:var(--cc-card-font,var(--hg-font-family,-apple-system,BlinkMacSystemFont,"PingFang SC","Segoe UI",sans-serif));font-size:13px;line-height:1.4;
     letter-spacing:-.006em;-webkit-font-smoothing:antialiased;-webkit-app-region:no-drag;animation:pop .16s var(--ease) both}
   .panel *,.flash{box-sizing:border-box}
@@ -203,16 +203,16 @@ const PANEL_STYLE = `
   .item .progress{margin-top:6px}
   .key{align-self:center;min-width:20px;height:20px;padding:0 5px;border-radius:5.5px;font:500 10.5px/20px ui-monospace,SFMono-Regular,Menlo,monospace;
     text-align:center;color:var(--muted);box-shadow:inset 0 0 0 1px var(--line)}
-  .item[aria-selected=true] .key{background:var(--cc-card-fg,var(--color-token-text-primary,CanvasText));
-    color:var(--cc-card-bg,var(--color-token-dropdown-background,Canvas));box-shadow:none}
+  .item[aria-selected=true] .key{background:var(--cc-card-fg, CanvasText);
+    color:var(--cc-card-bg, Canvas);box-shadow:none}
   footer{display:flex;flex-wrap:wrap;justify-content:center;column-gap:14px;row-gap:2px;padding:7px 10px;border-top:1px solid var(--line);
     background:color-mix(in srgb,currentColor 2.8%,transparent);font-size:11.5px;color:var(--muted);white-space:nowrap}
   footer .notice{color:var(--text);white-space:normal;text-align:center}
-  kbd{font:inherit;font-weight:600;color:var(--cc-card-fg,var(--color-token-text-primary,CanvasText))}
+  kbd{font:inherit;font-weight:600;color:var(--cc-card-fg, CanvasText)}
   .flash{position:fixed;left:50%;top:18%;max-width:calc(100vw - 48px);display:inline-flex;align-items:center;gap:7px;padding:7px 14px;border-radius:999px;transform:translateX(-50%);
-    color:var(--cc-card-fg,var(--color-token-text-primary,CanvasText));
-    background:var(--cc-card-bg,var(--color-token-dropdown-background,Canvas));
-    box-shadow:0 0 0 .5px var(--cc-card-border,var(--color-token-border-heavy,color-mix(in srgb,currentColor 14%,transparent))),0 12px 32px rgba(0,0,0,.18),0 2px 8px rgba(0,0,0,.06);
+    color:var(--cc-card-fg, CanvasText);
+    background:var(--cc-card-bg, Canvas);
+    box-shadow:0 0 0 .5px var(--cc-card-border,var(--cc-card-border-strong, color-mix(in srgb,currentColor 14%,transparent))),0 12px 32px rgba(0,0,0,.18),0 2px 8px rgba(0,0,0,.06);
     font:500 12.5px/1.4 var(--cc-card-font,var(--hg-font-family,-apple-system,BlinkMacSystemFont,"PingFang SC","Segoe UI",sans-serif));pointer-events:none;animation:drop .18s var(--ease,cubic-bezier(.22,1,.36,1)) both}
   .flash::before{content:"";width:6px;height:6px;border-radius:50%;flex:none;background:var(--muted,color-mix(in srgb,currentColor 45%,transparent))}
   .flash[hidden]{display:none}
