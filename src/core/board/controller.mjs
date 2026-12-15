@@ -155,10 +155,14 @@ export function createTaskBoardController({
       watchedIds = records.map((record) => record.threadId);
       hub.setSessionIds(watchedIds);
     }
-    // 读快照之前记下会话指纹：之后的任何变化都能被 watch 按这个基线发现。
+    // watch 的会话基线：v1 数据源在读快照之前记下指纹；支持 readMany 的数据源复用读取前取得的文件身份
+    // （与读到的内容一一对应，不必再 stat 一遍）。之后的任何变化都能被 watch 按这个基线发现。
     const ids = watchedIds;
-    const sessionsStamp = captureSessions && !archived ? await Promise.resolve().then(() => source.fingerprint(ids)).catch(() => undefined) : undefined;
+    const batched = typeof source.readMany === "function";
+    const captureStamp = (options) => Promise.resolve().then(() => source.fingerprint(ids, options)).catch(() => undefined);
+    let sessionsStamp = captureSessions && !archived && !batched ? await captureStamp() : undefined;
     const results = await readSnapshots(records, signal);
+    if (captureSessions && !archived && batched) sessionsStamp = await captureStamp({ reuse: true });
     signal?.throwIfAborted();
     const { kept, duplicates } = dedupeByCanonical(records.map((record, index) => ({ ...record, index })), results.map((result) => result.canonical));
     let tasks = kept.map(({ index, ...record }) => projectTask(record, results[index].snapshot));

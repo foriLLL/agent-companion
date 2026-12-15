@@ -4,7 +4,7 @@ import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join } from "node:path";
 import { isSafeSessionId } from "../../core/host-contract.mjs";
 import { querySqlite } from "../../sqlite.mjs";
-import { createStatCache, fileIdentity, watchFiles } from "../shared/sessions/file-watch.mjs";
+import { createStatCache, fileIdentity, walIdentity, watchFiles } from "../shared/sessions/file-watch.mjs";
 import { STALLED_AFTER_MS, endsWithQuestion, firstLine } from "../shared/sessions/text.mjs";
 
 export { querySqlite };
@@ -453,7 +453,7 @@ export class T3CodeSessions {
     localEnvironmentIds = [],
     statCache = createStatCache({ ttlMs: 0, now }),
     watchImpl,
-    sweepMs
+    watchTiers
   } = {}) {
     // 只给了库路径时，本机环境 id 等旁路文件也在库所在目录（不回落到真实用户目录）。
     this.dataDir = dataDir ?? (dbPath ? dirname(dbPath) : defaultT3CodeDataDir({ env, home }));
@@ -462,7 +462,8 @@ export class T3CodeSessions {
     this.now = now;
     this.query = query;
     this.statCache = statCache;
-    this.watchOptions = { ...(watchImpl ? { watchImpl } : {}), ...(sweepMs ? { sweepMs } : {}) };
+    // watchTiers：分级轮询参数（tickMs / hotMs / warmMs / coldRate …），只供测试与基准调整。
+    this.watchOptions = { ...(watchImpl ? { watchImpl } : {}), ...watchTiers };
     this.configuredEnvironments = new Set(localEnvironmentIds.filter((value) => typeof value === "string" && value));
     this.environment = { identity: null, ids: new Set(this.configuredEnvironments), primary: null };
     this.cache = { stamp: null, threads: new Map(), projects: new Map(), projectsByRoot: new Map() };
@@ -479,9 +480,14 @@ export class T3CodeSessions {
     return isSafeSessionId(id);
   }
 
-  async dbStamp() {
-    const identity = async (path) => { try { return fileIdentity(await this.statCache.stat(path)); } catch { return "x"; } };
-    this.stampInflight ??= Promise.all([identity(this.dbPath), identity(`${this.dbPath}-wal`)])
+  async dbStamp({ reuse = false } = {}) {
+    const identity = async (path, format = fileIdentity) => {
+      const known = reuse ? this.statCache.peek(path) : undefined;
+      if (known !== undefined) return format(known);
+      try { return format(await this.statCache.stat(path)); } catch { return "x"; }
+    };
+    if (reuse) return `${await identity(this.dbPath)}|${await identity(`${this.dbPath}-wal`, walIdentity)}`;
+    this.stampInflight ??= Promise.all([identity(this.dbPath), identity(`${this.dbPath}-wal`, walIdentity)])
       .then(([db, wal]) => `${db}|${wal}`)
       .finally(() => { this.stampInflight = null; });
     return this.stampInflight;
@@ -1079,8 +1085,8 @@ export class T3CodeSessions {
     return this.fingerprint([id]);
   }
 
-  async fingerprint(rawIds = []) {
-    const dbStamp = await this.dbStamp();
+  async fingerprint(rawIds = [], { reuse = false } = {}) {
+    const dbStamp = await this.dbStamp({ reuse });
     if (dbStamp.startsWith("-|")) return dbStamp;
     const refs = await Promise.all((Array.isArray(rawIds) ? rawIds : []).map((id) => this.resolveRef(id)));
     const validIds = [...new Set(refs.filter((ref) => ref && !ref.remote).map((ref) => ref.threadId))].sort();
@@ -1214,8 +1220,12 @@ export class T3CodeSessions {
    */
   subscribe(_ids, onDirty) {
     let disposed = false;
+    const hot = new Set([this.dbPath, `${this.dbPath}-wal`]);
     const watcher = watchFiles({
-      paths: [this.dbPath, `${this.dbPath}-wal`, this.environmentPath], statCache: this.statCache, ...this.watchOptions,
+      paths: [...hot, this.environmentPath], statCache: this.statCache,
+      // 库与 WAL 高频检查（T3 一直开着库写 WAL，macOS 上收不到写入事件）；本机环境 id 低速兜底。
+      classify: (path) => (hot.has(path) ? "hot" : "cold"),
+      ...this.watchOptions,
       onDirty: () => { if (!disposed) onDirty({ ids: null }); }
     });
     return { update() {}, dispose() { disposed = true; watcher.dispose(); } };

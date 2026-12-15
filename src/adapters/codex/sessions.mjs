@@ -5,7 +5,7 @@ import { promisify } from "node:util";
 import zlib from "node:zlib";
 import { querySqlite } from "../../sqlite.mjs";
 import { applyPlanEvents, createPlanState, currentPlan, parsePlanEvents, planFromMessage } from "../../codex-plan.mjs";
-import { createStatCache, fileIdentity, watchFiles } from "../shared/sessions/file-watch.mjs";
+import { createStatCache, fileIdentity, walIdentity, watchFiles } from "../shared/sessions/file-watch.mjs";
 import { STALLED_AFTER_MS, endsWithQuestion, firstLine } from "../shared/sessions/text.mjs";
 
 // 旧调用方（src/codex-sessions.mjs 兼容入口、测试）仍从这里取这几个共享辅助。
@@ -522,11 +522,12 @@ const anchorOf = (previous, consumed) => {
 };
 
 export class CodexSessions {
-  constructor({ codexHome = defaultCodexHome(), now = Date.now, statCache = createStatCache({ ttlMs: 0, now }), watchImpl, sweepMs } = {}) {
+  constructor({ codexHome = defaultCodexHome(), now = Date.now, statCache = createStatCache({ ttlMs: 0, now }), watchImpl, watchTiers } = {}) {
     this.codexHome = codexHome;
     this.now = now;
     this.statCache = statCache;
-    this.watchOptions = { ...(watchImpl ? { watchImpl } : {}), ...(sweepMs ? { sweepMs } : {}) };
+    // watchTiers：分级轮询参数（tickMs / hotMs / warmMs / coldRate …），只供测试与基准调整。
+    this.watchOptions = { ...(watchImpl ? { watchImpl } : {}), ...watchTiers };
     this.paths = new Map();
     this.misses = new Map();
     this.indexPath = join(codexHome, "session_index.jsonl");
@@ -586,7 +587,7 @@ export class CodexSessions {
   }
 
   async loadBindings() {
-    const [db, wal, json] = await Promise.all(this.statePaths.map(async (path) => fileIdentity(await this.statCache.stat(path))));
+    const [db, wal, json] = await Promise.all(this.statePaths.map(async (path, index) => (index === 1 ? walIdentity : fileIdentity)(await this.statCache.stat(path))));
     const stamp = [db, wal, json].join("|");
     if (stamp === this.state.stamp) return this.state;
     if (db !== "-") {
@@ -680,12 +681,23 @@ export class CodexSessions {
   }
 
   async locate(rawId) {
-    const id = await this.canonicalId(rawId);
+    return (await this.#locateInfo(await this.canonicalId(rawId))).path;
+  }
+
+  // 规范 id → `{ path, info }`：缓存的路径只 stat 一次，这次的身份同时用于读取与指纹。
+  async #locateInfo(id) {
     const cached = this.paths.get(id);
     if (cached) {
-      if (await this.statCache.stat(cached).catch(() => null)) return cached;
+      const info = await this.statCache.stat(cached).catch(() => null);
+      if (info) return { path: cached, info };
       this.paths.delete(id);
     }
+    const path = await this.#search(id);
+    const info = path ? await this.statCache.stat(path).catch(() => null) : null;
+    return info ? { path, info } : { path: null, info: null };
+  }
+
+  async #search(id) {
     if ((this.misses.get(id) ?? 0) > this.now()) return null;
     const sessions = join(this.codexHome, "sessions");
     const created = threadCreatedAt(id);
@@ -827,11 +839,8 @@ export class CodexSessions {
     return state;
   }
 
-  async #resolve(id) {
-    const path = await this.locate(id);
-    if (!path) return { path: null, info: null };
-    const info = await this.statCache.stat(path).catch(() => null);
-    return { path: info ? path : null, info };
+  async #resolve(id, canonical = null) {
+    return this.#locateInfo(canonical ?? await this.canonicalId(id));
   }
 
   /**
@@ -839,7 +848,10 @@ export class CodexSessions {
    * turnAt 为最后一个回合事件的时间，用来判断用户是否已经看过这次结果。文件身份不变时零读取。
    */
   async status(id) {
-    const { path, info } = await this.#resolve(id);
+    return this.#statusAt(id, await this.#resolve(id));
+  }
+
+  async #statusAt(id, { path, info }) {
     if (!path) return { status: (await this.isArchived(id)) ? "archived" : "missing", updatedAt: null, turnAt: null, activity: null, summary: null };
     const entry = await this.#summary(path, info);
     const last = finishLifecycle(entry.lifecycle, { inTurn: entry.partial });
@@ -852,7 +864,10 @@ export class CodexSessions {
 
   /** 会话当前的计划（Codex 自带 update_plan 的最新快照，带每步起止时间）；没有或已过期时为 null。 */
   async plan(id) {
-    const { path, info } = await this.#resolve(id);
+    return this.#planAt(await this.#resolve(id));
+  }
+
+  async #planAt({ path, info }) {
     if (!path) return null;
     const entry = await this.#summary(path, info, { plan: true });
     return currentPlan(entry.plan);
@@ -916,14 +931,17 @@ export class CodexSessions {
    * 条目为 `{ canonical, aliases, status, plan, projectId, title }`，单个会话读不到时为 `{ error }`（不影响其它会话）。
    */
   async readMany(ids, { includePlan = true, signal } = {}) {
-    const [titles] = await Promise.all([this.titles(), this.bindings()]);
+    // 绑定、会话名只读一次；每个会话只 stat 一次，状态与计划共用这次的身份。
+    const [titles, { real, client, projects }] = await Promise.all([this.titles(), this.bindings()]);
     const results = await mapLimit(ids, READ_CONCURRENCY, async (id) => {
       signal?.throwIfAborted();
       try {
-        const canonical = await this.canonicalId(id);
-        const [status, plan, aliases, projectId] = await Promise.all([
-          this.status(id), includePlan ? this.plan(id).catch(() => null) : null, this.aliases(id), this.projectOf(id)
-        ]);
+        const canonical = real.get(id) ?? id;
+        const located = await this.#resolve(id, canonical);
+        const status = await this.#statusAt(id, located);
+        const plan = includePlan ? await this.#planAt(located).catch(() => null) : null;
+        const aliases = [real.get(id), client.get(id)].filter(Boolean);
+        const projectId = projects.get(id) ?? projects.get(real.get(id)) ?? projects.get(client.get(id)) ?? null;
         return [id, { canonical, aliases, status, plan, projectId, title: titles.get(canonical) ?? titles.get(id) ?? null }];
       } catch (error) {
         return [id, { error: { code: typeof error?.code === "string" ? error.code : "SOURCE_UNAVAILABLE", retryable: error?.retryable !== false } }];
@@ -967,16 +985,25 @@ export class CodexSessions {
     } catch { return "x"; }
   }
 
-  /** 看板涉及文件的 mtime/size 指纹；长轮询据此判断是否需要重新计算。被订阅时只用事件与兜底扫描维护的身份，零 stat。 */
-  async fingerprint(ids) {
-    const watched = await this.#watchedPaths(ids);
+  /**
+   * 看板涉及文件的身份指纹；长轮询据此判断是否需要重新计算。被订阅时只用轮询与事件维护的身份，零 stat。
+   * reuse：刚 readMany 过同一组会话时直接复用那次读取前取得的身份（与读到的内容一一对应），不再 stat。
+   */
+  async fingerprint(ids, { reuse = false } = {}) {
+    const watched = await this.#watchedPaths(ids, reuse);
     return (await Promise.all(watched.map(async (path) => {
+      const known = reuse ? this.statCache.peek(path) : undefined;
+      if (known !== undefined) return fileIdentity(known);
       try { return fileIdentity(await this.statCache.stat(path)); } catch { return "x"; }
     }))).join("|");
   }
 
-  async #watchedPaths(ids) {
-    const located = await Promise.all(ids.map((id) => this.locate(id).catch(() => null)));
+  async #watchedPaths(ids, reuse = false) {
+    const real = reuse ? this.state.real : null;
+    const located = await Promise.all(ids.map((id) => {
+      const cached = real ? this.paths.get(real.get(id) ?? id) : null;
+      return cached ?? this.locate(id).catch(() => null);
+    }));
     return [this.indexPath, ...this.statePaths, ...located.filter(Boolean)];
   }
 
@@ -992,6 +1019,8 @@ export class CodexSessions {
     const watcher = watchFiles({
       paths: [...shared],
       statCache: this.statCache,
+      // 会话名索引与全局状态（绑定、项目归属）每秒检查；进行中 / 等你处理的会话高频检查；空闲会话低速轮流检查。
+      classify: (path) => (shared.has(path) ? "warm" : this.#active(path) ? "hot" : "cold"),
       ...this.watchOptions,
       onDirty: (paths) => {
         if (disposed) return;
@@ -1005,7 +1034,8 @@ export class CodexSessions {
       }
     });
     const update = async (next) => {
-      const located = await Promise.all([...next].map(async (id) => [id, await this.locate(id).catch(() => null)]));
+      // 刚投影过的会话路径都在缓存里：直接用，不再逐个 stat 确认（文件不在了，轮询会发现）。
+      const located = await Promise.all([...next].map(async (id) => [id, this.paths.get(this.state.real.get(id) ?? id) ?? await this.locate(id).catch(() => null)]));
       if (disposed) return;
       byPath = new Map();
       for (const [id, path] of located) {
@@ -1021,6 +1051,12 @@ export class CodexSessions {
       update: (next) => update(next),
       dispose() { disposed = true; watcher.dispose(); }
     };
+  }
+
+  // 最近一次读到的回合状态：进行中、有未答复的提问都算活跃（Codex 写 rollout 时一直开着文件，macOS 上收不到写入事件）。
+  #active(path) {
+    const lifecycle = this.summaries.get(path)?.lifecycle;
+    return Boolean(lifecycle && (lifecycle.last?.status === "running" || lifecycle.pending.size || lifecycle.asking.size));
   }
 
   /** session_index.jsonl 中每个会话最新的名字（Codex 智能起名或用户 rename）。 */

@@ -118,12 +118,19 @@ for (const make of FIXTURES) {
     const subscription = source.subscribe([fixture.running, fixture.idle], (event) => dirty.push(event));
     await subscription.ready;
     await new Promise((resolve) => setTimeout(resolve, 300));
+    dirty.length = 0;
     await fixture.touch();
     const deadline = Date.now() + 5_000;
     while (dirty.length === 0 && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 50));
     assert.ok(dirty.length > 0, `${fixture.host} 订阅收到变化`);
     assert.ok(dirty[0].ids === null || dirty[0].ids.includes(fixture.running));
-    assert.notEqual(await source.fingerprint([fixture.running, fixture.idle]), before);
+    // 变化事件之后的指纹一定与之前不同（订阅期间身份由轮询维护，可能晚一拍：最多等一个轮询周期）。
+    let after = await source.fingerprint([fixture.running, fixture.idle]);
+    for (let round = 0; after === before && round < 10; round += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      after = await source.fingerprint([fixture.running, fixture.idle]);
+    }
+    assert.notEqual(after, before);
     subscription.dispose();
     const settled = dirty.length;
     await fixture.touch();

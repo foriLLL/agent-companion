@@ -93,7 +93,8 @@ test("CLI 入口静态只依赖改名兼容模块；控制面命令（board / ac
   assert.deepEqual(staticImports.sort(), ["./platform/legacy-names.mjs", "node:url"]);
   const { files, external } = importGraph(["src/commands/board.mjs", "src/commands/action.mjs", "src/commands/skills.mjs", "cards/tasks/actions.mjs"]);
   assert.deepEqual(forbiddenIn(files), []);
-  assert.deepEqual([...external].filter((name) => !name.startsWith("node:")), [], "不引入任何 npm 依赖");
+  // node: 与 bun:（Bun 编译版的运行时内置模块，例如 bun:sqlite）都不是 npm 依赖。
+  assert.deepEqual([...external].filter((name) => !name.startsWith("node:") && !name.startsWith("bun:")), [], "不引入任何 npm 依赖");
 });
 
 test("独立 Skill 与 Core 互不耦合：skills/ 里只有文档，Core / 运行时代码不内嵌 Skill 文本、不引用 skills/ 目录", () => {

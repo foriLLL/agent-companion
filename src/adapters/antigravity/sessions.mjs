@@ -2,7 +2,7 @@ import { open, readFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, isAbsolute, join } from "node:path";
 import { applyPlanEvents, createPlanState, currentPlan, planFromMessage } from "../../codex-plan.mjs";
-import { createStatCache, fileIdentity, watchFiles } from "../shared/sessions/file-watch.mjs";
+import { createStatCache, fileIdentity, walIdentity, watchFiles } from "../shared/sessions/file-watch.mjs";
 import { STALLED_AFTER_MS, endsWithQuestion, firstLine } from "../shared/sessions/text.mjs";
 import { querySqlite } from "../../sqlite.mjs";
 
@@ -418,13 +418,14 @@ function remember(map, key, value, limit) {
 export class AntigravitySessions {
   constructor({
     dataDir = defaultAntigravityDataDir(), now = Date.now, query = (path, sql) => querySqlite(path, sql),
-    statCache = createStatCache({ ttlMs: 0, now }), watchImpl, sweepMs
+    statCache = createStatCache({ ttlMs: 0, now }), watchImpl, watchTiers
   } = {}) {
     this.dataDir = dataDir;
     this.now = now;
     this.query = query;
     this.statCache = statCache;
-    this.watchOptions = { ...(watchImpl ? { watchImpl } : {}), ...(sweepMs ? { sweepMs } : {}) };
+    // watchTiers：分级轮询参数（tickMs / hotMs / warmMs / coldRate …），只供测试与基准调整。
+    this.watchOptions = { ...(watchImpl ? { watchImpl } : {}), ...watchTiers };
     this.dbPath = join(dataDir, "conversation_summaries.db");
     // 索引（不含 raw_summary）与本库版本下已解码的摘要；库文件身份变化时一起作废。
     this.index = { stamp: null, rows: new Map() };
@@ -444,12 +445,14 @@ export class AntigravitySessions {
     return join(this.dataDir, "brain", id, "task.md");
   }
 
-  async #identity(path) {
-    try { return fileIdentity(await this.statCache.stat(path)); } catch { return "x"; }
+  async #identity(path, reuse = false, format = fileIdentity) {
+    const known = reuse ? this.statCache.peek(path) : undefined;
+    if (known !== undefined) return format(known);
+    try { return format(await this.statCache.stat(path)); } catch { return "x"; }
   }
 
-  async dbStamp() {
-    return `${await this.#identity(this.dbPath)}|${await this.#identity(`${this.dbPath}-wal`)}`;
+  async dbStamp({ reuse = false } = {}) {
+    return `${await this.#identity(this.dbPath, reuse)}|${await this.#identity(`${this.dbPath}-wal`, reuse, walIdentity)}`;
   }
 
   /**
@@ -661,12 +664,13 @@ export class AntigravitySessions {
     return `${await this.dbStamp()}#${await this.#identity(this.transcriptPath(key))}#${await this.#identity(this.taskPath(key))}`;
   }
 
-  async fingerprint(ids) {
+  /** 摘要库与各会话 transcript / task.md 的身份指纹；reuse 时复用刚 readMany 取得的身份（不再 stat）。 */
+  async fingerprint(ids, { reuse = false } = {}) {
     const parts = await Promise.all(ids.map((id) => {
       const key = String(id ?? "").toLowerCase();
-      return CONVERSATION_ID.test(key) ? Promise.all([this.#identity(this.transcriptPath(key)), this.#identity(this.taskPath(key))]).then((pair) => pair.join("+")) : "-";
+      return CONVERSATION_ID.test(key) ? Promise.all([this.#identity(this.transcriptPath(key), reuse), this.#identity(this.taskPath(key), reuse)]).then((pair) => pair.join("+")) : "-";
     }));
-    return [await this.dbStamp(), ...parts].join("|");
+    return [await this.dbStamp({ reuse }), ...parts].join("|");
   }
 
   /**
@@ -715,7 +719,11 @@ export class AntigravitySessions {
     let byPath = new Map();
     let disposed = false;
     const watcher = watchFiles({
-      paths: [...shared], statCache: this.statCache, ...this.watchOptions,
+      paths: [...shared], statCache: this.statCache,
+      // 摘要库随会话每一步更新（WAL 写入在 macOS 上没有事件）：库文件高频检查；transcript / task.md 只做低速兜底，
+      // 库一变就让它们的身份失效，下一次读取重新 stat。
+      classify: (path) => (shared.has(path) ? "hot" : "cold"), coldRate: 4,
+      ...this.watchOptions,
       onDirty: (paths) => {
         if (disposed) return;
         let all = false;
@@ -725,6 +733,7 @@ export class AntigravitySessions {
           const id = byPath.get(path);
           if (id) affected.add(id);
         }
+        if (all) for (const path of byPath.keys()) this.statCache.invalidate(path);
         onDirty({ ids: all ? null : [...affected] });
       }
     });
