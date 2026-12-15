@@ -158,11 +158,12 @@ function sourceMismatch(descriptor) {
 }
 
 /**
- * 解析并校验适配器的会话数据源工厂，返回与被校验对象同源的工厂（没有数据源时为 null）：
- * - 工厂由 sessionSourceFactory(类) 生成（或只给了 sessionSource 类）：按类的原型校验，免实例化；
+ * 解析并校验适配器的会话数据源工厂，返回与被校验对象同源、且**每次产出都经实例校验**的工厂（没有数据源时为 null）：
+ * - 工厂由 sessionSourceFactory(类) 生成（或只给了 sessionSource 类）：注册时先按类的原型校验（免实例化），
  *   同时声明的 sessionSource 必须就是生成工厂的那个类；
- * - 手写工厂：注册时调用一次、校验**实际产出的实例**；声明了 sessionSource 类时实例必须属于该类；
- *   返回的工厂对之后每次产出的实例做同样校验（不会出现「校验的是原型、运行的是另一套实现」）。
+ * - 手写工厂：注册时调用一次、校验实际产出的实例；声明了 sessionSource 类时实例必须属于该类；
+ * - 两种工厂返回的都是同一个实例校验包装器：构造函数把原型方法遮成 null / 非函数、或按参数换成另一套实现时，
+ *   产出的实例当场被拒绝（不会出现「校验的是原型、运行的是另一套实现」）。
  */
 export function resolveSessionSourceFactory(descriptor, adapter) {
   const Source = typeof adapter?.sessionSource === "function" ? adapter.sessionSource : null;
@@ -173,18 +174,21 @@ export function resolveSessionSourceFactory(descriptor, adapter) {
     return null;
   }
   const generated = GENERATED_FACTORIES.get(create);
+  const expected = Source ?? generated ?? null;
   if (generated) {
     if (Source && Source !== generated) throw sourceMismatch(descriptor);
     assertSessionSourceImplementation(descriptor, generated.prototype);
-    return create;
   }
   const check = (instance) => {
-    if (Source && !(instance instanceof Source)) throw sourceMismatch(descriptor);
+    if (expected && !(instance instanceof expected)) throw sourceMismatch(descriptor);
     assertSessionSourceImplementation(descriptor, instance);
     return instance;
   };
-  if (descriptor.capabilities.sessions) check(create());
-  return (options) => check(create(options));
+  // 手写工厂注册时就要看一眼实际实例；生成工厂的原型已校验过，实例在每次创建时校验（免注册期构造）。
+  if (!generated && descriptor.capabilities.sessions) check(create());
+  const wrapped = (options) => check(create(options));
+  if (generated) GENERATED_FACTORIES.set(wrapped, generated);
+  return wrapped;
 }
 
 /**

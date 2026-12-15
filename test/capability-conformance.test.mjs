@@ -363,6 +363,15 @@ test("会话数据源校验与实际工厂同源：类生成的工厂按类校�
   // 只给类：工厂由类生成，产出的就是被校验的那个类的实例。
   const fromClass = registerHost({ ...descriptor, descriptor, sessionSource: Complete });
   try { assert.ok(fromClass.createSessions() instanceof Complete); } finally { unregisterHost("conf-factory"); }
+  // 生成工厂：原型齐全，但构造函数把原型方法遮成 null（Stage 2 CR P0-09）——产出的实例当场被拒绝。
+  class Shadowed extends Complete { constructor() { super(); this.trace = null; } }
+  for (const adapter of [{ sessionSource: Shadowed }, { createSessions: sessionSourceFactory(Shadowed) }, { sessionSource: Shadowed, createSessions: sessionSourceFactory(Shadowed) }]) {
+    const shadowed = registerHost({ ...descriptor, descriptor, ...adapter });
+    try {
+      assert.throws(() => shadowed.createSessions(), { code: "CAPABILITY_NOT_IMPLEMENTED", missing: ["sessionTrace.trace"] });
+    } finally { unregisterHost("conf-factory"); }
+    assert.throws(() => validateBoardHost({ descriptor, ...adapter, resolveSkillTargets() {} }).createSessions(), { code: "CAPABILITY_NOT_IMPLEMENTED" });
+  }
   // 真实宿主：完整适配器与控制面宿主的工厂都产出声明的数据源类实例。
   for (const host of [...listBoardHosts(), ...listHosts().filter((adapter) => adapter.sessionSource)]) {
     assert.ok(host.createSessions() instanceof host.sessionSource, host.id);

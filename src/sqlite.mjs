@@ -10,8 +10,11 @@ import { promisify } from "node:util";
  * 两者都不可用（例如 Node 22.13 之前未开启实验特性）时才退回 sqlite3 命令行。
  * - 进程内连接按库路径复用，空闲 30 秒自动关闭；每次查询（或一批查询）在一个短只读事务里完成，
  *   WAL 库每次都读到最新提交（不能用 immutable 快照替代实时读取）。
- * - 宿主关闭、没有 -wal/-shm 而目录又不可写时，只读打开会报 CANTOPEN(14)，退回 immutable=1 快照读（不缓存连接）。
- * - querySqliteBatch 把一批查询合并成一次读取：进程内一个事务；命令行时一个子进程。
+ * - 宿主关闭、没有 -wal/-shm 而目录又不可写时，只读打开会报 CANTOPEN(14)：只有确认没有有效 WAL（-wal 不存在或为空，
+ *   即最新提交都已在主库文件里）时才退回 immutable=1 快照读（不缓存连接）；WAL 里还有提交时 immutable 会跳过它们、
+ *   读到旧快照，这时报 SQLITE_SNAPSHOT_UNSAFE（可重试），由数据源按读取失败降级，绝不返回旧数据。
+ * - querySqliteBatch 把一批查询合并成一次读取（同一快照）：进程内一个只读事务；命令行时一个子进程、一个显式只读事务。
+ * - 引擎只探测一次：并发的首次查询共用同一个初始化 Promise，不会有的走进程内、有的误走命令行。
  * 数据源只在库文件身份变化时才查询，库没变时零 SQL、零子进程。
  */
 
@@ -42,11 +45,15 @@ async function importQuietly(specifier) {
   try { return await import(specifier); } finally { process.emitWarning = original; }
 }
 
-let engine;
-/** 进程内只读 SQLite 引擎：{ open(target) → { all(sql), close() } }；都不可用时为 null。 */
-async function loadEngine() {
-  if (engine !== undefined) return engine;
-  engine = null;
+let enginePromise = null;
+/** 进程内只读 SQLite 引擎：{ open(target) → { all(sql), close() } }；都不可用时为 null。并发调用共用同一次探测。 */
+function loadEngine() {
+  enginePromise ??= detectEngine();
+  return enginePromise;
+}
+
+async function detectEngine() {
+  let engine = null;
   try {
     const { DatabaseSync } = await importQuietly("node:sqlite");
     if (typeof DatabaseSync === "function") {
@@ -75,6 +82,21 @@ async function loadEngine() {
   return engine;
 }
 
+/**
+ * immutable=1 快照只在确认没有有效 WAL 时才安全：-wal 不存在或为空说明所有提交都已 checkpoint 进主库文件
+ * （最后一个连接关闭时 SQLite 也会删掉 -wal / -shm）。-wal 里还有内容时 immutable 读不到这些提交，拒绝降级。
+ */
+export function immutableFallbackSafe(path, { statImpl = statSync } = {}) {
+  try { return statImpl(`${path}-wal`).size === 0; }
+  catch (error) { return error?.code === "ENOENT" || error?.code === "ENOTDIR"; }
+}
+
+function snapshotUnsafe(path, cause) {
+  return Object.assign(new Error("SQLite 库还有未合并的 WAL 提交，只读连接打不开且不能退回 immutable 快照"), {
+    code: "SQLITE_SNAPSHOT_UNSAFE", retryable: true, path, cause
+  });
+}
+
 const isCantOpen = (error) => {
   const primary = Number(error?.errcode ?? error?.code) & 0xff;
   // 建不了 -wal/-shm 时报 CANTOPEN(14)，或在 prepare 时报 READONLY_CANTINIT（低 8 位为 8）。
@@ -101,7 +123,7 @@ function touch(path, entry) {
 // 库文件被替换（inode 变了）时缓存的连接还指着旧文件：按身份校验，不一致就重开。
 const inodeOf = (path) => { try { return statSync(path).ino; } catch { return null; } };
 
-function runEmbedded(sqliteEngine, path, statements) {
+function runEmbedded(sqliteEngine, path, statements, safeFallback = immutableFallbackSafe) {
   const read = (db) => {
     if (statements.length === 1) return [db.all(statements[0])];
     // 一批查询在同一个只读事务里：彼此看到的是同一份快照。
@@ -121,6 +143,7 @@ function runEmbedded(sqliteEngine, path, statements) {
     } catch (error) {
       try { entry?.db.close(); } catch {}
       if (!isCantOpen(error)) throw error;
+      if (!safeFallback(path)) throw snapshotUnsafe(path, error);
       const snapshot = sqliteEngine.open(sqliteImmutableUri(path));
       try { return read(snapshot); } finally { snapshot.close(); }
     }
@@ -133,7 +156,7 @@ function runEmbedded(sqliteEngine, path, statements) {
     // 连接可能因库被替换而失效：丢掉重开一次。
     release(path);
     if (!isCantOpen(error) && !/database disk image|file is not a database|no such table/i.test(String(error?.message))) throw error;
-    return runEmbedded(sqliteEngine, path, statements);
+    return runEmbedded(sqliteEngine, path, statements, safeFallback);
   }
 }
 
@@ -157,12 +180,12 @@ function parseJsonStream(text) {
   return values;
 }
 
-async function runCli(path, statements, { execFileImpl, binary, platform }) {
+async function runCli(path, statements, { execFileImpl, binary, platform, safeFallback = immutableFallbackSafe }) {
   const runExec = execFileImpl ?? execFileAsync;
   const bin = binary ?? sqliteBinary(platform);
-  // 一批查询一个子进程：每条结果后跟一行标记，空结果集也能对上号。
+  // 一批查询一个子进程、一个显式只读事务（同一快照）：每条结果后跟一行标记，空结果集也能对上号。
   const sql = statements.length === 1 ? statements[0]
-    : statements.map((statement) => `${statement.trim().replace(/;$/, "")};\nSELECT '${BATCH_MARKER}' AS ${BATCH_MARKER};`).join("\n");
+    : ["BEGIN DEFERRED;", ...statements.map((statement) => `${statement.trim().replace(/;$/, "")};\nSELECT '${BATCH_MARKER}' AS ${BATCH_MARKER};`), "COMMIT;"].join("\n");
   const run = (target) => runExec(bin, ["-readonly", "-json", target, sql], {
     timeout: 5000,
     maxBuffer: 16 * 1024 * 1024,
@@ -172,6 +195,7 @@ async function runCli(path, statements, { execFileImpl, binary, platform }) {
   try { ({ stdout } = await run(path)); }
   catch (error) {
     if (!/\(14\)|unable to open/i.test(String(error?.stderr ?? error?.message ?? error))) throw error;
+    if (!safeFallback(path)) throw snapshotUnsafe(path, error);
     ({ stdout } = await run(sqliteImmutableUri(path)));
   }
   if (statements.length === 1) return [stdout.trim() ? JSON.parse(stdout) : []];
@@ -200,7 +224,7 @@ export async function querySqliteBatch(path, statements, options = {}) {
   const { platform = process.platform } = options;
   if (useEmbeddedEngine(options)) {
     const sqliteEngine = await loadEngine();
-    if (sqliteEngine) return runEmbedded(sqliteEngine, path, statements);
+    if (sqliteEngine) return runEmbedded(sqliteEngine, path, statements, options.safeFallback);
   }
   return runCli(path, statements, { ...options, platform });
 }
