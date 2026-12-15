@@ -2,10 +2,15 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { getHost, listHosts, requireHost } from "./adapters/index.mjs";
 import { filterAntigravityTargets, isAntigravityHubTarget } from "./adapters/antigravity/descriptor.mjs";
 import { filterCodexTargets, isCodexAppTarget } from "./adapters/codex/descriptor.mjs";
+import { filterT3CodeTargets, isT3CodeAppTarget } from "./adapters/t3-code/descriptor.mjs";
 
 const REQUEST_TIMEOUT_MS = 2_000;
 
-export { isCodexAppTarget, filterCodexTargets, isAntigravityHubTarget, filterAntigravityTargets };
+export {
+  isCodexAppTarget, filterCodexTargets,
+  isAntigravityHubTarget, filterAntigravityTargets,
+  isT3CodeAppTarget, filterT3CodeTargets
+};
 
 export async function listCdpTargets(port, { fetchImpl = fetch, signal } = {}) {
   if (!Number.isInteger(port) || port < 1 || port > 65_535) {

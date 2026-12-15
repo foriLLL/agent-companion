@@ -55,6 +55,10 @@ export function createHostApi({
     ? Object.freeze({ create: (options) => adapter.createPlanHint(options) })
     : undefined;
 
+  const quota = capabilities.quota && typeof adapter.createQuotaService === "function"
+    ? Object.freeze({ create: (options) => adapter.createQuotaService(options) })
+    : undefined;
+
   const inspectDefaultProxy = inspectCodexProxy ?? (typeof adapter.inspectProxy === "function" ? () => adapter.inspectProxy() : async () => ({ supported: false, running: null, proxyPort: null }));
   const launchEnvironment = typeof adapter.launchEnvironment === "function"
     ? (proxyPort, env) => adapter.launchEnvironment(proxyPort, env)
@@ -84,6 +88,7 @@ export function createHostApi({
     host: hostInfo,
     ...(sessions ? { sessions } : {}),
     ...(planHint ? { planHint } : {}),
+    ...(quota ? { quota } : {}),
     ...(app ? { app } : {}),
     media
   });
@@ -110,6 +115,7 @@ export function createCardApi({ manifest, packageDir = null, hostApi = createHos
     config: Object.freeze({ load: typeof loadConfig === "function" ? () => loadConfig() : async () => null }),
     ...(hostApi.sessions ? { sessions: hostApi.sessions } : {}),
     ...(hostApi.planHint ? { planHint: hostApi.planHint } : {}),
+    ...(hostApi.quota ? { quota: hostApi.quota } : {}),
     ...(hostApi.app ? { app: hostApi.app } : {}),
     media: hostApi.media
   });
