@@ -4,7 +4,7 @@ import {
 } from "./contracts.mjs";
 import { createSessionDiscovery } from "./discovery.mjs";
 import { dedupeByCanonical, needsHostArchive, orderTasks, pickColor, projectTask, viewSignature } from "./projection.mjs";
-import { BoardStore, COLOR_COUNT, GROUP_LIMIT, boardPaths, normalizeName } from "./store.mjs";
+import { BoardStore, COLOR_COUNT, GROUP_LIMIT, TRASH_TTL_MS, boardPaths, normalizeName } from "./store.mjs";
 import { createBoardWatchHub } from "./watch.mjs";
 
 /**
@@ -16,6 +16,9 @@ import { createBoardWatchHub } from "./watch.mjs";
  *   CLI / Skill ─────┘
  *
  * 读操作（list / get / sessions / watch / trace）不写盘；耗时的会话查询在锁外完成，锁内只做确定性修改。
+ *
+ * 视图顺序：同一宿主的视图投影串行执行，开始前分配单调递增的 viewSeq，同一 epoch 内 viewSeq 越大视图越新，
+ * 并发的 list() 不会拿到相同的 (epoch, revision, viewSeq)。
  */
 
 export const WATCH_MAX_MS = 25_000;
@@ -24,6 +27,7 @@ const REF_PATTERN = /^[A-Za-z0-9_.:%-]{1,512}$/;
 const MIN_PREFIX = 4;
 const SEEN_FUTURE_MS = 60_000;
 const MUTATIONS = new Set(["add", "rename", "archive", "unarchive", "remove", "restore", "group", "color", "read", "close", "pin", "reconcile"]);
+const RECONCILE_ATTEMPTS = 3;
 
 async function mapLimit(items, limit, run) {
   const results = new Array(items.length);
@@ -56,18 +60,22 @@ export function createTaskBoardController({
   if (typeof isValidId !== "function") throw new TypeError("TaskBoardController 需要会话 id 校验函数");
   const hostId = hostInfo.id;
   const capabilities = hostInfo.capabilities ?? {};
-  const supportsPlan = capabilities.sessionPlan !== false && typeof source.plan === "function";
-  const supportsTrace = capabilities.sessionTrace !== false && typeof source.trace === "function";
-  const supportsDiscovery = capabilities.sessionDiscovery !== false && typeof source.listRecentUserSessions === "function";
+  // 有效能力 = 宿主声明（与目录过滤、卡片授权、CLI 查询同一份矩阵）∧ 数据源确有实现；没有能力信息时一律视为不支持。
+  const supportsPlan = capabilities.sessionPlan === true && typeof source.plan === "function";
+  const supportsTrace = capabilities.sessionTrace === true && typeof source.trace === "function";
+  const supportsDiscovery = capabilities.sessionDiscovery === true && typeof source.listRecentUserSessions === "function";
   // 最后一次可信快照：暂时读不到时沿用并标记 degraded，不让界面闪成「找不到」。
   const trusted = new Map();
   let watchedIds = [];
   const hub = createBoardWatchHub({
     store,
     logger,
+    now,
     readSessionsStamp: () => source.fingerprint(watchedIds),
     ...watchOptions
   });
+  let projectionSeq = 0;
+  let projections = Promise.resolve();
   let discovery = null;
 
   function assertId(value, field = "threadId") {
@@ -107,14 +115,19 @@ export function createTaskBoardController({
   }
 
   /** 看板文档 → 视图。archived 为 true 时列看板归档，否则列活跃任务；query 按名字 / 标题 / id 过滤。 */
-  async function buildView(document, { archived = false, query = null, signal } = {}) {
+  async function buildView(document, { archived = false, query = null, signal, viewSeq, captureSessions = false } = {}) {
     const records = document.tasks.filter((task) => (task.archivedAt !== null) === archived);
+    if (!archived) watchedIds = records.map((record) => record.threadId);
+    // 读快照之前记下会话指纹：之后的任何变化都能被 watch 按这个基线发现。
+    const ids = watchedIds;
+    const sessionsStamp = captureSessions && !archived ? await Promise.resolve().then(() => source.fingerprint(ids)).catch(() => undefined) : undefined;
     const titles = await titlesMap();
     const results = await mapLimit(records, SNAPSHOT_CONCURRENCY, (record) => snapshotOf(record, titles));
     signal?.throwIfAborted();
-    const { kept } = dedupeByCanonical(records.map((record, index) => ({ ...record, index })), results.map((result) => result.canonical));
+    const { kept, duplicates } = dedupeByCanonical(records.map((record, index) => ({ ...record, index })), results.map((result) => result.canonical));
     let tasks = kept.map(({ index, ...record }) => projectTask(record, results[index].snapshot));
-    if (!archived) watchedIds = records.map((record) => record.threadId);
+    // 需要后台归并：宿主已归档的任务，或同一会话在看板上有重复条目（页面据此调用 reconcile）。
+    const reconcilePending = !archived && (duplicates.length > 0 || tasks.some((task) => task.archivePending));
     if (query) {
       const needle = query.toLowerCase();
       tasks = tasks.filter((task) => [task.name, task.suggestedName, task.threadId, task.group].some((value) => value?.toLowerCase().includes(needle)));
@@ -123,20 +136,42 @@ export function createTaskBoardController({
     const activeCount = document.tasks.filter((task) => task.archivedAt === null).length;
     const archivedCount = document.tasks.length - activeCount;
     return {
-      hostId,
-      revision: document.revision,
-      epoch: hub.epoch,
-      viewSeq: hub.viewSeq,
-      archived,
-      tasks,
-      activeCount,
-      archivedCount,
-      sig: viewSignature(document.revision, tasks, { archived, archivedCount, query })
+      view: {
+        hostId,
+        revision: document.revision,
+        epoch: hub.epoch,
+        epochAt: hub.epochAt,
+        viewSeq,
+        archived,
+        tasks,
+        activeCount,
+        archivedCount,
+        reconcilePending,
+        sig: viewSignature(document.revision, tasks, { archived, archivedCount, query, reconcilePending })
+      },
+      sessionsStamp
     };
   }
 
+  /**
+   * 串行投影：上一个投影结束后才开始下一个，viewSeq 在开始时分配，保证视图的新旧与 viewSeq 一致。
+   * withMarks 时同时返回 watch 用的基线（看板文件身份戳、revision、会话指纹），都在读内容之前记下。
+   */
+  function project({ archived = false, query = null, signal, withMarks = false } = {}) {
+    const run = projections.then(async () => {
+      signal?.throwIfAborted();
+      const viewSeq = ++projectionSeq;
+      const boardStamp = withMarks ? await store.stamp() : undefined;
+      const document = await store.read();
+      const { view, sessionsStamp } = await buildView(document, { archived, query, signal, viewSeq, captureSessions: withMarks });
+      return withMarks ? { view, marks: { boardStamp, revision: document.revision, sessionsStamp } } : { view };
+    });
+    projections = run.catch(() => {});
+    return run;
+  }
+
   async function list({ archived = false, query = null, signal } = {}) {
-    return buildView(await store.read(), { archived: archived === true, query: query || null, signal });
+    return (await project({ archived: archived === true, query: query || null, signal })).view;
   }
 
   /**
@@ -152,13 +187,19 @@ export function createTaskBoardController({
       if (matches.length === 0) throw boardError("NOT_FOUND", `看板上没有匹配 ${what} 的任务`);
       throw boardError("AMBIGUOUS_TASK", `${what} 匹配到 ${matches.length} 个任务，请给出更完整的 id`, { candidates: candidates(matches) });
     };
+    // 同一会话可能在看板上有重复条目（临时 id 与真实 id）：多个候选先按规范 id 归并，只留先加入的那条，与列表的去重规则一致。
+    const collapse = async (matches) => {
+      if (matches.length < 2) return matches;
+      const canonical = await Promise.all(matches.map((record) => Promise.resolve().then(() => source.canonicalId(record.threadId)).catch(() => record.threadId)));
+      return dedupeByCanonical(matches, canonical).kept;
+    };
     if (query !== null) {
       if (typeof query !== "string" || !query.trim()) throw boardError("INVALID_ARGUMENT", "query 不能为空");
       const needle = query.trim().toLowerCase();
       const titles = await titlesMap();
       const matches = records.filter((record) => [record.customName, record.suggestedName, titles.get(record.threadId), record.group, record.threadId]
         .some((value) => typeof value === "string" && value.toLowerCase().includes(needle)));
-      return pick(matches, `「${query}」`);
+      return pick(await collapse(matches), `「${query}」`);
     }
     if (typeof ref !== "string" || !REF_PATTERN.test(ref) || ref.includes("..")) throw boardError("INVALID_ID", "任务引用不是合法的会话 id 或前缀");
     const exact = records.find((record) => record.threadId === ref);
@@ -167,10 +208,10 @@ export function createTaskBoardController({
       const canonical = await source.canonicalId(ref);
       const aliases = new Set([ref, canonical, ...await source.aliases(canonical)]);
       const matches = records.filter((record) => aliases.has(record.threadId));
-      if (matches.length > 0) return pick(matches, ref);
+      if (matches.length > 0) return pick(await collapse(matches), ref);
     }
     if (ref.length < MIN_PREFIX) throw boardError("NOT_FOUND", `看板上没有 id 为 ${ref} 的任务（前缀至少 ${MIN_PREFIX} 个字符）`);
-    return pick(records.filter((record) => record.threadId.startsWith(ref)), ref);
+    return pick(await collapse(records.filter((record) => record.threadId.startsWith(ref))), ref);
   }
 
   async function get(ref, { query = null, trace: withTrace = false, signal } = {}) {
@@ -206,15 +247,18 @@ export function createTaskBoardController({
     return { hostId, total: entries.length, sessions: entries.slice(0, clamp(limit, 1, 500)) };
   }
 
-  /** 实时刷新：内容与 since 不同就立即返回；否则挂起到看板文件或会话记录变化，最多 waitMs。 */
+  /**
+   * 实时刷新：内容与 since 不同就立即返回；否则挂起到看板文件或会话记录变化，最多 waitMs。
+   * 等待时带上本次视图读取前记下的基线，监听建立后立即复核，读视图与开始监听之间的变化不会漏掉。
+   */
   async function watch({ since = null, waitMs = 20_000, signal } = {}) {
     if (since !== null && typeof since !== "string") throw boardError("INVALID_ARGUMENT", "since 无效");
     const deadline = now() + clamp(waitMs, 0, WATCH_MAX_MS);
-    let view = await list({ signal });
+    let { view, marks } = await project({ signal, withMarks: true });
     while (view.sig === since && now() < deadline) {
-      const { changed } = await hub.wait({ waitMs: deadline - now(), signal });
+      const { changed } = await hub.wait({ waitMs: deadline - now(), signal, baseline: marks });
       if (!changed) break;
-      view = await list({ signal });
+      ({ view, marks } = await project({ signal, withMarks: true }));
     }
     signal?.throwIfAborted();
     return view;
@@ -228,17 +272,20 @@ export function createTaskBoardController({
     return normalizeSessionTrace(raw, { threadId: id, plan, maxTurns });
   }
 
-  /** 单个会话的 Trace（长轮询）：since 与当前签名不同立即返回，否则等会话记录变化或超时。 */
+  /** 单个会话的 Trace（长轮询）：since 与当前签名不同立即返回，否则等会话记录变化或超时。读 Trace 前记下会话戳作为等待基线。 */
   async function trace(ref, { since = null, waitMs = 0, maxTurns = DEFAULT_TRACE_TURNS, signal } = {}) {
     if (!supportsTrace) throw boardError("UNSUPPORTED", "当前宿主不提供会话 Trace");
     const id = assertId(ref);
     if (since !== null && typeof since !== "string") throw boardError("INVALID_ARGUMENT", "since 无效");
     const turns = clamp(maxTurns, 1, 50);
     const deadline = now() + clamp(waitMs, 0, WATCH_MAX_MS);
+    const readStamp = () => source.stamp(id);
+    let stamp = await Promise.resolve().then(readStamp).catch(() => undefined);
     let current = await readTrace(id, turns);
     while (current.sig === since && now() < deadline) {
-      const changed = await hub.waitStamp(`trace:${id}`, () => source.stamp(id), { waitMs: deadline - now(), signal });
+      const changed = await hub.waitStamp(`trace:${id}`, readStamp, { waitMs: deadline - now(), signal, baseline: stamp });
       if (!changed) break;
+      stamp = await Promise.resolve().then(readStamp).catch(() => undefined);
       current = await readTrace(id, turns);
     }
     signal?.throwIfAborted();
@@ -385,7 +432,8 @@ export function createTaskBoardController({
         return change({ threadId: task.threadId, removed: { task, index, token } });
       }
       case "restore": {
-        const entry = draft.trash.find((item) => item.token === prepared.token);
+        // 查找时直接校验有效期：过期的撤销记录即使还没被后续写入清扫，也不能再放回。
+        const entry = draft.trash.find((item) => item.token === prepared.token && at - item.removedAt < TRASH_TTL_MS);
         if (!entry) throw boardError("NOT_FOUND", "撤销记录不存在或已过期");
         draft.trash = draft.trash.filter((item) => item !== entry);
         if (draft.tasks.some((task) => task.threadId === entry.task.threadId)) return change({ threadId: entry.task.threadId, restored: false });
@@ -409,14 +457,27 @@ export function createTaskBoardController({
     }
   }
 
-  /** 执行一次看板修改；ifRevision 给出时乐观并发校验。返回 { revision, changed, ...操作结果 }。 */
+  /**
+   * 执行一次看板修改；ifRevision 给出时乐观并发校验。返回 { revision, changed, ...操作结果 }。
+   * reconcile（宿主归档与重复条目归并）按准备阶段读到的 revision 提交：期间看板被改过就按新内容重新计算，
+   * 绝不按旧快照删除并发修改后的任务；调用方自己给了 ifRevision 时冲突照常报出。
+   */
   async function mutate(command, { ifRevision } = {}) {
     if (!command || !MUTATIONS.has(command.type)) throw boardError("UNSUPPORTED", `未知的看板操作 ${command?.type}`);
-    const document = await store.read();
-    const prepared = await prepare(command, document);
-    const result = await store.transact((draft) => apply(draft, command.type, prepared), { ifRevision });
-    if (result.changed) hub.bump(command.type);
-    return { hostId, revision: result.board.revision, changed: result.changed, ...(result.value ?? {}) };
+    for (let attempt = 1; ; attempt += 1) {
+      const document = await store.read();
+      const prepared = await prepare(command, document);
+      const pinned = command.type === "reconcile" && ifRevision === undefined ? document.revision : ifRevision;
+      let result;
+      try {
+        result = await store.transact((draft) => apply(draft, command.type, prepared), { ifRevision: pinned });
+      } catch (error) {
+        if (error?.code === "REVISION_CONFLICT" && command.type === "reconcile" && ifRevision === undefined && attempt < RECONCILE_ATTEMPTS) continue;
+        throw error;
+      }
+      if (result.changed) hub.bump(command.type);
+      return { hostId, revision: result.board.revision, changed: result.changed, ...(result.value ?? {}) };
+    }
   }
 
   async function open(ref) {
@@ -426,11 +487,16 @@ export function createTaskBoardController({
     return { opened: true };
   }
 
+  const supports = Object.freeze({ plan: supportsPlan, trace: supportsTrace, discovery: supportsDiscovery, open: typeof openThread === "function" });
+  // 只读视图：Card Action 的读动作只拿到它（没有 mutate / visit / open / 新会话发现等任何写入或副作用方法）。
+  const readOnly = Object.freeze({ hostId, hostInfo, supports, list, get, session, sessions, watch, trace, recent: () => store.readRecent() });
+
   return Object.freeze({
     hostId,
     hostInfo,
     paths: store.paths,
-    supports: Object.freeze({ plan: supportsPlan, trace: supportsTrace, discovery: supportsDiscovery, open: typeof openThread === "function" }),
+    supports,
+    readOnly,
     list,
     get,
     session,

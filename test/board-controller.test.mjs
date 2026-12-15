@@ -2,8 +2,8 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { chmod, readdir, readFile, stat, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import { normalizeActivity, normalizeSessionTrace, normalizeTaskPlan, traceSignature } from "../src/core/board/contracts.mjs";
-import { BOARD_FILE_LIMIT, MAX_ACTIVE_TASKS, MAX_ARCHIVED_TASKS } from "../src/core/board/store.mjs";
+import { MAX_TRACE_BYTES, normalizeActivity, normalizeSessionTrace, normalizeTaskPlan, normalizeTurnStatus, traceSignature } from "../src/core/board/contracts.mjs";
+import { BOARD_FILE_LIMIT, BoardStore, MAX_ACTIVE_TASKS, MAX_ARCHIVED_TASKS, TRASH_TTL_MS } from "../src/core/board/store.mjs";
 import { assertMode } from "./helpers/permissions.mjs";
 import { createTestBoard, tempDir } from "./helpers/board.mjs";
 
@@ -78,6 +78,68 @@ test("v1 看板：读取只在内存迁移、零写盘；首次有效写入在�
   assert.equal((await controller.list()).revision, 8);
   await controller.mutate({ type: "pin", threadId: A, pinned: false });
   assert.equal(await readFile(paths.backup, "utf8"), v1Text, "备份只在第一次迁移时写");
+});
+
+test("v1 迁移严格：缺少 tasks / 结构非法报 BOARD_CORRUPT，不当成空看板；损坏时零写盘", async (t) => {
+  const { dataDir, controller, paths } = await fixture(t);
+  for (const [text, reason] of [
+    [JSON.stringify({ version: 1, revision: 3 }), "缺少 tasks"],
+    [JSON.stringify({ version: 1, tasks: {} }), "tasks 不是数组"],
+    [JSON.stringify({ version: 1, revision: -2, tasks: [] }), "revision"],
+    [JSON.stringify([]), "顶层不是对象"]
+  ]) {
+    await writeFile(paths.legacy, text);
+    const before = await filesIn(dataDir);
+    await assert.rejects(controller.list(), (error) => error.code === "BOARD_CORRUPT" && error.message.includes(reason), reason);
+    await assert.rejects(controller.mutate({ type: "add", threadId: A }), { code: "BOARD_CORRUPT" });
+    assert.deepEqual(await filesIn(dataDir), before, `${reason}：不迁移、不备份`);
+  }
+});
+
+test("v1 迁移不截断：101 个任务全部可读；会让活跃任务超过 100 的写入拒绝迁移（零写盘），归档一个后完整迁移", async (t) => {
+  const { dataDir, controller, paths } = await fixture(t);
+  const id = (index) => `01a10000-0000-7000-8000-${String(index).padStart(12, "0")}`;
+  const v1Text = JSON.stringify({ version: 1, revision: 4, tasks: Array.from({ length: MAX_ACTIVE_TASKS + 1 }, (_, index) => ({ threadId: id(index), color: index % 8, addedAt: 100 + index })) });
+  await writeFile(paths.legacy, v1Text);
+  const listed = await controller.list();
+  assert.equal(listed.tasks.length, MAX_ACTIVE_TASKS + 1, "读取不截断");
+  const before = await filesIn(dataDir);
+  await assert.rejects(controller.mutate({ type: "pin", threadId: id(0) }), (error) => error.code === "TASK_BOARD_FULL" && /拒绝迁移/.test(error.message));
+  assert.deepEqual(await filesIn(dataDir), before, "拒绝迁移时既不写 v2 也不写备份");
+  await controller.mutate({ type: "archive", threadId: id(MAX_ACTIVE_TASKS) });
+  const saved = JSON.parse(await readFile(paths.board, "utf8"));
+  assert.equal(saved.tasks.length, MAX_ACTIVE_TASKS + 1, "迁移后一个任务也没丢");
+  assert.equal(saved.tasks.filter((task) => task.archivedAt === null).length, MAX_ACTIVE_TASKS);
+  assert.equal(await readFile(paths.backup, "utf8"), v1Text, "备份与读取的原文逐字节一致");
+});
+
+test("v1 迁移期间旧写入器改了 v1 文件：复核文件身份后按新内容重新迁移，备份是实际迁移的那份原文；持续变化时放弃", async (t) => {
+  const dataDir = await tempDir(t);
+  const source = fakeSource();
+  for (const id of [A, B]) source.set(id, {});
+  const original = JSON.stringify({ version: 1, revision: 2, tasks: [{ threadId: A, customName: "旧名字", color: 1, addedAt: 10 }] });
+  const rewritten = JSON.stringify({ version: 1, revision: 5, tasks: [{ threadId: A, customName: "旧版本刚改的名字", color: 1, addedAt: 10 }, { threadId: B, color: 2, addedAt: 20 }] });
+  let writes = 0;
+  const hooks = { async beforeMigrate({ attempt }) { if (attempt === 1) { writes += 1; await writeFile(store.paths.legacy, rewritten); } } };
+  const { controller, paths, store: base } = createTestBoard(t, { dataDir, source });
+  const store = new BoardStore({ paths, isValidId: base.isValidId, testHooks: hooks });
+  await writeFile(paths.legacy, original);
+  await store.transact((draft) => { draft.tasks[0].pinned = true; return { changed: true }; });
+  assert.equal(writes, 1);
+  assert.equal(await readFile(paths.backup, "utf8"), rewritten, "备份是复核后真正迁移的那份内容，而不是旧快照或之后的文件");
+  const saved = JSON.parse(await readFile(paths.board, "utf8"));
+  assert.deepEqual([saved.revision, saved.tasks.map((task) => [task.threadId, task.customName, task.pinned])], [6, [[A, "旧版本刚改的名字", true], [B, null, false]]]);
+  assert.equal((await controller.list()).revision, 6);
+
+  // 每次复核都发现变化：有限次重试后报 REVISION_CONFLICT，零写盘。
+  const other = await tempDir(t);
+  const { paths: otherPaths } = createTestBoard(t, { dataDir: other, source });
+  let flips = 0;
+  const unstable = new BoardStore({ paths: otherPaths, isValidId: base.isValidId, testHooks: { async beforeMigrate() { flips += 1; await writeFile(otherPaths.legacy, JSON.stringify({ version: 1, revision: flips, tasks: [] })); } } });
+  await writeFile(otherPaths.legacy, original);
+  await assert.rejects(unstable.transact((draft) => { draft.suppressed.push({ threadId: A, at: 1 }); return { changed: true }; }), { code: "REVISION_CONFLICT" });
+  assert.equal(flips, 3);
+  assert.deepEqual((await filesIn(other)).filter((name) => !name.endsWith(".lock")), ["task-board.json"]);
 });
 
 test("损坏、未知新版本、超过 1 MiB 与权限异常一律 BOARD_CORRUPT 拒写，文件保持原样", async (t) => {
@@ -255,4 +317,115 @@ test("暂时读不到会话：沿用最后一次可信快照并标记 degraded�
   const result = await controller.mutate({ type: "reconcile" });
   assert.deepEqual(result.archived, [A]);
   assert.equal((await controller.list()).archivedCount, 1);
+});
+
+test("回合状态显式映射：成功（completed / done）、失败（failed）、中断（interrupted）、停止（stopped）各自独立，不把成功显示成中断", () => {
+  const cases = [
+    ["done", 2, "completed"], ["completed", 2, "completed"], ["success", 2, "completed"],
+    ["failed", 2, "failed"], ["error", 2, "failed"],
+    ["interrupted", 2, "interrupted"], ["aborted", 2, "interrupted"],
+    ["stopped", 2, "stopped"], ["cancelled", 2, "stopped"], ["canceled", 2, "stopped"],
+    ["stalled", 2, "stalled"], ["running", null, "running"],
+    ["weird", 2, "completed"], [undefined, null, "running"]
+  ];
+  for (const [raw, end, expected] of cases) assert.equal(normalizeTurnStatus(raw, end), expected, String(raw));
+  const trace = normalizeSessionTrace({ turns: cases.map(([status, end], index) => ({ start: 1000 + index, end: end ? 2000 + index : null, status, segments: [] })) }, { threadId: A, maxTurns: 50 });
+  assert.deepEqual(trace.turns.map((turn) => turn.status), cases.map(([, , expected]) => expected));
+});
+
+test("Trace 字节预算：单个超大回合也按整份响应 512 KiB 裁剪最早的段落与进度说明，并标记 truncated", () => {
+  const label = "很长的说明".repeat(60);
+  const segments = Array.from({ length: 1900 }, (_, index) => ({ lane: "shell", kind: "tool", start: 1000 + index, end: 1001 + index, label: `${label}${index}` }));
+  const notes = Array.from({ length: 30 }, (_, index) => ({ at: 1000 + index, text: "进度".repeat(400) }));
+  const trace = normalizeSessionTrace({ turns: [{ start: 1000, end: 5000, status: "done", segments, notes }] }, { threadId: A });
+  assert.equal(trace.truncated, true);
+  assert.equal(trace.turns.length, 1);
+  const bytes = Buffer.byteLength(JSON.stringify({ ...trace, now: Date.now() }));
+  assert.ok(bytes <= MAX_TRACE_BYTES, `${bytes} > ${MAX_TRACE_BYTES}`);
+  const kept = trace.turns[0].segments;
+  assert.ok(kept.length > 0 && kept.length < 1900);
+  assert.equal(kept.at(-1).start, 1000 + 1899, "保留最新的段落，裁掉最早的");
+  assert.equal(kept[0].start, 1000 + 1900 - kept.length);
+  assert.equal(trace.sig, traceSignature(trace));
+  const small = normalizeSessionTrace({ turns: [{ start: 1000, end: 2000, status: "done", segments: segments.slice(0, 3) }] }, { threadId: A });
+  assert.equal(small.truncated, false, "没超预算时不标记截断");
+});
+
+test("撤销令牌查找时直接校验有效期：过期的移除记录即使还没被后续写入清扫，也不能再放回", async (t) => {
+  let clock = 10_000_000;
+  const { controller, store } = await fixture(t, { now: () => clock });
+  await controller.mutate({ type: "add", threadId: A });
+  await controller.mutate({ type: "add", threadId: B });
+  const { removed } = await controller.mutate({ type: "remove", threadId: A });
+  clock += TRASH_TTL_MS + 1;
+  assert.equal((await store.read()).trash.length, 1, "过期记录还在文件里（没有写入触发清扫）");
+  await assert.rejects(controller.mutate({ type: "restore", token: removed.token }), { code: "NOT_FOUND" });
+  assert.equal((await controller.list()).tasks.some((task) => task.threadId === A), false);
+  // 有效期内照常放回。
+  const fresh = (await controller.mutate({ type: "remove", threadId: B })).removed;
+  clock += TRASH_TTL_MS - 1;
+  assert.equal((await controller.mutate({ type: "restore", token: fresh.token })).restored, true);
+});
+
+const TEMP = "client-new-thread-0001";
+const REAL = "01a18216-3b02-7db0-b394-0000000000ab";
+
+/** 临时 id 与真实 id 指向同一个会话的数据源。 */
+function aliasingSource() {
+  const source = fakeSource();
+  source.set(TEMP, { title: "同一个会话" });
+  source.set(REAL, { title: "同一个会话" });
+  source.canonicalId = async (id) => (id === TEMP ? REAL : id);
+  source.aliases = async (id) => (id === REAL || id === TEMP ? [TEMP] : []);
+  return source;
+}
+
+async function duplicatedBoard(t, source) {
+  const dataDir = await tempDir(t);
+  const board = createTestBoard(t, { dataDir, source });
+  // 先用临时 id 手动加入，绑定出现后又按真实 id 加了一次（绕过 add 的别名合并，模拟旧版本留下的重复）。
+  await board.store.transact((draft) => {
+    draft.tasks.push(
+      { threadId: TEMP, customName: "先加入的", suggestedName: null, projectId: null, group: null, color: 1, pinned: false, addedAt: 100, seenAt: 100, archivedAt: null },
+      { threadId: REAL, customName: null, suggestedName: null, projectId: null, group: null, color: 2, pinned: false, addedAt: 200, seenAt: 200, archivedAt: null }
+    );
+    return { changed: true };
+  });
+  return board;
+}
+
+test("重复条目：视图给出 reconcilePending；--query / 前缀 / 别名解析按规范 id 去重，不报 AMBIGUOUS_TASK；reconcile 只留先加入的那条", async (t) => {
+  const source = aliasingSource();
+  const { controller } = await duplicatedBoard(t, source);
+  const view = await controller.list();
+  assert.equal(view.reconcilePending, true, "只有重复条目、没有宿主归档时也要触发归并");
+  assert.deepEqual(view.tasks.map((task) => task.threadId), [TEMP]);
+  assert.equal((await controller.get(null, { query: "同一个" })).task.threadId, TEMP, "query 命中同一会话的两条时按去重规则取先加入的");
+  assert.equal((await controller.get("client-new")).task.threadId, TEMP, "前缀同样去重");
+  assert.equal((await controller.get(REAL)).task.threadId, REAL, "完整 id 精确命中");
+  const renamed = await controller.mutate({ type: "rename", query: "同一个", name: "改名" });
+  assert.equal(renamed.threadId, TEMP, "写入同样遵守去重规则");
+  const result = await controller.mutate({ type: "reconcile" });
+  assert.deepEqual(result.removed, [REAL]);
+  const after = await controller.list();
+  assert.deepEqual([after.reconcilePending, after.tasks.map((task) => task.name)], [false, ["改名"]]);
+});
+
+test("reconcile 按准备阶段的 revision 提交：期间看板被改（保留的那条被移走），重新计算后不误删剩下的条目", async (t) => {
+  const source = aliasingSource();
+  const { controller, store } = await duplicatedBoard(t, source);
+  const original = source.status.bind(source);
+  let raced = false;
+  source.status = async (id) => {
+    // reconcile 准备阶段读会话状态时，另一个进程移走了「先加入的」那条。
+    if (!raced) { raced = true; await store.transact((draft) => { draft.tasks = draft.tasks.filter((task) => task.threadId !== TEMP); return { changed: true }; }); }
+    return original(id);
+  };
+  const result = await controller.mutate({ type: "reconcile" });
+  assert.equal(raced, true);
+  assert.deepEqual(result.removed, [], "重新计算后已经没有重复，不删任何条目");
+  assert.deepEqual((await controller.list()).tasks.map((task) => task.threadId), [REAL], "会话仍在看板上");
+  // 调用方自己给了 ifRevision 时冲突照常报出（零写入）。
+  const revision = (await store.read()).revision;
+  await assert.rejects(controller.mutate({ type: "reconcile" }, { ifRevision: revision - 1 }), { code: "REVISION_CONFLICT" });
 });

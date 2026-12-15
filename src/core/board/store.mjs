@@ -1,6 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { constants as fsConstants } from "node:fs";
-import { chmod, copyFile, mkdir, open, stat, unlink } from "node:fs/promises";
+import { chmod, link, mkdir, open, stat, unlink } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
 import { withFileLock } from "../fs/file-lock.mjs";
 import { replaceFile } from "../fs/replace-file.mjs";
@@ -12,7 +11,10 @@ import { boardError } from "./contracts.mjs";
  * 文件（同一数据目录，按宿主 storageSuffix 区分）：
  * - `task-board{suffix}.v2.json`：v2 看板（本模块是唯一写入器）；
  * - `task-board{suffix}.json`：v1 看板，只读；首次有效写入时在锁内迁移到 v2，并另存一份冻结备份
- *   `task-board{suffix}.v1-backup.json`。v1 文件原样保留，回滚到旧版本时旧写入器只会改它，碰不到 v2 数据；
+ *   `task-board{suffix}.v1-backup.json`。v1 文件原样保留，回滚到旧版本时旧写入器只会改它，碰不到 v2 数据。
+ *   迁移严格：缺少 tasks、结构非法一律 BOARD_CORRUPT；条目全部保留、绝不静默截断，迁移后的文档超出容量时拒绝迁移；
+ *   备份写入的是本次读取并校验过的同一份原文字节，写入 v2 前复核 v1 文件身份（inode / mtime / size），
+ *   期间被旧写入器改过就重新读取再迁移；
  * - `task-recent{suffix}.json`：最近打开的会话（Option+Tab 顺序），同样经跨进程文件锁写入。
  *
  * 事务红线：
@@ -148,31 +150,38 @@ export function parseBoardDocument(data, { path, isValidId }) {
   };
 }
 
-/** v1 文档 → v2 内存结构（不写盘）。v1 本身就容忍无效项，这里沿用旧版语义丢弃它们。 */
+/**
+ * v1 文档 → v2 内存结构（不写盘）。结构严格：顶层必须是对象、tasks 必须是数组（缺失不当成空看板）；
+ * 单个条目沿用旧版的宽松语义（无效 id、重复项丢弃，旧版本自己也不认它们），有效条目全部保留、不截断——
+ * 超出容量由写入时的容量检查拒绝迁移。
+ */
 export function migrateV1Document(data, { path, isValidId, now = Date.now() }) {
   if (!data || typeof data !== "object" || Array.isArray(data)) throw corrupt(path, "顶层不是对象");
   if (data.version !== undefined && data.version !== 1) throw corrupt(path, "版本号无效");
-  if (data.tasks !== undefined && !Array.isArray(data.tasks)) throw corrupt(path, "tasks 不是数组");
+  if (!Array.isArray(data.tasks)) throw corrupt(path, data.tasks === undefined ? "缺少 tasks" : "tasks 不是数组");
+  if (data.revision !== undefined && (!Number.isSafeInteger(data.revision) || data.revision < 0)) throw corrupt(path, "revision 无效");
   const tasks = [];
   const seen = new Set();
-  for (const raw of data.tasks ?? []) {
+  for (const raw of data.tasks) {
     const task = migrateV1Task(raw, isValidId, now);
     if (!task || seen.has(task.threadId)) continue;
     seen.add(task.threadId);
     tasks.push(task);
-    if (tasks.length >= MAX_ACTIVE_TASKS) break;
   }
   return {
     version: BOARD_VERSION,
-    revision: Number.isSafeInteger(data.revision) && data.revision >= 0 ? data.revision : 0,
+    revision: data.revision ?? 0,
     tasks,
     suppressed: [],
     trash: []
   };
 }
 
-/** 读取文件文本：ENOENT 返回 null，其它异常（权限等）与超限一律视为不可安全读取。 */
-async function readBounded(path) {
+/**
+ * 读取文件原文：ENOENT 返回 null，其它异常（权限等）与超限一律视为不可安全读取。
+ * 返回 `{ bytes, text, stamp }`；stamp 取自读内容的同一个句柄，与内容一一对应。
+ */
+async function readBoundedFile(path) {
   let handle;
   try {
     handle = await open(path, "r");
@@ -184,7 +193,9 @@ async function readBounded(path) {
     const info = await handle.stat();
     if (!info.isFile()) throw corrupt(path, "不是普通文件");
     if (info.size > BOARD_FILE_LIMIT) throw corrupt(path, "超过 1 MiB");
-    return await handle.readFile("utf8");
+    const bytes = await handle.readFile();
+    if (bytes.length > BOARD_FILE_LIMIT) throw corrupt(path, "超过 1 MiB");
+    return { bytes, text: bytes.toString("utf8"), stamp: stampOf(info) };
   } catch (error) {
     if (error?.code === "BOARD_CORRUPT") throw error;
     throw corrupt(path, `读取失败 ${error?.code ?? ""}`.trim(), error?.code);
@@ -193,18 +204,25 @@ async function readBounded(path) {
   }
 }
 
+async function readBounded(path) {
+  return (await readBoundedFile(path))?.text ?? null;
+}
+
 function parseJson(text, path) {
   try { return JSON.parse(text); } catch { throw corrupt(path, "不是有效 JSON"); }
 }
 
+const stampOf = (info) => `${info.ino}:${info.mtimeMs}:${info.size}`;
+
 async function fileStamp(path) {
   try {
-    const info = await stat(path);
-    return `${info.ino}:${info.mtimeMs}:${info.size}`;
+    return stampOf(await stat(path));
   } catch (error) {
     return error?.code === "ENOENT" ? "-" : "x";
   }
 }
+
+const MIGRATION_ATTEMPTS = 3;
 
 /** 同目录 0600 临时文件 → fsync → 原子替换；失败时删除临时文件。 */
 async function writeDurable(path, text, randomUUIDImpl) {
@@ -232,7 +250,7 @@ function lockedError() {
 }
 
 export class BoardStore {
-  constructor({ paths, isValidId, now = Date.now, randomUUIDImpl = randomUUID, lockTimeoutMs = LOCK_TIMEOUT_MS }) {
+  constructor({ paths, isValidId, now = Date.now, randomUUIDImpl = randomUUID, lockTimeoutMs = LOCK_TIMEOUT_MS, testHooks = null }) {
     if (!paths?.board || !paths?.legacy || !paths?.recent) throw new TypeError("BoardStore 需要 boardPaths() 给出的文件路径");
     if (typeof isValidId !== "function") throw new TypeError("BoardStore 需要会话 id 校验函数");
     this.paths = paths;
@@ -240,15 +258,24 @@ export class BoardStore {
     this.now = now;
     this.randomUUIDImpl = randomUUIDImpl;
     this.lockTimeoutMs = lockTimeoutMs;
+    // 只供测试在迁移复核前插入并发修改。
+    this.testHooks = testHooks;
   }
 
   /** 只读：返回看板文档与它的来源（v2 / v1 / empty）。没有任何写盘副作用。 */
   async read() {
+    const { legacy, ...document } = await this.#readSnapshot();
+    return document;
+  }
+
+  // 读取看板；来源是 v1 时另带本次读取的原文字节与文件身份（只在锁内迁移时使用，不出现在 read() 的结果里）。
+  async #readSnapshot() {
     const text = await readBounded(this.paths.board);
     if (text !== null) return { ...parseBoardDocument(parseJson(text, this.paths.board), { path: this.paths.board, isValidId: this.isValidId }), source: "v2" };
-    const legacy = await readBounded(this.paths.legacy);
+    const legacy = await readBoundedFile(this.paths.legacy);
     if (legacy !== null) {
-      return { ...migrateV1Document(parseJson(legacy, this.paths.legacy), { path: this.paths.legacy, isValidId: this.isValidId, now: this.now() }), source: "v1" };
+      const document = migrateV1Document(parseJson(legacy.text, this.paths.legacy), { path: this.paths.legacy, isValidId: this.isValidId, now: this.now() });
+      return { ...document, source: "v1", legacy };
     }
     return { ...emptyBoard(), source: "empty" };
   }
@@ -267,40 +294,66 @@ export class BoardStore {
       throw boardError("INVALID_ARGUMENT", "ifRevision 必须是非负整数");
     }
     return withFileLock(this.paths.board, async () => {
-      const current = await this.read();
-      if (ifRevision !== undefined && current.revision !== ifRevision) {
-        throw boardError("REVISION_CONFLICT", `看板已更新到 revision ${current.revision}，请重新读取后再修改`, {
-          revision: current.revision, expected: ifRevision
-        });
+      for (let attempt = 1; ; attempt += 1) {
+        const { legacy, ...current } = await this.#readSnapshot();
+        if (ifRevision !== undefined && current.revision !== ifRevision) {
+          throw boardError("REVISION_CONFLICT", `看板已更新到 revision ${current.revision}，请重新读取后再修改`, {
+            revision: current.revision, expected: ifRevision
+          });
+        }
+        const { source, ...document } = current;
+        const draft = structuredClone(document);
+        const outcome = (await apply(draft)) ?? {};
+        if (!outcome.changed) return { board: current, changed: false, value: outcome.value };
+        const now = this.now();
+        draft.trash = draft.trash.filter((entry) => now - entry.removedAt < TRASH_TTL_MS).slice(-MAX_TRASH);
+        draft.suppressed = draft.suppressed.slice(-MAX_SUPPRESSED);
+        const active = draft.tasks.filter((task) => task.archivedAt === null).length;
+        if (active > MAX_ACTIVE_TASKS) {
+          throw boardError("TASK_BOARD_FULL", source === "v1"
+            ? `旧版看板有 ${active} 个活跃任务，超过 ${MAX_ACTIVE_TASKS} 个的上限，已拒绝迁移；请先归档或移除一些（不会截断任何任务）`
+            : `看板最多保留 ${MAX_ACTIVE_TASKS} 个活跃任务，请先完成或归档一些`);
+        }
+        if (draft.tasks.length - active > MAX_ARCHIVED_TASKS) throw boardError("ARCHIVE_FULL", `归档最多保留 ${MAX_ARCHIVED_TASKS} 个任务，请先移除一些归档`);
+        const next = { version: BOARD_VERSION, revision: current.revision + 1, tasks: draft.tasks, suppressed: draft.suppressed, trash: draft.trash };
+        // 写出前按同一套规则自检，保证写出去的文件下次一定读得回来。
+        parseBoardDocument(next, { path: this.paths.board, isValidId: this.isValidId });
+        const text = `${JSON.stringify(next, null, 2)}\n`;
+        if (Buffer.byteLength(text) > BOARD_FILE_LIMIT) throw boardError("BOARD_TOO_LARGE", "看板文件将超过 1 MiB，已拒绝写入");
+        if (source === "v1") {
+          await this.testHooks?.beforeMigrate?.({ attempt });
+          // v1 文件不受本锁保护（旧版本写入器不认它）：迁移前复核身份，期间被改过就按新内容重来，绝不把旧内容迁走。
+          if (await fileStamp(this.paths.legacy) !== legacy.stamp) {
+            if (attempt >= MIGRATION_ATTEMPTS) {
+              throw boardError("REVISION_CONFLICT", "旧版看板在迁移期间被反复修改，已放弃本次迁移，请稍后重试", { revision: current.revision });
+            }
+            continue;
+          }
+          await this.#backupLegacy(legacy.bytes);
+        }
+        await writeDurable(this.paths.board, text, this.randomUUIDImpl);
+        return { board: { ...next, source: "v2" }, changed: true, value: outcome.value };
       }
-      const { source, ...document } = current;
-      const draft = structuredClone(document);
-      const outcome = (await apply(draft)) ?? {};
-      if (!outcome.changed) return { board: current, changed: false, value: outcome.value };
-      const now = this.now();
-      draft.trash = draft.trash.filter((entry) => now - entry.removedAt < TRASH_TTL_MS).slice(-MAX_TRASH);
-      draft.suppressed = draft.suppressed.slice(-MAX_SUPPRESSED);
-      const active = draft.tasks.filter((task) => task.archivedAt === null).length;
-      if (active > MAX_ACTIVE_TASKS) throw boardError("TASK_BOARD_FULL", `看板最多保留 ${MAX_ACTIVE_TASKS} 个活跃任务，请先完成或归档一些`);
-      if (draft.tasks.length - active > MAX_ARCHIVED_TASKS) throw boardError("ARCHIVE_FULL", `归档最多保留 ${MAX_ARCHIVED_TASKS} 个任务，请先移除一些归档`);
-      const next = { version: BOARD_VERSION, revision: current.revision + 1, tasks: draft.tasks, suppressed: draft.suppressed, trash: draft.trash };
-      // 写出前按同一套规则自检，保证写出去的文件下次一定读得回来。
-      parseBoardDocument(next, { path: this.paths.board, isValidId: this.isValidId });
-      const text = `${JSON.stringify(next, null, 2)}\n`;
-      if (Buffer.byteLength(text) > BOARD_FILE_LIMIT) throw boardError("BOARD_TOO_LARGE", "看板文件将超过 1 MiB，已拒绝写入");
-      if (source === "v1") await this.#backupLegacy();
-      await writeDurable(this.paths.board, text, this.randomUUIDImpl);
-      return { board: { ...next, source: "v2" }, changed: true, value: outcome.value };
     }, { timeoutMs: this.lockTimeoutMs, randomUUIDImpl: this.randomUUIDImpl, onTimeout: lockedError });
   }
 
-  // 首次迁移前冻结一份 v1 原文；备份已存在时不覆盖（保留最早的那份）。
-  async #backupLegacy() {
+  // 首次迁移前冻结一份 v1 原文：写入的就是本次读取、校验并迁移的那份字节；备份已存在时不覆盖（保留最早的那份）。
+  // 先写同目录 0600 临时文件并 fsync，再以 hard-link 独占发布（目标已存在时 EEXIST，不覆盖）。
+  async #backupLegacy(bytes) {
+    const directory = dirname(this.paths.backup);
+    const temporary = join(directory, `.${basename(this.paths.backup)}.${process.pid}-${this.randomUUIDImpl()}.tmp`);
+    let handle;
     try {
-      await copyFile(this.paths.legacy, this.paths.backup, fsConstants.COPYFILE_EXCL);
-      await chmod(this.paths.backup, 0o600);
-    } catch (error) {
-      if (error?.code !== "EEXIST") throw error;
+      handle = await open(temporary, "wx", 0o600);
+      await handle.writeFile(bytes);
+      await handle.sync();
+      await handle.close();
+      handle = null;
+      try { await link(temporary, this.paths.backup); }
+      catch (error) { if (error?.code !== "EEXIST") throw error; }
+    } finally {
+      await handle?.close().catch(() => {});
+      await unlink(temporary).catch(() => {});
     }
   }
 

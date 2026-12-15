@@ -135,3 +135,161 @@ test("Trace 长轮询共享同一会话的戳轮询：会话变化时所有等�
   for (const result of results) assert.notEqual(result.sig, first.sig);
   assert.equal(typeof results[0].now, "number");
 });
+
+// ---- 首次订阅竞态、同 revision / 同 mtime 复核、响应逆序、休眠恢复 ----
+
+import { readFileSync, renameSync, writeFileSync } from "node:fs";
+import { readFile, stat } from "node:fs/promises";
+
+const silentWatcher = () => ({ close() {}, on() {} });
+
+function replaceBoardSync(path, edit) {
+  const raw = JSON.parse(readFileSync(path, "utf8"));
+  edit(raw);
+  const temporary = `${path}.manual-${process.pid}.tmp`;
+  writeFileSync(temporary, `${JSON.stringify(raw, null, 2)}\n`);
+  renameSync(temporary, path);
+}
+
+test("首次订阅竞态：读视图之后、监听建立之前别的进程写了看板，监听建立后立即复核并返回（不等 stat 兜底）", async (t) => {
+  let paths;
+  let raced = false;
+  // 监听建立的那一刻（视图已读完）模拟另一个进程写入；没有文件事件、stat 兜底 1 分钟。
+  const watchImpl = () => {
+    if (!raced) { raced = true; replaceBoardSync(paths.board, (raw) => { raw.revision += 1; raw.tasks[0].customName = "监听前写入"; }); }
+    return silentWatcher();
+  };
+  const fixtureResult = await fixture(t, { watchImpl, statIntervalMs: 60_000, sessionPollMs: 60_000 });
+  paths = fixtureResult.paths;
+  const before = await fixtureResult.controller.list();
+  const started = Date.now();
+  const next = await fixtureResult.controller.watch({ since: before.sig, waitMs: 10_000 });
+  assert.equal(raced, true);
+  assert.equal(next.tasks[0].name, "监听前写入");
+  assert.ok(Date.now() - started < 2000, `${Date.now() - started}ms`);
+});
+
+test("首次订阅竞态（会话）：读视图之后会话指纹变化，监听建立后立即按等待者自己的基线返回", async (t) => {
+  let source;
+  let raced = false;
+  const watchImpl = () => {
+    if (!raced) { raced = true; source.state.set(A, { activity: "监听前开始的新活动" }); }
+    return silentWatcher();
+  };
+  const fixtureResult = await fixture(t, { watchImpl, statIntervalMs: 60_000, sessionPollMs: 60_000 });
+  source = fixtureResult.source;
+  const before = await fixtureResult.controller.list();
+  const started = Date.now();
+  const next = await fixtureResult.controller.watch({ since: before.sig, waitMs: 10_000 });
+  assert.equal(next.tasks[0].activity.label, "监听前开始的新活动");
+  assert.ok(Date.now() - started < 2000, `${Date.now() - started}ms`);
+});
+
+test("首次订阅竞态（Trace）：读 Trace 之后、共享轮询建立之前会话变化，订阅后立即返回新签名", async (t) => {
+  const { controller, source } = await fixture(t);
+  source.state.set(B, { traceStep: 1 });
+  const first = await controller.trace(B);
+  const original = source.trace.bind(source);
+  let raced = false;
+  // 长轮询内部先记会话戳、再读 Trace：在读完 Trace、订阅之前改掉会话。
+  source.trace = async (id) => {
+    const value = await original(id);
+    if (!raced) { raced = true; queueMicrotask(() => source.state.set(B, { traceStep: 2, plan: { steps: [{ text: "订阅前的新计划", status: "pending" }] } })); }
+    return value;
+  };
+  const started = Date.now();
+  const next = await controller.trace(B, { since: first.sig, waitMs: 10_000 });
+  assert.equal(raced, true);
+  assert.notEqual(next.sig, first.sig);
+  assert.ok(Date.now() - started < 2000, `${Date.now() - started}ms`);
+});
+
+test("同 revision 的内容变化：文件被原子替换成 revision 相同、内容不同的版本，按文件身份戳发现", async (t) => {
+  const { controller, paths } = await fixture(t, { statIntervalMs: 60_000, sessionPollMs: 60_000 });
+  const before = await controller.list();
+  const waiting = controller.watch({ since: before.sig, waitMs: 5000 });
+  await new Promise((resolve) => setTimeout(resolve, 60));
+  replaceBoardSync(paths.board, (raw) => { raw.tasks[0].pinned = true; });
+  const next = await waiting;
+  assert.equal(next.revision, before.revision, "revision 没变");
+  assert.equal(next.tasks[0].pinned, true);
+  assert.notEqual(next.sig, before.sig);
+});
+
+test("身份戳看起来没变（mtime 粒度粗、size 相同、inode 不变的原地改写）：仍按 revision 复核", async (t) => {
+  const dataDir = await tempDir(t, "board-watch-frozen-");
+  const source = memorySource();
+  const { requireHost } = await import("../src/adapters/index.mjs");
+  const { createTaskBoardController } = await import("../src/core/board/controller.mjs");
+  const { boardPaths } = await import("../src/core/board/store.mjs");
+  const descriptor = requireHost("codex").descriptor;
+  // 网络盘 / FAT 等粗粒度时间戳：身份戳在改写前后完全一样。
+  class FrozenStampStore extends BoardStore { async stamp() { return "frozen"; } }
+  const paths = boardPaths({ dataDir, storageSuffix: descriptor.storageSuffix });
+  const store = new FrozenStampStore({ paths, isValidId: descriptor.isValidSessionId });
+  const controller = createTaskBoardController({ hostInfo: descriptor, source, dataDir, isValidId: descriptor.isValidSessionId, store,
+    logger: { info() {}, warn() {} }, watchOptions: { statIntervalMs: 60_000, sessionPollMs: 60_000 } });
+  t.after(() => controller.dispose());
+  await controller.mutate({ type: "add", threadId: A });
+  const before = await controller.list();
+  const info = await stat(paths.board);
+  const waiting = controller.watch({ since: before.sig, waitMs: 5000 });
+  await new Promise((resolve) => setTimeout(resolve, 60));
+  const raw = JSON.parse(await readFile(paths.board, "utf8"));
+  const text = `${JSON.stringify(raw, null, 2).replace(`"revision": ${raw.revision}`, `"revision": ${raw.revision + 1}`)}\n`;
+  assert.equal(Buffer.byteLength(text), info.size, "改写前后长度相同");
+  writeFileSync(paths.board, text);
+  assert.equal((await stat(paths.board)).ino, info.ino, "原地改写，inode 不变");
+  const next = await waiting;
+  assert.equal(next.revision, before.revision + 1);
+});
+
+test("响应逆序：并发的 list() 串行投影、viewSeq 各不相同且按开始顺序递增；先开始的慢投影不会晚于后开始的完成", async (t) => {
+  const { controller, source, store } = await fixture(t, { statIntervalMs: 60_000, sessionPollMs: 60_000 });
+  const original = source.status.bind(source);
+  let slow = true;
+  source.status = async (id) => {
+    if (slow) { slow = false; await new Promise((resolve) => setTimeout(resolve, 120)); }
+    return original(id);
+  };
+  const order = [];
+  const first = controller.list().then((view) => { order.push("first"); return view; });
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  await store.transact((draft) => { draft.tasks[0].customName = "第二次读取前写入"; return { changed: true }; });
+  const second = controller.list().then((view) => { order.push("second"); return view; });
+  const [a, b] = await Promise.all([first, second]);
+  assert.deepEqual(order, ["first", "second"]);
+  assert.equal(a.epoch, b.epoch);
+  assert.ok(b.viewSeq > a.viewSeq, `${a.viewSeq} → ${b.viewSeq}`);
+  assert.ok(b.revision > a.revision);
+  assert.equal(b.tasks[0].name, "第二次读取前写入");
+  // 大量并发：(epoch, revision, viewSeq) 三元组互不相同，viewSeq 严格递增。
+  const views = await Promise.all(Array.from({ length: 12 }, () => controller.list()));
+  const seqs = views.map((view) => view.viewSeq);
+  assert.deepEqual(seqs, [...seqs].sort((x, y) => x - y));
+  assert.equal(new Set(views.map((view) => `${view.epoch}:${view.revision}:${view.viewSeq}`)).size, views.length);
+  assert.ok(Number.isFinite(a.epochAt));
+});
+
+test("休眠恢复：期间文件事件全部丢失、定时器停摆，恢复后第一轮 stat 兜底就发现变化", async (t) => {
+  const timers = [];
+  const setTimer = (callback, ms) => { const timer = { callback, ms, cleared: false, unref() {} }; timers.push(timer); return timer; };
+  const clearTimer = (timer) => { if (timer) timer.cleared = true; };
+  const fire = async (ms) => {
+    for (const timer of timers.filter((entry) => entry.ms === ms && !entry.cleared)) { timer.cleared = true; await timer.callback(); }
+  };
+  const { controller, paths } = await fixture(t, { watchImpl: silentWatcher, setTimer, clearTimer, statIntervalMs: 1500, sessionPollMs: 400 });
+  const before = await controller.list();
+  let settled = false;
+  const waiting = controller.watch({ since: before.sig, waitMs: 20_000 }).then((view) => { settled = true; return view; });
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  assert.equal(settled, false);
+  // 「休眠」中：另一个进程写入，没有事件、没有定时器触发。
+  replaceBoardSync(paths.board, (raw) => { raw.revision += 1; raw.tasks[0].customName = "休眠期间写入"; });
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  assert.equal(settled, false, "定时器停摆时不会凭空唤醒");
+  // 「唤醒」：stat 兜底的定时器终于触发。
+  await fire(1500);
+  const next = await waiting;
+  assert.equal(next.tasks[0].name, "休眠期间写入");
+});

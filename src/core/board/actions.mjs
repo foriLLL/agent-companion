@@ -1,27 +1,30 @@
 import { actionError, defineCardActions } from "../actions/index.mjs";
+import { agentBoardView, agentMutation, agentSessions, agentTaskDetail } from "./agent-view.mjs";
 
 /**
  * 任务看板向上暴露的动作（Card Action 协议）。任务卡片经 api.board 声明这组动作，
  * `agent-companion board …` 与 `agent-companion action tasks …` 执行的都是同一份定义。
  * 写动作返回修改后的 revision 与任务摘要；读动作不写盘。
+ * 全部返回（读与写）都经 agent-view.mjs 的严格白名单：Agent 拿不到原始推理、命令参数、路径或 token。
  */
 
 const text = (zh, en) => ({ zh, en });
-const ref = { name: "ref", type: "ref", positional: true, description: text("任务 id、别名或唯一前缀", "Task id, alias or unique prefix") };
+// 给了 --query 时不再把第一个位置值当成任务 id（`rename --query 词 新名`、`color --query 词 2`）。
+const ref = { name: "ref", type: "ref", positional: true, skipWith: ["query"], description: text("任务 id、别名或唯一前缀", "Task id, alias or unique prefix") };
 const query = { name: "query", type: "string", description: text("按名字 / 标题 / 分组匹配任务", "Match tasks by name / title / group") };
 
 function refOrQuery(params) {
   if ((params.ref === undefined) === (params.query === undefined)) throw actionError("INVALID_ARGUMENT", "请给出任务 id 或 --query 二选一");
 }
 
-// 写动作的结果：revision、是否改动、操作细节，以及修改后的任务摘要（任务仍在看板上时）。
+// 写动作的结果：revision、是否改动、操作细节，以及修改后的任务摘要（任务仍在看板上时），统一经白名单输出。
 async function withTask(board, result) {
-  if (!result.threadId || result.removed) return result;
+  if (!result.threadId || result.removed) return agentMutation(result);
   try {
     const { task } = await board.get(result.threadId);
-    return { ...result, task };
+    return agentMutation({ ...result, task });
   } catch (error) {
-    if (error?.code === "NOT_FOUND") return result;
+    if (error?.code === "NOT_FOUND") return agentMutation(result);
     throw error;
   }
 }
@@ -42,20 +45,20 @@ export const boardActions = defineCardActions([
       { name: "archived", type: "boolean", description: text("列看板归档", "List archived tasks") },
       query
     ],
-    run: ({ board }, params) => board.list({ archived: params.archived === true, query: params.query ?? null })
+    run: async ({ board }, params) => agentBoardView(await board.list({ archived: params.archived === true, query: params.query ?? null }))
   },
   {
     name: "get", kind: "read", requires: ["board"],
     summary: text("查看一个任务的详情（可带泳道 Trace）", "Show one task, optionally with its trace"),
     params: [ref, query, { name: "trace", type: "boolean", description: text("附带最近回合的 Trace", "Include the recent trace") }],
     check: refOrQuery,
-    run: ({ board }, params) => board.get(params.ref ?? null, { query: params.query ?? null, trace: params.trace === true })
+    run: async ({ board }, params) => agentTaskDetail(await board.get(params.ref ?? null, { query: params.query ?? null, trace: params.trace === true }))
   },
   {
     name: "sessions", kind: "read", requires: ["board"],
     summary: text("列出宿主里的会话及是否已在看板上", "List host sessions and whether they are on the board"),
     params: [query, { name: "limit", type: "integer", min: 1, max: 500 }],
-    run: ({ board }, params) => board.sessions({ query: params.query ?? null, limit: params.limit ?? 50 })
+    run: async ({ board }, params) => agentSessions(await board.sessions({ query: params.query ?? null, limit: params.limit ?? 50 }))
   },
   {
     name: "add", kind: "write", requires: ["board"],

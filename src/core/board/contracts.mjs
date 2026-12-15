@@ -11,7 +11,18 @@ export const ACTIVITY_KINDS = Object.freeze(["thinking", "replying", "tool", "co
 export const PLAN_STEP_STATUSES = Object.freeze(["pending", "in_progress", "completed"]);
 export const PLAN_SOURCES = Object.freeze(["native", "tool", "message"]);
 export const TRACE_LANES = Object.freeze(["model", "shell", "read", "edit", "search", "web", "agent", "you", "other"]);
-export const TURN_STATUSES = Object.freeze(["running", "completed", "failed", "stopped", "stalled"]);
+export const SEGMENT_KINDS = Object.freeze(["think", "reply", "call", "tool"]);
+// 回合状态：成功（completed）、失败（failed）、中断（interrupted，非用户主动）、停止（stopped，用户主动）、
+// 长时间没有进展（stalled）与进行中（running）。数据源的历史取值经 TURN_STATUS_ALIASES 显式映射。
+export const TURN_STATUSES = Object.freeze(["running", "completed", "failed", "interrupted", "stopped", "stalled"]);
+const TURN_STATUS_ALIASES = Object.freeze({
+  running: "running", in_progress: "running",
+  completed: "completed", complete: "completed", done: "completed", success: "completed", succeeded: "completed",
+  failed: "failed", failure: "failed", error: "failed",
+  interrupted: "interrupted", aborted: "interrupted",
+  stopped: "stopped", cancelled: "stopped", canceled: "stopped",
+  stalled: "stalled"
+});
 
 export const MAX_PLAN_STEPS = 50;
 export const MAX_PLAN_STEP_TEXT = 200;
@@ -101,7 +112,7 @@ export function normalizeTaskPlan(raw) {
 // 数据源历史上用中文短语描述活动；这里只识别等待态与思考态，其余视为工具调用。
 const WAITING_INPUT = /在等你|等你回答|waiting for (?:your )?(?:input|answer)/i;
 const WAITING_APPROVAL = /审批|批准|approval/i;
-const THINKING = /^(?:思考中|thinking)/i;
+const THINKING = /^(?:思考|thinking)/i;
 const REPLYING = /^(?:回复中|replying|writing)/i;
 
 /**
@@ -156,52 +167,127 @@ export function normalizeSessionSnapshot({ threadId, aliases = [], title = null,
 }
 
 const LANE_SET = new Set(TRACE_LANES);
+const KIND_SET = new Set(SEGMENT_KINDS);
+const MAX_NOTE_TEXT = 500;
+const MAX_TURN_NOTES = 20;
+const SAFE_TOKEN = /^[A-Za-z0-9][A-Za-z0-9_.:%/@+-]{0,511}$/;
+const count = (value) => (Number.isFinite(value) && value >= 0 ? Math.round(value) : null);
+const safeToken = (value, limit = 512) => (typeof value === "string" && value.length <= limit && SAFE_TOKEN.test(value) && !value.includes("..") ? value : null);
+
+/** 回合状态显式映射：未知取值按是否已结束退回 completed / running。 */
+export function normalizeTurnStatus(status, end) {
+  const mapped = typeof status === "string" ? TURN_STATUS_ALIASES[status.toLowerCase()] : undefined;
+  return mapped ?? (end ? "completed" : "running");
+}
+
+function normalizeTokens(raw, keys) {
+  if (!raw || typeof raw !== "object") return null;
+  const tokens = {};
+  for (const key of keys) tokens[key] = count(raw[key]);
+  return tokens;
+}
+
+// 段落字段白名单：只保留渲染端用到的结构化字段，数据源的其它原始字段（命令参数、原始输出等）一律不透传。
+function normalizeSegment(segment, index, start) {
+  const tokens = normalizeTokens(segment?.tokens, ["output", "reasoning", "perSecond"]);
+  const childThreadId = safeToken(segment?.childThreadId);
+  const invocationId = safeToken(segment?.invocationId, 128);
+  const provider = safeToken(segment?.provider, 64);
+  return {
+    id: typeof segment?.id === "string" && segment.id && segment.id.length <= 128 ? segment.id : `${start}:${index}`,
+    kind: KIND_SET.has(segment?.kind) ? segment.kind : "tool",
+    lane: LANE_SET.has(segment?.lane) ? segment.lane : "other",
+    label: text(segment?.label, MAX_LABEL) ?? "",
+    start: finiteTime(segment?.start) ?? start,
+    end: finiteTime(segment?.end),
+    failed: segment?.failed === true,
+    ...(segment?.estimated === true ? { estimated: true } : {}),
+    ...(tokens ? { tokens } : {}),
+    ...(childThreadId ? { childThreadId } : {}),
+    ...(invocationId ? { invocationId } : {}),
+    ...(provider ? { provider } : {})
+  };
+}
+
+function normalizeTurn(turn, turnIndex) {
+  const start = finiteTime(turn?.start) ?? 0;
+  const end = finiteTime(turn?.end);
+  const tokens = normalizeTokens(turn?.tokens, ["input", "output", "reasoning"]);
+  const notes = (Array.isArray(turn?.notes) ? turn.notes : []).slice(-MAX_TURN_NOTES).flatMap((note) => {
+    const body = text(note?.text, MAX_NOTE_TEXT);
+    return body ? [{ at: finiteTime(note?.at) ?? start, text: body }] : [];
+  });
+  return {
+    id: typeof turn?.id === "string" && turn.id && turn.id.length <= 128 ? turn.id : `turn-${start}-${turnIndex}`,
+    start,
+    end,
+    status: normalizeTurnStatus(turn?.status, end),
+    asking: turn?.asking === true,
+    ttftMs: count(turn?.ttftMs),
+    ...(tokens ? { tokens } : {}),
+    notes,
+    segments: (Array.isArray(turn?.segments) ? turn.segments : []).map((segment, index) => normalizeSegment(segment, index, start))
+  };
+}
+
+const bytesOf = (value) => Buffer.byteLength(JSON.stringify(value));
 
 /**
- * Trace 归一：保留数据源给出的泳道布局字段（渲染端沿用），补齐 turn / segment 的稳定 id，
- * 最多 maxTurns 轮、2,000 段、512 KiB；超出时从最早的回合开始截掉并标记 truncated。
+ * 单个回合超出字节预算时，从最早的段落（再到最早的进度说明）开始裁剪，直到整份响应落进预算。
+ * 返回裁剪后的回合；budget 是留给回合数组的字节数。
+ */
+function fitTurn(turn, budget) {
+  let segments = turn.segments;
+  let notes = turn.notes;
+  const size = () => bytesOf({ ...turn, segments, notes });
+  if (size() <= budget) return turn;
+  // 先按每段的大小一次算出要丢掉多少段，避免逐段重算 JSON。
+  let excess = size() - budget;
+  let drop = 0;
+  while (drop < segments.length && excess > 0) { excess -= bytesOf(segments[drop]) + 1; drop += 1; }
+  segments = segments.slice(drop);
+  while (notes.length > 0 && size() > budget) notes = notes.slice(1);
+  while (segments.length > 0 && size() > budget) segments = segments.slice(1);
+  return { ...turn, segments, notes };
+}
+
+/**
+ * Trace 归一：只保留白名单里的泳道布局字段（渲染端沿用），补齐 turn / segment 的稳定 id，回合状态显式映射，
+ * 最多 maxTurns 轮、2,000 段、整份响应 512 KiB；超出时从最早的回合开始截掉，单个回合仍超出时从最早的段落裁剪，
+ * 并标记 truncated。
  */
 export function normalizeSessionTrace(raw, { threadId, plan = null, maxTurns = DEFAULT_TRACE_TURNS } = {}) {
   const sourceTurns = Array.isArray(raw?.turns) ? raw.turns : [];
   let truncated = sourceTurns.length > maxTurns;
-  let turns = sourceTurns.slice(-maxTurns).map((turn, turnIndex) => {
-    const start = finiteTime(turn?.start) ?? 0;
-    const segments = (Array.isArray(turn?.segments) ? turn.segments : []).map((segment, index) => ({
-      ...segment,
-      id: typeof segment?.id === "string" && segment.id ? segment.id : `${start}:${index}`,
-      lane: LANE_SET.has(segment?.lane) ? segment.lane : "other",
-      label: text(segment?.label, MAX_LABEL) ?? "",
-      start: finiteTime(segment?.start) ?? start,
-      end: finiteTime(segment?.end),
-      failed: segment?.failed === true
-    }));
-    return {
-      ...turn,
-      id: typeof turn?.id === "string" && turn.id ? turn.id : `turn-${start}-${turnIndex}`,
-      start,
-      end: finiteTime(turn?.end),
-      status: TURN_STATUSES.includes(turn?.status) ? turn.status : (turn?.end ? "completed" : "running"),
-      segments
-    };
-  });
+  let turns = sourceTurns.slice(-maxTurns).map(normalizeTurn);
+  const base = {
+    threadId,
+    model: text(raw?.model, 128),
+    contextWindow: count(raw?.contextWindow),
+    plan: normalizeTaskPlan(plan),
+    truncated: true,
+    updatedAt: finiteTime(raw?.updatedAt),
+    sig: "0".repeat(16),
+    now: Number.MAX_SAFE_INTEGER
+  };
+  // 回合数组之外（模型、计划、签名、now 等）的固定开销也算进整份响应的预算。
+  const budget = MAX_TRACE_BYTES - bytesOf({ ...base, turns: [] });
   const segmentCount = () => turns.reduce((total, turn) => total + turn.segments.length, 0);
-  while (turns.length > 1 && (segmentCount() > MAX_TRACE_SEGMENTS || Buffer.byteLength(JSON.stringify(turns)) > MAX_TRACE_BYTES)) {
+  while (turns.length > 1 && (segmentCount() > MAX_TRACE_SEGMENTS || bytesOf(turns) > budget)) {
     turns = turns.slice(1);
     truncated = true;
   }
-  if (turns.length === 1 && turns[0].segments.length > MAX_TRACE_SEGMENTS) {
-    turns = [{ ...turns[0], segments: turns[0].segments.slice(-MAX_TRACE_SEGMENTS) }];
-    truncated = true;
+  if (turns.length === 1) {
+    let [turn] = turns;
+    if (turn.segments.length > MAX_TRACE_SEGMENTS) {
+      turn = { ...turn, segments: turn.segments.slice(-MAX_TRACE_SEGMENTS) };
+      truncated = true;
+    }
+    const fitted = fitTurn(turn, budget - 2);
+    if (fitted !== turn) truncated = true;
+    turns = [fitted];
   }
-  const trace = {
-    threadId,
-    model: typeof raw?.model === "string" ? raw.model : null,
-    contextWindow: Number.isFinite(raw?.contextWindow) ? raw.contextWindow : null,
-    turns,
-    plan: normalizeTaskPlan(plan),
-    truncated,
-    updatedAt: finiteTime(raw?.updatedAt)
-  };
+  const trace = { threadId, model: base.model, contextWindow: base.contextWindow, turns, plan: base.plan, truncated, updatedAt: base.updatedAt };
   return { ...trace, sig: traceSignature(trace) };
 }
 
@@ -219,7 +305,7 @@ export function traceSignature(trace) {
   });
 }
 
-const REQUIRED_SOURCE_METHODS = Object.freeze(["canonicalId", "aliases", "status", "fingerprint", "stamp"]);
+export const REQUIRED_SOURCE_METHODS = Object.freeze(["canonicalId", "aliases", "status", "fingerprint", "stamp"]);
 
 /**
  * SessionSource 接口校验：宿主数据源至少要能规范化 id、给出别名、读状态与变化指纹；

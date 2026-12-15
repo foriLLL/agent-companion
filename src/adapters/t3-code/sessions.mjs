@@ -91,7 +91,8 @@ export function t3ToolLane(type, payload = {}) {
 
 export function describeT3TurnItem(type, payload = {}) {
   const kind = String(type ?? "").toLowerCase();
-  if (kind === "reasoning") return clip(payload?.text, 80) || "思考";
+  // 推理内容只用于模型自己思考，不进活动标签与 Trace（与 Codex / Antigravity 一致）。
+  if (kind === "reasoning") return "思考";
   if (kind === "assistant_message") return clip(payload?.text, 80) || "回复";
   if (kind === "command_execution") {
     const cmd = clip(typeof payload?.input === "string" ? payload.input : payload?.title, 70);
@@ -402,7 +403,7 @@ function buildStatusEntry(thread, runs, items) {
   if (latestRun && RUNNING_STATUSES.has(latestRun.status)) {
     const activeItem = items.findLast((item) => RUNNING_STATUSES.has(item.status) && item.type !== "user_message")
       ?? items.findLast((item) => item.type !== "user_message");
-    const activity = activeItem ? describeT3TurnItem(activeItem.type, activeItem.payload) : "思考中";
+    const activity = activeItem && activeItem.type !== "reasoning" ? describeT3TurnItem(activeItem.type, activeItem.payload) : "思考中";
     return {
       isRunning: true,
       result: {
@@ -885,7 +886,7 @@ export class T3CodeSessions {
           : STOPPED_STATUSES.has(run.status)
             ? "stopped"
             : FAILED_STATUSES.has(run.status)
-              ? "interrupted"
+              ? "failed"
               : "done",
         ttftMs: null,
         asking: run.status === "waiting",
