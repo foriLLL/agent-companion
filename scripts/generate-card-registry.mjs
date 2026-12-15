@@ -56,7 +56,8 @@ function catalogCard(card) {
     layout: {
       height: manifest.layout.height,
       minHeight: manifest.layout.minHeight,
-      scroll: manifest.layout.scroll
+      scroll: manifest.layout.scroll,
+      ...(Object.hasOwn(manifest.layout, "collapsible") ? { collapsible: manifest.layout.collapsible } : {})
     },
     lifecycle: {
       hidden: manifest.lifecycle.hidden,
@@ -68,6 +69,7 @@ function catalogCard(card) {
     },
     capabilities: [...manifest.capabilities],
     ...(manifest.hosts ? { hosts: [...manifest.hosts] } : {}),
+    ...(manifest.requires ? { requires: [...manifest.requires] } : {}),
     ...(manifest.apiVersion ? { apiVersion: manifest.apiVersion } : {}),
     ...(manifest.description ? { description: manifest.description } : {}),
     ...(manifest.homepage ? { homepage: manifest.homepage } : {}),

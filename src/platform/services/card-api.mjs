@@ -1,10 +1,6 @@
-import { execFile } from "node:child_process";
 import { join } from "node:path";
-import { promisify } from "node:util";
-import { AntigravitySessions } from "../../antigravity-sessions.mjs";
-import { createPlanHint } from "../../codex-plan-hint.mjs";
-import { CodexSessions, THREAD_ID_PATTERN } from "../../codex-sessions.mjs";
-import { buildCodexLaunchEnvironment, detectCodexProxy } from "../../launcher.mjs";
+import { requireHost } from "../../adapters/index.mjs";
+import { isSafeSessionId } from "../../core/host-contract.mjs";
 import { registerMediaInterceptPort, toMediaInterceptUrl } from "../media/media-intercept.mjs";
 import { companionDataDir } from "../paths.mjs";
 import { CARD_API_VERSION } from "../registry/manifest.mjs";
@@ -12,77 +8,92 @@ import { rpcError } from "./errors.mjs";
 
 export { CARD_API_VERSION };
 
-const execFileAsync = promisify(execFile);
-
-// Codex 的会话深链由桌面端注册（macOS / Windows 可用）；侧栏里找不到条目时作为兜底。
-async function openCodexThread(id, { platform = process.platform, execFileImpl = execFileAsync } = {}) {
-  if (platform === "darwin") {
-    await execFileImpl("/usr/bin/open", [`codex://threads/${id}`], { timeout: 5000 });
-    return;
-  }
-  if (platform === "win32") {
-    await execFileImpl("rundll32.exe", ["url.dll,FileProtocolHandler", `codex://threads/${id}`], { timeout: 5000, windowsHide: true });
-    return;
-  }
-  throw rpcError("UNSUPPORTED", "此系统暂不支持从看板打开会话");
-}
-
-// Antigravity 的会话由页面里的路由直接打开（ctx.threads.reveal），没有可用的深链。
-async function unsupportedOpen() {
-  throw rpcError("UNSUPPORTED", "请在 Antigravity 侧栏里打开这个会话");
+async function unsupportedOpen(displayName) {
+  throw rpcError("UNSUPPORTED", `请在 ${displayName} 侧栏里打开这个会话`);
 }
 
 /**
- * 一个宿主会话（Codex 或 Antigravity）共享的平台能力，所有卡片拿到同一份：
- * - sessions：当前宿主的会话数据源。source 的接口在两个宿主上相同（canonicalId / aliases / projectOf /
- *   titles / status / trace / plan / stamp / fingerprint / recentRollouts / sessionMeta / isUserSession / createdAt），
- *   首次访问时才创建；open(id) 从后台打开会话；isValidId(id) 校验会话 id 形状。
- * - codex：本机 Codex 的信息与集成——启动代理（inspectProxy）、带代理的子进程环境（launchEnvironment）、
- *   「长任务先列计划」写入 Codex 全局指令（createPlanHint，卸载时由平台清理）。
- * - app：当前宿主应用（Codex 或 Antigravity）本身——inspectProxy() 返回 { supported, running, proxyPort, canRestart }，
- *   restartWithProxy() 打开「通过代理启动」并正常退出、带代理重开宿主，返回 { accepted, reason? }（只正常退出，绝不强杀）。
- * - media.interceptor：CDP 媒体拦截的端口登记表。全局只有一份，卡片打包的媒体库要通过它登记代理端口。
+ * 一个宿主会话共享的平台能力，按宿主注册表与能力矩阵门控提供，未知宿主直接抛 UNKNOWN_HOST（不再静默回退）：
+ * - host：{ id, displayName, capabilities, storageSuffix }
+ * - sessions（需 capabilities.sessions 或显式 sessionsFactory）：source、isValidId(id)、open(id)、listRecentUserSessions(options)
+ * - planHint（需 capabilities.planHint）：{ create(options) }
+ * - app（需 capabilities.proxyLaunch 或显式 control）：inspectProxy()、restartWithProxy(options)、launchEnvironment(proxyPort, env)
+ * - media.interceptor：CDP 媒体拦截端口登记表
  */
 export function createHostApi({
   host = "codex", inspectCodexProxy, control = {}, platform = process.platform, execFileImpl,
-  sessionsFactory = host === "antigravity" ? () => new AntigravitySessions() : () => new CodexSessions()
+  sessionsFactory
 } = {}) {
-  let source = null;
-  const sessions = Object.freeze({
-    get source() { return source ??= sessionsFactory(); },
-    isValidId: (id) => typeof id === "string" && THREAD_ID_PATTERN.test(id),
-    open: host === "antigravity" ? unsupportedOpen : (id) => openCodexThread(id, { platform, execFileImpl })
+  const adapter = requireHost(host);
+  const capabilities = adapter.capabilities;
+  const hostInfo = Object.freeze({
+    id: adapter.id,
+    displayName: adapter.displayName,
+    capabilities,
+    storageSuffix: adapter.storageSuffix
   });
-  const inspectCodex = inspectCodexProxy ?? (() => detectCodexProxy());
-  const codex = Object.freeze({
-    inspectProxy: inspectCodex,
-    launchEnvironment: (proxyPort, env) => buildCodexLaunchEnvironment(proxyPort, env),
-    createPlanHint: (options) => createPlanHint(options)
-  });
+
+  let sessions = undefined;
+  if (capabilities.sessions || typeof sessionsFactory === "function") {
+    let source = null;
+    const factory = typeof sessionsFactory === "function"
+      ? sessionsFactory
+      : () => adapter.createSessions();
+    const isValidId = adapter.isValidSessionId ?? isSafeSessionId;
+    const open = typeof adapter.openThread === "function"
+      ? (id) => adapter.openThread(id, { platform, execFileImpl })
+      : () => unsupportedOpen(adapter.displayName);
+    sessions = Object.freeze({
+      get source() { return source ??= factory(); },
+      isValidId: (id) => isValidId(id),
+      open,
+      listRecentUserSessions: (options) => sessions.source.listRecentUserSessions(options)
+    });
+  }
+
+  const planHint = capabilities.planHint && typeof adapter.createPlanHint === "function"
+    ? Object.freeze({ create: (options) => adapter.createPlanHint(options) })
+    : undefined;
+
+  const inspectDefaultProxy = inspectCodexProxy ?? (typeof adapter.inspectProxy === "function" ? () => adapter.inspectProxy() : async () => ({ supported: false, running: null, proxyPort: null }));
+  const launchEnvironment = typeof adapter.launchEnvironment === "function"
+    ? (proxyPort, env) => adapter.launchEnvironment(proxyPort, env)
+    : (_proxyPort, env) => ({ ...(env ?? process.env) });
+
   const media = Object.freeze({
     interceptor: Object.freeze({ register: registerMediaInterceptPort, toUrl: toMediaInterceptUrl })
   });
-  // 没有平台控制时（一次性命令、测试）：Codex 会话仍能按进程参数检测代理，Antigravity 报不支持；都不能重启。
-  const inspectHostProxy = control.inspectProxy
-    ?? (host === "codex" ? inspectCodex : async () => ({ supported: false, running: null, proxyPort: null }));
-  const app = Object.freeze({
-    async inspectProxy() {
-      const { supported = true, running = null, proxyPort = null } = await inspectHostProxy() ?? {};
-      return { supported, running, proxyPort, canRestart: supported && control.canRestart?.() === true };
-    },
-    async restartWithProxy(options) {
-      if (!control.restartWithProxy) return { accepted: false, reason: "unsupported" };
-      return control.restartWithProxy(options);
-    }
+
+  let app = undefined;
+  if (capabilities.proxyLaunch || control.inspectProxy || control.restartWithProxy) {
+    const inspectHostProxy = control.inspectProxy ?? inspectDefaultProxy;
+    app = Object.freeze({
+      async inspectProxy() {
+        const { supported = true, running = null, proxyPort = null } = await inspectHostProxy() ?? {};
+        return { supported, running, proxyPort, canRestart: supported && control.canRestart?.() === true };
+      },
+      async restartWithProxy(options) {
+        if (!control.restartWithProxy) return { accepted: false, reason: "unsupported" };
+        return control.restartWithProxy(options);
+      },
+      launchEnvironment
+    });
+  }
+
+  return Object.freeze({
+    host: hostInfo,
+    ...(sessions ? { sessions } : {}),
+    ...(planHint ? { planHint } : {}),
+    ...(app ? { app } : {}),
+    media
   });
-  return Object.freeze({ host, sessions, codex, app, media });
 }
 
 /**
  * 某张卡片的后台服务拿到的运行时接口：createService(api)。
  * - apiVersion、card（id、version、包目录 dir、本卡专用数据目录 dataDir）；
- * - host：当前宿主 id；logger；config.load()：读取完整配置（只读）；
- * - sessions / codex / app / media：见 createHostApi。
+ * - host：{ id, displayName, capabilities, storageSuffix }；logger；config.load()：读取完整配置（只读）；
+ * - 按宿主能力门控的 sessions / planHint / app 与 media。
  * extras 只用于测试替换内部引擎，不属于公开接口。
  */
 export function createCardApi({ manifest, packageDir = null, hostApi = createHostApi(), logger = console, loadConfig, dataRoot, extras = {} }) {
@@ -97,9 +108,9 @@ export function createCardApi({ manifest, packageDir = null, hostApi = createHos
     host: hostApi.host,
     logger,
     config: Object.freeze({ load: typeof loadConfig === "function" ? () => loadConfig() : async () => null }),
-    sessions: hostApi.sessions,
-    codex: hostApi.codex,
-    app: hostApi.app,
+    ...(hostApi.sessions ? { sessions: hostApi.sessions } : {}),
+    ...(hostApi.planHint ? { planHint: hostApi.planHint } : {}),
+    ...(hostApi.app ? { app: hostApi.app } : {}),
     media: hostApi.media
   });
 }

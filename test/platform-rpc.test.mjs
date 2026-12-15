@@ -77,12 +77,21 @@ test("scoped companion settings.get 返回完整 v2、默认 catalog 和 agent�
   });
   service.registry.handleRpc = () => assert.fail("平台 RPC 不能进入卡片注册表");
   const { call, requests, connection } = await connect(t, service);
-  assert.deepEqual(await call("companion.settings.get", {}), {
+  const settingsResult = await call("companion.settings.get", {});
+  assert.deepEqual({
+    config: settingsResult.config,
+    catalog: settingsResult.catalog,
+    agent: settingsResult.agent,
+    host: settingsResult.host
+  }, {
     config: CONFIG,
     catalog: CARD_MANIFESTS.map(({ id, title, defaultEnabled, defaultOrder }) => ({ id, title, defaultEnabled, defaultOrder })),
     agent: AGENT,
     host: "codex"
   });
+  assert.equal(settingsResult.hostInfo.id, "codex");
+  assert.equal(settingsResult.hostInfo.displayName, "Codex");
+  assert.equal(settingsResult.hostInfo.capabilities.placement, true);
   assert.equal(loads, 1);
   assert.equal(requests[0].method, "companion.settings.get");
   assert.equal(requests[0].cardId, "companion");

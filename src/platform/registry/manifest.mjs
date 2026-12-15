@@ -1,15 +1,14 @@
+import { HOST_CAPABILITIES, HOST_ID_PATTERN, isKnownHostCapability, satisfiesRequires } from "../../core/capabilities.mjs";
+
 /**
  * 卡片 manifest 校验。纯数据，不读文件系统，可在浏览器与 Node 中共用。
  *
  * 允许字段且仅允许这些字段：
- * id, title, version, defaultEnabled, defaultOrder, layout, lifecycle, state, capabilities，以及可选的 hosts。
- * hosts：卡片只在这些宿主里出现（codex / antigravity），缺省为全部宿主；例如代理状态只对 Codex 有意义。
- * capabilities 只能是不重复的 storage / rpc / threads / overlay / attention / host（host：宿主页面提供的数据，ctx.host.id 为当前宿主，
- * Antigravity 另有 ctx.host.quota()；threads：读取与标记宿主左侧会话列表，仅注入模式提供；
- * overlay：卡片抽屉之外、页面最顶层的浮层，抽屉收起时也能显示，例如快捷键唤出的面板；
- * attention：向用户发提醒，可让平台暂停卡片里正在播放的媒体，例如任务看板在任务需要你时打断视频）。
- * 可选的插件字段：apiVersion（卡片面向的平台接口版本，缺省 1，见 CARD_API_VERSION）、
- * description（一句话介绍）、homepage（项目主页，https 地址）。
+ * id, title, version, defaultEnabled, defaultOrder, layout, lifecycle, state, capabilities，以及可选的 hosts、requires。
+ * hosts：卡片只在这些宿主 id 里出现（合法宿主 id 正则，不再写死双宿主），缺省为全部宿主。
+ * requires：卡片依赖的宿主能力列表（HOST_CAPABILITIES），宿主不具备其中任一能力时自动过滤。
+ * capabilities 只能是不重复的 storage / rpc / threads / overlay / attention / host。
+ * 可选的插件字段：apiVersion（需要的平台接口版本，缺省 1）、description（一句话介绍）、homepage（https 地址）。
  */
 
 // 平台对卡片提供的接口版本：页面里的 ctx 与后台的 createService(api)。卡片 manifest 的 apiVersion
@@ -41,8 +40,9 @@ export const STATE_FIELDS = Object.freeze(["scope", "version"]);
 export const STATE_SCOPES = Object.freeze(["global", "target", "session"]);
 
 export const CAPABILITIES = Object.freeze(["storage", "rpc", "threads", "overlay", "attention", "host"]);
-export const OPTIONAL_MANIFEST_FIELDS = Object.freeze(["hosts", "apiVersion", "description", "homepage"]);
-export const HOSTS = Object.freeze(["codex", "antigravity"]);
+export const OPTIONAL_MANIFEST_FIELDS = Object.freeze(["hosts", "requires", "apiVersion", "description", "homepage"]);
+
+export { HOST_CAPABILITIES, HOST_ID_PATTERN };
 
 const ID_PATTERN = /^[a-z][a-z0-9-]*$/;
 
@@ -160,8 +160,25 @@ export function validateManifest(input) {
   if (Object.hasOwn(input, "hosts")) {
     if (!Array.isArray(input.hosts) || input.hosts.length === 0) fail("INVALID_TYPE", "hosts", "hosts 必须是非空数组");
     input.hosts.forEach((host, index) => {
-      if (!HOSTS.includes(host)) fail("INVALID_VALUE", `hosts[${index}]`, `hosts[${index}] 必须是 ${HOSTS.join(" / ")}，实际为 ${JSON.stringify(host)}`);
+      if (typeof host !== "string" || !HOST_ID_PATTERN.test(host)) {
+        fail("INVALID_VALUE", `hosts[${index}]`, `hosts[${index}] 必须匹配 ${HOST_ID_PATTERN}，实际为 ${JSON.stringify(host)}`);
+      }
       if (input.hosts.indexOf(host) !== index) fail("DUPLICATE_HOST", `hosts[${index}]`, `hosts 含重复值 "${host}"`);
+    });
+  }
+
+  if (Object.hasOwn(input, "requires")) {
+    if (!Array.isArray(input.requires)) fail("INVALID_TYPE", "requires", "requires 必须是数组");
+    const seenReq = new Set();
+    input.requires.forEach((requirement, index) => {
+      const field = `requires[${index}]`;
+      if (!isKnownHostCapability(requirement)) {
+        fail("INVALID_VALUE", field, `${field} 必须是 ${HOST_CAPABILITIES.join(" / ")}，实际为 ${JSON.stringify(requirement)}`);
+      }
+      if (seenReq.has(requirement)) {
+        fail("DUPLICATE_REQUIREMENT", field, `requires 含重复值 "${requirement}"`);
+      }
+      seenReq.add(requirement);
     });
   }
 
@@ -197,10 +214,30 @@ export function validateManifest(input) {
     }),
     capabilities: Object.freeze([...input.capabilities]),
     ...(Object.hasOwn(input, "hosts") ? { hosts: Object.freeze([...input.hosts]) } : {}),
+    ...(Object.hasOwn(input, "requires") ? { requires: Object.freeze([...input.requires]) } : {}),
     ...(Object.hasOwn(input, "apiVersion") ? { apiVersion: input.apiVersion } : {}),
     ...(Object.hasOwn(input, "description") ? { description: input.description } : {}),
     ...(Object.hasOwn(input, "homepage") ? { homepage: input.homepage } : {})
   });
+}
+
+/**
+ * 判断卡片是否匹配目标宿主（同时检查可选的 hosts 列表与 requires 宿主能力要求）。
+ * @param {{ hosts?: readonly string[], requires?: readonly string[] }} manifest
+ * @param {string | { id?: string, capabilities?: Record<string, unknown> } | null | undefined} host
+ */
+export function matchesHost(manifest, host) {
+  if (!manifest) return false;
+  if (!host) return true;
+  const hostId = typeof host === "string" ? host : host.id;
+  if (Array.isArray(manifest.hosts) && manifest.hosts.length > 0) {
+    if (!hostId || !manifest.hosts.includes(hostId)) return false;
+  }
+  const capabilities = typeof host === "object" ? host.capabilities : null;
+  if (Array.isArray(manifest.requires) && manifest.requires.length > 0 && capabilities) {
+    if (!satisfiesRequires(capabilities, manifest.requires)) return false;
+  }
+  return true;
 }
 
 /** defaultOrder 升序，相同则按 id 的 en 字典序。 */

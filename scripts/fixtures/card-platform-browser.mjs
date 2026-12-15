@@ -173,9 +173,10 @@ export async function incremental() {
     assert(f.contexts.every(instance => instance.disposeCalls === 0), "hide 触发 dispose");
     f.runtime.setOpen(true); await tick(); unchanged(f, previous, ids, "hide/show");
     equal(f.contexts.length, mounts, "隐藏后重复 mount");
-    const target = ids[0]; config.cards[target].enabled = false;
+    const target = CARD_MANIFESTS.find(card => card.capabilities.includes("storage"))?.id ?? ids[0];
+    config.cards[target].enabled = false;
     await f.runtime.applyConfig(config);
-    unchanged(f, previous, ids.slice(1), "disable unrelated");
+    unchanged(f, previous, ids.filter(id => id !== target), "disable unrelated");
     assert(previous[target].ctx.signal.aborted && previous[target].ctx.effects.diagnostics().active === 0, "关闭单卡资源未释放");
     const count = previous[target].events; window.dispatchEvent(new Event("fixture-event"));
     equal(previous[target].events, count, "被关闭卡监听仍响应");

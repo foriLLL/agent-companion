@@ -2,8 +2,9 @@ import { createHash } from "node:crypto";
 import { lstat, readdir, readFile, realpath, stat } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { getHost } from "../../adapters/index.mjs";
 import { companionDataDir } from "../paths.mjs";
-import { CARD_API_VERSION, compareManifests, validateManifest } from "../registry/manifest.mjs";
+import { CARD_API_VERSION, compareManifests, matchesHost, validateManifest } from "../registry/manifest.mjs";
 
 /**
  * 卡片目录：平台在运行时从磁盘发现卡片，内置卡片与用户安装的卡片是同一种包。
@@ -207,10 +208,11 @@ export class CardCatalog {
   has(id) { return this.#cards.has(id); }
   isBuiltin(id) { return this.#cards.get(id)?.source === "builtin"; }
 
-  /** 某个宿主里出现的卡片 manifest；用户安装的卡片缺省关闭。 */
+  /** 某个宿主里出现的卡片 manifest（同时按 hosts 与 requires 过滤）；用户安装的卡片缺省关闭。 */
   manifests(host) {
+    const target = typeof host === "string" ? (getHost(host) ?? { id: host }) : host;
     return this.list()
-      .filter(({ manifest }) => !host || !manifest.hosts || manifest.hosts.includes(host))
+      .filter(({ manifest }) => !target || matchesHost(manifest, target))
       .map(({ manifest, source }) => (source === "builtin" || !manifest.defaultEnabled ? manifest : Object.freeze({ ...manifest, defaultEnabled: false })));
   }
 

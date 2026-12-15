@@ -1,9 +1,11 @@
 import { homedir } from "node:os";
 import { dirname } from "node:path";
+import { getHost } from "./adapters/index.mjs";
 import { CompanionConfig } from "./companion-config.mjs";
 import { CARD_MANIFESTS } from "./card-registry.mjs";
 import { readInstallRecords, removeCard } from "./platform/cards/manage.mjs";
 import { companionDataDir } from "./platform/paths.mjs";
+import { matchesHost } from "./platform/registry/manifest.mjs";
 import { rpcError } from "./platform/services/errors.mjs";
 import { createCardApi, createHostApi } from "./platform/services/card-api.mjs";
 import { ServiceRegistry } from "./platform/services/registry.mjs";
@@ -59,13 +61,22 @@ export class AgentCompanionService {
     dataRoot = null
   } = {}) {
     this.host = host;
+    const hostDescriptor = getHost(host)?.descriptor ?? null;
+    this.hostInfo = hostDescriptor
+      ? Object.freeze({
+        id: hostDescriptor.id,
+        displayName: hostDescriptor.displayName,
+        capabilities: hostDescriptor.capabilities,
+        ...(hostDescriptor.planHint ? { planHint: hostDescriptor.planHint } : {})
+      })
+      : (typeof hostApi?.host === "object" ? hostApi.host : Object.freeze({ id: host, displayName: host, capabilities: Object.freeze({}) }));
     this.configStore = configStore;
     this.platform = platform;
     this.logger = logger;
     this.cards = cards;
     // 卡片数据目录的上一级（<dataRoot>/card-data/<id>）；卸载时选了「同时删除数据」才用到。
     this.dataRoot = dataRoot;
-    this.manifests = cards ? cards.manifests(host) : manifests.filter(({ hosts }) => !hosts || hosts.includes(host));
+    this.manifests = cards ? cards.manifests(this.hostInfo) : manifests.filter((manifest) => matchesHost(manifest, this.hostInfo));
     const loadConfig = () => typeof configStore.loadV2 === "function" ? configStore.loadV2() : configStore.load();
     this.loadConfig = loadConfig;
     // id → { key, loading }：已登记的卡片服务对应哪份代码；key 变化（更新、换目录）时重新登记。
@@ -189,7 +200,7 @@ export class AgentCompanionService {
    */
   async syncCards(config) {
     if (!this.cards || this.registry.closed) return;
-    this.manifests = this.cards.manifests(this.host);
+    this.manifests = this.cards.manifests(this.hostInfo);
     const ids = new Set(this.manifests.map(({ id }) => id));
     const jobs = [];
     for (const [id, current] of this.loaded) {
@@ -229,7 +240,7 @@ export class AgentCompanionService {
         const config = await this.loadConfig();
         context.signal?.throwIfAborted();
         const agent = typeof this.platform.getAgentStatus === "function" ? await this.platform.getAgentStatus() : null;
-        return { config, catalog: await this.#settingsCatalog(), agent, host: this.host };
+        return { config, catalog: await this.#settingsCatalog(), agent, host: this.host, hostInfo: this.hostInfo };
       }
       case "companion.cards.remove": {
         validateParams(params, ["id", "purgeData"]);
@@ -249,6 +260,7 @@ export class AgentCompanionService {
         const config = await this.configStore.patch(params.patch, { expectedRevision: params.expectedRevision });
         return { config };
       }
+      case "companion.host.restart":
       case "companion.codex.restart":
         validateParams(params, ["reason"]);
         if (Object.hasOwn(params, "reason") && (typeof params.reason !== "string" || params.reason.length > 64)) {

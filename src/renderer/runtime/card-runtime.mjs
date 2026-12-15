@@ -1,13 +1,10 @@
+import { getRendererHost, listRendererHosts, requireRendererHost } from "../../adapters/renderer.mjs";
+import { matchesHost } from "../../platform/registry/manifest.mjs";
 import { createCardLifecycle } from "../platform/lifecycle.mjs";
 import { createStore, resolveScopeId } from "../platform/storage.mjs";
 import { createRpcClient } from "../platform/rpc-client.mjs";
 import { createCardShell } from "../shell/card-shell.mjs";
 import { createSettingsPanel } from "../shell/settings-panel.mjs";
-import { createCodexAdapter } from "../adapters/codex.mjs";
-import { createCodexThreads } from "../adapters/codex-threads.mjs";
-import { createAntigravityAdapter } from "../adapters/antigravity.mjs";
-import { createAntigravityThreads } from "../adapters/antigravity-threads.mjs";
-import { createAntigravityHostApi } from "../adapters/antigravity-host-api.mjs";
 import { createOverlayLayer } from "../shell/overlay-layer.mjs";
 import { createAttentionLayer } from "../shell/attention-layer.mjs";
 import { createTranslator, localizeTitle, resolveLocale } from "../platform/i18n.mjs";
@@ -30,10 +27,37 @@ function safeBackend(name, onError) {
   }
 }
 
-// 宿主适配：卡片区挂在哪、会话列表从哪读、宿主页面能提供什么数据（ctx.host），按注入时声明的宿主选择。
-export const HOST_FACTORIES = Object.freeze({
-  codex: Object.freeze({ adapterFactory: createCodexAdapter, threadsFactory: createCodexThreads, hostApiFactory: () => Object.freeze({ id: "codex" }) }),
-  antigravity: Object.freeze({ adapterFactory: createAntigravityAdapter, threadsFactory: createAntigravityThreads, hostApiFactory: createAntigravityHostApi })
+// 兼容视图：从渲染端宿主注册表动态映射，不再写死双宿主表。
+export const HOST_FACTORIES = new Proxy(Object.create(null), {
+  get(_target, prop) {
+    if (typeof prop !== "string") return undefined;
+    const entry = getRendererHost(prop);
+    return entry ? Object.freeze({
+      adapterFactory: entry.adapterFactory,
+      threadsFactory: entry.threadsFactory,
+      hostApiFactory: entry.hostApiFactory
+    }) : undefined;
+  },
+  has(_target, prop) {
+    return typeof prop === "string" && Boolean(getRendererHost(prop));
+  },
+  ownKeys() {
+    return listRendererHosts().map((entry) => entry.id);
+  },
+  getOwnPropertyDescriptor(_target, prop) {
+    if (typeof prop !== "string") return undefined;
+    const entry = getRendererHost(prop);
+    if (!entry) return undefined;
+    return {
+      enumerable: true,
+      configurable: true,
+      value: Object.freeze({
+        adapterFactory: entry.adapterFactory,
+        threadsFactory: entry.threadsFactory,
+        hostApiFactory: entry.hostApiFactory
+      })
+    };
+  }
 });
 
 // renderers：已送到页面的卡片界面模块（id → 模块），rendererHashes 是它们的内容哈希。启用一张还没送来的卡片时，
@@ -41,9 +65,9 @@ export const HOST_FACTORIES = Object.freeze({
 export function createCardRuntime({
   manifests: allManifests, renderers = {}, rendererHashes = {}, config: initialConfig = {}, artifactHash, host = "codex",
   shellFactory = createCardShell,
-  adapterFactory = (HOST_FACTORIES[host] ?? HOST_FACTORIES.codex).adapterFactory,
-  threadsFactory = (HOST_FACTORIES[host] ?? HOST_FACTORIES.codex).threadsFactory,
-  hostApiFactory = (HOST_FACTORIES[host] ?? HOST_FACTORIES.codex).hostApiFactory,
+  adapterFactory,
+  threadsFactory,
+  hostApiFactory,
   attentionFactory = createAttentionLayer,
   localStorage: localBackend, sessionStorage: sessionBackend,
   rpcClient = createRpcClient(), onError = () => {},
@@ -52,8 +76,15 @@ export function createCardRuntime({
   // 有效界面语言变化时通知入口就地重建，让外壳、设置页与全部卡片同步切换语言。
   onLocaleChange = null
 }) {
-  // 只声明了别的宿主的卡片（如只对 Codex 有意义的代理状态）在这个宿主里不出现。
-  const manifests = allManifests.filter((manifest) => !manifest.hosts || manifest.hosts.includes(host));
+  // 未知宿主显式抛出 UNKNOWN_HOST，不再静默回退到任何默认宿主。
+  const registeredHost = requireRendererHost(host);
+  const hostDescriptor = registeredHost.descriptor;
+  const resolvedAdapterFactory = adapterFactory ?? registeredHost.adapterFactory;
+  const resolvedThreadsFactory = threadsFactory === undefined ? registeredHost.threadsFactory : threadsFactory;
+  const resolvedHostApiFactory = hostApiFactory === undefined ? registeredHost.hostApiFactory : hostApiFactory;
+
+  // 同时按 manifest.hosts 与 manifest.requires 过滤：不适配当前宿主或其能力矩阵的卡片不出现。
+  const manifests = allManifests.filter((manifest) => matchesHost(manifest, hostDescriptor));
   const modules = new Map(Object.entries(renderers).map(([id, module]) => [id, { module, hash: rendererHashes[id] ?? null }]));
   let config = normalizeRuntimeConfig(initialConfig, manifests);
   const records = new Map();
@@ -80,7 +111,15 @@ export function createCardRuntime({
     const call = rpcClient.scoped("companion", allocateGeneration(), platformController.signal);
     // 卡片 renderer 导出 settings(kit) 时，设置面板为它单独开一节。
     const cardSettings = manifests.map(settingsEntry).filter(Boolean);
-    shell.configureSettings({ createSettingsPanel, call: (method, params) => call(method, params, { timeoutMs: 15_000 }), connection: rpcClient.connection, cardSettings, cardTitles, locale });
+    shell.configureSettings({
+      createSettingsPanel,
+      call: (method, params) => call(method, params, { timeoutMs: 15_000 }),
+      connection: rpcClient.connection,
+      cardSettings,
+      cardTitles,
+      locale,
+      host: hostDescriptor
+    });
   }
   let disposed = false;
   let disposal;
@@ -175,14 +214,17 @@ export function createCardRuntime({
         effects.setSuspended?.(manifest.lifecycle.hidden === "suspend" && !visibility.visible);
         const generation = allocateGeneration();
         record.generation = generation;
-        const rpc = rpcClient.scoped(manifest.id, generation, signal);
+        const hasRpc = manifest.capabilities.includes("rpc");
+        const hasStorage = manifest.capabilities.includes("storage");
         return {
           root: record.slot.root, manifest, settings, locale, t,
-          storage: makeStorage(manifest, signal), rpc, effects,
+          ...(hasStorage ? { storage: makeStorage(manifest, signal) } : {}),
+          ...(hasRpc ? { rpc: rpcClient.scoped(manifest.id, generation, signal) } : {}),
+          effects,
           reportError: (error) => report(error, { cardId: manifest.id, phase: "card" }),
           isVisible: () => visibility.visible,
           ...(manifest.capabilities.includes("threads") ? { threads } : {}),
-          // 宿主页面提供的数据（如 Antigravity 的额度）；id 标明当前宿主。
+          // 宿主页面提供的数据与能力（ctx.host）。
           ...(manifest.capabilities.includes("host") && hostApi ? { host: hostApi } : {}),
           // 顶层浮层与本实例同生命周期：卸载、关闭或重试时随 effects 一起移除。
           ...(manifest.capabilities.includes("overlay")
@@ -226,15 +268,15 @@ export function createCardRuntime({
 
   try { attention = attentionFactory({ document: shell.host.ownerDocument, source: shell.host, locale, onError: (error) => report(error, { phase: "attention" }) }); }
   catch (error) { report(error, { phase: "attention" }); }
-  if (hostApiFactory && manifests.some((manifest) => manifest.capabilities.includes("host"))) {
-    try { hostApi = hostApiFactory({ document: shell.host.ownerDocument }); }
+  if (resolvedHostApiFactory && manifests.some((manifest) => manifest.capabilities.includes("host"))) {
+    try { hostApi = resolvedHostApiFactory({ document: shell.host.ownerDocument }); }
     catch (error) { report(error, { phase: "host" }); }
   }
-  if (threadsFactory && manifests.some((manifest) => manifest.capabilities.includes("threads"))) {
-    try { threads = threadsFactory({ document: shell.host.ownerDocument, onError: (error) => report(error, { phase: "threads" }) }); }
+  if (resolvedThreadsFactory && manifests.some((manifest) => manifest.capabilities.includes("threads"))) {
+    try { threads = resolvedThreadsFactory({ document: shell.host.ownerDocument, onError: (error) => report(error, { phase: "threads" }) }); }
     catch (error) { report(error, { phase: "threads" }); }
   }
-  const adapter = adapterFactory({
+  const adapter = resolvedAdapterFactory({
     host: shell.host, placement: config.placement, hasCards: false, hasSettings, locale,
     onVisibilityChange: visibilityChanged,
     onError: (error) => report(error, { phase: "adapter" })

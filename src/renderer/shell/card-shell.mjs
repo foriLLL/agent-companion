@@ -631,10 +631,10 @@ export function createCardShell({ document: doc = document, hostId = "agent-comp
         if (entry.collapsible) entry.setCollapsed(collapsedIds.has(entry.id));
       }
     },
-    configureSettings({ createSettingsPanel, call, connection, cardSettings, cardTitles, locale: settingsLocale = locale }) {
+    configureSettings({ createSettingsPanel, call, connection, cardSettings, cardTitles, locale: settingsLocale = locale, host: hostInfo = null }) {
       if (settings) return;
       if (typeof createSettingsPanel !== "function") throw new TypeError("configureSettings 需要传入设置面板工厂 createSettingsPanel");
-      settings = createSettingsPanel({ document: doc, call, connection, cardSettings, cardTitles, locale: settingsLocale, onUpdateStatus: markUpdate, onClose() {
+      settings = createSettingsPanel({ document: doc, call, connection, cardSettings, cardTitles, locale: settingsLocale, host: hostInfo, onUpdateStatus: markUpdate, onClose() {
         settingsButton.setAttribute("aria-expanded", "false");
         settingsButton.focus({ preventScroll: true });
         nav.scheduleSync();

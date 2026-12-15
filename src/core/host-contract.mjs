@@ -4,7 +4,7 @@ import { HOST_ID_PATTERN, normalizeCapabilities } from "./capabilities.mjs";
  * 统一宿主契约校验与通用注册表工厂（纯逻辑，浏览器与 Node 共用，不含任何宿主名硬编码）。
  */
 
-export const DEFAULT_SESSION_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_.:%-]{0,511}$/;
+export const DEFAULT_SESSION_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_.:%-]{7,511}$/;
 
 /**
  * 默认会话 ID 安全校验：允许 UUID、字母数字以及 `:` / `%` / `_` / `.`（兼容长子代理线程 ID），

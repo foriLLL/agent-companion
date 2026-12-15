@@ -86,14 +86,15 @@ test("Antigravity threads 从窗口标题读当前会话名，剥掉项目名和
   threads.dispose();
 });
 
-test("manifest 可选 hosts：限定卡片出现的宿主", async () => {
+test("manifest 可选 hosts：放宽为任意合法宿主 id，不再写死双宿主", async () => {
   const { validateManifest } = await import("../src/platform/registry/manifest.mjs");
   const { CARD_MANIFESTS } = await import("../src/card-registry.mjs");
   const base = { ...CARD_MANIFESTS.find((manifest) => manifest.id === "usage") };
   assert.equal(Object.hasOwn(validateManifest(base), "hosts"), false);
   assert.deepEqual(validateManifest({ ...base, hosts: ["codex"] }).hosts, ["codex"]);
+  assert.deepEqual(validateManifest({ ...base, hosts: ["t3-code", "vscode"] }).hosts, ["t3-code", "vscode"]);
   assert.throws(() => validateManifest({ ...base, hosts: [] }), /非空数组/);
-  assert.throws(() => validateManifest({ ...base, hosts: ["vscode"] }), /codex \/ antigravity/);
+  assert.throws(() => validateManifest({ ...base, hosts: ["Bad_Host"] }), /匹配/);
   assert.throws(() => validateManifest({ ...base, hosts: ["codex", "codex"] }), /重复/);
-  assert.equal(CARD_MANIFESTS.find((manifest) => manifest.id === "proxy").hosts, undefined, "代理状态两个宿主都有");
+  assert.equal(CARD_MANIFESTS.find((manifest) => manifest.id === "proxy").hosts, undefined, "代理状态通过 requires 声明能力");
 });
