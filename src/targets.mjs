@@ -1,6 +1,11 @@
 import { setTimeout as sleep } from "node:timers/promises";
+import { getHost, listHosts, requireHost } from "./adapters/index.mjs";
+import { filterAntigravityTargets, isAntigravityHubTarget } from "./adapters/antigravity/descriptor.mjs";
+import { filterCodexTargets, isCodexAppTarget } from "./adapters/codex/descriptor.mjs";
 
 const REQUEST_TIMEOUT_MS = 2_000;
+
+export { isCodexAppTarget, filterCodexTargets, isAntigravityHubTarget, filterAntigravityTargets };
 
 export async function listCdpTargets(port, { fetchImpl = fetch, signal } = {}) {
   if (!Number.isInteger(port) || port < 1 || port > 65_535) {
@@ -17,70 +22,52 @@ export async function listCdpTargets(port, { fetchImpl = fetch, signal } = {}) {
   return targets;
 }
 
-export function isCodexAppTarget(target) {
-  if (target?.type !== "page" || typeof target.webSocketDebuggerUrl !== "string") return false;
-  if (typeof target.url !== "string") return false;
-  try {
-    const url = new URL(target.url);
-    return url.protocol === "app:" && url.hostname === "-";
-  } catch {
-    return false;
-  }
-}
-
-export function filterCodexTargets(targets) {
-  return targets.filter((target) => {
-    if (!isCodexAppTarget(target)) return false;
-    try {
-      const url = new URL(target.url);
-      return url.pathname === "/index.html"
-        && url.searchParams.get("initialRoute") !== "/avatar-overlay";
-    } catch {
-      return false;
-    }
+function toTargetSpec(adapter) {
+  return Object.freeze({
+    id: adapter.id,
+    name: adapter.displayName,
+    isAppTarget: adapter.isAppTarget,
+    filterTargets: adapter.filterMainTargets,
+    filterMainTargets: adapter.filterMainTargets,
+    isMainProcess: adapter.isMainProcess
   });
 }
 
-// Antigravity 的界面（Hub）是 language_server 在本机随机端口上提供的网页（https），由 Electron 窗口加载；
-// sidecar 面板是 iframe 类型的目标，不在这里。
-export function isAntigravityHubTarget(target) {
-  if (target?.type !== "page" || typeof target.webSocketDebuggerUrl !== "string") return false;
-  if (typeof target.url !== "string") return false;
-  try {
-    const url = new URL(target.url);
-    return (url.protocol === "https:" || url.protocol === "http:")
-      && (url.hostname === "127.0.0.1" || url.hostname === "localhost")
-      && url.port !== "";
-  } catch {
-    return false;
+// 兼容视图：从宿主注册表动态映射，不再写死双宿主表。
+export const HOST_TARGETS = new Proxy(Object.create(null), {
+  get(_target, prop) {
+    if (typeof prop !== "string") return undefined;
+    const adapter = getHost(prop);
+    return adapter ? toTargetSpec(adapter) : undefined;
+  },
+  has(_target, prop) {
+    return typeof prop === "string" && Boolean(getHost(prop));
+  },
+  ownKeys() {
+    return listHosts().map((adapter) => adapter.id);
+  },
+  getOwnPropertyDescriptor(_target, prop) {
+    if (typeof prop !== "string") return undefined;
+    const adapter = getHost(prop);
+    if (!adapter) return undefined;
+    return { enumerable: true, configurable: true, value: toTargetSpec(adapter) };
   }
-}
-
-export function filterAntigravityTargets(targets) {
-  return targets.filter(isAntigravityHubTarget);
-}
-
-// 每种宿主怎么认出要注入的页面。isAppTarget 是宿主自己的全部页面（含辅助窗口），filterTargets 是要挂卡片区的主页面。
-export const HOST_TARGETS = Object.freeze({
-  codex: Object.freeze({ id: "codex", name: "Codex", isAppTarget: isCodexAppTarget, filterTargets: filterCodexTargets }),
-  antigravity: Object.freeze({ id: "antigravity", name: "Antigravity", isAppTarget: isAntigravityHubTarget, filterTargets: filterAntigravityTargets })
 });
 
+/** 从宿主注册表获取目标匹配规格；未知宿主显式抛出带 code: "UNKNOWN_HOST" 的错误。 */
 export function hostTargets(host = "codex") {
-  const entry = HOST_TARGETS[host];
-  if (!entry) throw new TypeError(`未知宿主：${host}`);
-  return entry;
+  return toTargetSpec(requireHost(host));
 }
 
-export async function waitForCodexTargets(port, { timeoutMs = 30_000, intervalMs = 300, signal, listTargets = listCdpTargets, host = "codex" } = {}) {
-  const { filterTargets, name } = hostTargets(host);
+export async function waitForHostTargets(port, { timeoutMs = 30_000, intervalMs = 300, signal, listTargets = listCdpTargets, host = "codex" } = {}) {
+  const { filterMainTargets, name } = hostTargets(host);
   const deadline = Date.now() + timeoutMs;
   let lastError;
 
   while (Date.now() < deadline) {
     signal?.throwIfAborted();
     try {
-      const targets = filterTargets(await listTargets(port, { signal }));
+      const targets = filterMainTargets(await listTargets(port, { signal }));
       signal?.throwIfAborted();
       if (targets.length > 0) return targets;
     } catch (error) {
@@ -93,3 +80,6 @@ export async function waitForCodexTargets(port, { timeoutMs = 30_000, intervalMs
   const suffix = lastError ? `；最后错误：${lastError.message}` : "";
   throw new Error(`等待 ${name} renderer 超时（端口 ${port}）${suffix}`);
 }
+
+// 兼容旧名称。
+export const waitForCodexTargets = waitForHostTargets;

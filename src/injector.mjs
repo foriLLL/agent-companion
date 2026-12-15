@@ -262,7 +262,7 @@ export class CodexInjector {
   async #scan() {
     const allTargets = await listCdpTargets(this.#port);
     await this.#cleanupAuxiliaryTargets(allTargets);
-    const targets = this.#host.filterTargets(allTargets);
+    const targets = this.#host.filterMainTargets(allTargets);
     const liveIds = new Set(targets.map((target) => target.id));
 
     for (const targetId of this.#resets.keys()) {
@@ -399,7 +399,7 @@ export class CodexInjector {
   }
 
   async #cleanupAuxiliaryTargets(allTargets) {
-    const mainIds = new Set(this.#host.filterTargets(allTargets).map((target) => target.id));
+    const mainIds = new Set(this.#host.filterMainTargets(allTargets).map((target) => target.id));
     const liveIds = new Set(allTargets.map((target) => target.id));
     for (const targetId of this.#cleanedAuxiliaryTargets) {
       if (!liveIds.has(targetId)) this.#cleanedAuxiliaryTargets.delete(targetId);

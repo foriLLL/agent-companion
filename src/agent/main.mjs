@@ -5,19 +5,22 @@ import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { promisify } from "node:util";
 import packageInfo from "../../package.json" with { type: "json" };
+import { listHosts, requireHost } from "../adapters/index.mjs";
+import { createCodexPollingSnapshot, resolveCodexAppPath as resolveCodexAppPathImpl } from "../adapters/codex/index.mjs";
+import { createHostSupervisor } from "../core/host-supervisor.mjs";
 import { CompanionConfig, defaultCompanionConfigPath } from "../companion-config.mjs";
 import { DEFAULT_CODEX_EXECUTABLE, defaultCodexExecutable } from "../launcher.mjs";
-import { RuntimeState, defaultRuntimeStatePath, pidIsAlive } from "../runtime-state.mjs";
+import { RuntimeState, defaultRuntimeStatePath, pidIsAlive, readHostState } from "../runtime-state.mjs";
 import { watchCompanionConfig } from "../platform/config/watcher.mjs";
 import { AgentController } from "./controller.mjs";
 import { isCompanionDebugInstance, parseCodexDebugArgs } from "./codex-args.mjs";
 import { createNativeBridge, resolveNativeHelperPath } from "./native-bridge.mjs";
 import { createAgentAdapter } from "./adapter.mjs";
 import { createAntigravityHost } from "./antigravity-host.mjs";
+import { createCodexSession } from "./session.mjs";
 import { createAgentFileLogger } from "./logger.mjs";
 import { startMainThreadWatchdog } from "./watchdog.mjs";
 import { companionDataDir } from "../platform/paths.mjs";
-import { defaultWindowsCodexExecutable, findLinuxCodexProcesses, findWindowsProcesses } from "../platform/processes.mjs";
 import { replaceFile } from "../platform/replace-file.mjs";
 import { createUpdater, defaultUpdateStatePath, detectInstall, RESTART_EXIT_CODE } from "../updater.mjs";
 import { CardCatalog, defaultCardRoots } from "../platform/cards/catalog.mjs";
@@ -26,11 +29,8 @@ const execFileAsync = promisify(execFile);
 export const AGENT_VERSION = packageInfo.version;
 export const defaultAgentLockPath = (home = homedir()) => join(companionDataDir(home), "agent.lock");
 
-export function resolveCodexAppPath({ env = process.env, platform = process.platform } = {}) {
-  if (platform === "win32") {
-    return resolve(env.AGENT_COMPANION_CODEX_APP || env.AGENT_COMPANION_CODEX_EXECUTABLE || defaultWindowsCodexExecutable({ env }));
-  }
-  return resolve(env.AGENT_COMPANION_CODEX_APP || defaultCodexExecutable("darwin").replace(/\/Contents\/MacOS\/[^/]+$/, ""));
+export function resolveCodexAppPath(options = {}) {
+  return resolveCodexAppPathImpl(options);
 }
 
 // Windows 没有 lockf：用共享模式为 0 的独占句柄（UV_FS_O_EXLOCK）占住 <锁>.held。持有进程无论正常退出、
@@ -178,42 +178,8 @@ export async function acquireAgentLock({
   } catch (error) { await file.close().catch(() => {}); throw error; }
 }
 
-export function createPollingSnapshot({ executable = DEFAULT_CODEX_EXECUTABLE, execFileImpl = execFileAsync, now = Date.now,
-  platform = process.platform, findLinuxImpl = findLinuxCodexProcesses, findWindowsImpl = findWindowsProcesses } = {}) {
-  if (platform === "linux") {
-    // Linux 没有原生助手：不判断前台与输入，只用于识别与 attach，不自动重开。
-    return async () => ({
-      apps: (await findLinuxImpl(executable)).map(app => ({ ...app, finishedLaunching: true })),
-      frontmostPid: 0, inputStamp: "0:0:0:0:0", inputIdleMs: 0, now: now()
-    });
-  }
-  if (platform === "win32") {
-    return async () => ({
-      apps: (await findWindowsImpl(executable, { execFileImpl })).map(app => ({ ...app, finishedLaunching: true })),
-      frontmostPid: 0, inputStamp: "0:0:0:0:0", inputIdleMs: 0, now: now()
-    });
-  }
-  return async () => {
-    // lstart 按 locale 输出（中文系统是「四 11月/26 …」），固定 C locale 才能按英文格式解析。
-    const { stdout } = await execFileImpl("/bin/ps", ["-axo", "pid=,lstart=,command="], {
-      timeout: 2000, encoding: "utf8", env: { ...process.env, LC_ALL: "C" }
-    });
-    const apps = [];
-    for (const line of String(stdout).split("\n")) {
-      const match = line.match(/^\s*(\d+)\s+(\w{3}\s+\w{3}\s+\d+\s+\d{2}:\d{2}:\d{2}\s+\d{4})\s+(.+)$/);
-      if (!match) continue;
-      const [, pidText, date, command] = match;
-      if (command !== executable && !command.startsWith(`${executable} `)) continue;
-      const pid = Number(pidText);
-      const launchedAt = Date.parse(date);
-      if (!Number.isFinite(launchedAt)) throw new Error("无法读取 Codex 进程启动时间");
-      const suffix = command.slice(executable.length).trim();
-      // ps 无法还原带引号或转义的 argv；无法确认的实例只观察，不接管。
-      const args = /["'\\]/.test(suffix) ? null : suffix ? suffix.split(/\s+/) : [];
-      apps.push({ pid, key: `${pid}:${launchedAt}`, launchedAt, finishedLaunching: true, arguments: args });
-    }
-    return { apps, frontmostPid: 0, inputStamp: "0:0:0:0:0", inputIdleMs: 0, now: now() };
-  };
+export function createPollingSnapshot(options = {}) {
+  return createCodexPollingSnapshot({ execFileImpl: execFileAsync, ...options });
 }
 
 export function createAgentDependencies(options = {}) {
@@ -308,7 +274,8 @@ export async function runAgent(options = {}) {
   let polling;
   let watchdog;
   let updater = null;
-  let antigravity = null;
+  // 按已注册宿主 id 编排的非主宿主监管器（例如 antigravity，以及未来接入的其它桌面宿主）。
+  const secondaryHosts = new Map();
   const waits = new Map();
   const report = error => logger.warn?.(`[agent-companion] agent：${error.message ?? error}`);
   // 「以代理重启」：先请求宿主重启，接受后再把「通过代理启动」与实际使用的端口持久化；拒绝时不改动配置。
@@ -337,13 +304,48 @@ export async function runAgent(options = {}) {
     await persistProxyLaunch(current, proxyPort);
     return result;
   }
-  // 每个宿主会话拿到自己的平台对象：重启、代理检测都只作用于这个宿主。
-  const platform = {
-    getAgentStatus: () => ({ ...getAgentStatus({ available: !stopped, pid: processRef.pid, config,
+
+  function secondaryHostStatus(hostId, supervisor) {
+    if (!supervisor) return null;
+    if (typeof supervisor.getStatus === "function") return supervisor.getStatus({ available: !stopped });
+    return {
+      id: hostId,
+      attached: Boolean(supervisor.attachment),
+      port: supervisor.attachment?.port ?? null,
+      proxyPort: supervisor.proxyPort ?? null,
+      lastEvent: supervisor.lastEvent ?? null
+    };
+  }
+
+  function buildAgentStatus(forHostId = "codex") {
+    const base = getAgentStatus({
+      available: !stopped, pid: processRef.pid, config,
       snapshot: adapter.snapshotValue, attachment: adapter.attachment, lastEvent: adapter.state.lastEvent,
-      nativeHelper: deps.nativeBridge ? "ok" : "missing", hostPlatform: deps.hostPlatform }),
-      ...(antigravity ? { antigravity: { attached: Boolean(antigravity.attachment), port: antigravity.attachment?.port ?? null,
-        proxyPort: antigravity.proxyPort ?? null, lastEvent: antigravity.lastEvent ?? null } } : {}) }),
+      nativeHelper: deps.nativeBridge ? "ok" : "missing", hostPlatform: deps.hostPlatform
+    });
+    const hosts = { codex: { id: "codex", ...base.codex, lastEvent: base.lastEvent } };
+    const extras = {};
+    for (const [hostId, supervisor] of secondaryHosts) {
+      const hostStatus = secondaryHostStatus(hostId, supervisor);
+      hosts[hostId] = hostStatus;
+      extras[hostId] = {
+        attached: hostStatus.attached,
+        port: hostStatus.port,
+        proxyPort: hostStatus.proxyPort,
+        lastEvent: hostStatus.lastEvent
+      };
+    }
+    return {
+      ...base,
+      ...extras,
+      hosts,
+      hostStatus: hosts[forHostId] ?? hosts.codex
+    };
+  }
+
+  // 每个宿主会话拿到自己的平台对象：重启、代理检测与状态摘要都作用于这个宿主。
+  const platform = {
+    getAgentStatus: () => buildAgentStatus("codex"),
     canRestartHost: () => Boolean(deps.nativeBridge),
     requestHostRestart: params => deps.nativeBridge ? controller.requestUserRestart(params)
       : Promise.resolve({ accepted: false, reason: "native-helper-missing" }),
@@ -353,13 +355,24 @@ export async function runAgent(options = {}) {
     applyUpdate: () => updater ? updater.apply() : null,
     acknowledgeUpdate: () => updater ? updater.acknowledge() : null
   };
-  const antigravityPlatform = {
-    ...platform,
-    canRestartHost: () => Boolean(antigravity?.canRestart),
-    requestHostRestart: params => antigravity ? antigravity.requestRestart(params) : Promise.resolve({ accepted: false, reason: "stopped" }),
-    inspectHostProxy: () => antigravity ? antigravity.inspectProxy() : Promise.resolve({ supported: true, running: false, proxyPort: null }),
-    restartHostWithProxy: options => restartWithProxy(antigravityPlatform, options)
-  };
+
+  function createSecondaryPlatform(hostId) {
+    const hostPlatformApi = {
+      ...platform,
+      getAgentStatus: () => buildAgentStatus(hostId),
+      canRestartHost: () => Boolean(secondaryHosts.get(hostId)?.canRestart),
+      requestHostRestart: params => {
+        const supervisor = secondaryHosts.get(hostId);
+        return supervisor ? supervisor.requestRestart(params) : Promise.resolve({ accepted: false, reason: "stopped" });
+      },
+      inspectHostProxy: () => {
+        const supervisor = secondaryHosts.get(hostId);
+        return supervisor ? supervisor.inspectProxy() : Promise.resolve({ supported: true, running: false, proxyPort: null });
+      },
+      restartHostWithProxy: options => restartWithProxy(hostPlatformApi, options)
+    };
+    return hostPlatformApi;
+  }
   const pause = ms => new Promise(resolvePause => {
     if (stopped) return resolvePause();
     const timer = setTimer(() => { waits.delete(timer); resolvePause(); }, ms);
@@ -455,7 +468,9 @@ export async function runAgent(options = {}) {
     stopping = (async () => {
       try {
         await updaterStopped?.catch(report);
-        await antigravity?.stop().catch(report);
+        for (const supervisor of secondaryHosts.values()) {
+          await supervisor.stop().catch(report);
+        }
         try { await watcher?.close(); }
         finally { await adapter?.close(); }
       } catch (error) {
@@ -502,12 +517,14 @@ export async function runAgent(options = {}) {
     config = await deps.configStore.loadV2({ strict: true });
     await deps.cards?.load();
     const initialState = await deps.runtimeState.load();
-    adapter = createAgentAdapter({ ...options, ...deps, initialConfig: config, initialState,
+    const codexAdapter = requireHost("codex");
+    const initialCodexState = readHostState(initialState, codexAdapter.id);
+    adapter = createAgentAdapter({ ...options, ...deps, hostAdapter: codexAdapter, initialConfig: config, initialState,
       platform, logger, now, pid: processRef.pid });
     await adapter.initialize(lock.startedAt);
     controller = new AgentController({ adapter, now, sleep: pause,
-      lastAttemptAt: initialState?.lastAttemptAt ?? 0,
-      seenKeys: initialState?.handledKeys ?? [],
+      lastAttemptAt: initialCodexState.lastAttemptAt ?? 0,
+      seenKeys: initialCodexState.handledKeys ?? [],
       autoRelaunch: () => Boolean(deps.nativeBridge && config.agent.autoRelaunch),
       notifyWhenManual: deps.hostPlatform === "linux" });
     for (const signal of ["SIGTERM", "SIGINT"]) processRef.once(signal, onSignal);
@@ -518,8 +535,12 @@ export async function runAgent(options = {}) {
     watcher = await (options.watchConfig ?? watchCompanionConfig)({ config: deps.configStore,
       onChange: async next => {
         if (stopped) return;
-        try { await Promise.all([adapter.applyConfig(next), antigravity?.applyConfig(next)]); }
-        finally { if (!stopped) { config = next; updater?.applyConfig(); } }
+        try {
+          await Promise.all([
+            adapter.applyConfig(next),
+            ...[...secondaryHosts.values()].map((supervisor) => supervisor.applyConfig(next))
+          ]);
+        } finally { if (!stopped) { config = next; updater?.applyConfig(); } }
       }, onError: report });
     if (stopped) { await watcher.close(); await stopping; return { running: false, stop }; }
     if (options.updater !== false) {
@@ -529,7 +550,14 @@ export async function runAgent(options = {}) {
         updater = (options.updaterFactory ?? createUpdater)({ currentVersion: AGENT_VERSION, install, env,
           statePath: options.updateStatePath ?? defaultUpdateStatePath(deps.home), getConfig: () => config,
           logger, now, hostPlatform: deps.hostPlatform, setTimer, clearTimer,
-          isMediaPlaying: async () => (await adapter.isMediaPlaying()) || Boolean(await antigravity?.isMediaPlaying()), restart: restartForUpdate });
+          isMediaPlaying: async () => {
+            if (await adapter.isMediaPlaying()) return true;
+            for (const supervisor of secondaryHosts.values()) {
+              if (await supervisor.isMediaPlaying()) return true;
+            }
+            return false;
+          },
+          restart: restartForUpdate });
         await updater.start();
       } catch (error) {
         // 更新出问题不能影响卡片注入。
@@ -537,23 +565,52 @@ export async function runAgent(options = {}) {
         updater = null;
       }
     }
-    // Antigravity 宿主只由真实进程入口开启（cli.mjs），测试里不去碰本机正在运行的 Antigravity。
-    if (options.antigravity && !stopped) {
+    // 遍历已注册的非主宿主适配器，按启动选项开启监管器（测试默认不开启，避免接触本机正在运行的其它应用）。
+    for (const hostAdapter of listHosts()) {
+      if (hostAdapter.isPrimary || stopped) continue;
+      const hostOption = options.hosts?.[hostAdapter.id] ?? options[hostAdapter.id];
+      const enabled = hostOption !== undefined ? Boolean(hostOption) : hostAdapter.enabledByDefault === true;
+      if (!enabled) continue;
       try {
-        antigravity = (options.antigravityHostFactory ?? createAntigravityHost)({
-          configStore: deps.configStore, initialConfig: config, logger, platform: antigravityPlatform, cards: deps.cards,
+        const hostPlatformApi = createSecondaryPlatform(hostAdapter.id);
+        const hostInitialState = readHostState(initialState, hostAdapter.id);
+        const hostConfig = typeof hostOption === "object" && hostOption !== null ? hostOption : {};
+        const customFactory = options.hostFactories?.[hostAdapter.id]
+          ?? (hostAdapter.id === "antigravity" ? options.antigravityHostFactory : null);
+        const commonOptions = {
+          configStore: deps.configStore, initialConfig: config, logger, platform: hostPlatformApi, cards: deps.cards,
           hostPlatform: deps.hostPlatform, helperPath: deps.helperPath, env: options.env,
           execFileImpl: options.execFileImpl, spawnImpl: options.spawnImpl,
           ...(options.notifyImpl ? { notifyImpl: options.notifyImpl } : {}),
           now, setTimer, clearTimer,
-          seenKeys: initialState?.antigravityHandledKeys ?? [],
-          onHandledKey: (key) => adapter.rememberAntigravityKey(key),
-          ...(typeof options.antigravity === "object" ? options.antigravity : {})
-        });
-        await antigravity.start();
+          seenKeys: hostInitialState.handledKeys,
+          onHandledKey: (key) => adapter.rememberHostKey(hostAdapter.id, key),
+          ...hostConfig
+        };
+        const supervisor = customFactory
+          ? customFactory(commonOptions)
+          : hostAdapter.id === "antigravity"
+            ? createAntigravityHost(commonOptions)
+            : createHostSupervisor({
+              hostAdapter,
+              fallbackSnapshot: hostConfig.snapshot ?? hostAdapter.createFallbackSnapshot?.({
+                executable: hostAdapter.resolveExecutable?.({ env: options.env, platform: deps.hostPlatform }),
+                execFileImpl: options.execFileImpl,
+                platform: deps.hostPlatform
+              }),
+              sessionFactory: hostConfig.sessionFactory ?? options.sessionFactory ?? createCodexSession,
+              buildSessionOptions: (entry, currentConfig) => ({
+                port: entry.port, host: hostAdapter.id, configStore: deps.configStore, logger,
+                platform: hostPlatformApi, initialConfig: currentConfig, processRef: {},
+                ...(deps.cards ? { cards: deps.cards } : {})
+              }),
+              ...commonOptions
+            });
+        secondaryHosts.set(hostAdapter.id, supervisor);
+        await supervisor.start();
       } catch (error) {
         report(error);
-        antigravity = null;
+        secondaryHosts.delete(hostAdapter.id);
       }
     }
     startWatch();
