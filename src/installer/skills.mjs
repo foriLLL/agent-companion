@@ -1,27 +1,48 @@
 import { createHash, randomUUID } from "node:crypto";
-import { chmod, mkdir, open, readdir, readFile, realpath, rm, rmdir, stat, unlink } from "node:fs/promises";
-import { basename, dirname, join, relative, resolve, sep } from "node:path";
+import { constants as fsConstants } from "node:fs";
+import { access, chmod, lstat, mkdir, open, readdir, readFile, realpath, rm, rmdir, unlink } from "node:fs/promises";
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { withFileLock } from "../core/fs/file-lock.mjs";
 import { replaceFile } from "../core/fs/replace-file.mjs";
+import { searchPathCandidates } from "../platform/paths.mjs";
+import { cliProgramArguments } from "./cli-entry.mjs";
 
 /**
  * 独立 Agent Skill 的安装器（与 Core 运行时无关：只复制随包分发的 skills/<name>/ 文件）。
  *
  * - 目标目录由各宿主适配器解析（`resolveSkillTargets`），多个宿主指向同一个真实目录时只装一份，owners 记录全部宿主；
- * - 清单 `<数据目录>/skills/installed.json` 记录 `{ skill, path, owners, version, contentHash, files }`；
+ * - 清单 `<数据目录>/skills/installed.json` 记录 `{ skill, path, owners, version, contentHash, files }`，逐项严格校验
+ *   （结构、Skill 名、绝对且规范的路径、文件名不越出 Skill 目录、哈希格式），任何一项不合法都拒绝改写；
  * - 用户改过的文件不覆盖（与清单里的哈希不符即视为用户修改）；目录里本来就有、不是我们装的同名 Skill 一律不碰；
+ * - 符号链接一律按 lstat 判断：Skill 目录或其中的路径被用户换成符号链接（例如指向外部 / 共享副本）时视为外来，
+ *   不写穿、不删穿，绝不改动链接目标里的文件；
+ * - 批量安装 / 同步按目标逐个落盘并立即记账：某个目标写到一半失败时回滚它这次的写入（新建的删掉、覆盖的恢复原文），
+ *   之前已完成的目标照常留在清单里，清单与磁盘严格一致；
  * - 卸载只移除指定宿主的 owner，还有其他 owner 时不删文件；没有 owner 了也只删我们写入且未被修改的文件。
+ * - 受管 CLI 入口：有安装时在数据目录 `bin/agent-companion`（Windows 为 `.cmd`）放一个启动本程序的小脚本，
+ *   `agent-companion` 不在 PATH 上时 Skill 按固定位置找到它；同样按哈希记账，最后一个安装卸载时移除。
  */
 
 export const SKILLS_MANIFEST_VERSION = 1;
 const SKILL_NAME = /^[a-z][a-z0-9-]{0,63}$/;
+const HOST_ID = /^[a-z][a-z0-9-]*$/;
+const FILE_NAME = /^[A-Za-z0-9_][A-Za-z0-9_.-]*(?:\/[A-Za-z0-9_][A-Za-z0-9_.-]*)*$/;
+const SHA256 = /^[0-9a-f]{64}$/;
 const MAX_SKILL_FILE = 256 * 1024;
+export const CLI_ENTRY_NAME = "agent-companion";
 
 const sha256 = (data) => createHash("sha256").update(data).digest("hex");
+const corruptManifest = (reason) => Object.assign(new Error(`Skill 安装清单无法识别（${reason}），已拒绝改写`), { code: "SKILLS_MANIFEST_CORRUPT" });
+const unsafeTarget = (path, reason) => Object.assign(new Error(`Skill 目标 ${path} ${reason}，已拒绝写入`), { code: "SKILL_TARGET_UNSAFE", path });
 
 export function skillsManifestPath(dataDir) {
   return join(dataDir, "skills", "installed.json");
+}
+
+/** 受管 CLI 入口的位置（数据目录下 bin/）。 */
+export function managedCliEntryPath(dataDir, { platform = process.platform } = {}) {
+  return join(dataDir, "bin", platform === "win32" ? `${CLI_ENTRY_NAME}.cmd` : CLI_ENTRY_NAME);
 }
 
 /** 随包分发的 skills/ 目录：仓库根、单文件后端同级，或环境变量覆盖。 */
@@ -52,6 +73,7 @@ export async function readSkillBundle(dir) {
     if (!names.includes("SKILL.md")) continue;
     const files = [];
     for (const name of names) {
+      if (!FILE_NAME.test(name)) throw new Error(`Skill ${entry.name} 的文件名 ${name} 不安全`);
       const content = await readFile(join(root, name));
       if (content.length > MAX_SKILL_FILE) throw new Error(`Skill ${entry.name} 的 ${name} 超过 256 KiB`);
       files.push({ name, content, hash: sha256(content) });
@@ -65,12 +87,44 @@ function emptyManifest() {
   return { version: SKILLS_MANIFEST_VERSION, installs: [] };
 }
 
-async function readManifest(path) {
+/** Skill 内的相对文件名：只允许安全字符，不能是绝对路径、不能含 `..` 或空段，拼接后必须仍在 Skill 目录内。 */
+function safeFileName(root, name) {
+  if (typeof name !== "string" || !FILE_NAME.test(name) || name.split("/").some((part) => part === "." || part === "..")) return false;
+  const target = resolve(root, ...name.split("/"));
+  return target.startsWith(`${root}${sep}`);
+}
+
+/** 清单里一条安装记录的严格校验：路径必须绝对且规范、末段就是 Skill 名，文件名不越界，哈希格式正确。 */
+function validateRecord(record, index) {
+  const where = `installs[${index}]`;
+  if (!record || typeof record !== "object" || Array.isArray(record)) throw corruptManifest(`${where} 不是对象`);
+  if (typeof record.skill !== "string" || !SKILL_NAME.test(record.skill)) throw corruptManifest(`${where}.skill 无效`);
+  if (typeof record.path !== "string" || !isAbsolute(record.path) || resolve(record.path) !== record.path || basename(record.path) !== record.skill) {
+    throw corruptManifest(`${where}.path 无效`);
+  }
+  if (!Array.isArray(record.owners) || !record.owners.every((owner) => typeof owner === "string" && HOST_ID.test(owner))
+    || new Set(record.owners).size !== record.owners.length) throw corruptManifest(`${where}.owners 无效`);
+  if (!record.files || typeof record.files !== "object" || Array.isArray(record.files) || Object.keys(record.files).length === 0) throw corruptManifest(`${where}.files 无效`);
+  for (const [name, hash] of Object.entries(record.files)) {
+    if (!safeFileName(record.path, name) || typeof hash !== "string" || !SHA256.test(hash)) throw corruptManifest(`${where}.files 含不安全的条目`);
+  }
+  if (typeof record.contentHash !== "string" || !SHA256.test(record.contentHash)) throw corruptManifest(`${where}.contentHash 无效`);
+  if (record.version !== undefined && record.version !== null && typeof record.version !== "string") throw corruptManifest(`${where}.version 无效`);
+  if (record.installedAt !== undefined && !Number.isSafeInteger(record.installedAt)) throw corruptManifest(`${where}.installedAt 无效`);
+}
+
+async function readManifest(path, { dataDir, platform }) {
   let text;
   try { text = await readFile(path, "utf8"); } catch (error) { if (error?.code === "ENOENT") return emptyManifest(); throw error; }
-  const data = JSON.parse(text);
-  if (data?.version !== SKILLS_MANIFEST_VERSION || !Array.isArray(data.installs)) {
-    throw Object.assign(new Error("Skill 安装清单无法识别，已拒绝改写"), { code: "SKILLS_MANIFEST_CORRUPT" });
+  let data;
+  try { data = JSON.parse(text); } catch { throw corruptManifest("不是有效 JSON"); }
+  if (!data || typeof data !== "object" || data.version !== SKILLS_MANIFEST_VERSION || !Array.isArray(data.installs)) throw corruptManifest("版本或结构不符");
+  data.installs.forEach(validateRecord);
+  const keys = new Set(data.installs.map((record) => `${record.skill}\0${record.path}`));
+  if (keys.size !== data.installs.length) throw corruptManifest("installs 含重复记录");
+  if (data.entry !== undefined) {
+    const expected = managedCliEntryPath(dataDir, { platform });
+    if (!data.entry || data.entry.path !== expected || typeof data.entry.hash !== "string" || !SHA256.test(data.entry.hash)) throw corruptManifest("entry 无效");
   }
   return data;
 }
@@ -111,32 +165,101 @@ async function canonicalPath(path) {
   }
 }
 
-async function exists(path) {
-  try { await stat(path); return true; } catch (error) { if (error?.code === "ENOENT") return false; throw error; }
+async function lstatOrNull(path) {
+  try { return await lstat(path); } catch (error) { if (error?.code === "ENOENT" || error?.code === "ENOTDIR") return null; throw error; }
 }
 
-async function fileHash(path) {
-  try { return sha256(await readFile(path)); } catch (error) { if (error?.code === "ENOENT") return null; throw error; }
+/**
+ * Skill 目录里某个文件的真实状态（不跟随符号链接）：从 Skill 目录逐级 lstat，任一级是符号链接或类型不对都算不安全。
+ * 返回 `{ kind: "missing" | "file" | "unsafe", hash? }`。
+ */
+async function inspectManagedFile(root, name) {
+  let current = root;
+  const parts = name.split("/");
+  for (const [index, part] of parts.entries()) {
+    current = join(current, part);
+    const info = await lstatOrNull(current);
+    if (!info) return { kind: "missing" };
+    if (info.isSymbolicLink()) return { kind: "unsafe" };
+    if (index < parts.length - 1 ? !info.isDirectory() : !info.isFile()) return { kind: "unsafe" };
+  }
+  return { kind: "file", hash: sha256(await readFile(current)) };
+}
+
+/** Skill 目录本身：不存在、真实目录，或被换成了符号链接 / 其它类型（外来，一律不碰）。 */
+async function skillDirKind(path) {
+  const info = await lstatOrNull(path);
+  if (!info) return "missing";
+  return info.isDirectory() && !info.isSymbolicLink() ? "directory" : "foreign";
 }
 
 /** 已安装目录相对清单的状态：missing / installed / outdated / modified / foreign。 */
 async function installState(record, skill, path) {
-  if (!await exists(path)) return "missing";
-  if (!record) return "foreign";
+  const kind = await skillDirKind(path);
+  if (kind === "missing") return "missing";
+  if (kind === "foreign" || !record) return "foreign";
   for (const [name, hash] of Object.entries(record.files)) {
-    if (await fileHash(join(path, name)) !== hash) return "modified";
+    const file = await inspectManagedFile(path, name);
+    if (file.kind === "unsafe") return "foreign";
+    if (file.kind !== "file" || file.hash !== hash) return "modified";
   }
   return record.contentHash === skill.contentHash ? "installed" : "outdated";
 }
 
 /**
- * hosts：`[{ id, resolveSkillTargets }]`（来自控制面宿主注册表）。resolveSkillTargets({ home, env }) 返回
- * `[{ root, label }]`，可带 skipped（无法安装的原因）。
+ * 逐级建立（或确认）真实目录：root 是已规范化（realpath）的目标根，缺失时连同祖先一起建立；root 之下逐级 lstat，
+ * 任一级是符号链接或不是目录都拒绝。本次新建的目录按建立顺序记入 created（回滚用）。
  */
-export function createSkillInstaller({ dataDir, hosts, bundleDir = bundledSkillsDir(), version, home, env = process.env, now = Date.now, lockTimeoutMs = 5000 }) {
+async function ensureRealDirectory(root, path, created) {
+  if (!await lstatOrNull(root)) {
+    const first = await mkdir(root, { recursive: true, mode: 0o755 });
+    if (first) {
+      const chain = [];
+      for (let current = root; ; current = dirname(current)) { chain.unshift(current); if (current === first || dirname(current) === current) break; }
+      created.push(...chain);
+    }
+  }
+  const rootInfo = await lstat(root);
+  if (rootInfo.isSymbolicLink() || !rootInfo.isDirectory()) throw unsafeTarget(root, "是符号链接或不是目录");
+  let current = root;
+  for (const part of relative(root, path).split(sep).filter(Boolean)) {
+    current = join(current, part);
+    const info = await lstatOrNull(current);
+    if (!info) {
+      try { await mkdir(current, { mode: 0o755 }); created.push(current); continue; }
+      catch (error) { if (error?.code !== "EEXIST") throw error; }
+    }
+    const again = info ?? await lstat(current);
+    if (again.isSymbolicLink() || !again.isDirectory()) throw unsafeTarget(current, "是符号链接或不是目录");
+  }
+}
+
+function shellQuote(value) {
+  return `'${String(value).replaceAll("'", "'\\''")}'`;
+}
+
+/** 受管 CLI 入口脚本：只负责以原样参数启动本程序。 */
+export function cliEntryScript(program, { platform = process.platform } = {}) {
+  if (platform === "win32") {
+    if (program.some((arg) => /["%\r\n]/.test(arg))) throw new Error("CLI 入口路径含有无法安全写入 .cmd 的字符");
+    return `@echo off\r\nrem Agent Companion 受管 CLI 入口：由 agent-companion skills install / sync 生成，最后一个 Skill 卸载时移除。\r\n${program.map((arg) => `"${arg}"`).join(" ")} %*\r\n`;
+  }
+  return `#!/bin/sh\n# Agent Companion 受管 CLI 入口：由 agent-companion skills install / sync 生成，最后一个 Skill 卸载时移除。\nexec ${program.map(shellQuote).join(" ")} "$@"\n`;
+}
+
+/**
+ * hosts：`[{ id, resolveSkillTargets }]`（来自控制面宿主注册表）。resolveSkillTargets({ home, env }) 返回
+ * `[{ root, label }]`，可带 skipped（无法安装的原因）。testHooks 只供测试注入写入失败。
+ */
+export function createSkillInstaller({
+  dataDir, hosts, bundleDir = bundledSkillsDir(), version, home, env = process.env, now = Date.now, lockTimeoutMs = 5000,
+  platform = process.platform, program = null, testHooks = null
+}) {
   if (!dataDir) throw new TypeError("Skill 安装器需要数据目录");
   const manifestPath = skillsManifestPath(dataDir);
+  const entryPath = managedCliEntryPath(dataDir, { platform });
   const hostById = new Map(hosts.map((host) => [host.id, host]));
+  const load = () => readManifest(manifestPath, { dataDir, platform });
 
   function selectHosts(ids) {
     const selected = ids ?? [...hostById.keys()];
@@ -169,33 +292,107 @@ export function createSkillInstaller({ dataDir, hosts, bundleDir = bundledSkills
     return readSkillBundle(bundleDir);
   }
 
+  /**
+   * 写入一个目标的全部文件；中途失败时回滚本次写入：新建的文件删掉、覆盖的文件恢复原文、新建的目录删掉。
+   * 目标路径上任何一级是符号链接都拒绝（不写穿到链接目标）。
+   */
   async function writeSkill(skill, path) {
-    for (const file of skill.files) await writeAtomic(join(path, file.name), file.content, 0o644);
+    const created = [];
+    const journal = [];
+    try {
+      await ensureRealDirectory(dirname(path), path, created);
+      for (const file of skill.files) {
+        const target = join(path, ...file.name.split("/"));
+        await ensureRealDirectory(path, dirname(target), created);
+        const current = await lstatOrNull(target);
+        if (current && (current.isSymbolicLink() || !current.isFile())) throw unsafeTarget(target, "是符号链接或不是普通文件");
+        journal.push({ target, previous: current ? { content: await readFile(target), mode: current.mode & 0o777 } : null });
+        await testHooks?.beforeWrite?.({ skill: skill.name, path, file: file.name });
+        await writeAtomic(target, file.content, 0o644);
+      }
+    } catch (error) {
+      for (const { target, previous } of journal.reverse()) {
+        if (previous) await writeAtomic(target, previous.content, previous.mode).catch(() => {});
+        else await rm(target, { force: true }).catch(() => {});
+      }
+      for (const dir of created.reverse()) await rmdir(dir).catch(() => {});
+      throw error;
+    }
   }
 
+  /** 只删我们写入且未被修改的普通文件；Skill 目录或任一级是符号链接时一个也不删（不删穿到链接目标）。 */
   async function removeSkillFiles(record, path) {
-    for (const name of Object.keys(record.files)) await rm(join(path, name), { force: true });
+    if (await skillDirKind(path) !== "directory") return false;
+    for (const [name, hash] of Object.entries(record.files)) {
+      const file = await inspectManagedFile(path, name);
+      if (file.kind === "file" && file.hash === hash) await unlink(join(path, ...name.split("/")));
+    }
     // 只删我们留下的空目录，用户放进去的其它文件原样保留。
-    const dirs = [...new Set(Object.keys(record.files).map((name) => dirname(join(path, name))))].sort((a, b) => b.length - a.length);
-    for (const dir of [...dirs, path]) await rmdir(dir).catch(() => {});
+    const dirs = [...new Set(Object.keys(record.files).map((name) => dirname(join(path, ...name.split("/")))))].sort((a, b) => b.length - a.length);
+    for (const dir of [...dirs, path]) {
+      if (dir === path || (await lstatOrNull(dir))?.isDirectory()) await rmdir(dir).catch(() => {});
+    }
+    return true;
   }
 
-  // 清单在跨进程锁内读改写；内容没有变化时不写盘（例如 agent 启动时的同步什么也没更新）。
+  // 清单在跨进程锁内读改写；内容有变化时立即落盘（批量操作里每完成一个目标就记一次账）。
   function transaction(operation) {
     return withFileLock(manifestPath, async () => {
-      const manifest = await readManifest(manifestPath);
-      const before = JSON.stringify(manifest);
-      const result = await operation(manifest);
-      if (JSON.stringify(manifest) !== before) await writeAtomic(manifestPath, `${JSON.stringify(manifest, null, 2)}\n`, 0o600);
-      return result;
+      const manifest = await load();
+      let saved = JSON.stringify(manifest);
+      const persist = async () => {
+        const text = JSON.stringify(manifest);
+        if (text === saved) return;
+        await writeAtomic(manifestPath, `${JSON.stringify(manifest, null, 2)}\n`, 0o600);
+        saved = text;
+      };
+      try { return await operation(manifest, persist); }
+      finally { await persist(); }
     }, { timeoutMs: lockTimeoutMs });
   }
 
   const recordFor = (manifest, skill, path) => manifest.installs.find((entry) => entry.skill === skill && entry.path === path) ?? null;
 
-  /** 只读：每个宿主目标目录里每个 Skill 的状态。 */
+  /** 受管 CLI 入口的期望内容与当前状态。 */
+  async function cliEntryStatus(manifest) {
+    const content = cliEntryScript(cliProgramArguments({ program: program ?? env.AGENT_COMPANION_AGENT_PROGRAM }), { platform });
+    const file = await lstatOrNull(entryPath);
+    const hash = file?.isFile() && !file.isSymbolicLink() ? sha256(await readFile(entryPath)) : null;
+    let onPath = false;
+    for (const candidate of searchPathCandidates(platform === "win32" ? [`${CLI_ENTRY_NAME}.cmd`, `${CLI_ENTRY_NAME}.exe`] : [CLI_ENTRY_NAME], { platform, env })) {
+      if (candidate === entryPath) continue;
+      try { await access(candidate, fsConstants.X_OK); onPath = true; break; } catch {}
+    }
+    return { content, hash, exists: Boolean(file), recorded: manifest.entry ?? null, onPath };
+  }
+
+  // 有安装时保持受管 CLI 入口为当前版本；用户改过或本来就有的同名文件不覆盖。
+  async function syncCliEntry(manifest, persist) {
+    if (manifest.installs.length === 0) return removeCliEntry(manifest, persist);
+    const state = await cliEntryStatus(manifest);
+    const wanted = sha256(state.content);
+    if (state.exists && (!state.recorded || state.hash !== state.recorded.hash)) return { path: entryPath, action: state.recorded ? "kept-modified" : "skipped-foreign", onPath: state.onPath };
+    if (state.hash === wanted && state.recorded?.hash === wanted) return { path: entryPath, action: "unchanged", onPath: state.onPath };
+    await writeAtomic(entryPath, state.content, 0o755);
+    manifest.entry = { path: entryPath, hash: wanted };
+    await persist();
+    return { path: entryPath, action: state.exists ? "updated" : "installed", onPath: state.onPath };
+  }
+
+  async function removeCliEntry(manifest, persist) {
+    if (!manifest.entry) return null;
+    const state = await cliEntryStatus(manifest);
+    if (state.exists && state.hash === manifest.entry.hash) await unlink(entryPath).catch(() => {});
+    await rmdir(dirname(entryPath)).catch(() => {});
+    const action = state.exists && state.hash !== manifest.entry.hash ? "kept-modified" : "removed";
+    delete manifest.entry;
+    await persist();
+    return { path: entryPath, action, onPath: state.onPath };
+  }
+
+  /** 只读：每个宿主目标目录里每个 Skill 的状态，以及 CLI 入口的可发现性。 */
   async function status({ hosts: hostIds } = {}) {
-    const [skills, manifest, { roots, skipped }] = await Promise.all([bundle(), readManifest(manifestPath), plan(hostIds)]);
+    const [skills, manifest, { roots, skipped }] = await Promise.all([bundle(), load(), plan(hostIds)]);
     const entries = [];
     for (const slot of roots.values()) {
       for (const skill of skills) {
@@ -208,17 +405,22 @@ export function createSkillInstaller({ dataDir, hosts, bundleDir = bundledSkills
         });
       }
     }
-    return { version, skills: skills.map(({ name, contentHash }) => ({ name, contentHash })), entries, skipped };
+    const entry = await cliEntryStatus(manifest);
+    return {
+      version, skills: skills.map(({ name, contentHash }) => ({ name, contentHash })), entries, skipped,
+      cli: { onPath: entry.onPath, entry: entry.recorded && entry.hash === entry.recorded.hash ? entryPath : null }
+    };
   }
 
   /**
    * 安装（或在 updateOnly 时只更新已登记的安装）：缺失的写入、旧版本且未被修改的覆盖、用户修改过的保留、外来同名目录不碰。
+   * 每个目标写完立即记账；某个目标失败时回滚它这次的写入并停止，之前完成的目标留在清单里。
    */
   async function install({ hosts: hostIds, updateOnly = false } = {}) {
     // 同步只更新已登记的安装：还没有任何安装时直接返回，不碰数据目录。
-    if (updateOnly && (await readManifest(manifestPath)).installs.length === 0) return { version, results: [], skipped: [] };
+    if (updateOnly && (await load()).installs.length === 0) return { version, results: [], skipped: [] };
     const [skills, { roots, skipped }] = await Promise.all([bundle(), plan(hostIds)]);
-    return transaction(async (manifest) => {
+    return transaction(async (manifest, persist) => {
       const results = [];
       for (const slot of roots.values()) {
         for (const skill of skills) {
@@ -241,21 +443,24 @@ export function createSkillInstaller({ dataDir, hosts, bundleDir = bundledSkills
             const next = { skill: skill.name, path, owners, version, contentHash: skill.contentHash, files, installedAt: now() };
             if (record) Object.assign(record, next);
             else manifest.installs.push(next);
-          } else if (record && action !== "not-installed") {
+          } else if (record && !["not-installed", "skipped-foreign"].includes(action)) {
             record.owners = owners;
           }
+          // 每个目标完成后立即落盘：后面的目标失败也不会留下没记账的文件。
+          await persist();
           results.push({ skill: skill.name, path, hosts: [...slot.owners].sort(), action });
         }
       }
-      return { version, results, skipped };
+      const cli = await syncCliEntry(manifest, persist);
+      return { version, results, skipped, ...(cli ? { cli } : {}) };
     });
   }
 
-  /** 卸载：移除这些宿主的 owner；没有 owner 后只删除未被修改的、我们写入的文件。 */
+  /** 卸载：移除这些宿主的 owner；没有 owner 后只删除未被修改的、我们写入的文件（符号链接目录一律不删）。 */
   async function uninstall({ hosts: hostIds } = {}) {
     const selected = new Set(selectHosts(hostIds).map((host) => host.id));
     const skills = new Map((await bundle()).map((skill) => [skill.name, skill]));
-    return transaction(async (manifest) => {
+    return transaction(async (manifest, persist) => {
       const results = [];
       const keep = [];
       for (const record of manifest.installs) {
@@ -267,20 +472,23 @@ export function createSkillInstaller({ dataDir, hosts, bundleDir = bundledSkills
           continue;
         }
         const state = await installState(record, skills.get(record.skill) ?? { contentHash: record.contentHash }, record.path);
-        if (state === "modified") {
-          results.push({ skill: record.skill, path: record.path, action: "kept-modified" });
+        if (state === "modified" || state === "foreign") {
+          results.push({ skill: record.skill, path: record.path, action: state === "modified" ? "kept-modified" : "kept-foreign" });
           continue;
         }
         if (state !== "missing") await removeSkillFiles(record, record.path);
         results.push({ skill: record.skill, path: record.path, action: state === "missing" ? "already-removed" : "removed" });
       }
       manifest.installs = keep;
-      return { results };
+      await persist();
+      const cli = manifest.installs.length === 0 ? await removeCliEntry(manifest, persist) : null;
+      return { results, ...(cli ? { cli } : {}) };
     });
   }
 
   return Object.freeze({
     manifestPath,
+    cliEntryPath: entryPath,
     status,
     install: (options) => install({ ...options, updateOnly: false }),
     /** 同步：只更新已经登记的安装（升级后跟上新版本），不新增任何安装。 */

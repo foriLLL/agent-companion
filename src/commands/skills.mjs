@@ -31,10 +31,15 @@ function humanText(command, result) {
   if (command === "status") {
     const lines = result.entries.map((entry) => `${entry.skill}\t${entry.state}\t${entry.hosts.join(",")}\t${entry.path}`);
     for (const skip of result.skipped) lines.push(`（跳过）${skip.host}${skip.provider ? ` · ${skip.provider}` : ""}：${skip.reason}`);
+    if (result.cli) lines.push(`CLI 入口\t${result.cli.onPath ? "agent-companion 在 PATH 上" : "agent-companion 不在 PATH 上"}\t${result.cli.entry ?? "（尚未生成，安装 Skill 时生成）"}`);
     return lines.join("\n");
   }
   const lines = result.results.map((entry) => `${entry.skill}\t${entry.action}\t${entry.path}`);
   for (const skip of result.skipped ?? []) lines.push(`（跳过）${skip.host}${skip.provider ? ` · ${skip.provider}` : ""}：${skip.reason}`);
+  if (result.cli && result.cli.action !== "removed") {
+    lines.push(`CLI 入口\t${result.cli.action}\t${result.cli.path}`);
+    if (!result.cli.onPath) lines.push(`（提示）agent-companion 不在 PATH 上：Skill 会改用上面的受管入口；也可以把它链接进 PATH 里的目录。`);
+  }
   return lines.join("\n") || "没有需要处理的 Skill";
 }
 

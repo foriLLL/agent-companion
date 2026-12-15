@@ -162,3 +162,146 @@ test("skills CLI：JSON 只走 stdout，install / uninstall 需要 --host 或 --
   assert.equal(JSON.parse((await run("sync", "--json")).stdout).results[0].action, "unchanged");
   assert.equal(JSON.parse((await run("uninstall", "--all", "--json")).stdout).results[0].action, "removed");
 });
+
+// ---- 符号链接保护、批量失败恢复、清单逐项校验与受管 CLI 入口 ----
+
+import { lstat, readdir, readlink, unlink } from "node:fs/promises";
+
+test("安装后用户把 Skill 目录换成指向外部 / 共享副本的符号链接：status 视为外来，sync 不写穿，uninstall 不删链接目标", async (t) => {
+  const { installer, home, shared, dataDir } = await fixture(t);
+  await installer().install({ hosts: ["codex"] });
+  const skillDir = join(home, ".agents", "skills", "task-board");
+  const external = join(home, "shared-copy", "task-board");
+  await cp(skillDir, external, { recursive: true });
+  const externalText = await readFile(join(external, "SKILL.md"), "utf8");
+  await rm(skillDir, { recursive: true });
+  await symlink(external, skillDir, "dir");
+
+  assert.equal((await installer().status({ hosts: ["codex"] })).entries[0].state, "foreign", "内容一样也按外来处理");
+  const bundleDir = join(home, "bundle-v2");
+  await cp(bundledSkillsDir(), bundleDir, { recursive: true });
+  await writeFile(join(bundleDir, "task-board", "SKILL.md"), "新版本内容");
+  assert.equal((await installer({ bundleDir }).sync()).results[0].action, "skipped-foreign");
+  assert.equal(await readFile(join(external, "SKILL.md"), "utf8"), externalText, "不写穿到链接目标");
+  const removed = await installer().uninstall({ hosts: ["codex"] });
+  assert.deepEqual(removed.results.map(({ action }) => action), ["kept-foreign"]);
+  assert.equal(await readFile(join(external, "SKILL.md"), "utf8"), externalText, "不删链接目标里的文件");
+  assert.equal((await lstat(skillDir)).isSymbolicLink(), true, "用户的符号链接原样保留");
+  const manifest = JSON.parse(await readFile(join(dataDir, "skills", "installed.json"), "utf8"));
+  assert.deepEqual(manifest.installs, [], "清单不再登记");
+  assert.ok(shared);
+});
+
+test("Skill 目录里的单个文件被换成符号链接：视为外来，卸载不删链接目标；安装器也拒绝写穿", async (t) => {
+  const { installer, home } = await fixture(t);
+  await installer().install({ hosts: ["codex"] });
+  const skillFile = join(home, ".agents", "skills", "task-board", "SKILL.md");
+  const outside = join(home, "outside.md");
+  await writeFile(outside, "外部文件，不能被删");
+  await unlink(skillFile);
+  await symlink(outside, skillFile);
+  assert.equal((await installer().status({ hosts: ["codex"] })).entries[0].state, "foreign");
+  assert.equal((await installer().install({ hosts: ["codex"] })).results[0].action, "skipped-foreign");
+  assert.deepEqual((await installer().uninstall({ hosts: ["codex"] })).results.map(({ action }) => action), ["kept-foreign"]);
+  assert.equal(await readFile(outside, "utf8"), "外部文件，不能被删");
+  assert.equal(await readlink(skillFile), outside);
+});
+
+test("批量安装中途失败：已完成的目标立即记账，失败目标回滚本次写入；清单与磁盘严格一致，重试后补齐", async (t) => {
+  const { installer, home, realHome, dataDir } = await fixture(t, { t3Providers: {
+    codex: { driver: "codex", enabled: true }, claude: { driver: "claudeAgent", enabled: true, homePath: "~/claude-home" }
+  } });
+  const claudeDir = join(realHome, "claude-home", "skills", "task-board");
+  const failing = installer({ testHooks: { beforeWrite: ({ path }) => { if (path === claudeDir) throw Object.assign(new Error("磁盘满了"), { code: "ENOSPC" }); } } });
+  await assert.rejects(failing.install({ hosts: ["codex", "t3-code"] }), { code: "ENOSPC" });
+  const manifest = JSON.parse(await readFile(join(dataDir, "skills", "installed.json"), "utf8"));
+  assert.deepEqual(manifest.installs.map(({ path }) => path), [join(realHome, ".agents", "skills", "task-board")], "先完成的目标已记账");
+  assert.match(await readFile(join(home, ".agents", "skills", "task-board", "SKILL.md"), "utf8"), /name: task-board/);
+  await assert.rejects(stat(claudeDir), { code: "ENOENT" }, "失败目标新建的文件与目录全部回滚");
+  await assert.rejects(stat(join(realHome, "claude-home")), { code: "ENOENT" }, "连同为它新建的上级目录");
+  // 重试：已完成的不重复写，失败的补上。
+  const retry = await installer().install({ hosts: ["codex", "t3-code"] });
+  assert.deepEqual(retry.results.map(({ path, action }) => [path === claudeDir ? "claude" : "shared", action]).sort(), [["claude", "installed"], ["shared", "unchanged"]]);
+});
+
+test("多文件 Skill 升级到一半失败：已覆盖的文件恢复原文，清单仍是旧版本记录（状态 outdated），与磁盘一致", async (t) => {
+  const { installer, home, dataDir } = await fixture(t);
+  const v1 = join(home, "bundle-v1");
+  await cp(bundledSkillsDir(), v1, { recursive: true });
+  await mkdir(join(v1, "task-board", "references"), { recursive: true });
+  await writeFile(join(v1, "task-board", "references", "notes.md"), "v1 notes");
+  await installer({ bundleDir: v1 }).install({ hosts: ["codex"] });
+  const dir = join(home, ".agents", "skills", "task-board");
+  const before = { skill: await readFile(join(dir, "SKILL.md"), "utf8"), notes: await readFile(join(dir, "references", "notes.md"), "utf8") };
+  const v2 = join(home, "bundle-v2");
+  await cp(v1, v2, { recursive: true });
+  await writeFile(join(v2, "task-board", "SKILL.md"), `${before.skill}\nv2`);
+  await writeFile(join(v2, "task-board", "references", "notes.md"), "v2 notes");
+  const failing = installer({ bundleDir: v2, testHooks: { beforeWrite: ({ file }) => { if (file === "references/notes.md") throw new Error("写入中断"); } } });
+  await assert.rejects(failing.sync(), /写入中断/);
+  assert.deepEqual({ skill: await readFile(join(dir, "SKILL.md"), "utf8"), notes: await readFile(join(dir, "references", "notes.md"), "utf8") }, before, "已经覆盖的 SKILL.md 恢复原文");
+  assert.equal((await installer({ bundleDir: v2 }).status({ hosts: ["codex"] })).entries[0].state, "outdated", "清单仍是 v1 记录，磁盘也是 v1");
+  const manifest = JSON.parse(await readFile(join(dataDir, "skills", "installed.json"), "utf8"));
+  assert.deepEqual(Object.keys(manifest.installs[0].files).sort(), ["SKILL.md", "references/notes.md"]);
+  assert.equal((await installer({ bundleDir: v2 }).sync()).results[0].action, "updated");
+  assert.equal(await readFile(join(dir, "references", "notes.md"), "utf8"), "v2 notes");
+});
+
+test("清单逐项校验：越界路径、不安全文件名、错误哈希、重复记录一律 SKILLS_MANIFEST_CORRUPT，拒绝改写且不碰任何文件", async (t) => {
+  const { installer, home, dataDir } = await fixture(t);
+  await installer().install({ hosts: ["codex"] });
+  const manifestFile = join(dataDir, "skills", "installed.json");
+  const good = JSON.parse(await readFile(manifestFile, "utf8"));
+  const victim = join(home, "victim.txt");
+  await writeFile(victim, "不能被删");
+  const record = good.installs[0];
+  const tampered = [
+    { ...record, path: `${home}/../elsewhere/task-board` },
+    { ...record, path: "relative/task-board" },
+    { ...record, path: join(home, "victim-dir") },
+    { ...record, files: { "../../victim.txt": record.files["SKILL.md"] } },
+    { ...record, files: { "/etc/passwd": record.files["SKILL.md"] } },
+    { ...record, files: { "SKILL.md": "not-a-hash" } },
+    { ...record, skill: "../task-board" },
+    { ...record, owners: ["codex", "codex"] }
+  ];
+  for (const install of tampered) {
+    const text = JSON.stringify({ ...good, installs: [install] });
+    await writeFile(manifestFile, text);
+    await assert.rejects(installer().uninstall({ hosts: ["codex"] }), { code: "SKILLS_MANIFEST_CORRUPT" }, JSON.stringify(install).slice(0, 120));
+    await assert.rejects(installer().install({ hosts: ["codex"] }), { code: "SKILLS_MANIFEST_CORRUPT" });
+    assert.equal(await readFile(manifestFile, "utf8"), text, "拒绝改写");
+  }
+  await writeFile(manifestFile, JSON.stringify({ ...good, installs: [record, record] }));
+  await assert.rejects(installer().status({ hosts: ["codex"] }), { code: "SKILLS_MANIFEST_CORRUPT" });
+  assert.equal(await readFile(victim, "utf8"), "不能被删");
+});
+
+test("受管 CLI 入口：安装 Skill 时在数据目录 bin/ 生成可执行的入口，agent-companion 不在 PATH 时 Skill 用它；最后一个安装卸载时移除", { skip: process.platform === "win32" && "POSIX 入口脚本" }, async (t) => {
+  const { installer, dataDir } = await fixture(t, { env: { PATH: "/usr/bin:/bin" } });
+  const entry = join(dataDir, "bin", "agent-companion");
+  const installed = await installer().install({ hosts: ["codex", "antigravity"] });
+  assert.deepEqual([installed.cli.path, installed.cli.action, installed.cli.onPath], [entry, "installed", false]);
+  assertMode(await stat(entry), 0o755);
+  const script = await readFile(entry, "utf8");
+  assert.match(script, /^#!\/bin\/sh\n/);
+  assert.ok(script.includes(process.execPath) && script.includes("cli.mjs"), "启动的就是当前程序");
+  // 真正执行一次：经入口调用控制面（只读命令）。
+  const { stdout } = await execFileAsync(entry, ["board", "--describe"], { env: { ...process.env, HOME: dataDir } });
+  assert.ok(JSON.parse(stdout).actions.some((action) => action.name === "list"));
+  const status = await installer().status({ hosts: ["codex"] });
+  assert.deepEqual(status.cli, { onPath: false, entry });
+  assert.equal((await installer().sync()).cli.action, "unchanged");
+  // 还有 owner 时保留；最后一个安装卸载后移除入口与空的 bin/。
+  await installer().uninstall({ hosts: ["codex"] });
+  await stat(entry);
+  const removed = await installer().uninstall({ hosts: ["antigravity"] });
+  assert.equal(removed.cli.action, "removed");
+  await assert.rejects(stat(join(dataDir, "bin")), { code: "ENOENT" });
+  // 用户改过的入口：卸载时保留。
+  await installer().install({ hosts: ["codex"] });
+  await writeFile(entry, "#!/bin/sh\necho 我自己的入口\n");
+  assert.equal((await installer().uninstall({ hosts: ["codex"] })).cli.action, "kept-modified");
+  assert.match(await readFile(entry, "utf8"), /我自己的入口/);
+  assert.deepEqual((await readdir(join(dataDir, "skills"))).filter((name) => name.endsWith(".tmp")), []);
+});

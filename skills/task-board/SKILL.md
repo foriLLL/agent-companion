@@ -7,6 +7,18 @@ description: 查看和管理 Agent Companion 任务看板（Codex / Antigravity 
 
 只通过 `agent-companion board … --json` 读写看板。命令一次执行一次退出，不需要后台服务，也不会启动、注入或重启任何宿主应用。
 
+## 先找到 CLI 入口
+
+1. 优先用 PATH 上的 `agent-companion`（`command -v agent-companion` 有输出即可）。
+2. 不在 PATH 上时，改用安装这个 Skill 时生成的受管入口（启动的是同一个程序），按系统取第一个存在的：
+   - macOS：`"$HOME/Library/Application Support/agent-companion/bin/agent-companion"`
+   - Linux：`"${XDG_CONFIG_HOME:-$HOME/.config}/agent-companion/bin/agent-companion"`
+   - Windows：`"%APPDATA%\agent-companion\bin\agent-companion.cmd"`
+3. 都找不到时停下来，请用户运行 `agent-companion skills install --host <宿主>`（或重新安装 Agent Companion）后再试；
+   不要猜别的路径，也不要绕过 CLI 去读数据文件。
+
+下面命令里的 `agent-companion` 都换成第 1 或第 2 步找到的入口。
+
 ## 规则
 
 1. **禁止**直接读写看板 JSON 文件、宿主的会话数据库或任何凭证目录；所有操作都走 CLI。
@@ -41,13 +53,22 @@ agent-companion board remove <id> --host codex --json           # 返回 removed
 agent-companion board restore <撤销令牌> --host codex --json
 ```
 
-任何引用 `<id>` 的命令都可以改用 `--query <名字里的词>`。`agent-companion board --describe` 输出全部动作的参数 Schema。
+任何引用 `<id>` 的命令都可以改用 `--query <名字里的词>`，其余位置参数照常跟在后面：
+
+```bash
+agent-companion board rename --query 播放器 "新标题" --host codex --json
+agent-companion board group --query 发布 "本周交付" --host codex --json
+agent-companion board color --query 发布 2 --host codex --json
+```
+
+`--host`、`--json` 等参数每条命令只写一次（重复或缺值会报 `INVALID_ARGUMENT`）。`agent-companion board --describe` 输出全部动作的参数 Schema。
 
 ## 结果怎么读
 
 - 任务：`name`（看板标题）、`status` / `hostStatus`（宿主里的会话状态：running、asking、idle、stopped、interrupted、stalled、archived、missing）、
-  `activity`（`{ kind, label }`，例如 tool / waitingInput / waitingApproval）、`plan`（`completed` / `total` / `steps`）、
-  `unread`、`group`、`color`、`pinned`、`archived`、`archivePending`（宿主已归档、看板还没归档）。
+  `activity`（`{ kind, label, category? }`：只有类别与通用说明，例如 command / tool / waitingInput / waitingApproval，不含具体命令或参数）、
+  `plan`（`completed` / `total` / `steps`）、`unread`、`group`、`color`、`pinned`、`archived`、`archivePending`（宿主已归档、看板还没归档）。
+- `get --trace` 的 Trace 只有泳道、段落类型、时间、是否失败与子 Agent 关联；回合 `status` 为 completed、failed、interrupted、stopped、stalled 或 running。
 - 失败时 stdout 是 `{ "error": { "code", "message", "candidates"?, "revision"? } }`，退出码 1。错误码：
   `UNKNOWN_HOST`、`INVALID_ID`、`NOT_FOUND`、`AMBIGUOUS_TASK`、`REVISION_CONFLICT`、`BOARD_CORRUPT`、`FILE_LOCKED`、`UNSUPPORTED`
   （以及参数错误 `INVALID_ARGUMENT`、容量上限 `TASK_BOARD_FULL` / `ARCHIVE_FULL`）。
