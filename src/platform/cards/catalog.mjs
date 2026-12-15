@@ -25,7 +25,9 @@ export const MANIFEST_FILE = "manifest.json";
 // 注入页面的卡片界面上限；超过多半是把不该打包的东西打了进去。
 export const MAX_RENDERER_BYTES = 16 * 1024 * 1024;
 
-export { builtinCardsDir, defaultCardRoots, userCardsDir } from "./roots.mjs";
+import { builtinCardsDir, defaultCardRoots, userCardsDir } from "./roots.mjs";
+
+export { builtinCardsDir, defaultCardRoots, userCardsDir };
 
 class CardProblem extends Error {
   constructor(code, message) {

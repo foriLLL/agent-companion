@@ -486,3 +486,10 @@ test("卸载后关开关遇到配置冲突会重读重试；没有开着的卡�
   await service.handleRpc("companion.cards.remove", { id: "quiet" }, { cardId: "companion" });
   assert.equal(configStore.patches.length, 1);
 });
+
+test("不传 roots 时卡片目录使用缺省位置（内置卡片 + 数据目录 cards/）", async () => {
+  const { builtinCardsDir, defaultCardRoots } = await import("../src/platform/cards/catalog.mjs");
+  const roots = defaultCardRoots({ env: { AGENT_COMPANION_CARDS_DIR: "/tmp/companion-user-cards" } });
+  assert.deepEqual(roots, [{ dir: builtinCardsDir(), source: "builtin" }, { dir: "/tmp/companion-user-cards", source: "user" }]);
+  assert.doesNotThrow(() => new CardCatalog({ logger: quiet }));
+});
