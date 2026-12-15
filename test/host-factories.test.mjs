@@ -4,12 +4,16 @@ import { HOST_FACTORIES } from "../src/renderer/runtime/card-runtime.mjs";
 import { createCodexAdapter } from "../src/renderer/adapters/codex.mjs";
 import { createAntigravityAdapter } from "../src/renderer/adapters/antigravity.mjs";
 import { createAntigravityThreads } from "../src/renderer/adapters/antigravity-threads.mjs";
+import { createT3CodeAdapter } from "../src/adapters/t3-code/renderer-layout.mjs";
+import { createT3CodeThreads } from "../src/adapters/t3-code/renderer-threads.mjs";
 
 test("每种宿主有自己的布局适配器和会话定位", () => {
-  assert.deepEqual(Object.keys(HOST_FACTORIES).sort(), ["antigravity", "codex"]);
+  assert.deepEqual(Object.keys(HOST_FACTORIES).sort(), ["antigravity", "codex", "t3-code"]);
   assert.equal(HOST_FACTORIES.codex.adapterFactory, createCodexAdapter);
   assert.equal(HOST_FACTORIES.antigravity.adapterFactory, createAntigravityAdapter);
   assert.equal(HOST_FACTORIES.antigravity.threadsFactory, createAntigravityThreads);
+  assert.equal(HOST_FACTORIES["t3-code"].adapterFactory, createT3CodeAdapter);
+  assert.equal(HOST_FACTORIES["t3-code"].threadsFactory, createT3CodeThreads);
 });
 
 test("Antigravity threads 从地址读当前会话，只接受合法会话 id", async () => {

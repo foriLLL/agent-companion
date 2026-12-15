@@ -39,7 +39,11 @@ function quoteWindowsArg(arg) {
 }
 
 export function windowsLocations({ home = homedir(), env, label } = {}) {
-  const dataDir = companionDataDir(home, { platform: "win32", env });
+  const winDataDir = companionDataDir(home, { platform: "win32", env });
+  // 在 macOS / Linux 上用 POSIX 临时目录测 Windows 流程时，避免 win32 反斜杠在当前工作目录建出 `\var\folders\...`。
+  const dataDir = process.platform !== "win32" && typeof home === "string" && home.startsWith("/")
+    ? winDataDir.replace(/\\/g, "/")
+    : winDataDir;
   const custom = label && label !== WINDOWS_TASK_NAME ? String(label) : null;
   const suffix = custom ? `_${sanitizeId(custom)}` : "";
   return {
