@@ -11,7 +11,9 @@
  *              // 剩余百分比 0..100 或 null；重置时间毫秒或 null；windowSeconds 给出时界面按语言生成窗口名
  *     limitReached?, credits?        // 额度已用完、剩余积分（宿主报告时才有）
  *   }],
- *   stale?, nextRefreshAt?
+ *   stale?, nextRefreshAt?,
+ *   fallback?: "backend"             // 只出现在页面额度（ctx.host.quota）里：页面这次读不到，额度卡片改问后台（RPC status）；
+ *                                    // 只有 quota.source 为 hybrid 的宿主才会给出，后台快照不带这个字段
  * }
  *
  * 各宿主（Codex 后台、T3 Code 后台、Antigravity 页面）都输出这一种形状，额度卡片不写任何宿主分支。
@@ -21,6 +23,8 @@
 export const QUOTA_STATES = Object.freeze(["ok", "unavailable", "denied", "error"]);
 export const QUOTA_CACHE_MS = 5 * 60_000;
 export const QUOTA_MIN_REFRESH_MS = 60_000;
+/** 页面额度读不到、请额度卡片改问后台时，快照上的 fallback 取值。 */
+export const QUOTA_FALLBACK_BACKEND = "backend";
 
 const MAX_PROVIDERS = 16;
 const MAX_WINDOWS = 16;

@@ -1,5 +1,5 @@
 // 额度卡片：消费统一 QuotaSnapshot（core/quota.mjs），零宿主分支。
-// 宿主适配器在页面提供 ctx.host.quota() 时优先读取页面侧额度，否则通过后台 RPC（status）读取。
+// 宿主适配器在页面提供 ctx.host.quota() 时优先读取页面侧额度，否则（或页面快照声明 fallback: "backend" 时）通过后台 RPC（status）读取。
 import { createTranslator } from "../../sdk/renderer.mjs";
 import { brandIconMarkup, normalizeBrand, providerBrand } from "./brand-icons.mjs";
 
@@ -186,6 +186,23 @@ export function failedUsageData(previous, message, locale = "zh-CN") {
 }
 
 const REFRESH_ICON = '<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M13.2 8a5.2 5.2 0 1 1-1.3-3.45"/><path d="M13.2 2.8v2.3h-2.3"/></svg>';
+
+/**
+ * 读一份 QuotaSnapshot：宿主在页面提供 quota() 时先读页面；页面快照声明 fallback: "backend"（页面这次读不到，
+ * 宿主另有后台额度来源）时改问后台。后台也读失败时退回页面给出的原因，不把两边的错误混在一起。
+ */
+export async function readQuota({ host, rpc, force = false, locale = "zh-CN" }) {
+  const viaRpc = () => rpc("status", force ? { force: true } : {});
+  if (typeof host?.quota !== "function") return viaRpc();
+  const snapshot = await host.quota({ force, locale });
+  if (snapshot?.fallback !== "backend" || typeof rpc !== "function") return snapshot;
+  const { fallback: _ignored, ...pageResult } = snapshot;
+  try { return await viaRpc(); }
+  catch (error) {
+    if (SILENT_CODES.has(error?.code)) throw error;
+    return pageResult;
+  }
+}
 
 export function mount({ root, rpc, effects, signal, host, setHeader, isVisible, locale = "zh-CN" }) {
   const t = createTranslator(locale);
@@ -385,7 +402,7 @@ export function mount({ root, rpc, effects, signal, host, setHeader, isVisible, 
     pending = (async () => {
       try {
         // 页面额度（宿主提供 ctx.host.quota）与后台额度（RPC status）都是 QuotaSnapshot。
-        const snapshot = useHostQuota ? await host.quota({ force, locale }) : await rpc("status", force ? { force: true } : {});
+        const snapshot = await readQuota({ host: useHostQuota ? host : null, rpc, force, locale });
         if (signal.aborted) return;
         data = quotaView(snapshot, { hostId: host?.id ?? null, locale });
         render();

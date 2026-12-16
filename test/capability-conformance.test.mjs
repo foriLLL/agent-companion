@@ -188,10 +188,16 @@ const SERVICE_API_NAME = { sessions: "sessions", board: "board", planHint: "plan
 test("页面额度与后台额度分开：Antigravity 只有 rendererQuota，要求后台 quota 的 v2 卡片在目录里就被过滤，不会在构造 API 时才失败", () => {
   const agy = requireHost("antigravity");
   assert.deepEqual([agy.capabilities.quota, agy.capabilities.rendererQuota, agy.capabilities.backendQuota], [true, true, false]);
-  for (const id of ["codex", "t3-code"]) {
-    const host = requireHost(id);
-    assert.deepEqual([host.capabilities.backendQuota, host.capabilities.rendererQuota], [true, false], id);
-  }
+  const codex = requireHost("codex");
+  assert.deepEqual([codex.capabilities.backendQuota, codex.capabilities.rendererQuota], [true, false]);
+  // hybrid：页面优先、读不到时交给后台，两项派生能力都有。
+  const t3 = requireHost("t3-code");
+  assert.equal(t3.quota.source, "hybrid");
+  assert.deepEqual([t3.capabilities.backendQuota, t3.capabilities.rendererQuota], [true, true]);
+  const hybrid = validateHostDescriptor({ id: "conf-hybrid", displayName: "x", capabilities: { quota: true }, quota: { source: "hybrid" } });
+  assert.deepEqual([hybrid.capabilities.backendQuota, hybrid.capabilities.rendererQuota], [true, true]);
+  const noQuota = validateHostDescriptor({ id: "conf-hybrid-off", displayName: "x", capabilities: {}, quota: { source: "hybrid" } });
+  assert.deepEqual([noQuota.capabilities.backendQuota, noQuota.capabilities.rendererQuota], [false, false], "没声明 quota 时 hybrid 也不派生任何额度能力");
   const needsBackendQuota = validateManifest(base("backend-quota", { apiVersion: 2, serviceCapabilities: ["quota"] }));
   assert.equal(matchesHost(needsBackendQuota, agy), false, "目录过滤：页面额度的宿主不提供后台 quota");
   assert.deepEqual(effectiveCardCapabilities(needsBackendQuota, agy.capabilities).missing, ["service:quota"]);

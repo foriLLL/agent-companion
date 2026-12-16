@@ -547,7 +547,8 @@ test("createCardRuntime({ host: t3-code 渲染端宿主 }) 按能力矩阵挂载
   assert.equal(mounted.get("tasks").hasThreads, true);
   assert.equal(mounted.get("tasks").hasRpc, true);
   assert.equal(mounted.get("usage").hostId, "t3-code");
-  assert.equal(mounted.get("usage").hasHostQuota, false, "T3 Code 额度走后台 RPC 归一化");
+  assert.equal(mounted.get("usage").hasHostQuota, true, "T3 Code 额度页面优先（hybrid）：页面提供 ctx.host.quota");
+  assert.equal(mounted.get("usage").hasRpc, true, "页面读不到时仍可改问后台 RPC");
   assert.equal(mounted.get("proxy").hasRpc, true);
   assert.equal(runtime.isPlaced(), true);
   assert.equal(runtime.getPlacement(), "standalone-button");

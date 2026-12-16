@@ -735,6 +735,60 @@ try {
     assert.deepEqual(slotCleanup, { style: false, roomMark: false, entry: false, rail: false, toggleClass: "t3-toggle", errors: [] },
       "dispose 后原生节点原样、自有节点与样式表全部撤掉");
 
+    // 8. 页面额度（hybrid 的页面一侧）：真实浏览器里从 #root 的 React 容器（FiberRoot.current）找到 T3 Code 的 serverConfig，
+    //    只读已启用且 usageAccess 为 allowed 的 Provider（Codex + Antigravity），denied 只给原因；页面读不到时带 fallback 交给后台。
+    const quotaResult = await evaluate(`(async () => {
+      const { createT3CodeHostApi } = await import('/src/adapters/t3-code/renderer-quota.mjs');
+      const hooks = (values) => values.reduceRight((next, memoizedState) => ({ memoizedState, next, queue: null }), null);
+      const config = {
+        environment: { environmentId: 'env-local' },
+        settings: { providerInstances: {
+          codex: { driver: 'codex', usageAccess: 'allowed' },
+          antigravity: { driver: 'antigravity', enabled: true, usageAccess: 'allowed' },
+          claudeAgent: { driver: 'claudeAgent', enabled: true, usageAccess: 'denied' }
+        } },
+        providers: [
+          { instanceId: 'codex', driver: 'codex', enabled: true, usageLimits: { checkedAt: new Date().toISOString(), windows: [
+            { kind: 'session', label: 'Session', usedPercent: 40, resetsAt: new Date(Date.now() + 3600e3).toISOString(), windowDurationMins: 300 },
+            { kind: 'weekly', label: 'Weekly', usedPercent: 10, windowDurationMins: 10080 }] } },
+          { instanceId: 'claudeAgent', driver: 'claudeAgent', enabled: true, usageLimits: { windows: [], unavailable: { reason: 'unsupported' } } },
+          { instanceId: 'cursor', driver: 'cursor', enabled: false, status: 'disabled' },
+          { instanceId: 'antigravity', driver: 'antigravity', enabled: true, usageLimits: { checkedAt: new Date().toISOString(), windows: [
+            { kind: 'session', label: 'Session', usedPercent: 8, windowDurationMins: 300 },
+            { kind: 'weekly', label: 'Claude and GPT weekly', usedPercent: 0, windowDurationMins: 10080 }] } }
+        ]
+      };
+      const quotaRoot = document.createElement('div');
+      quotaRoot.id = 'root';
+      const committed = { tag: 3, child: { tag: 5, memoizedProps: {}, sibling: null, child: { tag: 0, memoizedProps: {}, memoizedState: hooks([[1, []], config]) } } };
+      quotaRoot.__reactContainer$smoke = { tag: 3, stateNode: { current: committed } };
+      const previousRoot = document.getElementById('root');
+      if (previousRoot) previousRoot.id = 'root-before-quota';
+      document.body.prepend(quotaRoot);
+      try {
+        const snapshot = await createT3CodeHostApi({ document }).quota();
+        quotaRoot.remove();
+        const missing = await createT3CodeHostApi({ document }).quota({ locale: 'en' });
+        return {
+          providers: snapshot.providers.map((p) => [p.id, p.state, p.windows.length]),
+          codexRemaining: snapshot.providers[0].windows.map((w) => w.remainingPercent),
+          deniedMessage: snapshot.providers[1].message,
+          fallback: snapshot.fallback ?? null,
+          missing: { fallback: missing.fallback, state: missing.providers[0].state }
+        };
+      } finally {
+        quotaRoot.remove();
+        if (previousRoot) previousRoot.id = 'root';
+      }
+    })()`);
+    assert.deepEqual(quotaResult, {
+      providers: [["codex", "ok", 2], ["claudeAgent", "denied", 0], ["antigravity", "ok", 1], ["antigravity:1", "ok", 1]],
+      codexRemaining: [60, 90],
+      deniedMessage: "已在 T3 Code 里关闭这个 Provider 的额度读取",
+      fallback: null,
+      missing: { fallback: "backend", state: "unavailable" }
+    }, "T3 Code 页面额度：Codex 与 Antigravity 同时读到，denied 只给原因，页面读不到时交给后台");
+
     console.log("t3-code-adapter smoke ok");
   } finally {
     server.close();

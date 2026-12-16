@@ -56,7 +56,7 @@ function normalizeMediaMeta(raw) {
 
 function normalizeQuotaMeta(raw) {
   if (!raw || typeof raw !== "object") return null;
-  // rpc / backend：后台实现；host / renderer：页面实现。归一为 rpc / host 两个取值。
+  // rpc / backend：后台实现；host / renderer：页面实现；hybrid：两者都有（页面优先、读不到时交给后台）。
   const source = normalizeQuotaSource(raw.source);
   const title = normalizeLocalized(raw.title);
   return Object.freeze({ source, ...(title ? { title } : {}) });

@@ -83,8 +83,9 @@ export const t3CodeDescriptor = validateHostDescriptor({
       en: "Automatically pin new top-level T3 Code threads; removed ones stay removed (excludes subagents & side chats)"
     }
   },
+  // 额度：页面优先读 T3 Code 自己维护的各 Provider 额度（renderer-quota.mjs），页面读不到时交给后台（quota.mjs）。
   quota: {
-    source: "rpc",
+    source: "hybrid",
     title: { zh: "额度", en: "Usage" }
   },
   isAppTarget: isT3CodeAppTarget,

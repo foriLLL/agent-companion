@@ -7,9 +7,10 @@
  * - sessionPlan：数据源能给出结构化计划步骤
  * - sessionDiscovery：数据源能列出近期用户新开的会话（「新会话自动加入」依赖）
  * - quota：提供额度数据（后台 RPC 或页面 ctx.host.quota，额度卡片依赖）；具体来源由描述符的 quota.source 决定，
- *   并派生出两项互斥的有效能力（只读，不能在描述符里直接声明）：
- *   - backendQuota：后台实现额度（quota.source 为 rpc / backend），后台接口 serviceCapabilities: ["quota"] 只认它；
- *   - rendererQuota：页面实现额度（quota.source 为 host / renderer），页面 ctx.host.quota 用它。
+ *   并派生出两项有效能力（只读，不能在描述符里直接声明）：
+ *   - backendQuota：后台实现额度（quota.source 为 rpc / backend / hybrid），后台接口 serviceCapabilities: ["quota"] 只认它；
+ *   - rendererQuota：页面实现额度（quota.source 为 host / renderer / hybrid），页面 ctx.host.quota 用它。
+ *   hybrid 两项都有：页面优先，页面读不到时由页面快照的 fallback: "backend" 交给后台（见 core/quota.mjs）。
  * - proxyLaunch：支持代理检测与以代理重启宿主（代理状态卡片、设置页启动区依赖）
  * - placement：支持切换独立按钮 / 摘要下方两种显示方式（设置页显示方式区依赖）
  * - planHint：支持写入宿主全局「长任务先列计划」指令（任务看板设置依赖）
@@ -62,6 +63,7 @@ export const DERIVED_HOST_CAPABILITIES = Object.freeze(["backendQuota", "rendere
 
 /** 额度来源：后台（rpc / backend）或页面（host / renderer）。缺省为后台。 */
 export function normalizeQuotaSource(source) {
+  if (source === "hybrid") return "hybrid";
   return source === "host" || source === "renderer" ? "host" : "rpc";
 }
 
@@ -98,8 +100,8 @@ export function normalizeCapabilities(raw = {}, { quotaSource = "rpc" } = {}) {
     result[key] = source[key] === true;
   }
   const quotaFrom = normalizeQuotaSource(quotaSource);
-  result.backendQuota = result.quota && quotaFrom === "rpc";
-  result.rendererQuota = result.quota && quotaFrom === "host";
+  result.backendQuota = result.quota && (quotaFrom === "rpc" || quotaFrom === "hybrid");
+  result.rendererQuota = result.quota && (quotaFrom === "host" || quotaFrom === "hybrid");
   const shortcutsHint = normalizeLocalizedText(source.shortcutsHint);
   if (shortcutsHint) result.shortcutsHint = shortcutsHint;
   const autoAddHint = normalizeLocalizedText(source.autoAddHint);

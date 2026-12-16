@@ -60,7 +60,9 @@ async function resolveProxyPort({ inspectProxy, loadConfig }) {
 }
 
 /**
- * T3 Code 后台额度服务（QuotaSnapshot）：只查询能确认身份、且明确允许读取额度的 Provider，按实情降级：
+ * T3 Code 后台额度服务（QuotaSnapshot）。T3 Code 的额度来源是 hybrid：页面优先（renderer-quota.mjs 读 T3 Code 自己维护的
+ * 各 Provider 额度，覆盖 Codex、Antigravity 等），页面读不到时额度卡片才改问这里。
+ * 只查询能确认身份、且明确允许读取额度的 Provider，按实情降级：
  * - settings.json 不存在 → unavailable；读不了 / 损坏 → error；Provider 全部停用 → unavailable；
  * - usageAccess 为 denied → denied；缺省或不认识的值（unknown）→ unavailable（不当作已授权）；
  * - Codex Driver：Home 没配置时用本机默认 CODEX_HOME，配置了就必须是有效绝对路径（相对路径、空值、非字符串 → unavailable，

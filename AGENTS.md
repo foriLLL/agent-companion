@@ -117,6 +117,9 @@ Antigravity（预览，macOS / Windows）与 T3 Code 和 Codex 走同一条桌�
   `host`（宿主自身的数据：`ctx.host.id` 为 `codex` | `antigravity`；Antigravity 另有 `ctx.host.quota({ force })`，
   调用 Hub 自己的客户端读模型额度，不读也不传任何 token；按能力探测、依次回退：组件 props / 服务 Context 的 `core.cloudCodeService`
   上带 `retrieveUserQuotaSummary` 的客户端 → Redux store 的 `modelQuotaApi` 缓存（只读）→ unavailable 降级提示，见 `src/adapters/antigravity/renderer-quota.mjs`）。
+  T3 Code 的额度来源是 `hybrid`（`quota.source: "hybrid"` 同时派生 `backendQuota` 与 `rendererQuota`）：`ctx.host.quota` 只读页面里
+  T3 Code 的 serverConfig（`providers[].usageLimits` + `settings.providerInstances[].usageAccess`，只认 allowed），
+  读不到时快照带 `fallback: "backend"`，额度卡片改问后台 `status`（Codex CLI），见 `src/adapters/t3-code/renderer-quota.mjs`。
   未声明的能力不会出现在 `ctx` 上。播放类卡片不用声明任何能力：平台自动识别卡片 ShadowRoot 里的 `<video>` / `<audio>`。
 - `renderer.mjs` 导出 `mount(ctx)`：只在 `ctx.root`（本卡的 ShadowRoot）里渲染，不碰宿主 DOM。
   `ctx` 提供 `manifest`、`settings`、`signal`、`storage`、`rpc`、`effects`、`reportError`、`isVisible()`、

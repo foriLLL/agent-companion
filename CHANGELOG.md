@@ -4,6 +4,7 @@
 
 ## Unreleased
 
+- 修复 T3 Code 额度卡只读得到 Codex、Antigravity 显示「这个 Provider 的额度来源还没有接入」：T3 Code 的额度来源改为 hybrid——页面优先读 T3 Code 自己维护的各 Provider 额度（serverConfig 的 `providers[].usageLimits`，T3 Code 的「用量」页用的就是它），Codex、Antigravity 以及以后在 T3 Code 里 `usageAccess: "allowed"` 的 Provider 都能显示；`denied` 的 Provider 只给一行原因，授权缺省或不认识的值不当作已授权。只读页面里已有的状态，不发请求、不读 token、不碰 `secrets/`，读取节奏不变（缓存 5 分钟、手动刷新至少间隔 60 秒）。页面里找不到这份数据（T3 Code 改版）时额度卡改问后台原有的 Codex CLI 读取。宿主描述符新增通用的 `quota.source: "hybrid"`（同时派生 `backendQuota` 与 `rendererQuota`），页面快照可带 `fallback: "backend"` 交给后台，额度卡片仍不写任何宿主分支。
 - Companion 成为宿主原生右侧面板槽位里的「另一个面板」：与 T3 Code 的会话详情、Codex 的 Summary、Antigravity 的 Overview 互斥（开一个另一个自动收起，原生面板被快捷键等外部途径打开时 Companion 让位），并与原生面板同位同宽。T3 Code 上 Companion 不再是右上角浮动抽屉：它出现在会话详情的位置（同宽、同层级、复用原生毛玻璃表面），经 T3 自己的 `--chat-lane-inset-end` 让正文让位；右侧分栏打开后仍锚定当前聊天面板，不再跑到分栏上面；顶栏入口照抄原生会话详情开关的 class 与 `aria-pressed` / `data-pressed`，颜色、尺寸、悬停与激活态与原生按钮一致。找不到原生槽位时退回原有浮动抽屉。互斥状态机与槽位跟随是 Shell 的宿主无关实现（`src/renderer/shell/native-panel-slot.mjs`），三个适配器共用。
 - 修复 Antigravity 2.41 上额度卡显示「找不到 Antigravity 的额度接口」：Hub 的额度客户端改为只挂在服务 Context 的 `core.cloudCodeService` 下，旧的探测只看组件 props。额度来源改为按能力探测、依次回退：Hub 客户端（新旧两种挂法都认）→ Hub 自己缓存的额度（Redux `modelQuotaApi`，只读、不发请求）→ 都没有时显示「没找到可读的额度来源」或「先在 Antigravity 里打开一次模型额度面板」的提示，不再报错。只改 Antigravity 适配器，Codex / T3 Code 额度卡不受影响，读取节奏不变。
 - 新增内置卡片「待办」（`todo`，缺省关闭）：纯手工维护的扁平清单，视觉与任务看板同一套（标题后跟未完成数，勾选框列对齐折叠箭头、文字对齐标题）；未完成项下方的「＋ 添加待办」行点开即输入，回车保存后可连续添加、Esc 退出，勾选完成、点文字原地编辑、删除、拖拽排序（键盘 Alt+↑/↓），已完成排在下面并可一键清除。Codex / Antigravity / T3 Code 共用数据目录下的 `card-data/todo/todo.json`（文件锁 + 原子替换），卡片重新可见或窗口回到前台时重读，不轮询。
