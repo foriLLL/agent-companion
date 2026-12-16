@@ -4,6 +4,8 @@
 
 ## Unreleased
 
+- 修复 T3 Code 看板点开 subagent 任务时只进入子会话、界面无法正常渲染：打开前先解析会话关系，改开父会话（父会话缺失时退回根会话），并在看板底部提示「这是 subagent 会话」；普通任务行为不变，远端环境与没有 lineage 的旧数据不改道。
+
 ## 0.8.0 - 2026-12-16
 
 - 新增第三个宿主 T3 Code（预览，macOS / Windows）：与 Codex、Antigravity 走同一条桌面宿主链路——后台 agent 经原生助手监听 T3 Code 启动，刚打开且未带调试参数的实例在安全条件下温和退出、以 loopback 随机端口重开并注入，也可以随时 `agent-companion t3code [--restart]` 带调试端口打开（`AGENT_COMPANION_T3_CODE=0` 关闭，`AGENT_COMPANION_T3_CODE_APP` 指定应用路径）。任务看板只读 T3 Code 的本机库（`~/.t3/userdata/statev2.sqlite`，绝不读 `secrets/`、绝不写库）：会话状态、计划、子代理、侧栏定位与 `⌥Tab` 切换、新会话自动加入（子代理与侧边分支不算），远端环境的会话如实标记不可用；额度卡读 T3 Code 里各 Provider（Codex、Antigravity、Claude…）已授权的额度。
