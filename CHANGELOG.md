@@ -4,6 +4,8 @@
 
 ## Unreleased
 
+## 0.8.0 - 2026-12-16
+
 - 新增第三个宿主 T3 Code（预览，macOS / Windows）：与 Codex、Antigravity 走同一条桌面宿主链路——后台 agent 经原生助手监听 T3 Code 启动，刚打开且未带调试参数的实例在安全条件下温和退出、以 loopback 随机端口重开并注入，也可以随时 `agent-companion t3code [--restart]` 带调试端口打开（`AGENT_COMPANION_T3_CODE=0` 关闭，`AGENT_COMPANION_T3_CODE_APP` 指定应用路径）。任务看板只读 T3 Code 的本机库（`~/.t3/userdata/statev2.sqlite`，绝不读 `secrets/`、绝不写库）：会话状态、计划、子代理、侧栏定位与 `⌥Tab` 切换、新会话自动加入（子代理与侧边分支不算），远端环境的会话如实标记不可用；额度卡读 T3 Code 里各 Provider（Codex、Antigravity、Claude…）已授权的额度。
 - T3 Code 的任务看板 Trace 支持 Token 与输出速度（TPS），口径与 Codex / Antigravity 一致：已结束回合的输出 / 推理 token 以 T3 自己记录的回合用量为准（随 Trace 同一批只读 SQL 取回，零额外 I/O）；进行中回合的实时用量与每次响应的速度读 Provider 原生日志——Codex 的 rollout（`~/.codex/sessions/` 与 `archived_sessions/`）、Claude 的项目日志（配置目录按 T3 实例的 `homePath` → `CLAUDE_CONFIG_DIR` → `~/.claude` 发现，多实例与影子目录都认）。日志按「路径 + 文件身份 + 偏移」增量读取（假定日志只在末尾追加）：文件身份没变时零读取；变长时先核对文件开头与上次读到位置之前各 64 字节的锚点，再只读新增字节；首次读取、轮转、截断、原地改写或一次追加超过 16MB 时丢掉旧状态，只重读最后 8MB 的尾部窗口（覆盖不到的更早回合总量显示「—」）。文件数、单行、追加量与记录条数都有上限，超过单行上限且可能带用量的行跳过时记为覆盖缺口，受影响回合的实时总量显示「—」而不是残缺值；畸形、截断、轮转的日志降级而不报错。同一 run 的多次 attempt 换了 Provider 时按各自会话与回合起止分别取用量，同一会话的相邻回合按真实起止划分记录；Antigravity 的步骤在私有库里，进行中回合显示「—」。模型段改为从上一个事件算起，只发起工具调用的响应补「准备…」段，速度不再被高估；悬停中的 Trace 随日志追加实时刷新。顺带修正 Codex 宿主里重复写入的 token 记录被重复计入。
 - 架构重构为「统一 Core + 宿主适配器」：`src/core/` 是只依赖 `node:` 内置模块的平台底座（能力词汇、宿主契约与注册表、`Map<hostId, HostRuntime>` 生命周期、按宿主隔离的运行状态、跨进程文件锁、任务看板与 Card Action 协议），`src/adapters/<宿主>/` 只放各宿主自己的页面适配、会话数据源与进程控制，宿主之间不互相 import（共用代码在 `shared/`，有测试守边界）。三个桌面宿主共用一套 `DesktopSnapshot`、自动重开状态机与监管器；会话数据源统一为 SessionSource v2（增量索引、`readMany` / `list` / `subscribe`，分级 stat 轮询 + 目录事件，库没变时零 SQL）；注入产物按宿主压缩构建，只带当前宿主的适配器，非首屏卡片与 HLS 按需加载。
