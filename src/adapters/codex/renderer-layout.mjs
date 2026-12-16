@@ -1,6 +1,10 @@
+import { createNativePanelExclusivity } from "../../renderer/shell/native-panel-slot.mjs";
+
 /**
  * Codex 原生布局适配器。只拥有挂载轨道、入口和原生布局补偿，不拥有卡片生命周期。
  * DOM 发现逻辑提取自 injection.mjs；Shell 提供稳定的 host 和内部 ShadowRoot。
+ * 独立模式下 Companion 是原生 Summary 槽位里的另一个面板：同宽、同一套判档与平移，与 Summary 互斥
+ * （互斥状态机是 Shell 的宿主无关实现 native-panel-slot.mjs，这里只提供 Summary 开关的定位与操作）。
  */
 export function createCodexAdapter({ host, placement = "standalone-button", onVisibilityChange, onError, hasCards = true, hasSettings = false, locale = "zh-CN" } = {}) {
   const t = (zh, en) => (locale === "en" ? en : zh);
@@ -749,9 +753,6 @@ export function createCodexAdapter({ host, placement = "standalone-button", onVi
   const wantsOpen = () => pinned || popoverOpen;
   let returnFocus = null;
 
-  let closingSummary = null;
-  let summaryCloseTimer = null;
-  let drivingSummary = false;
   const summaryIsOpen = (trigger) => {
     if (!trigger?.isConnected) return false;
     // 明确的关闭状态优先于残留的退场动画，避免刚打开播放器又被旧面板关掉。
@@ -765,11 +766,26 @@ export function createCodexAdapter({ host, placement = "standalone-button", onVi
   };
   const openSummaryTrigger = () => [findSummaryToggle("pinned"), findSummaryToggle("popover")]
     .find(summaryIsOpen) ?? null;
-  const clearSummaryClose = () => {
-    clearTimeout(summaryCloseTimer);
-    summaryCloseTimer = null;
-    closingSummary = null;
-  };
+  // 与原生 Summary 互斥（Shell 的宿主无关状态机）：独立模式下开卡片前用原生开关关掉 Summary，
+  // 原生更新可异步提交，确认关闭前不展示卡片（见 ensureStandalonePlacement 的 nativeOpen）；
+  // 1200ms 后 Summary 仍开着视为拒绝关闭，卡片让位。点原生 Summary 开关时捕获阶段先收起卡片，原生点击照常传播。
+  const summaryExclusivity = createNativePanelExclusivity({
+    isCompanionOpen: () => usesStandalone() && wantsOpen(),
+    isNativeOpen: () => Boolean(openSummaryTrigger()),
+    closeNative: () => {
+      const trigger = openSummaryTrigger();
+      if (!trigger) return false;
+      trigger.click();
+      return true;
+    },
+    onYield: () => setCompanionOpen(false, { everywhere: true }),
+    onSettled: () => schedulePlacement(),
+    isNativeToggleEvent: (event) => event.composedPath().some((node) => node instanceof HTMLButtonElement && matchesSummaryLabel(node)),
+    eventTarget: document,
+    settleMs: 1200,
+    onError: reportError
+  });
+  const clearSummaryClose = () => summaryExclusivity.cancel();
 
   const setCompanionOpen = (open, { everywhere = false } = {}) => {
     clearSummaryClose();
@@ -788,22 +804,8 @@ export function createCodexAdapter({ host, placement = "standalone-button", onVi
     if (everywhere) pinned = popoverOpen = open;
     else if (displayMode === "overlay") popoverOpen = open;
     else pinned = open;
-    if (open && usesStandalone()) {
-      const trigger = openSummaryTrigger();
-      if (trigger) {
-        closingSummary = trigger;
-        // 使用原生开关更新真实状态，不只隐藏 DOM；只响应这次播放器打开操作。
-        drivingSummary = true;
-        try { trigger.click(); } finally { drivingSummary = false; }
-        // 原生更新可异步提交；确认关闭前不展示播放器，也不重复点击原生开关。
-        summaryCloseTimer = setTimeout(() => {
-          const stillOpen = openSummaryTrigger();
-          clearSummaryClose();
-          if (stillOpen) setCompanionOpen(false, { everywhere: true });
-          else schedulePlacement();
-        }, 1200);
-      }
-    }
+    // 使用原生开关更新真实状态，不只隐藏 DOM；只响应这次播放器打开操作，不重复点击原生开关。
+    if (open && usesStandalone()) summaryExclusivity.beforeCompanionOpen();
     if (!open) {
       // 只在焦点仍属于播放器时还原，避免抢走用户已经移到 Codex 的焦点。
       if (document.activeElement === shell || document.activeElement === toolbarHost) {
@@ -813,13 +815,6 @@ export function createCodexAdapter({ host, placement = "standalone-button", onVi
     }
     schedulePlacement();
   };
-  const onNativeSummaryClick = (event) => {
-    if (!usesStandalone() || drivingSummary || !wantsOpen()) return;
-    const trigger = event.composedPath().find((node) => node instanceof HTMLButtonElement && matchesSummaryLabel(node));
-    if (trigger) setCompanionOpen(false, { everywhere: true });
-  };
-  // 捕获阶段先撤下播放器，原生点击/键盘激活照常传播，不劫持 Toggle Summary。
-  document.addEventListener("click", onNativeSummaryClick, true);
   // 「摘要下方」模式下点入口：卡片挂在原生 Summary 下面，摘要没开就用原生开关打开，卡片挂好后滚进视野；
   // 已经开着就只滚动。不在这里关摘要，关闭交给原生开关。
   const REVEAL_WINDOW_MS = 2000;
@@ -1270,9 +1265,9 @@ export function createCodexAdapter({ host, placement = "standalone-button", onVi
       : `${88 + ceiling}px`;
     ownedRail.style.top = drawerTop;
     ownedRail.style.maxHeight = `calc(100% - ${drawerTop})`;
-    const nativeOpen = openSummaryTrigger();
-    if (closingSummary && !nativeOpen) clearSummaryClose();
-    if (wantsOpen() && nativeOpen && !closingSummary) setCompanionOpen(false, { everywhere: true });
+    // Summary 被外部打开（或拒绝关闭）时卡片让位；退场中的 Summary 仍算开着，卡片等它关完再显示。
+    summaryExclusivity.sync();
+    const nativeOpen = summaryExclusivity.nativeOpen();
     loadNativeLayout();
     const { bounds, frame, shiftRoot, composer, source } = measureThread();
     threadSource = source;
@@ -1615,7 +1610,7 @@ export function createCodexAdapter({ host, placement = "standalone-button", onVi
       layoutResizeObserver.disconnect();
       colorScheme?.removeEventListener?.("change", schedulePlacement);
       window.removeEventListener("resize", schedulePlacement);
-      document.removeEventListener("click", onNativeSummaryClick, true);
+      summaryExclusivity.dispose();
       shell.removeEventListener("keydown", onCompanionKeyDown);
       toolbarHost.removeEventListener("keydown", onCompanionKeyDown);
       companionButton.removeEventListener("click", onEntryClick);

@@ -63,13 +63,18 @@ const FIXTURES = {
       <div class="bar"><button>⋮</button><button class="agy-button h-7 w-7 bg-secondary text-foreground" data-testid="toggle-overview-panel">O</button><button>A</button></div>
       <main data-cascade-id="${CASCADE}"><div id="stream"></div><textarea aria-label="Message"></textarea></main>`
   },
+  // T3：主聊天列 + 顶栏原生会话详情开关 + [data-chat-canvas]（Companion 进原生会话详情槽位，经 --chat-lane-inset-end 让位）。
   "t3-code": {
     path: "/",
-    html: `<style>body{margin:0}header{height:42px;display:flex;justify-content:flex-end;align-items:center}.shell{display:flex;height:calc(100vh - 42px)}
-      aside{width:240px}main{flex:1;overflow:auto}</style>
-      <header data-chat-header="true"><div data-testid="topbar-actions"><button type="button">⚙</button></div></header>
-      <div class="shell"><aside data-slot="sidebar"><ul></ul></aside>
-      <main data-workspace-area="conversation"><div id="stream"></div><textarea aria-label="Message"></textarea></main></div>`
+    html: `<style>body{margin:0}.row{display:flex;height:100vh}aside{width:240px;flex:none}[data-chat-column]{display:flex;flex-direction:column;flex:1;min-width:0}
+      header{position:relative;height:52px;flex:none}[data-panel-layout-controls]{position:absolute;right:12px;top:12px;display:flex;gap:4px}button{width:28px;height:28px}
+      [data-chat-canvas]{position:relative;display:flex;flex-direction:column;flex:1;min-height:0}[data-workspace-area=conversation]{flex:1;min-height:0;overflow:auto}
+      .messages-timeline-scroll{padding-inline:calc(3rem + var(--chat-lane-inset-start,0px)) calc(3rem + var(--chat-lane-inset-end,0px))}</style>
+      <div class="row"><aside data-slot="sidebar"><ul></ul></aside>
+      <div data-chat-column="true"><header data-chat-header="true"><div data-panel-layout-controls="true"><span data-thread-panel-toggle="true">
+      <button type="button" data-slot="toggle" aria-pressed="false">D</button></span></div></header>
+      <div data-chat-canvas="true" style="--chat-lane-inset-start:0px;--chat-lane-inset-end:0px"><div data-workspace-area="conversation">
+      <div class="messages-timeline-scroll"><div id="stream"></div></div></div><textarea aria-label="Message"></textarea></div></div></div>`
   }
 };
 

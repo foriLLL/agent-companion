@@ -1,5 +1,8 @@
+import { createNativePanelExclusivity } from "../../renderer/shell/native-panel-slot.mjs";
+
 /**
  * Antigravity 布局适配器：卡片区做成和原生 Overview 一样的标题栏面板，并按同一套断点逻辑让位。
+ * 与原生 Overview 面板互斥（Shell 的宿主无关状态机 native-panel-slot.mjs，这里只提供 Overview 开关的定位与操作）。
  *
  * 入口按稳定程度分三级：
  * 1. 会话页标题栏里 Overview 开关（`data-testid="toggle-overview-panel"`）左侧插一个同款按钮，样式抄它的 class；
@@ -684,15 +687,34 @@ export function createAntigravityAdapter({ host, placement = "standalone-button"
   let paneSource = null;
   let roomFallbacks = 0;
   let failedRoom = new WeakMap();
-  let drivingOverview = false;
-  let closingOverviewUntil = 0;
-  let nativeOverviewOpen = false;
 
   const isOverviewPanelVisible = () => [...document.querySelectorAll(OVERVIEW_PANEL_SELECTOR)]
     .some((el) => !el.hasAttribute("data-ending-style") && Boolean(visibleRect(el)));
   const findActiveOverviewToggle = () => [...document.querySelectorAll(OVERVIEW_SELECTOR)]
     .find((button) => isAnchorVisible(button)
       && (button.getAttribute("aria-pressed") === "true" || button.getAttribute("aria-expanded") === "true")) ?? null;
+  // 与原生 Overview 面板互斥：打开 Companion 前用原生开关关掉 Overview（600ms 内仍显示视为退场中，之后仍开着则 Companion 让位）；
+  // Overview 被快捷键等外部途径打开时收起 Companion；点 Overview 开关时捕获阶段先收起 Companion，原生点击照常传播，不劫持开关。
+  const overviewExclusivity = createNativePanelExclusivity({
+    isCompanionOpen: () => open,
+    isNativeOpen: () => isOverviewPanelVisible() || Boolean(findActiveOverviewToggle()),
+    closeNative: () => {
+      const overviewToggle = findActiveOverviewToggle()
+        ?? (isOverviewPanelVisible() ? [...document.querySelectorAll(OVERVIEW_SELECTOR)].find(isAnchorVisible) : null);
+      if (!overviewToggle) return false;
+      overviewToggle.click();
+      return true;
+    },
+    // 定位过程中发现的让位推迟到微任务（避免在 render 里重入 setOpen）；点原生开关时立即收起。
+    onYield: (reason) => {
+      if (reason === "native-toggle") setOpen(false);
+      else window.queueMicrotask(() => { if (!disposed && open) setOpen(false); });
+    },
+    isNativeToggleEvent: (event) => event.composedPath().some((node) => node?.nodeType === 1 && node.matches?.(OVERVIEW_SELECTOR)),
+    eventTarget: document,
+    settleMs: 600,
+    onError: reportError
+  });
 
   const readConversationContentWidth = () => {
     const rootStyle = window.getComputedStyle(document.documentElement);
@@ -1008,15 +1030,7 @@ export function createAntigravityAdapter({ host, placement = "standalone-button"
     try {
       // 检测原生 Overview 面板是否通过快捷键等外部途径刚被打开；若是则收起 Companion 避免重叠。
       // 帧追踪（observe: false）只跟随几何移动，不做这项查询：Overview 打开会触发 DOM 变动，由监听复核处理。
-      const overviewNow = observe ? isOverviewPanelVisible() || Boolean(findActiveOverviewToggle()) : nativeOverviewOpen;
-      if (observe && Date.now() >= closingOverviewUntil) {
-        if (!nativeOverviewOpen && overviewNow) {
-          nativeOverviewOpen = true;
-          window.queueMicrotask(() => { if (!disposed && open) setOpen(false); });
-          return false;
-        }
-        nativeOverviewOpen = overviewNow;
-      }
+      if (observe && overviewExclusivity.sync()) return false;
       const prevLeft = rail.style.left;
       const prevRight = rail.style.right;
       const prevTop = rail.style.top;
@@ -1192,18 +1206,9 @@ export function createAntigravityAdapter({ host, placement = "standalone-button"
     if (nextOpen && !open) {
       failedRoom = new WeakMap();
       verifiedRoom = new WeakMap();
-      const overviewToggle = findActiveOverviewToggle()
-        ?? (isOverviewPanelVisible() ? [...document.querySelectorAll(OVERVIEW_SELECTOR)].find(isAnchorVisible) : null);
-      if (overviewToggle) {
-        closingOverviewUntil = Date.now() + 600;
-        nativeOverviewOpen = false;
-        drivingOverview = true;
-        try { overviewToggle.click(); } finally { drivingOverview = false; }
-      } else {
-        nativeOverviewOpen = false;
-      }
+      overviewExclusivity.beforeCompanionOpen();
     } else if (!nextOpen) {
-      closingOverviewUntil = 0;
+      overviewExclusivity.cancel();
     }
     open = nextOpen;
     render();
@@ -1215,12 +1220,6 @@ export function createAntigravityAdapter({ host, placement = "standalone-button"
     setOpen(!open, event.currentTarget === floatingButton ? null : event.currentTarget);
   }
   floatingButton.addEventListener("click", onEntryClick);
-  // 与原生 Overview 面板互斥：捕获阶段先收起 Companion，原生点击照常传播，不劫持 Overview 开关。
-  const onNativeOverviewClick = (event) => {
-    if (disposed || drivingOverview || !open) return;
-    const trigger = event.composedPath().find((node) => node?.nodeType === 1 && node.matches?.(OVERVIEW_SELECTOR));
-    if (trigger) setOpen(false);
-  };
 
   // 面板打开后点对话、点输入框都不收起；只由入口按钮、⌥⌘J 或打开原生 Overview 开关收起。
   // Esc 只在焦点落在卡片里时收起：输入框里的 Esc 是 Antigravity 自己的（例如停止生成）。
@@ -1430,7 +1429,6 @@ export function createAntigravityAdapter({ host, placement = "standalone-button"
   themeObserver.observe(document.documentElement, { attributes: true, attributeFilter: ["class", "style", "data-theme"] });
   const colorScheme = window.matchMedia?.("(prefers-color-scheme: dark)");
   colorScheme?.addEventListener?.("change", onThemeChange);
-  document.addEventListener("click", onNativeOverviewClick, true);
   window.addEventListener("keydown", onToggleKeyDown, true);
   window.addEventListener("keydown", onShortcutActivity, CAPTURE_PASSIVE);
   window.addEventListener("pointerdown", onPointerActivity, CAPTURE_PASSIVE);
@@ -1496,7 +1494,7 @@ export function createAntigravityAdapter({ host, placement = "standalone-button"
       resizeObserver?.disconnect();
       themeObserver.disconnect();
       colorScheme?.removeEventListener?.("change", onThemeChange);
-      document.removeEventListener("click", onNativeOverviewClick, true);
+      overviewExclusivity.dispose();
       window.removeEventListener("keydown", onToggleKeyDown, true);
       window.removeEventListener("keydown", onShortcutActivity, true);
       window.removeEventListener("pointerdown", onPointerActivity, true);

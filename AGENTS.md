@@ -157,6 +157,7 @@ Codex 每次升级都可能改掉类名、data 属性、DOM 层级和打包方�
   新增一种宿主结构或后备方式时，在 `scripts/smoke-codex-adapter.mjs` 里加对应夹具（含「钩子全无」的场景）。
 - 与原生 Summary 完全一致（判档阈值、平移量、动画）只在最高一级保证；后备级只保证不压住对话、
   入口不丢、关闭后原样恢复。
+- **原生侧面板槽位**（`src/renderer/shell/native-panel-slot.mjs`，宿主无关）：Companion 是宿主原生右侧面板槽位里的另一个面板，与原生面板（T3 会话详情 / Codex Summary / Antigravity Overview）互斥且同位。适配器只提供 NativePanelProvider（`isNativeOpen` / `closeNative` / `isNativeToggleEvent` / `findSlot`），Shell 负责互斥状态机（`createNativePanelExclusivity`：开前用原生开关关掉原生面板、确认窗口、上升沿让位、捕获阶段点原生开关先让位）、槽位跟随（`createNativePanelSlot`：fixed 覆盖层按槽位容器矩形 + 原生放置定位、层级同原生，ResizeObserver 驱动，流式输出零布局；让位经宿主 CSS 变量并先实测生效）与入口照抄（`mirrorNativeToggle`：复用原生开关的 class 与 aria-pressed / data-pressed / data-state 词汇）。覆盖层不挂进宿主 DOM：宿主重建聊天列时卡片里的媒体不被打断。T3 经 `createFloatingDrawerAdapter({ nativePanel })` 全量接入，找不到槽位退回浮动抽屉；Codex / Antigravity 保留各自的判档与让位，只共用互斥状态机（它们的工厂经 toString 注入冒烟页面，冒烟先以同名全局注入 `createNativePanelExclusivity`）。
 - **按宿主区分**：宿主描述符上的 `isAppTarget` / `filterMainTargets` 决定 CDP 注入哪些页面（`src/transports/cdp/targets.mjs`），
   渲染入口 `entry.mjs` 从 `src/adapters/renderer.mjs` 取宿主条目交给 `card-runtime.mjs`（运行时与 Shell 不认识任何宿主，
   宿主模态遮罩经适配器 `isModalOpen()`，主题只走 `--cc-*` 变量），任务看板的业务全部在

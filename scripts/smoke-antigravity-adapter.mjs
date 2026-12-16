@@ -8,6 +8,7 @@ import { CdpConnection } from "../src/transports/cdp/connection.mjs";
 import { reserveLoopbackPort } from "../src/launcher.mjs";
 import { listCdpTargets } from "../src/transports/cdp/targets.mjs";
 import { createAntigravityAdapter } from "../src/adapters/antigravity/renderer-layout.mjs";
+import { createNativePanelExclusivity } from "../src/renderer/shell/native-panel-slot.mjs";
 import { createAntigravityThreads } from "../src/adapters/antigravity/renderer-threads.mjs";
 import { resolveSmokeChrome } from "./smoke-chrome-path.mjs";
 
@@ -63,6 +64,8 @@ try {
     await connection.send("Page.enable");
     await connection.send("Page.navigate", { url: `http://127.0.0.1:${server.address().port}/` });
     await new Promise((resolve) => setTimeout(resolve, 500));
+    // 适配器经 toString 注入：它引用的 Shell 互斥状态机（自包含工厂）先以同名全局注入。
+    await evaluate(`globalThis.createNativePanelExclusivity = ${createNativePanelExclusivity.toString()}`);
     await evaluate(`globalThis.createAntigravityAdapter = ${createAntigravityAdapter.toString()}`);
     await evaluate(`globalThis.createAntigravityThreads = ${createAntigravityThreads.toString()}`);
     await evaluate(`(() => {

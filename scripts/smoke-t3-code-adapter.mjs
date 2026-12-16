@@ -429,6 +429,253 @@ try {
     assert.equal(await evaluate("document.getElementById('agent-companion-entry')"), null);
     assert.equal(await evaluate("document.getElementById('agent-companion-thread-marks')"), null);
     assert.deepEqual(await evaluate("errors"), []);
+
+    // 7. 原生会话详情槽位（按真实 T3 结构搭的夹具）：入口照抄原生开关、Companion 与原生会话详情同位同宽且互斥、
+    //    让位走 T3 自己的 --chat-lane-inset-end、右侧分栏打开后仍锚定主聊天列、流式输出零布局、找不到槽位时退回浮动抽屉。
+    const waitFor = (expression, label) => evaluate(`new Promise((resolve, reject) => {
+      const deadline = Date.now() + 3000;
+      const poll = () => { if (${expression}) resolve(true); else if (Date.now() > deadline) reject(new Error(${JSON.stringify(label)})); else requestAnimationFrame(poll); };
+      poll();
+    })`);
+    const frames = () => evaluate("new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)))");
+    await evaluate(`(() => {
+      document.documentElement.style.cssText = [
+        '--thread-details-panel-width: 17.5rem', '--chat-content-max-width: 46rem',
+        '--foreground: rgb(36, 21, 35)', '--muted-foreground: rgb(120, 110, 125)', '--accent: rgb(230, 230, 235)',
+        '--contrast-accent: rgb(216, 228, 238)', '--card: rgb(250, 250, 252)', '--border: rgb(228, 228, 231)'
+      ].join(';');
+      document.documentElement.classList.remove('dark');
+      document.body.innerHTML = \`
+        <style>
+          body { margin: 0; font-family: system-ui, sans-serif; }
+          .wrapper { display: flex; height: 100vh; }
+          .sidebar { width: 256px; flex: none; }
+          main { position: relative; display: flex; flex: 1; min-width: 0; }
+          .row { display: flex; flex: 1; min-width: 0; overflow: hidden; }
+          [data-chat-column] { display: flex; flex-direction: column; flex: 1; min-width: 0; }
+          [data-chat-column][data-chat-column-maximized-away="true"] { display: none; }
+          header[data-chat-header] { position: relative; height: 52px; flex: none; }
+          [data-workspace-titlebar-controls] { position: absolute; top: 0; right: 12px; height: 52px; display: flex; align-items: center; z-index: 50; }
+          [data-panel-layout-controls] { display: flex; align-items: center; gap: 4px; height: 100%; }
+          .t3-toggle { display: inline-flex; align-items: center; justify-content: center; box-sizing: border-box; width: 28px; height: 28px; padding: 0 5px;
+            border: 1px solid transparent; border-radius: 8px; background: transparent; color: var(--foreground); cursor: pointer; }
+          .t3-toggle:hover { background: var(--accent); }
+          .t3-toggle[data-pressed] { background: var(--contrast-accent); }
+          .t3-toggle svg { width: 16px; height: 16px; opacity: .8; }
+          [data-chat-canvas] { position: relative; display: flex; flex-direction: column; flex: 1; min-height: 0; }
+          [data-workspace-area="conversation"] { flex: 1; min-height: 0; display: flex; flex-direction: column; }
+          .messages-timeline-scroll { flex: 1; overflow: auto; padding-inline-start: calc(3rem + var(--chat-lane-inset-start, 0px)); padding-inline-end: calc(3rem + var(--chat-lane-inset-end, 0px)); }
+          .chat-content-lane { max-width: var(--chat-content-max-width); margin-inline: auto; }
+          [data-workspace-area="panel"] { width: 540px; flex: none; display: flex; border-left: 1px solid var(--border); }
+          .dropdown-glass { background: rgba(232, 233, 235, .84); backdrop-filter: blur(12px); border: 1px solid rgba(36, 21, 35, .1); }
+          .rounded-2xl { border-radius: 16px; }
+          .isolate { isolation: isolate; }
+        </style>
+        <div class="wrapper">
+          <div class="sidebar" data-slot="sidebar"></div>
+          <main data-slot="sidebar-inset">
+            <div class="row" id="row">
+              <div data-chat-column="true" data-chat-column-maximized-away="false" id="primary-column">
+                <header data-chat-header="true">
+                  <div data-workspace-titlebar-controls="true">
+                    <div data-panel-layout-controls="true" id="layout-controls">
+                      <span class="flex" data-thread-panel-toggle="true" id="toggle-wrapper"><button id="details-toggle" type="button" class="t3-toggle" data-slot="toggle" aria-pressed="false" aria-label="切换会话详情面板"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor"><rect width="18" height="18" x="3" y="3" rx="2"/></svg></button></span>
+                    </div>
+                  </div>
+                </header>
+                <div data-chat-canvas="true" id="canvas" style="--chat-timeline-gutter: 0px; --chat-lane-inset-start: 0px; --chat-lane-inset-end: 0px;">
+                  <div data-workspace-area="conversation"><div class="messages-timeline-scroll" id="slot-timeline"><div class="chat-content-lane" id="lane">对话</div></div></div>
+                </div>
+              </div>
+            </div>
+          </main>
+        </div>\`;
+      // 原生会话详情的同构替身：React 在微任务里提交（开关状态、内联卡片、正文让位变量一起变）。
+      const toggle = document.getElementById('details-toggle');
+      const canvas = document.getElementById('canvas');
+      globalThis.setNativeDetails = (on) => {
+        toggle.setAttribute('aria-pressed', String(on));
+        if (on) toggle.setAttribute('data-pressed', ''); else toggle.removeAttribute('data-pressed');
+        canvas.querySelector('[data-thread-details-panel]')?.remove();
+        if (on) {
+          const aside = document.createElement('aside');
+          aside.id = 'native-details';
+          aside.setAttribute('data-thread-details-panel', 'inline');
+          aside.style.cssText = 'position:absolute;z-index:20;right:12px;top:12px;width:280px';
+          aside.innerHTML = '<div class="dropdown-glass isolate rounded-2xl" style="height:200px">会话详情</div>';
+          canvas.append(aside);
+        }
+        canvas.style.setProperty('--chat-lane-inset-end', on ? '276px' : '0px');
+      };
+      globalThis.nativeClicks = 0;
+      toggle.addEventListener('click', () => { nativeClicks += 1; const next = toggle.getAttribute('aria-pressed') !== 'true'; queueMicrotask(() => setNativeDetails(next)); });
+      globalThis.slotHost = document.createElement('div');
+      slotHost.id = 'agent-companion-root';
+      slotHost.attachShadow({ mode: 'open' }).innerHTML = '<div id="cards" tabindex="0" style="height:240px">T3 Cards</div>';
+      globalThis.slotErrors = [];
+      globalThis.slotAdapter = createT3CodeAdapter({ host: slotHost, hasCards: true, onError: (error) => slotErrors.push(error.message) });
+    })()`);
+    await frames();
+
+    const slotEntry = await evaluate(`(() => {
+      const entry = document.querySelector('[data-agent-companion-entry]');
+      const toggle = document.getElementById('details-toggle');
+      const color = (el) => getComputedStyle(el).color;
+      const svgOpacity = (el) => getComputedStyle(el.querySelector('svg')).opacity;
+      return {
+        tier: entry?.getAttribute('data-agent-companion-entry'),
+        beforeWrapper: entry?.nextElementSibling?.id === 'toggle-wrapper',
+        inControls: entry?.parentElement?.id === 'layout-controls',
+        sameClass: entry?.className === toggle.className,
+        inlineColor: entry?.style.color ?? null,
+        sameColor: color(entry) === color(toggle),
+        sameIconOpacity: svgOpacity(entry) === svgOpacity(toggle),
+        sameSize: entry.getBoundingClientRect().width === toggle.getBoundingClientRect().width,
+        pressed: entry?.getAttribute('aria-pressed'),
+        diagEntry: slotAdapter.getDiagnostics().entry
+      };
+    })()`);
+    assert.deepEqual(slotEntry, {
+      tier: "thread-panel-toggle", beforeWrapper: true, inControls: true, sameClass: true, inlineColor: "",
+      sameColor: true, sameIconOpacity: true, sameSize: true, pressed: "false", diagEntry: "thread-panel-toggle"
+    }, "入口插在原生会话详情开关左侧（包装外），class、颜色、图标透明度、尺寸与原生一致");
+
+    // 7a. 点入口：Companion 进原生槽位，与原生会话详情同位、同宽、同层级、同表面，并经 T3 变量让位。
+    await evaluate("document.querySelector('[data-agent-companion-entry]').click()");
+    await frames();
+    const opened = await evaluate(`(() => {
+      const rail = document.getElementById('agent-companion-rail');
+      const canvas = document.getElementById('canvas').getBoundingClientRect();
+      const box = rail.getBoundingClientRect();
+      const entry = document.querySelector('[data-agent-companion-entry]');
+      return {
+        open: slotAdapter.isOpen(), slot: rail.dataset.slot, z: rail.style.zIndex, glass: rail.classList.contains('dropdown-glass'),
+        top: Math.round(box.top - canvas.top), rightInset: Math.round(canvas.right - box.right), width: Math.round(box.width),
+        backdropHidden: document.getElementById('agent-companion-rail-backdrop').hidden,
+        entryPressed: entry.getAttribute('aria-pressed'), entryDataPressed: entry.hasAttribute('data-pressed'),
+        entryBg: getComputedStyle(entry).backgroundColor,
+        roomMark: document.getElementById('canvas').getAttribute('data-agent-companion-room'),
+        roomVar: getComputedStyle(document.getElementById('canvas')).getPropertyValue('--chat-lane-inset-end').trim(),
+        lanePadding: getComputedStyle(document.getElementById('slot-timeline')).paddingInlineEnd,
+        panel: slotAdapter.getDiagnostics().panel
+      };
+    })()`);
+    assert.equal(opened.open, true);
+    assert.equal(opened.slot, "native", "主聊天列有原生槽位时进槽位");
+    assert.equal(opened.z, "20", "与原生会话详情同一层级");
+    assert.equal(opened.glass, true, "复用原生会话详情的毛玻璃表面");
+    assert.deepEqual([opened.top, opened.rightInset, opened.width], [12, 12, 280], "与原生会话详情同位同宽");
+    assert.equal(opened.backdropHidden, true);
+    assert.equal(opened.entryPressed, "true");
+    assert.equal(opened.entryDataPressed, true, "激活态用原生 data-pressed 词汇");
+    assert.equal(opened.entryBg, "rgb(216, 228, 238)", "激活底色来自宿主样式（--contrast-accent）");
+    assert.equal(opened.roomMark, "true");
+    assert.equal(opened.roomVar, "276px", "让位量与 T3 内联会话详情的公式一致");
+    assert.equal(opened.lanePadding, `${48 + 276}px`, "正文与原生会话详情打开时一样收窄");
+    assert.equal(opened.panel.roomTier, "native");
+    assert.equal(opened.panel.surface, "native");
+
+    // 7b. 流式输出：Companion 打开时正文高频变动不触发任何布局同步或样式读取。
+    const slotStream = await evaluate(`(async () => {
+      const before = slotAdapter.getDiagnostics().layoutStats.runs;
+      let computedCalls = 0;
+      const original = window.getComputedStyle.bind(window);
+      window.getComputedStyle = (...args) => { computedCalls += 1; return original(...args); };
+      const lane = document.getElementById('lane');
+      for (let i = 0; i < 30; i += 1) {
+        const row = document.createElement('div');
+        row.setAttribute('data-timeline-row-kind', 'message');
+        row.textContent = 'token ' + i;
+        lane.append(row);
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      }
+      await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+      window.getComputedStyle = original;
+      return { syncs: slotAdapter.getDiagnostics().layoutStats.runs - before, computedCalls };
+    })()`);
+    assert.deepEqual(slotStream, { syncs: 0, computedCalls: 0 }, "流式输出期间零布局同步、零样式读取");
+
+    // 7c. 点原生会话详情开关：Companion 先让位，原生打开并自己让位。
+    await evaluate("document.getElementById('details-toggle').click()");
+    await waitFor("document.getElementById('native-details') && !slotAdapter.isOpen()", "点原生开关应收起 Companion 并打开原生会话详情");
+    const nativeWon = await evaluate(`({
+      roomMark: document.getElementById('canvas').hasAttribute('data-agent-companion-room'),
+      railHidden: document.getElementById('agent-companion-rail').hidden,
+      entryPressed: document.querySelector('[data-agent-companion-entry]').getAttribute('aria-pressed'),
+      nativeVar: getComputedStyle(document.getElementById('canvas')).getPropertyValue('--chat-lane-inset-end').trim()
+    })`);
+    assert.deepEqual(nativeWon, { roomMark: false, railHidden: true, entryPressed: "false", nativeVar: "276px" });
+
+    // 7d. 原生开着时点入口：用原生开关关掉会话详情，Companion 出现在同一位置，正文不跳。
+    await evaluate("globalThis.clicksBefore = nativeClicks; document.querySelector('[data-agent-companion-entry]').click()");
+    await waitFor("!document.getElementById('native-details') && slotAdapter.isOpen()", "点入口应关闭原生会话详情并打开 Companion");
+    await frames();
+    const companionWon = await evaluate(`({
+      nativeClicks: nativeClicks - clicksBefore,
+      togglePressed: document.getElementById('details-toggle').getAttribute('aria-pressed'),
+      lanePadding: getComputedStyle(document.getElementById('slot-timeline')).paddingInlineEnd,
+      closing: slotAdapter.getDiagnostics().panel.exclusivity.closing
+    })`);
+    assert.deepEqual(companionWon, { nativeClicks: 1, togglePressed: "false", lanePadding: `${48 + 276}px`, closing: false },
+      "只点一次原生开关；原生关完确认窗口结束；正文让位量不变（不跳）");
+
+    // 7e. 原生会话详情被快捷键等外部途径打开（没有点击）：Companion 在下一帧内让位。
+    await evaluate("setNativeDetails(true)");
+    await waitFor("!slotAdapter.isOpen()", "原生会话详情被外部打开时 Companion 应让位");
+    await evaluate("setNativeDetails(false)");
+    await frames();
+
+    // 7f. 右侧工作区面板（另一个会话的分栏）打开：Companion 仍锚定主聊天列的槽位，不跑到分栏上；分栏里的开关不触发互斥。
+    await evaluate("document.querySelector('[data-agent-companion-entry]').click()");
+    await frames();
+    await evaluate(`(() => {
+      const panel = document.createElement('div');
+      panel.id = 'side-panel';
+      panel.setAttribute('data-workspace-area', 'panel');
+      panel.innerHTML = '<div data-chat-column="true" data-chat-column-maximized-away="false" style="display:flex;flex-direction:column;flex:1">'
+        + '<span data-thread-panel-toggle="true"><button id="side-toggle" type="button" class="t3-toggle" aria-pressed="false"><svg viewBox="0 0 24 24"></svg></button></span>'
+        + '<div data-chat-canvas="true" style="position:relative;flex:1"><div data-workspace-area="conversation"><div class="messages-timeline-scroll">分栏</div></div></div></div>';
+      document.getElementById('row').append(panel);
+    })()`);
+    await frames();
+    await frames();
+    const sideOpen = await evaluate(`(() => {
+      const rail = document.getElementById('agent-companion-rail').getBoundingClientRect();
+      const canvas = document.getElementById('canvas').getBoundingClientRect();
+      const side = document.getElementById('side-panel').getBoundingClientRect();
+      document.getElementById('side-toggle').click();
+      return {
+        open: slotAdapter.isOpen(),
+        rightInset: Math.round(canvas.right - rail.right), top: Math.round(rail.top - canvas.top),
+        clearOfSidePanel: rail.right <= side.left,
+        entryInPrimary: !document.querySelector('[data-agent-companion-entry]').closest('[data-workspace-area="panel"]'),
+        roomTier: slotAdapter.getDiagnostics().panel.roomTier
+      };
+    })()`);
+    assert.deepEqual(sideOpen, { open: true, rightInset: 12, top: 12, clearOfSidePanel: true, entryInPrimary: true, roomTier: "none" },
+      "分栏打开后 Companion 跟着主聊天列右缘；主聊天列放不下内联卡片时同原生 popover 叠放；分栏里的开关不收起 Companion");
+
+    // 7g. 退化：主聊天列被最大化的面板挤走（没有槽位）时就地退回浮动抽屉，不报错；回来后重新进槽。
+    await evaluate("document.getElementById('primary-column').setAttribute('data-chat-column-maximized-away', 'true')");
+    await waitFor("document.getElementById('agent-companion-rail').dataset.slot === 'floating'", "没有槽位时应退回浮动抽屉");
+    assert.equal(await evaluate("slotAdapter.isOpen()"), true);
+    assert.equal(await evaluate("document.getElementById('agent-companion-rail').style.zIndex"), "2147483646");
+    await evaluate("document.getElementById('side-panel').remove(); document.getElementById('primary-column').setAttribute('data-chat-column-maximized-away', 'false')");
+    await waitFor("document.getElementById('agent-companion-rail').dataset.slot === 'native'", "槽位回来后应重新进槽");
+    assert.equal(await evaluate("slotAdapter.getDiagnostics().panel.roomTier"), "native");
+
+    await evaluate("slotAdapter.dispose()");
+    const slotCleanup = await evaluate(`({
+      style: Boolean(document.getElementById('agent-companion-panel-room')),
+      roomMark: document.getElementById('canvas').hasAttribute('data-agent-companion-room'),
+      entry: Boolean(document.querySelector('[data-agent-companion-entry]')),
+      rail: Boolean(document.getElementById('agent-companion-rail')),
+      toggleClass: document.getElementById('details-toggle').className,
+      errors: slotErrors
+    })`);
+    assert.deepEqual(slotCleanup, { style: false, roomMark: false, entry: false, rail: false, toggleClass: "t3-toggle", errors: [] },
+      "dispose 后原生节点原样、自有节点与样式表全部撤掉");
+
     console.log("t3-code-adapter smoke ok");
   } finally {
     server.close();

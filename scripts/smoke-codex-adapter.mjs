@@ -8,6 +8,7 @@ import { CdpConnection } from "../src/transports/cdp/connection.mjs";
 import { reserveLoopbackPort } from "../src/launcher.mjs";
 import { listCdpTargets } from "../src/transports/cdp/targets.mjs";
 import { createCodexAdapter } from "../src/adapters/codex/renderer-layout.mjs";
+import { createNativePanelExclusivity } from "../src/renderer/shell/native-panel-slot.mjs";
 import { resolveSmokeChrome } from "./smoke-chrome-path.mjs";
 
 // 原生 Summary 布局函数的同构替身：函数体照抄原生，导出名故意打乱，验证适配器按行为而非导出名识别。
@@ -83,6 +84,8 @@ try {
     const deadline = Date.now() + 4000;
     const poll = () => { if (${expression}) resolve(true); else if(Date.now()>deadline) reject(new Error(${JSON.stringify(label)})); else setTimeout(poll,20); }; poll();
   })`);
+  // 适配器经 toString 注入：它引用的 Shell 互斥状态机（自包含工厂）先以同名全局注入。
+  await evaluate(`globalThis.createNativePanelExclusivity = ${createNativePanelExclusivity.toString()}`);
   await evaluate(`globalThis.createCodexAdapter = ${createCodexAdapter.toString()}`);
   await evaluate(`(() => {
     document.body.innerHTML = \`
