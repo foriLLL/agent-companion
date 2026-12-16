@@ -309,23 +309,43 @@ test("订阅驱动的看板：hub 用数据源订阅代替 400ms 轮询，空闲
 
 test("订阅的分级轮询：总 stat 速率不超过 totalRate，hot 文件优先、每个 hot 周期都检查；身份变化回调 onDirty", async (t) => {
   const { createStatCache, watchFiles } = await import("../src/adapters/shared/sessions/file-watch.mjs");
+  // 虚拟时钟：真实定时器在 Windows 上有约 15.6ms 粒度，20ms 的 tick 实际约 31ms，速率与覆盖断言会随机失败。
+  // 从接近真实时间戳的值开始：未检查过的文件按 checkedAt=0 计算等待时间，时钟从 0 起会让 cold 文件迟迟不到期。
+  const start = 1_000_000;
+  let clock = start;
+  const timers = new Set();
+  const setTimer = (fn, ms) => { const timer = { fn, at: clock + ms }; timers.add(timer); return timer; };
+  const clearTimer = (timer) => { timers.delete(timer); };
+  const runUntil = async (end) => {
+    while (true) {
+      const next = [...timers].sort((a, b) => a.at - b.at)[0];
+      if (!next || next.at > end) break;
+      timers.delete(next);
+      clock = Math.max(clock, next.at);
+      next.fn();
+      for (let index = 0; index < 20; index += 1) await Promise.resolve();
+      await new Promise((resolve) => setImmediate(resolve));
+    }
+    clock = Math.max(clock, end);
+  };
   const identities = new Map();
   const stats = [];
-  const statCache = createStatCache({ statImpl: async (path) => { stats.push([performance.now(), path]); return { ino: 1, mtimeMs: identities.get(path) ?? 1, size: 1 }; } });
+  const statCache = createStatCache({ now: () => clock, statImpl: async (path) => { stats.push([clock, path]); return { ino: 1, mtimeMs: identities.get(path) ?? 1, size: 1 }; } });
   const paths = ["/hot", ...Array.from({ length: 60 }, (_, index) => `/cold-${index}`)];
   const dirty = [];
   const watcher = watchFiles({
     paths, statCache, classify: (path) => (path === "/hot" ? "hot" : "cold"), watchImpl: () => { throw new Error("no watch"); },
-    tickMs: 20, hotMs: 20, coldMinMs: 200, totalRate: 150, debounceMs: 5, onDirty: (changed) => dirty.push(...changed)
+    tickMs: 20, hotMs: 20, coldMinMs: 200, totalRate: 150, debounceMs: 5, onDirty: (changed) => dirty.push(...changed),
+    now: () => clock, setTimer, clearTimer
   });
   t.after(() => watcher.dispose());
-  await new Promise((resolve) => setTimeout(resolve, 520));
+  await runUntil(start + 520);
   const window = stats.filter(([at]) => at >= stats[0][0] + 100);
   const seconds = (window.at(-1)[0] - window[0][0]) / 1000;
   assert.ok(window.length / seconds <= 150 * 1.25, `总速率 ${Math.round(window.length / seconds)}/s`);
-  assert.ok(window.filter(([, path]) => path === "/hot").length >= (seconds * 1000) / 20 * 0.6, "hot 文件每个周期都检查");
+  assert.ok(window.filter(([, path]) => path === "/hot").length >= (seconds * 1000) / 20 * 0.9, "hot 文件每个周期都检查");
   assert.ok(new Set(stats.map(([, path]) => path)).size >= 40, "cold 文件轮流检查");
   identities.set("/hot", 2);
-  await new Promise((resolve) => setTimeout(resolve, 80));
+  await runUntil(clock + 80);
   assert.deepEqual(dirty, ["/hot"]);
 });
