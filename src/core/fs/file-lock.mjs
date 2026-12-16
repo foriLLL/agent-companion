@@ -125,10 +125,15 @@ async function inspectOwnerFile(ctx, path) {
   }
 }
 
-/** 只在身份（inode）与读取时一致时删除旧式 owner 文件；unlink 不会删掉目录。 */
+/**
+ * 只在身份（inode）与读取时一致、且删除前重新读取仍指向已退出 owner 时删除旧式 owner 文件；unlink 不会删掉目录。
+ * 只比 inode 不够：文件删除后 inode 号可能马上被新建的文件复用（Linux 上很常见），新锁的 owner 是活进程，复读即可识别。
+ */
 async function unlinkIfSame(ctx, path, inspected) {
   const current = await lstatOrNull(ctx, path);
   if (!current || !current.isFile() || !sameFile(current, inspected)) return false;
+  const reread = await inspectOwnerFile(ctx, path);
+  if (!reread.dead || !reread.isFile || !sameFile(reread, inspected)) return false;
   await ignore(ctx.fs.unlink(path));
   return true;
 }
@@ -191,12 +196,19 @@ export async function acquireRecoveryGuard(guardPath, options = {}) {
       await file.writeFile(JSON.stringify({ pid: ctx.pid, token }));
       await file.sync();
     } finally { await file.close(); }
-    try {
-      // POSIX：目标不存在或是空目录时原子成功；非空目录（活着的 guard）或旧式文件 guard 时失败。
-      await ctx.fs.rename(staging, guardPath);
-      published = true;
-    } catch (error) {
-      if (!OCCUPIED_CODES.has(error?.code)) throw error;
+    // 旧式文件 guard 存在时视为被占用：POSIX 上 rename 目录到文件会失败（ENOTDIR），
+    // 但 Windows 的 rename（MoveFileEx + REPLACE_EXISTING）会直接把文件替换掉，必须先看一眼。
+    let occupiedByFile;
+    try { occupiedByFile = Boolean((await lstatOrNull(ctx, guardPath))?.isFile()); }
+    catch (error) { if (!OCCUPIED_CODES.has(error?.code)) throw error; occupiedByFile = true; }
+    if (!occupiedByFile) {
+      try {
+        // POSIX：目标不存在或是空目录时原子成功；非空目录（活着的 guard）或旧式文件 guard 时失败。
+        await ctx.fs.rename(staging, guardPath);
+        published = true;
+      } catch (error) {
+        if (!OCCUPIED_CODES.has(error?.code)) throw error;
+      }
     }
   } finally {
     if (!published) {

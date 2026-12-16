@@ -1,0 +1,2 @@
+# 随包分发的 Agent Skill 固定 LF：Windows 检出（core.autocrlf）也不改换行，frontmatter 与各平台安装结果一致。
+skills/** text eol=lf

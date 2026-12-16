@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import test from "node:test";
 import { DatabaseSync } from "node:sqlite";
 import { createService as createUsageService } from "../cards/usage/service.mjs";
@@ -343,7 +343,7 @@ test("T3 Code 额度适配：读取非敏感 settings.json 并经统一 Normaliz
   const multi = createT3CodeQuotaService({ dataDir: multiDir, home: "/home/tester", env: { PATH: "/usr/bin" }, resolveCliImpl: () => "/usr/local/bin/codex", readImpl: async ({ env }) => { homes.push(env.CODEX_HOME ?? null); return sampleLimits; } });
   t.after(() => multi.dispose());
   const multiRes = await multi.methods.status({}, {});
-  assert.deepEqual(homes.sort(), ["/home/tester/.codex", "/tmp/codex-work"].sort(), "没配置 Home 的实例显式用默认 CODEX_HOME，不靠继承");
+  assert.deepEqual(homes.sort(), [join("/home/tester", ".codex"), resolve("/tmp/codex-work")].sort(), "没配置 Home 的实例显式用默认 CODEX_HOME，不靠继承");
   assert.deepEqual(multiRes.providers.map(({ id, title }) => [id, title]), [["work+mirror", "Codex 工作 / Codex 镜像"], ["personal", "Codex 个人"]]);
 });
 

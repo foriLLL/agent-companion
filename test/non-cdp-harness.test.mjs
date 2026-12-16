@@ -78,7 +78,10 @@ test("Core 宿主编排：Map<hostId, HostRuntime> 启动、下发配置、汇�
   assert.deepEqual([driver.started, driver.configs, driver.stopped], [1, [3], 1]);
 });
 
-test("常驻 agent 只开假宿主（关掉 Codex）也能完整启动：按注册表遍历创建驱动，状态与运行态都按 hostId 隔离", async (t) => {
+// 按 macOS 常驻 agent 语义（POSIX 文件锁）运行，与 agent-main.test.mjs 一致；Windows 常驻流程见 agent-windows.test.mjs。
+const posixAgent = { skip: process.platform === "win32" && "常驻 agent 按 macOS 语义测试（POSIX 文件锁）" };
+
+test("常驻 agent 只开假宿主（关掉 Codex）也能完整启动：按注册表遍历创建驱动，状态与运行态都按 hostId 隔离", posixAgent, async (t) => {
   registerFakeHarness(t);
   const home = await temporary(t);
   const processRef = new EventEmitter();

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { appendFile, mkdir, open, readFile, stat, writeFile } from "node:fs/promises";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import test from "node:test";
 import { DatabaseSync } from "node:sqlite";
 import { AntigravitySessions, parseAntigravityTrace } from "../src/adapters/antigravity/sessions.mjs";
@@ -196,7 +196,7 @@ test("P0-07 T3：显式配置 config.homePath 为 \"\" / null 时立即判无效
   assert.equal(states.empty, "unavailable");
   assert.equal(states.nulled, "unavailable");
   assert.equal(states.blank, "unavailable");
-  assert.deepEqual(reads.sort(), ["/home/tester/.codex-default", "/srv/legacy"], "只有能确认的 Home 才启动 CLI");
+  assert.deepEqual(reads.sort(), [resolve("/home/tester/.codex-default"), resolve("/srv/legacy")].sort(), "只有能确认的 Home 才启动 CLI");
 
   // Skill 安装：Claude 实例的 Home 无效时跳过，不退回 ~/.claude。
   const targets = await resolveT3CodeSkillTargets({ home: "/h", env: {}, readProviders: async () => settings.providers.filter((provider) => provider.id === "claudeEmpty") });

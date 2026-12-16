@@ -1,8 +1,9 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { rename, writeFile } from "node:fs/promises";
+import { writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { BoardStore } from "../src/core/board/store.mjs";
+import { replaceFile } from "../src/core/fs/replace-file.mjs";
 import { createBoardWatchHub } from "../src/core/board/watch.mjs";
 import { createTestBoard, tempDir } from "./helpers/board.mjs";
 
@@ -94,7 +95,8 @@ test("同 revision 的复核：文件被替换成相同大小、相同 mtime 的
   raw.tasks[0].color = (raw.tasks[0].color + 1) % 8;
   const temporary = join(paths.board, "..", ".manual.tmp");
   await writeFile(temporary, `${JSON.stringify(raw, null, 2)}\n`);
-  await rename(temporary, paths.board);
+  // 与真实写入方一样用 replaceFile：Windows 上目标文件正被读取（监听复核）时 rename 会暂时报 EPERM，需要重试。
+  await replaceFile(temporary, paths.board);
   const next = await waiting;
   assert.equal(next.revision, before.revision + 1);
 });

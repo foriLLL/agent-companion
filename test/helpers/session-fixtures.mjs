@@ -63,24 +63,24 @@ export function antigravitySummary({ title = "", modifiedAt, status = 1, created
     ...(archived ? [pbField(15, pbMessage(pbField(4, 1)))] : []));
 }
 
+// 和宿主一样每次写完就关闭连接：测试收尾删除临时目录时没有残留句柄（Windows 上打开的库文件删不掉）。
 export function createAntigravityDb(dataDir) {
-  const db = new DatabaseSync(join(dataDir, "conversation_summaries.db"));
-  db.exec(`PRAGMA journal_mode=WAL;
+  const dbPath = join(dataDir, "conversation_summaries.db");
+  const withDb = (fn) => { const db = new DatabaseSync(dbPath); try { return fn(db); } finally { db.close(); } };
+  withDb((db) => db.exec(`PRAGMA journal_mode=WAL;
     CREATE TABLE conversation_summaries (
       conversation_id TEXT PRIMARY KEY, title TEXT, status TEXT, source TEXT, workspace_uris TEXT,
       last_modified_time TEXT, raw_summary BLOB, nesting_depth INTEGER NOT NULL DEFAULT 0, parent_conversation_id TEXT NOT NULL DEFAULT ''
-    )`);
-  const upsert = db.prepare(`INSERT OR REPLACE INTO conversation_summaries
-    (conversation_id, title, status, source, workspace_uris, last_modified_time, raw_summary, nesting_depth, parent_conversation_id)
-    VALUES (?, ?, ?, 'CORTEX_TRAJECTORY_SOURCE_HUB', '["file:///work/repo"]', ?, ?, ?, ?)`);
+    )`));
   return {
-    db,
     put({ id, title = "", modifiedAt, status = 1, createdAt = modifiedAt, parent = "", archived = false }) {
       const raw = antigravitySummary({ title, modifiedAt, status, createdAt, archived });
-      upsert.run(id, title, status === 2 ? "CASCADE_RUN_STATUS_RUNNING" : "CASCADE_RUN_STATUS_IDLE",
-        new Date(modifiedAt).toISOString().replace("T", " ").replace("Z", "+00:00"), raw, parent ? 1 : 0, parent);
+      withDb((db) => db.prepare(`INSERT OR REPLACE INTO conversation_summaries
+        (conversation_id, title, status, source, workspace_uris, last_modified_time, raw_summary, nesting_depth, parent_conversation_id)
+        VALUES (?, ?, ?, 'CORTEX_TRAJECTORY_SOURCE_HUB', '["file:///work/repo"]', ?, ?, ?, ?)`).run(id, title, status === 2 ? "CASCADE_RUN_STATUS_RUNNING" : "CASCADE_RUN_STATUS_IDLE",
+        new Date(modifiedAt).toISOString().replace("T", " ").replace("Z", "+00:00"), raw, parent ? 1 : 0, parent));
     },
-    close() { db.close(); }
+    close() {}
   };
 }
 

@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { createQuotaCache } from "../src/core/quota.mjs";
 import { createT3CodeQuotaService, resolveT3QuotaIdentity } from "../src/adapters/t3-code/quota.mjs";
+import { join, resolve } from "node:path";
 import { readT3ProviderSettings } from "../src/adapters/t3-code/settings.mjs";
 
 const LIMITS = { rateLimits: { planType: "pro", primary: { usedPercent: 10, windowDurationMins: 300, resetsAt: 1_800_000_000 } } };
@@ -51,8 +52,8 @@ test("T3 额度：显式配置的 Home 无效（相对路径、空白、非字�
   const result = await service.methods.status({}, {});
   const states = Object.fromEntries(result.providers.map(({ id, state }) => [id, state]));
   assert.deepEqual(states, { relative: "unavailable", dotted: "unavailable", objectHome: "unavailable", tilde: "ok" });
-  assert.deepEqual(reads, ["/home/tester/codex-tilde"], "只有能确认的 Home 才读取，且子进程里显式写 CODEX_HOME");
-  assert.equal(resolveT3QuotaIdentity({ driver: "codex", usageAccess: "allowed" }, { env: {}, home: "/h" }).codexHome, "/h/.codex");
+  assert.deepEqual(reads, [resolve("/home/tester/codex-tilde")], "只有能确认的 Home 才读取，且子进程里显式写 CODEX_HOME");
+  assert.equal(resolveT3QuotaIdentity({ driver: "codex", usageAccess: "allowed" }, { env: {}, home: "/h" }).codexHome, join("/h", ".codex"));
 });
 
 test("T3 额度：读取失败只沿用同一身份（实例、Home、授权）上一次成功的窗口，换了实例 / Home 不会顶替", async (t) => {

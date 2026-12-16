@@ -10,6 +10,8 @@ import { promisify } from "node:util";
  * 两者都不可用（例如 Node 22.13 之前未开启实验特性）时才退回 sqlite3 命令行。
  * - 进程内连接按库路径复用，空闲 30 秒自动关闭；每次查询（或一批查询）在一个短只读事务里完成，
  *   WAL 库每次都读到最新提交（不能用 immutable 快照替代实时读取）。
+ * - Windows 上不复用连接、读完立即关闭：SQLite 在 Windows 打开的文件句柄不允许删除 / 改名，
+ *   常驻的只读连接会挡住宿主删除、替换自己的库（及 -wal / -shm）。数据源只在库文件身份变化时才查询，逐次打开的开销可以忽略。
  * - 宿主关闭、没有 -wal/-shm 而目录又不可写时，只读打开会报 CANTOPEN(14)：只有确认没有有效 WAL（-wal 不存在或为空，
  *   即最新提交都已在主库文件里）时才退回 immutable=1 快照读（不缓存连接）；WAL 里还有提交时 immutable 会跳过它们、
  *   读到旧快照，这时报 SQLITE_SNAPSHOT_UNSAFE（可重试），由数据源按读取失败降级，绝不返回旧数据。
@@ -123,13 +125,26 @@ function touch(path, entry) {
 // 库文件被替换（inode 变了）时缓存的连接还指着旧文件：按身份校验，不一致就重开。
 const inodeOf = (path) => { try { return statSync(path).ino; } catch { return null; } };
 
-function runEmbedded(sqliteEngine, path, statements, safeFallback = immutableFallbackSafe) {
+function runEmbedded(sqliteEngine, path, statements, safeFallback = immutableFallbackSafe, { reuse = true } = {}) {
   const read = (db) => {
     if (statements.length === 1) return [db.all(statements[0])];
     // 一批查询在同一个只读事务里：彼此看到的是同一份快照。
     db.exec("BEGIN");
     try { return statements.map((sql) => db.all(sql)); } finally { try { db.exec("COMMIT"); } catch {} }
   };
+  if (!reuse) {
+    let db;
+    try {
+      db = sqliteEngine.open(path);
+      return read(db);
+    } catch (error) {
+      if (!isCantOpen(error)) throw error;
+      if (!safeFallback(path)) throw snapshotUnsafe(path, error);
+      try { db?.close(); } catch {}
+      db = sqliteEngine.open(sqliteImmutableUri(path));
+      return read(db);
+    } finally { try { db?.close(); } catch {} }
+  }
   const ino = inodeOf(path);
   let entry = connections.get(path);
   if (entry && entry.ino !== ino) { release(path); entry = undefined; }
@@ -224,7 +239,7 @@ export async function querySqliteBatch(path, statements, options = {}) {
   const { platform = process.platform } = options;
   if (useEmbeddedEngine(options)) {
     const sqliteEngine = await loadEngine();
-    if (sqliteEngine) return runEmbedded(sqliteEngine, path, statements, options.safeFallback);
+    if (sqliteEngine) return runEmbedded(sqliteEngine, path, statements, options.safeFallback, { reuse: platform !== "win32" });
   }
   return runCli(path, statements, { ...options, platform });
 }
