@@ -20,9 +20,13 @@ export function claudeProjectDirName(cwd) {
   return typeof cwd === "string" && cwd ? cwd.replace(/[^A-Za-z0-9]/g, "-") : null;
 }
 
+// 这些错误只说明「这个路径上没有这份日志」：ENAMETOOLONG 是超长工作目录直接拼出的路径超过了系统上限
+// （Claude Code 自己会截短这类目录名），按没命中处理，回退到有限的目录扫描。
+const MISSING = new Set(["ENOENT", "ENOTDIR", "ENAMETOOLONG"]);
+
 async function isFile(statImpl, path) {
   try { return (await statImpl(path)).isFile(); } catch (error) {
-    if (error?.code === "ENOENT" || error?.code === "ENOTDIR") return false;
+    if (MISSING.has(error?.code)) return false;
     throw error;
   }
 }
@@ -46,7 +50,7 @@ export async function findClaudeSessionLog(homes, { sessionId, cwd = null } = {}
   for (const root of roots) {
     let names;
     try { names = await readdirImpl(root); } catch (error) {
-      if (error?.code === "ENOENT" || error?.code === "ENOTDIR") continue;
+      if (MISSING.has(error?.code)) continue;
       throw error;
     }
     for (const name of names.slice(0, maxProjectDirs)) {

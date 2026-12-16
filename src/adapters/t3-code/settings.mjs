@@ -89,8 +89,9 @@ function expandHome(path, home) {
 export function configuredProviderHome(provider, { home = homedir() } = {}) {
   if (!provider || provider.home?.kind === "default" || (provider.home === undefined && provider.homePath === undefined)) return null;
   if (provider.home?.kind === "invalid" || typeof provider.homePath !== "string" || !provider.homePath.trim()) return undefined;
-  const path = resolve(expandHome(provider.homePath.trim(), home));
-  return isAbsolute(path) ? path : undefined;
+  // 先校验展开后的路径：相对路径（含 "./x"、"x"）一律无效，绝不按当前工作目录 resolve 成某个意外的绝对路径。
+  const expanded = expandHome(provider.homePath.trim(), home);
+  return isAbsolute(expanded) ? resolve(expanded) : undefined;
 }
 
 /** Claude Driver 实例的配置目录（与 T3 的 ClaudeSkills 发现逻辑一致）：homePath → CLAUDE_CONFIG_DIR → ~/.claude；无效配置为 null。 */

@@ -68,6 +68,23 @@ test("install 在临时目录生成有效 plist，绝对助手路径/PATH，无�
     ["/bin/launchctl", ["bootstrap", "gui/501", result.plistPath]]]);
 });
 
+test("install 把 README 写明的宿主开关与应用路径（Antigravity / T3 Code）带进 plist 环境；没设置的不写", macOnly, async t => {
+  const home = await temporary(t);
+  const install = async env => {
+    const result = await installMac({ home, plistDir: join(home, "LaunchAgents"), uid: 501, label: "local.test.hosts", helperPath: null,
+      execPath: "/fake/node", cliPath: "/repo/cli.mjs", isBun: false, cwd: home, env,
+      execFileImpl: async () => ({ stdout: "" }) });
+    const { stdout } = await validatePlist("/usr/bin/plutil", ["-convert", "json", "-o", "-", result.plistPath]);
+    return JSON.parse(stdout).EnvironmentVariables;
+  };
+  assert.deepEqual(await install({ AGENT_COMPANION_T3_CODE: "0", AGENT_COMPANION_T3_CODE_APP: "/Apps/T3 Code.app",
+    AGENT_COMPANION_ANTIGRAVITY: "0", AGENT_COMPANION_ANTIGRAVITY_APP: "/Apps/Antigravity.app" }), {
+    PATH: AGENT_PATH, AGENT_COMPANION_ANTIGRAVITY: "0", AGENT_COMPANION_T3_CODE: "0",
+    AGENT_COMPANION_ANTIGRAVITY_APP: "/Apps/Antigravity.app", AGENT_COMPANION_T3_CODE_APP: "/Apps/T3 Code.app" });
+  assert.deepEqual(await install({ AGENT_COMPANION_T3CODE_APP: "/Apps/Legacy T3.app" }), { PATH: AGENT_PATH, AGENT_COMPANION_T3_CODE_APP: "/Apps/Legacy T3.app" }, "兼容旧变量名");
+  assert.deepEqual(await install({}), { PATH: AGENT_PATH });
+});
+
 test("install 遇到旧进程还没退完（bootstrap 返回 5）时稍等重试；其它错误直接失败", macOnly, async t => {
   const home = await temporary(t);
   const run = async (failures, code) => {

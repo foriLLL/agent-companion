@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { readQuota, quotaView } from "../cards/usage/renderer.mjs";
 import { QUOTA_CACHE_MS, QUOTA_MIN_REFRESH_MS } from "../src/core/quota.mjs";
-import { createT3CodeHostApi, findT3ServerConfig, isT3ServerConfig, normalizeT3Quota, windowFamily } from "../src/adapters/t3-code/renderer-quota.mjs";
+import { STALE_MAX_MS, createT3CodeHostApi, findT3ServerConfig, isT3ServerConfig, normalizeT3Quota, windowFamily } from "../src/adapters/t3-code/renderer-quota.mjs";
 
 // T3 Code serverConfig 的真实形状（字段取自 T3 Code Nightly 的 providers[].usageLimits 与 settings.providerInstances）。
 function serverConfig({ providers, instances } = {}) {
@@ -105,7 +105,11 @@ test("T3 页面额度：归一化为 QuotaSnapshot——只读已启用且 usage
 
   const view = quotaView(snapshot, { hostId: "t3-code" });
   assert.deepEqual(view.sections.map((section) => section.title), ["codex", "antigravity", "antigravity · Claude and GPT"]);
-  assert.deepEqual(view.notes.map((note) => note.text), ["claudeAgent：已在 T3 Code 里关闭这个 Provider 的额度读取"]);
+  assert.equal(view.limitReached, false, "Codex 用完、Antigravity 还有余量：不是全局不可用");
+  assert.deepEqual(view.notes.map((note) => [note.text, note.tone]), [
+    ["codex：额度已用完，重置前不可用", "bad"],
+    ["claudeAgent：已在 T3 Code 里关闭这个 Provider 的额度读取", ""]
+  ], "用完的提示只点名用完的 Provider");
 });
 
 test("T3 页面额度：授权缺省 / 拼错、需要授权、不支持、读取失败、还没读到时各自如实降级", () => {
@@ -235,4 +239,67 @@ test("T3 页面额度：额度族只去掉种类词，不认识具体 Provider",
       { label: "Session", usedPercent: 1, windowDurationMins: 300 }, { label: "Weekly", usedPercent: 2, windowDurationMins: 10080 }] } }]
   }));
   assert.deepEqual(single.providers.map((provider) => [provider.id, provider.title, provider.windows.length]), [["x", "Codex", 2]]);
+});
+
+test("CR：额度百分比为 null / 缺省时是未知，不当作剩余 100%；全部用完才是全局不可用", () => {
+  const config = serverConfig({
+    instances: { codex: { usageAccess: "allowed" }, claudeAgent: { usageAccess: "allowed" } },
+    providers: [
+      { instanceId: "codex", driver: "codex", enabled: true, usageLimits: { windows: [
+        { usedPercent: null, windowDurationMins: 300 }, { windowDurationMins: 10080 }, { usedPercent: "", windowDurationMins: 60 }, { usedPercent: "40", windowDurationMins: null }
+      ] } },
+      { instanceId: "claudeAgent", driver: "claudeAgent", enabled: true, usageLimits: { windows: [{ usedPercent: 100, windowDurationMins: 300 }] } }
+    ]
+  });
+  const snapshot = normalizeT3Quota(config, { now: () => 1 });
+  const codex = snapshot.providers.find((provider) => provider.id === "codex");
+  assert.deepEqual(codex.windows.map((window) => window.remainingPercent), [null, null, null, 60]);
+  assert.equal(codex.limitReached, undefined, "未知不算用完");
+  const view = quotaView(snapshot, { hostId: "t3-code" });
+  assert.equal(view.limitReached, false);
+  assert.ok(view.sections[0].items.every((item) => item.remaining !== 100), "不会误显示剩余 100%");
+
+  const allOut = quotaView({ fetchedAt: 1, providers: snapshot.providers.filter((provider) => provider.id === "claudeAgent") }, { hostId: "t3-code" });
+  assert.equal(allOut.limitReached, true, "能读到的都用完了：全局提示");
+  assert.deepEqual(allOut.notes, []);
+});
+
+test("CR：Provider 在设置里停用、全部停用（空配置）或撤销授权时立即清掉旧窗口；找不到配置时旧快照有寿命", async () => {
+  // settings.providerInstances[id].enabled === false：快照还没刷新也不显示。
+  const disabled = serverConfig({ instances: { codex: { usageAccess: "allowed", enabled: false }, antigravity: { usageAccess: "allowed" } } });
+  assert.deepEqual(normalizeT3Quota(disabled, { now: () => 1 }).providers.map((provider) => provider.id), ["claudeAgent", "antigravity", "antigravity:1"], "codex 在设置里停用：不出现");
+
+  // 空配置是真实配置：认得出，且不被当成「没找到」。
+  const empty = { providers: [], settings: { providerInstances: {} } };
+  assert.equal(isT3ServerConfig(empty), true);
+  assert.equal(isT3ServerConfig({ providers: [], settings: { providerInstances: [] } }), false);
+
+  let clock = 5_000_000;
+  let current = serverConfig();
+  const document = { getElementById: (id) => (id === "root" ? fakeDocument(current).getElementById("root") : null), body: null };
+  const api = createT3CodeHostApi({ document, now: () => clock });
+  assert.equal((await api.quota()).providers[0].state, "ok");
+
+  current = empty;
+  clock += QUOTA_MIN_REFRESH_MS;
+  const cleared = await api.quota({ force: true });
+  assert.equal(cleared.stale, undefined, "读到空配置：按新配置显示，不沿用旧窗口");
+  assert.deepEqual(cleared.providers.map((provider) => provider.state), ["unavailable"]);
+
+  current = serverConfig({ instances: { codex: { usageAccess: "denied" }, antigravity: { usageAccess: "allowed" }, claudeAgent: { usageAccess: "denied" } } });
+  clock += QUOTA_MIN_REFRESH_MS;
+  const revoked = await api.quota({ force: true });
+  assert.equal(revoked.providers.find((provider) => provider.id === "codex").state, "denied", "撤销授权立即生效");
+
+  // 页面里找不到配置：短时间内沿用（stale），超过 STALE_MAX_MS 后丢弃并改问后台。
+  current = null;
+  clock += QUOTA_MIN_REFRESH_MS;
+  const stale = await api.quota({ force: true });
+  assert.equal(stale.stale, true);
+  assert.equal(stale.fallback, undefined);
+  clock += STALE_MAX_MS;
+  const expired = await api.quota();
+  assert.equal(expired.fallback, "backend", "旧快照过期：改问后台");
+  assert.equal(expired.stale, undefined);
+  assert.equal(expired.providers[0].state, "unavailable");
 });

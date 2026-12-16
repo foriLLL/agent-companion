@@ -142,15 +142,23 @@ export function quotaView(snapshot, { hostId = null, locale = "zh-CN" } = {}) {
   }));
   const single = usable.length === 1 && !titled ? usable[0] : null;
   const ok = usable.length > 0 || (providers.length > 0 && failed.every((provider) => provider.state !== "error"));
+  // 已用完额度按 provider / 额度族各自说明：只有能读到的都用完了才是全局「无法继续使用」；
+  // 一个 provider（或一族窗口）用完、其它还有余量时，只在说明里点名用完的那个。
+  const limited = usable.filter((provider) => provider.limitReached === true);
+  const limitReached = limited.length > 0 && limited.length === usable.length;
+  const limitNotes = limitReached ? [] : limited.map((provider) => ({
+    text: locale === "en" ? `${provider.title}: quota reached until reset` : `${provider.title}：额度已用完，重置前不可用`,
+    tone: "bad"
+  }));
   return {
     ok,
     stale: snapshot?.stale === true,
     error: ok ? (snapshot?.stale ? usable.map((provider) => provider.message).find(Boolean) ?? null : null) : notes.map((entry) => entry.text).join(" · ") || null,
     fetchedAt: Number.isFinite(snapshot?.fetchedAt) ? snapshot.fetchedAt : null,
     plan: single?.plan ?? null,
-    limitReached: usable.some((provider) => provider.limitReached === true),
+    limitReached,
     credits: single && Number.isFinite(single.credits) ? single.credits : null,
-    notes: ok ? notes : [],
+    notes: ok ? [...limitNotes, ...notes] : [],
     sections
   };
 }

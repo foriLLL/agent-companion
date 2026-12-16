@@ -6,7 +6,7 @@
 # 打 vX.Y.Z tag 后，CI 发布 Release 并把下面的 url / sha256 指向该版本的源码包；--HEAD 装 main 上的最新代码。
 # 后台服务会自动检查 Release，发现新版本后执行 brew upgrade 并重启自己（设置里可关闭）。
 class AgentCompanion < Formula
-  desc "Card drawer for the Codex desktop app: task board, short dramas, Emby and more"
+  desc "Card drawer for Codex, Antigravity and T3 Code desktop apps: task board, usage and more"
   homepage "https://github.com/foriLLL/agent-companion"
   url "https://github.com/foriLLL/agent-companion/releases/download/v0.7.3/agent-companion-0.7.3.tar.gz"
   sha256 "f17223d2a5f5c86d1924685991b4d9fa9e5a85eae72d56048fdf6eb6b0dee263"

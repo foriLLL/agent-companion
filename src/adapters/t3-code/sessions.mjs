@@ -1,4 +1,4 @@
-import { readFile } from "node:fs/promises";
+import { readFile, stat as fsStat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { contentDigest } from "../../core/board/contracts.mjs";
@@ -271,8 +271,9 @@ const SUBAGENTS_SELECT = `SELECT subagent_id, thread_id, run_id, parent_node_id,
   FROM orchestration_v2_projection_subagents`;
 
 // 每个 run 的 Provider 回合用量与 Provider 会话（Trace 的 Token / 速度用）：run → run_attempts → provider_turns
-// （turnTokenUsage 只取 output / reasoning 两个数）→ provider_threads（Provider 自己的会话 id）→ provider_sessions（工作目录）。
-const USAGE_SELECT = `SELECT a.run_id, a.thread_id,
+// （turnTokenUsage 只取 output / reasoning 两个数，另带回合真实起止，同一 run 换了 Provider 时按它划分各会话的时间窗）
+// → provider_threads（Provider 自己的会话 id）→ provider_sessions（工作目录）。
+const USAGE_SELECT = `SELECT a.run_id, a.thread_id, a.attempt_id,
     COALESCE(pt.driver, pt.provider, a.provider) AS driver,
     COALESCE(pt.provider_instance_id, a.provider_instance_id) AS instance_id,
     ${jxText("pt.payload_json", "$.nativeThreadRef.nativeId", 160)} AS native_thread_id,
@@ -280,7 +281,9 @@ const USAGE_SELECT = `SELECT a.run_id, a.thread_id,
     ${jxText("ps.payload_json", "$.cwd", 1024)} AS cwd,
     ${jx("t.payload_json", "$.turnTokenUsage.outputTokens")} AS usage_output,
     ${jx("t.payload_json", "$.turnTokenUsage.reasoningTokens")} AS usage_reasoning,
-    ${jxText("t.payload_json", "$.turnTokenUsage.usageStatus", 32)} AS usage_status
+    ${jxText("t.payload_json", "$.turnTokenUsage.usageStatus", 32)} AS usage_status,
+    t.started_at AS turn_started_at,
+    t.completed_at AS turn_completed_at
   FROM orchestration_v2_projection_run_attempts a
   JOIN orchestration_v2_projection_provider_turns t ON t.run_attempt_id = a.attempt_id
   LEFT JOIN orchestration_v2_projection_provider_threads pt ON pt.provider_thread_id = t.provider_thread_id
@@ -533,7 +536,7 @@ function buildTraceBase(thread, { runs: allRuns, items, subagents, usage = [] })
       tokens: { input: null, output: null, reasoning: null }
     };
     const runUsage = usageByRun.get(run.runId);
-    tokenRuns.push({ running, usage: runUsage?.usage ?? null, source: runUsage?.source ?? null });
+    tokenRuns.push({ running, usage: runUsage?.usage ?? null, source: runUsage?.source ?? null, sources: runUsage?.sources ?? [] });
 
     const matchedSubagents = new Set();
     let cursor = turnStart;
@@ -715,7 +718,7 @@ const SCOPES = Object.freeze({
 // 用量语句的序号（trace 范围）；它依赖的表在较早的 T3 版本里没有，缺表时一段时间内不再带上（见 this.usageSchemaRetryAt）。
 const USAGE_STATEMENT = 4;
 const USAGE_SCHEMA_RETRY_MS = 5 * 60_000;
-const USAGE_ROW_KEYS = ["run_id", "driver", "instance_id", "native_thread_id", "native_driver", "cwd", "usage_output", "usage_reasoning", "usage_status"];
+const USAGE_ROW_KEYS = ["run_id", "attempt_id", "driver", "instance_id", "native_thread_id", "native_driver", "cwd", "usage_output", "usage_reasoning", "usage_status", "turn_started_at", "turn_completed_at"];
 
 export class T3CodeSessions {
   constructor({
@@ -728,6 +731,8 @@ export class T3CodeSessions {
     queryBatch,
     localEnvironmentIds = [],
     statCache = createStatCache({ ttlMs: 0, now }),
+    // Trace 戳核对 Provider 日志身份用的 stat：独立、不缓存（日志路径随会话变化，不进共享 stat 缓存，免得条目只增不减）。
+    logStatImpl = fsStat,
     watchImpl,
     watchTiers,
     tokenUsage
@@ -743,6 +748,7 @@ export class T3CodeSessions {
       ? async (path, statements) => { const results = []; for (const sql of statements) results.push(await query(path, sql)); return results; }
       : (path, statements) => querySqliteBatch(path, statements));
     this.statCache = statCache;
+    this.logStat = logStatImpl;
     // watchTiers：分级轮询参数（tickMs / hotMs / warmMs / coldRate …），只供测试与基准调整。
     this.watchOptions = { ...(watchImpl ? { watchImpl } : {}), ...watchTiers };
     this.configuredEnvironments = new Set(localEnvironmentIds.filter((value) => typeof value === "string" && value));
@@ -1117,7 +1123,7 @@ export class T3CodeSessions {
     const fingerprint = await this.fingerprint([id], { scope: "trace" });
     const paths = this.traceLogs.get(id);
     if (!paths) return fingerprint;
-    const identities = await Promise.all(paths.map((path) => this.statCache.stat(path).then(fileIdentity, () => "?")));
+    const identities = await Promise.all(paths.map((path) => this.logStat(path).then(fileIdentity, (error) => (error?.code === "ENOENT" || error?.code === "ENOTDIR" ? fileIdentity(null) : "?"))));
     return `${fingerprint}#${identities.join(",")}`;
   }
 

@@ -128,7 +128,7 @@ Keep an eye on every running agent without clicking through conversations one by
 - **Multi-lane Execution Trace** — Hover any task to open a zoomable timeline split by `plan`, `model`, `shell`, `files`, `sub-agents`, and `you`, with per-turn output tokens and token speed (output ÷ model time). Concurrent tool calls automatically pack into separate sub-rows so labels never overlap.
 - **Keyboard-first switching (macOS)** — Hold `⌥` + `Tab` for an MRU task switcher (works even when the panel is collapsed, supports `1–9`, `W` to archive, `Z` to undo); press `⌥J` to jump straight to the next session that needs you.
 - **Optional Plan Progress & Auto-Add** — Displays segmented step progress when ChatGPT uses `update_plan` or structured progress snapshots, and can auto-add new desktop conversations.
-- **Agent control plane** — Agents can read and manage the same board from the terminal: `agent-companion board list|get|add|rename|archive|… --json` (one-shot, read operations never write or launch a host; output is whitelisted and redacted), any card action via `agent-companion action <card> <action>`, and `agent-companion skills install` drops a ready-made `task-board` Agent Skill into each host's skill directory.
+- **Agent control plane** — Agents can read and manage the same board from the terminal: `agent-companion board list|get|add|rename|archive|… --json` (one-shot, read operations never write or launch a host; output is whitelisted and redacted), any card action via `agent-companion action <card> <action>`, and `agent-companion skills install --all` drops a ready-made `task-board` Agent Skill into each host's skill directory.
 
 ![Task board with a live per-session Trace](assets/readme/task-board-trace.png)
 

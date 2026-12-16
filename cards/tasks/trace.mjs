@@ -374,7 +374,7 @@ const clockSec = (ms) => new Date(ms).toLocaleTimeString("zh-CN", { hour12: fals
 /**
  * 统计条的四格：[显示值, 标签, key, 悬停说明]。悬停说明写清口径，算不出来时写原因。
  * - 输出 token：tokens.output 为 null / 缺失表示宿主没有上报（如 Paseo 里经 ACP 接入的 Antigravity），显示「—」而不是 0。
- * - token 速度 = 本回合输出 token ÷ 模型用时；模型用时是模型泳道（思考 + 回复）已结束段的时长之和，不含工具与等你。
+ * - token 速度 = 本回合输出 token ÷ 模型用时；模型用时是模型泳道（思考 + 回复）已结束段的时长并集（重叠只算一次），不含工具与等你。
  */
 /**
  * 回合结束状态 → 展示用的结果（标题、图标与样式共用）：completed（契约值）与 done（旧数据源）是成功，
@@ -386,12 +386,28 @@ export function turnOutcome(status) {
   return "interrupted";
 }
 
+/** 一组段的时长并集（毫秒）：重叠部分只算一次（例如补出的「准备…」段与相邻段相接或重叠时不重复计入模型用时）。 */
+export function unionMs(segments) {
+  const spans = segments.map((segment) => [segment.start, segment.end])
+    .filter(([start, end]) => Number.isFinite(start) && Number.isFinite(end) && end > start)
+    .sort((a, b) => a[0] - b[0]);
+  let total = 0;
+  let from = -Infinity;
+  let to = -Infinity;
+  for (const [start, end] of spans) {
+    if (start > to) { if (to > from) total += to - from; from = start; to = end; }
+    else to = Math.max(to, end);
+  }
+  if (to > from) total += to - from;
+  return total;
+}
+
 export function turnStats(turn, current, t) {
   const tokens = turn.tokens ?? {};
   const output = Number.isFinite(tokens.output) ? Math.max(0, tokens.output) : null;
   const reasoning = Number.isFinite(tokens.reasoning) ? tokens.reasoning : 0;
   const closed = turn.segments.filter((segment) => segment.end !== null);
-  const busy = closed.filter((segment) => segment.lane === "model").reduce((sum, segment) => sum + segment.end - segment.start, 0);
+  const busy = unionMs(closed.filter((segment) => segment.lane === "model"));
   const toolMs = closed.filter((segment) => segment.kind === "tool").reduce((sum, segment) => sum + segment.end - segment.start, 0);
   const running = turn.end === null;
   const elapsed = (turn.end ?? current) - turn.start;

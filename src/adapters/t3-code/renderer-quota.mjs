@@ -8,10 +8,13 @@ import { t3CodeDescriptor } from "./descriptor.mjs";
  * （T3 Code 的「用量」页与模型选择器读的就是它），由 T3 Code 按自己的节奏刷新。这里只读页面里已有的状态：
  * 不发请求、不读也不传任何 token、不碰 ~/.t3/userdata/secrets/。
  * - 只认对象形状（带 providers 数组与 settings 对象，provider 带 instanceId / driver），不认压缩后的变量名或版本号；
- * - 只读已启用、且 settings.providerInstances[实例].usageAccess 明确为 allowed 的 Provider；
+ * - 只读已启用（provider 快照与 settings.providerInstances[实例].enabled 都没有停用）、且 usageAccess 明确为 allowed 的 Provider；
  *   denied → denied（尊重用户在 T3 Code 里的关闭）；缺省或不认识的值 → unavailable（不当作已授权）；
+ * - 「读到了空配置」（providers 为空数组、settings 里有 providerInstances：全部停用或删除）与「没找到配置」严格区分：
+ *   前者立即按新配置显示（没有已启用的 Provider），不沿用旧窗口；
  * - 找不到 serverConfig（T3 Code 改版、页面还没连上服务端）时返回带 fallback: "backend" 的 unavailable 快照，
- *   额度卡片改问后台（quota.mjs 的 Codex CLI 读取）；之前读到过时沿用上一份并标记 stale。
+ *   额度卡片改问后台（quota.mjs 的 Codex CLI 读取）；之前读到过时短暂沿用上一份并标记 stale，但最多保留
+ *   STALE_MAX_MS（无法确认 Provider 是否已停用或撤销授权，不能让旧窗口一直显示），过期后丢弃并改问后台。
  * 读取节奏与后台一致（core/quota.mjs）：缓存 5 分钟，手动刷新至少间隔 60 秒，同一时刻只有一次读取。
  */
 
@@ -19,14 +22,23 @@ import { t3CodeDescriptor } from "./descriptor.mjs";
 const MAX_FIBERS = 8_000;
 const MAX_HOOKS = 48;
 const MISS_RETRY_MS = 60_000;
+// 找不到 serverConfig 时，上一份配置最多沿用这么久（自上次找到起算）。
+export const STALE_MAX_MS = QUOTA_CACHE_MS;
 
 const isObject = (value) => value !== null && typeof value === "object";
 const isProviderEntry = (value) => isObject(value) && typeof value.instanceId === "string" && typeof value.driver === "string";
 
-/** T3 Code 的 serverConfig：providers 数组里是 Provider 实例快照，settings 是服务端设置。 */
+/**
+ * T3 Code 的 serverConfig：providers 数组里是 Provider 实例快照，settings 是服务端设置。
+ * providers 为空数组时只在 settings 带着 providerInstances 对象时才认（全部停用 / 删除后的真实空配置），
+ * 免得把页面里别的「空数组 + 设置对象」误认成它。
+ */
 export function isT3ServerConfig(value) {
   if (!isObject(value) || !Array.isArray(value.providers) || !isObject(value.settings)) return false;
-  try { return value.providers.some(isProviderEntry); } catch { return false; }
+  try {
+    if (value.providers.length === 0) return isObject(value.settings.providerInstances) && !Array.isArray(value.settings.providerInstances);
+    return value.providers.some(isProviderEntry);
+  } catch { return false; }
 }
 
 // Hook 链表里的值：useState / useReducer 的状态本身，useMemo 的 [值, 依赖]。
@@ -97,11 +109,18 @@ export function windowFamily(label) {
   return String(label ?? "").replace(GENERIC_WORDS, " ").replace(/\s+/g, " ").trim();
 }
 
+// 数值字段：只认有限的数字或数字字符串；null / 缺省 / 空串一律未知（Number(null) === 0 会把未知当成「用了 0%、剩余 100%」）。
+const numberOf = (value) => {
+  if (typeof value === "number") return Number.isFinite(value) ? value : null;
+  if (typeof value === "string" && value.trim()) { const parsed = Number(value); return Number.isFinite(parsed) ? parsed : null; }
+  return null;
+};
+
 function windowsOf(limits) {
   const windows = (Array.isArray(limits?.windows) ? limits.windows : []).filter(isObject);
   return windows.map((window) => {
-    const used = Number(window.usedPercent);
-    const minutes = Number(window.windowDurationMins);
+    const used = numberOf(window.usedPercent) ?? Number.NaN;
+    const minutes = numberOf(window.windowDurationMins) ?? Number.NaN;
     const label = textOf(window.label) ?? "";
     const named = Number.isFinite(minutes) && minutes > 0;
     return {
@@ -154,14 +173,17 @@ function messages(locale) {
 export function normalizeT3Quota(config, { locale = "zh-CN", now = Date.now } = {}) {
   const text = messages(locale);
   const instances = isObject(config?.settings?.providerInstances) ? config.settings.providerInstances : {};
+  const settingOf = (id) => (Object.hasOwn(instances, id) && isObject(instances[id]) ? instances[id] : {});
+  // 停用以设置为准也以快照为准：任何一边明确停用都不显示（T3 Code 刚改设置、快照还没刷新时也立即生效）。
   const enabled = (Array.isArray(config?.providers) ? config.providers : [])
-    .filter((provider) => isProviderEntry(provider) && provider.enabled !== false && provider.status !== "disabled");
+    .filter((provider) => isProviderEntry(provider) && provider.enabled !== false && provider.status !== "disabled"
+      && settingOf(provider.instanceId).enabled !== false);
   if (!enabled.length) return unavailableQuota({ id: t3CodeDescriptor.id, title: t3CodeDescriptor.displayName, message: text.noProviders, now });
   const checked = [];
   const providers = enabled.flatMap((provider) => {
     const id = provider.instanceId;
     const base = { id, title: textOf(provider.displayName) ?? id, iconKey: provider.driver };
-    const setting = Object.hasOwn(instances, id) && isObject(instances[id]) ? instances[id] : {};
+    const setting = settingOf(id);
     const access = typeof setting.usageAccess === "string" ? setting.usageAccess.trim().toLowerCase() : "";
     if (access === "denied") return quotaProvider({ ...base, state: "denied", message: text.denied });
     if (access !== "allowed") return quotaProvider({ ...base, state: "unavailable", message: text.unknown });
@@ -183,6 +205,7 @@ export function normalizeT3Quota(config, { locale = "zh-CN", now = Date.now } = 
 
 export function createT3CodeHostApi({ document = globalThis.document, now = Date.now } = {}) {
   let config = null;
+  let foundAt = -Infinity;
   let missedAt = -Infinity;
   let attemptedAt = -Infinity;
   let inflight = null;
@@ -192,7 +215,7 @@ export function createT3CodeHostApi({ document = globalThis.document, now = Date
   function read() {
     if (now() - missedAt < MISS_RETRY_MS) return;
     const result = findT3ServerConfig(document);
-    if (result.config) { config = result.config; found = true; }
+    if (result.config) { config = result.config; found = true; foundAt = now(); }
     else { missedAt = now(); found = false; }
   }
 
@@ -209,7 +232,8 @@ export function createT3CodeHostApi({ document = globalThis.document, now = Date
       if (inflight) await inflight;
       else {
         const age = now() - attemptedAt;
-        const due = config ? age >= QUOTA_CACHE_MS || (force && age >= QUOTA_MIN_REFRESH_MS) : age >= QUOTA_MIN_REFRESH_MS;
+        // 手里是新鲜配置：按缓存节奏；没有或只剩旧配置：按最小刷新间隔重找，尽快确认或丢弃。
+        const due = config && found ? age >= QUOTA_CACHE_MS || (force && age >= QUOTA_MIN_REFRESH_MS) : age >= QUOTA_MIN_REFRESH_MS;
         if (due) {
           inflight = Promise.resolve().then(() => {
             attemptedAt = now();
@@ -220,6 +244,8 @@ export function createT3CodeHostApi({ document = globalThis.document, now = Date
         }
       }
       const nextRefreshAt = attemptedAt + QUOTA_MIN_REFRESH_MS;
+      // 旧配置过期：无法确认 Provider 是否已停用或撤销授权，丢弃旧窗口，改问后台。
+      if (config && !found && now() - foundAt > STALE_MAX_MS) config = null;
       if (!config) {
         return {
           ...unavailableQuota({ id: t3CodeDescriptor.id, title: t3CodeDescriptor.displayName, message: messages(locale).missing, now }),

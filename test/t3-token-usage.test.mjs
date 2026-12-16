@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { appendFile, mkdir, rename, stat, writeFile } from "node:fs/promises";
-import { join } from "node:path";
+import { basename, join, resolve } from "node:path";
 import test from "node:test";
 import { DatabaseSync } from "node:sqlite";
 import { parseTrace } from "../src/adapters/codex/sessions.mjs";
@@ -192,10 +192,14 @@ test("mapUsageRows：多 Provider 映射，用量缺任何一段即 null，非�
     { run_id: "r4", driver: "mystery", native_thread_id: "abcdefgh1234", usage_output: 1 }
   ];
   const map = mapUsageRows(rows);
-  assert.deepEqual(map.get("r1"), { usage: { output: 150, reasoning: 10 }, source: { family: "codex", instanceId: "codex", nativeId: "019c8e12-aaaa-7000-8000-000000000001", cwd: null } });
-  assert.deepEqual(map.get("r2"), { usage: null, source: { family: "claude", instanceId: "claude-work", nativeId: "41f98772-2224-49ea-ac8d-51393c21194b", cwd: "/w" } });
-  assert.deepEqual(map.get("r3"), { usage: null, source: null }, "usageStatus 不是 complete 不采用；路径式 id 不定位");
-  assert.deepEqual(map.get("r4"), { usage: { output: 1, reasoning: 0 }, source: null }, "不认识的 Driver 只用 T3 的用量");
+  const codexSource = { family: "codex", instanceId: "codex", nativeId: "019c8e12-aaaa-7000-8000-000000000001", cwd: null };
+  const claudeSource = { family: "claude", instanceId: "claude-work", nativeId: "41f98772-2224-49ea-ac8d-51393c21194b", cwd: "/w" };
+  const pick = ({ usage, source }) => ({ usage, source });
+  assert.deepEqual(pick(map.get("r1")), { usage: { output: 150, reasoning: 10 }, source: codexSource });
+  assert.deepEqual(map.get("r1").sources, [{ source: codexSource, usage: { output: 150, reasoning: 10 }, from: null, to: null }], "同一会话的回合合成一组");
+  assert.deepEqual(pick(map.get("r2")), { usage: null, source: claudeSource });
+  assert.deepEqual(pick(map.get("r3")), { usage: null, source: null }, "usageStatus 不是 complete 不采用；路径式 id 不定位");
+  assert.deepEqual(pick(map.get("r4")), { usage: { output: 1, reasoning: 0 }, source: null }, "不认识的 Driver 只用 T3 的用量");
   assert.equal(mapUsageRows(null).size, 0);
 });
 
@@ -254,13 +258,18 @@ test("applyTraceTokens：没有日志也没有 T3 用量时全部为 null，进�
 // ---------- 定位与 Provider Home ----------
 
 test("Provider Home：配置的 homePath（含 ~）优先，无效配置跳过，Claude 回退 CLAUDE_CONFIG_DIR / ~/.claude", () => {
-  const home = "/Users/demo";
-  assert.equal(configuredProviderHome({ home: { kind: "configured", value: "~/.claude-magpie" }, homePath: "~/.claude-magpie" }, { home }), "/Users/demo/.claude-magpie");
+  const home = resolve("/Users/demo");
+  assert.equal(configuredProviderHome({ home: { kind: "configured", value: "~/.claude-magpie" }, homePath: "~/.claude-magpie" }, { home }), join(home, ".claude-magpie"));
   assert.equal(configuredProviderHome({ home: { kind: "default" } }, { home }), null);
   assert.equal(configuredProviderHome({ home: { kind: "invalid" } }, { home }), undefined);
   assert.equal(claudeProviderHome({ home: { kind: "invalid" } }, { home, env: {} }), null);
-  assert.equal(claudeProviderHome({ home: { kind: "default" } }, { home, env: { CLAUDE_CONFIG_DIR: "/opt/claude" } }), "/opt/claude");
-  assert.equal(claudeProviderHome({ home: { kind: "default" } }, { home, env: { CLAUDE_CONFIG_DIR: "relative" } }), "/Users/demo/.claude");
+  const configDir = resolve("/opt/claude");
+  assert.equal(claudeProviderHome({ home: { kind: "default" } }, { home, env: { CLAUDE_CONFIG_DIR: configDir } }), configDir);
+  assert.equal(claudeProviderHome({ home: { kind: "default" } }, { home, env: { CLAUDE_CONFIG_DIR: "relative" } }), join(home, ".claude"));
+  // 相对 homePath 无效（不按当前工作目录 resolve），绝不悄悄退回默认目录。
+  for (const relative of ["relative/home", "./x", "~user/x", ".."]) {
+    assert.equal(configuredProviderHome({ home: { kind: "configured", value: relative }, homePath: relative }, { home }), undefined, relative);
+  }
   assert.deepEqual(["codex", "openai-x", "claudeAgent", "antigravity", "cursor"].map(driverFamily), ["codex", "codex", "claude", "antigravity", null]);
   assert.equal(claudeProjectDirName("/Users/demo/.t3/caches"), "-Users-demo--t3-caches");
 });
@@ -296,7 +305,7 @@ test("findCodexRollout：日期目录 → archived_sessions；T3TokenUsage 负�
 
   // Codex 把会话移进 archived_sessions：缓存路径失效，重新定位一次。
   await mkdir(join(codexHome, "archived_sessions"), { recursive: true });
-  const archived = join(codexHome, "archived_sessions", live.split("/").at(-1));
+  const archived = join(codexHome, "archived_sessions", basename(live));
   await rename(live, archived);
   const moved = await usage.read(source);
   assert.equal(moved.path, archived);
@@ -396,4 +405,201 @@ test("T3CodeSessions.trace：较早的 T3 没有用量相关表时降级为 null
   statements.length = 0;
   await source.trace(ids.runningId);
   assert.ok(!statements.some((sql) => sql.includes("orchestration_v2_projection_run_attempts")), "缺表后不再每批都带上用量语句");
+});
+
+// ---------- 发版前 CR 回归 ----------
+
+test("CR：同源相邻回合按真实起止划分，上一回合结束后的输出不会被截给下一回合，两边不重叠", () => {
+  // 上一回合 0–10s 结束，最后一次响应 10.4s 才写入（结束后写）；下一回合 10.5s 就开始了。
+  const turns = [turn(0, 10_000, [["reply", "model", 1000, 10_000]]), turn(10_500, null, [["think", "model", 10_500, 12_000]])];
+  const plans = [{ running: true, usage: null, logKey: "a" }, { running: true, usage: null, logKey: "a" }];
+  const logs = new Map([["a", { coverage: -Infinity, records: [
+    { at: 9_000, input: 1, output: 100, reasoning: 0 },
+    { at: 10_400, input: 2, output: 50, reasoning: 0 },
+    { at: 12_100, input: 3, output: 7, reasoning: 0 }
+  ] }]]);
+  applyTraceTokens(turns, plans, logs);
+  assert.equal(turns[0].tokens.output, 150, "上一回合真实结束前后的记录都归上一回合");
+  assert.equal(turns[1].tokens.output, 7, "下一回合不拿上一回合的尾巴");
+
+  // 空隙足够大时容差只分配空隙：结束后 5 秒内归上一回合，下一回合开始前 1 秒内归下一回合。
+  const wide = [turn(0, 10_000, []), turn(30_000, null, [])];
+  applyTraceTokens(wide, plans, new Map([["a", { coverage: -Infinity, records: [
+    { at: 14_000, input: 1, output: 10, reasoning: 0 },
+    { at: 20_000, input: 1, output: 999, reasoning: 0 },
+    { at: 29_500, input: 1, output: 3, reasoning: 0 }
+  ] }]]));
+  assert.equal(wide[0].tokens.output, 10);
+  assert.equal(wide[1].tokens.output, 3, "无归属的中间记录两边都不算");
+});
+
+test("CR：1.5 秒容差不提前消费下一次响应的模型段，每次响应的用量挂在自己的段上", () => {
+  // 响应 A 在 1000ms 写入（发起工具），工具 1000–1200，响应 B 的回复段 1200–2400、2450ms 写入。
+  const item = turn(0, 3000, [["think", "model", 0, 950], ["tool", "shell", 1000, 1200], ["reply", "model", 1200, 2400]]);
+  applyTraceTokens([item], [{ running: false, usage: { output: 300, reasoning: 0 }, logKey: "a" }], new Map([["a", { coverage: 0, records: [
+    { at: 1000, input: 1, output: 100, reasoning: 0 },
+    { at: 2450, input: 2, output: 200, reasoning: 0 }
+  ] }]]));
+  assert.equal(item.segments[0].tokens.output, 100);
+  assert.equal(item.segments[2].tokens.output, 200, "第二次响应的用量没有丢");
+  assert.ok(!item.segments.some((segment) => segment.kind === "call"), "没有因为段被提前消费而补出多余的「准备」段");
+
+  // 记录写入时段还没收尾（结束晚于写入 300ms）：仍按这次响应算。
+  const late = turn(0, 3000, [["reply", "model", 0, 1300]]);
+  applyTraceTokens([late], [{ running: false, usage: { output: 5, reasoning: 0 }, logKey: "a" }], new Map([["a", { coverage: 0, records: [{ at: 1000, input: 1, output: 5, reasoning: 0 }] }]]));
+  assert.equal(late.segments[0].tokens.output, 5);
+});
+
+test("CR：补出的「准备」段只填未覆盖空隙、不越过回合终点，并推进进行中回合的游标；模型用时按并集算", async () => {
+  // 记录 2400 写入时，工具 2300 已开始：准备段只能到 2300。
+  const item = turn(0, 2350, [["think", "model", 0, 1000], ["tool", "edit", 2300, 2350, "修改 a.js"]]);
+  applyTraceTokens([item], [{ running: false, usage: { output: 30, reasoning: 0 }, logKey: "a" }], new Map([["a", { coverage: 0, records: [
+    { at: 1000, input: 1, output: 10, reasoning: 0 },
+    { at: 2400, input: 1, output: 20, reasoning: 0 }
+  ] }]]));
+  const call = item.segments.find((segment) => segment.kind === "call");
+  assert.deepEqual([call.start, call.end], [1000, 2300], "不与工具段重叠");
+  assert.equal(call.label, "准备修改 a.js");
+
+  // 记录晚于回合终点（结束后 5 秒容差内）：准备段截在回合终点。
+  const capped = turn(0, 2000, [["think", "model", 0, 500]]);
+  applyTraceTokens([capped], [{ running: false, usage: { output: 2, reasoning: 0 }, logKey: "a" }], new Map([["a", { coverage: 0, records: [
+    { at: 500, input: 1, output: 1, reasoning: 0 }, { at: 3000, input: 1, output: 1, reasoning: 0 }
+  ] }]]));
+  assert.equal(capped.segments.find((segment) => segment.kind === "call").end, 2000);
+
+  const running = { ...turn(0, null, [["think", "model", 0, 500]]), cursor: 500 };
+  applyTraceTokens([running], [{ running: true, usage: null, logKey: "a" }], new Map([["a", { coverage: 0, records: [
+    { at: 500, input: 1, output: 1, reasoning: 0 }, { at: 1500, input: 1, output: 9, reasoning: 0 }
+  ] }]]));
+  assert.equal(running.cursor, 1500, "「思考中」段从准备段之后开始");
+
+  const { unionMs } = await import("../cards/tasks/trace.mjs");
+  assert.equal(unionMs([{ start: 0, end: 1000 }, { start: 500, end: 1500 }, { start: 2000, end: 2100 }, { start: 3000, end: null }]), 1600);
+});
+
+test("CR：Claude 合并后数组仍按时间升序（中间夹着别的消息、乱序行也一样）", () => {
+  const state = { records: [], trimmedBefore: -Infinity, lastTotal: null };
+  applyClaudeUsageLine(state, claudeLine(-5000, { id: "m1", output: 10 }));
+  for (let index = 0; index < 6; index += 1) applyClaudeUsageLine(state, claudeLine(-4900 + index * 100, { id: `x${index}`, output: 1 }));
+  applyClaudeUsageLine(state, claudeLine(-3000, { id: "m1", output: 40 }));
+  applyClaudeUsageLine(state, claudeLine(-4950, { id: "late", output: 2 }));
+  const times = state.records.map((record) => record.at);
+  assert.deepEqual(times, [...times].sort((a, b) => a - b), "严格按时间升序");
+  assert.equal(state.records.filter((record) => record.id === "m1").length, 1, "隔了多条也合并，不重复计入");
+  assert.equal(state.records.find((record) => record.id === "m1").output, 40);
+});
+
+test("CR：覆盖起点未知时追加可恢复；跳过可能带用量的超长行记缺口，受影响回合总量为 null", async (t) => {
+  const dir = await tempDir(t, "jsonl-gap-");
+  const path = join(dir, "s.jsonl");
+  // 尾部窗口里只有没有时间的行：覆盖起点暂时未知。
+  await writeFile(path, `${"{\"padding\":\"" + "p".repeat(300) + "\"}\n".repeat(1)}`.repeat(20));
+  const cache = usageCache({ initialBytes: 1024, maxLineBytes: 4096, chunkBytes: 512 });
+  assert.equal((await cache.read(path)).coverageFrom, Infinity);
+  await appendFile(path, `${claudeLine(-9000, { id: "a", output: 1 })}\n`);
+  assert.equal((await cache.read(path)).coverageFrom, NOW - 9000, "追加读出时间后覆盖起点恢复");
+
+  await appendFile(path, `${claudeLine(-8000, { id: "huge", output: 999, text: "z".repeat(6000) })}\n`);
+  let entry = await cache.read(path);
+  assert.deepEqual(entry.gaps, [{ from: NOW - 9000, to: Infinity }], "下一行还没出现：缺口暂时开放");
+  await appendFile(path, `${claudeLine(-7000, { id: "b", output: 2 })}\n${JSON.stringify({ type: "user", timestamp: iso(-6000), text: "q".repeat(6000) })}\n${claudeLine(-5000, { id: "c", output: 3 })}\n`);
+  entry = await cache.read(path);
+  assert.deepEqual(entry.gaps, [{ from: NOW - 9000, to: NOW - 7000 }], "不含 marker 的超长行不算缺口");
+
+  const records = entry.state.records;
+  const turns = [turn(NOW - 9500, NOW - 7500, []), turn(NOW - 5500, null, [])];
+  const plans = [{ running: true, usage: null, logKey: "s" }, { running: true, usage: null, logKey: "s" }];
+  applyTraceTokens(turns, plans, new Map([["s", { coverage: entry.coverageFrom, gaps: entry.gaps, records }]]));
+  assert.equal(turns[0].tokens.output, null, "缺口落在回合里：不给残缺总量");
+  assert.equal(turns[1].tokens.output, 3, "缺口之后的回合不受影响");
+});
+
+test("CR：追加前核对文件开头与旧 offset 前的双锚点，开头被改写也会重建", async (t) => {
+  const dir = await tempDir(t, "jsonl-anchor-");
+  const path = join(dir, "s.jsonl");
+  const first = claudeLine(-9000, { id: "aa", output: 1, text: "a".repeat(200) });
+  await writeFile(path, `${first}\n`);
+  const cache = usageCache();
+  await cache.read(path);
+  // 原地把开头改写（同 inode，尾部 64 字节不变），再追加一行。
+  const handle = await (await import("node:fs/promises")).open(path, "r+");
+  await handle.write(Buffer.from("{\"type\":\"bogus\""), 0, 15, 0);
+  await handle.close();
+  await appendFile(path, `${claudeLine(-8000, { id: "bb", output: 2 })}\n`);
+  const entry = await cache.read(path);
+  assert.equal(cache.stats.appends, 0, "开头锚点对不上：不走追加");
+  assert.equal(cache.stats.rebuilds, 2);
+  assert.deepEqual(entry.state.records.map((record) => record.id), ["bb"], "改坏的首行不再计入");
+});
+
+test("CR：同一 run 换 Provider 时按会话与回合起止分别取用量，任何一组不可信即 null", () => {
+  const rows = [
+    { run_id: "r", attempt_id: "a1", driver: "codex", instance_id: "codex", native_thread_id: "019c8e12-aaaa-7000-8000-000000000001", usage_output: 100, usage_reasoning: 5, usage_status: "complete", turn_started_at: new Date(1000).toISOString(), turn_completed_at: new Date(5000).toISOString() },
+    { run_id: "r", attempt_id: "a2", driver: "claudeAgent", instance_id: "claude", native_thread_id: "41f98772-2224-49ea-ac8d-51393c21194b", usage_output: null, turn_started_at: new Date(6000).toISOString(), turn_completed_at: null }
+  ];
+  const { sources } = mapUsageRows(rows).get("r");
+  assert.deepEqual(sources.map(({ usage, from, to }) => ({ usage, from, to })), [
+    { usage: { output: 100, reasoning: 5 }, from: 1000, to: 5000 },
+    { usage: null, from: 6000, to: null }
+  ]);
+  const parts = [{ logKey: "codex", usage: sources[0].usage, from: 1000, to: 5000 }, { logKey: "claude", usage: null, from: 6000, to: null }];
+  const live = [turn(500, null, [])];
+  applyTraceTokens(live, [{ running: true, usage: null, parts }], new Map([
+    ["codex", { coverage: 0, records: [{ at: 4000, input: 1, output: 100, reasoning: 5 }] }],
+    ["claude", { coverage: 0, records: [{ at: 4000, input: 9, output: 999, reasoning: 0 }, { at: 7000, input: 2, output: 30, reasoning: 0 }] }]
+  ]));
+  assert.deepEqual(live[0].tokens, { input: 2, output: 130, reasoning: 5 }, "第一段用 T3，第二段用 Claude 日志（只取它自己的时间窗）");
+
+  const unknown = [turn(500, null, [])];
+  applyTraceTokens(unknown, [{ running: true, usage: null, parts: [...parts, { logKey: null, usage: null, from: null, to: null }] }], new Map([
+    ["codex", { coverage: 0, records: [] }], ["claude", { coverage: 0, records: [] }]
+  ]));
+  assert.equal(unknown[0].tokens.output, null, "有一组 Provider 回合既没 T3 用量也读不到日志：不拼凑");
+});
+
+test("CR：settings 的 Provider 配置变化时作废已定位的日志路径；超长 cwd 回退到目录扫描", async (t) => {
+  const dir = await tempDir(t, "t3-locate-");
+  let providers = [{ id: "claude", driver: "claudeAgent", home: { kind: "configured", value: join(dir, "a") }, homePath: join(dir, "a") }];
+  let now = NOW;
+  const finds = [];
+  const usage = new T3TokenUsage({
+    home: dir, env: {}, dataDir: dir, now: () => now,
+    readProviders: async () => ({ providers }),
+    findClaude: async (homes) => { finds.push(homes[0]); return join(homes[0], "x.jsonl"); }
+  });
+  const source = { family: "claude", instanceId: "claude", nativeId: "41f98772-2224-49ea-ac8d-51393c21194b", cwd: null };
+  await usage.locate(source);
+  await usage.locate(source);
+  assert.equal(finds.length, 1, "路径缓存命中");
+  providers = [{ ...providers[0], home: { kind: "configured", value: join(dir, "b") }, homePath: join(dir, "b") }];
+  now += 31_000;
+  assert.equal(await usage.locate(source), join(dir, "b", "x.jsonl"), "Home 改了：重新定位到新目录");
+
+  const sid = "41f98772-2224-49ea-ac8d-51393c21194b";
+  const found = await findClaudeSessionLog([dir], { sessionId: sid, cwd: `/${"x".repeat(300)}` }, {
+    statImpl: async (path) => {
+      if (path.includes("x".repeat(300))) throw Object.assign(new Error("too long"), { code: "ENAMETOOLONG" });
+      if (path.endsWith(join("short", `${sid}.jsonl`))) return { isFile: () => true };
+      throw Object.assign(new Error("missing"), { code: "ENOENT" });
+    },
+    readdirImpl: async () => ["short"]
+  });
+  assert.equal(found, join(dir, "projects", "short", `${sid}.jsonl`));
+});
+
+test("CR：Trace 戳核对日志身份不进共享 stat 缓存", async (t) => {
+  const dir = await tempDir(t, "t3-stamp-");
+  const dbPath = join(dir, "statev2.sqlite");
+  const ids = createT3FixtureDb(dbPath, { nowMs: NOW });
+  const logStats = [];
+  const source = new T3CodeSessions({ dbPath, home: dir, env: {}, now: () => NOW, logStatImpl: async (path) => { logStats.push(path); return stat(dbPath); } });
+  source.traceLogs.set(ids.runningId, [join(dir, "provider.jsonl")]);
+  assert.match(await source.stamp(ids.runningId), /#/);
+  assert.deepEqual(logStats, [join(dir, "provider.jsonl")]);
+  assert.equal(source.statCache.peek(join(dir, "provider.jsonl")), undefined, "日志路径不留在共享缓存里");
+  const after = source.statCache.size;
+  source.traceLogs.set(ids.runningId, [join(dir, "other.jsonl")]);
+  await source.stamp(ids.runningId);
+  assert.equal(source.statCache.size, after, "换了日志路径再取戳，共享缓存不增长");
 });

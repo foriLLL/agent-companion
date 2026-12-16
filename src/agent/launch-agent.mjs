@@ -96,6 +96,19 @@ async function bootstrapAgent(options, { uid, plistPath }) {
   }
 }
 
+// 宿主开关与应用路径（README 写明可用环境变量设置）：后台服务由 launchd / 任务计划程序启动、不继承终端环境，
+// 安装时把当前进程里设置了的值写进服务环境，否则这些开关在后台不生效。开关原样传（只认 "0"），路径解析成绝对路径。
+function hostEnvironment(env) {
+  const environment = {};
+  for (const key of ["AGENT_COMPANION_ANTIGRAVITY", "AGENT_COMPANION_T3_CODE"]) {
+    if (typeof env[key] === "string" && env[key]) environment[key] = env[key];
+  }
+  if (env.AGENT_COMPANION_ANTIGRAVITY_APP) environment.AGENT_COMPANION_ANTIGRAVITY_APP = resolve(env.AGENT_COMPANION_ANTIGRAVITY_APP);
+  const t3App = env.AGENT_COMPANION_T3_CODE_APP || env.AGENT_COMPANION_T3CODE_APP;
+  if (t3App) environment.AGENT_COMPANION_T3_CODE_APP = resolve(t3App);
+  return environment;
+}
+
 // 把当前进程环境里需要带给后台服务的设置写成 plist；只写文件，不注册。
 async function writeAgentPlist(options) {
   const { plistDir, label, uid, logDir, plistPath } = location(options);
@@ -106,6 +119,7 @@ async function writeAgentPlist(options) {
   const environment = { PATH: AGENT_PATH };
   if (helperPath) environment.AGENT_COMPANION_NATIVE_HELPER = resolve(helperPath);
   if (env.AGENT_COMPANION_CODEX_APP) environment.AGENT_COMPANION_CODEX_APP = resolve(env.AGENT_COMPANION_CODEX_APP);
+  Object.assign(environment, hostEnvironment(env));
   if (options.configPath ?? env.AGENT_COMPANION_CONFIG_PATH) environment.AGENT_COMPANION_CONFIG_PATH = resolve(options.configPath ?? env.AGENT_COMPANION_CONFIG_PATH);
   const plist = buildAgentPlist({ label, logDir, environment, programArguments: agentProgramArguments(options) });
   await mkdir(plistDir, { recursive: true, mode: 0o700 });
@@ -168,7 +182,7 @@ function windowsEnvironment(options, env, helperPath) {
   if (helperPath) environment.AGENT_COMPANION_NATIVE_HELPER = resolve(helperPath);
   if (env.AGENT_COMPANION_CODEX_APP) environment.AGENT_COMPANION_CODEX_APP = resolve(env.AGENT_COMPANION_CODEX_APP);
   if (env.AGENT_COMPANION_CODEX_EXECUTABLE) environment.AGENT_COMPANION_CODEX_EXECUTABLE = resolve(env.AGENT_COMPANION_CODEX_EXECUTABLE);
-  if (env.AGENT_COMPANION_ANTIGRAVITY_APP) environment.AGENT_COMPANION_ANTIGRAVITY_APP = resolve(env.AGENT_COMPANION_ANTIGRAVITY_APP);
+  Object.assign(environment, hostEnvironment(env));
   if (options.configPath ?? env.AGENT_COMPANION_CONFIG_PATH) {
     environment.AGENT_COMPANION_CONFIG_PATH = resolve(options.configPath ?? env.AGENT_COMPANION_CONFIG_PATH);
   }

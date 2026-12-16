@@ -126,7 +126,7 @@ npm start
 - **多泳道执行 Trace** — 鼠标停在任务上弹出可缩放时间线，按「计划 / 模型 / 命令 / 文件 / 子代理 / 你」分道展示，并给出每个回合的输出 token 与 token 速度（输出 ÷ 模型用时）；同一泳道内的并发工具调用自动分行排布，文字不重叠。
 - **快捷键直达（macOS）** — 按住 `⌥` 连按 `Tab` 呼出最近使用排序的会话切换器（卡片收起时也能用，支持数字键 `1–9`、`W` 移出、`Z` 撤销）；按 `⌥J` 直接跳到下一个需要你处理的会话。
 - **计划进度与自动加入** — 自动展示计划步骤进度条，并可选让桌面端新开的会话自动加入看板。
-- **Agent 控制面** — Agent 可以在终端里读写同一份看板：`agent-companion board list|get|add|rename|archive|… --json`（一次执行一次退出，读操作不写盘、不启动宿主，输出经白名单脱敏）、任意卡片动作 `agent-companion action <卡片> <动作>`，`agent-companion skills install` 把现成的 `task-board` Agent Skill 装进各宿主的 Skill 目录。
+- **Agent 控制面** — Agent 可以在终端里读写同一份看板：`agent-companion board list|get|add|rename|archive|… --json`（一次执行一次退出，读操作不写盘、不启动宿主，输出经白名单脱敏）、任意卡片动作 `agent-companion action <卡片> <动作>`，`agent-companion skills install --all` 把现成的 `task-board` Agent Skill 装进各宿主的 Skill 目录。
 
 ![任务看板与单会话实时 Trace](assets/readme/task-board-trace.png)
 
