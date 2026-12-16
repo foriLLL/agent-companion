@@ -4,7 +4,7 @@
 
 **A customizable card platform for optimizing AI Agent desktop workflows.**
 
-Inject an extensible card workbench into **ChatGPT** and **Antigravity** — ships with **Task Board**, **Hongguo**, and **Emby** built in, running seamlessly in the background after one install.
+Inject an extensible card workbench into **ChatGPT**, **Antigravity**, and **T3 Code** — ships with **Task Board**, **Hongguo**, and **Emby** built in, running seamlessly in the background after one install.
 
 <p>
   <a href="https://github.com/foriLLL/agent-companion/releases/latest"><img src="https://img.shields.io/github/v/release/foriLLL/agent-companion?style=flat-square&color=2f9e6e" alt="Latest Release" /></a>
@@ -43,6 +43,7 @@ When running multiple AI Agent sessions in parallel, two everyday moments stand 
 |---|---|---|---|
 | **ChatGPT Desktop** | **Supported** — `launchd` agent auto-reopens fresh launches (≤ 30s, foreground or background) with a loopback CDP port | **Supported** — Task Scheduler background service + `companion-native.exe` safe auto-reopen for Store/desktop fresh launches (≤ 30s) | **Preview** — overrides `chatgpt.desktop` menu entry + `systemd --user` service (no auto-quit) |
 | **Antigravity** | **Preview** — same native auto-reopen on fresh launch & updates (≤ 30s, foreground or background), or `agent-companion antigravity [--restart]` | **Preview** — same native auto-reopen on fresh launch (≤ 30s), or `node src/cli.mjs antigravity [--restart]` (toggle with `Ctrl+Alt+J`) | — |
+| **T3 Code** | **Preview** — same native auto-reopen on fresh launch (≤ 30s), or `agent-companion t3code [--restart]` | **Preview** — same native auto-reopen on fresh launch (≤ 30s), or `node src/cli.mjs t3code [--restart]` | — |
 
 Using [Paseo](https://paseo.sh)? The task board, usage and Emby cards are also available as a separate Paseo plugin: [paseo-agent-companion](https://github.com/foriLLL/paseo-agent-companion).
 
@@ -59,7 +60,7 @@ brew install agent-companion
 agent-companion agent install
 ```
 
-Homebrew installs Node.js and FFmpeg automatically, builds the native macOS helper, and keeps the background service updated on new releases. Reopen **ChatGPT** or **Antigravity** once after installing to load the card workbench.
+Homebrew installs Node.js and FFmpeg automatically, builds the native macOS helper, and keeps the background service updated on new releases. Reopen **ChatGPT**, **Antigravity**, or **T3 Code** once after installing to load the card workbench.
 
 > **Why is `brew trust` safe & how does injection work?** Agent Companion **never modifies `app.asar` or breaks app signatures** — it opens a loopback-only (`127.0.0.1`) ephemeral CDP port, stores Emby tokens in the OS credential store, sends zero telemetry, and is 100% MIT open source (Homebrew 7 requires `brew trust` for any third-party tap). See [Security & Privacy](#security--privacy) for details.
 
@@ -77,14 +78,14 @@ npm start
 <details>
 <summary><strong>Requirements, Windows / Linux notes &amp; optional FFmpeg / HDR setup</strong></summary>
 
-- **Hosts**: ChatGPT desktop app on macOS (`/Applications/ChatGPT.app`), Windows Store/MSIX ChatGPT/Codex (`%LOCALAPPDATA%\Microsoft\WindowsApps\chatgpt-desktop.exe`, override with `AGENT_COMPANION_CODEX_APP`), or official deb/rpm on Linux (`/usr/lib/chatgpt/ChatGPT`, override with `AGENT_COMPANION_CODEX_EXECUTABLE`), and Google Antigravity on macOS / Windows (`2.35+`).
+- **Hosts**: ChatGPT desktop app on macOS (`/Applications/ChatGPT.app`), Windows Store/MSIX ChatGPT/Codex (`%LOCALAPPDATA%\Microsoft\WindowsApps\chatgpt-desktop.exe`, override with `AGENT_COMPANION_CODEX_APP`), or official deb/rpm on Linux (`/usr/lib/chatgpt/ChatGPT`, override with `AGENT_COMPANION_CODEX_EXECUTABLE`), Google Antigravity on macOS / Windows (`2.35+`), and T3 Code on macOS / Windows (override with `AGENT_COMPANION_T3_CODE_APP`).
 - **Source builds**: `git`, Node.js `22+`, npm (pinned Bun is included in devDependencies), and Xcode Command Line Tools (`xcode-select --install`) on macOS; Windows compiles natively via built-in `csc.exe` and needs Node.js `22.15+` (the Task Board reads Antigravity's session database with the built-in `node:sqlite` and Codex's zstd-compressed sessions).
 - **Windows**: if PowerShell refuses to run `npm` ("running scripts is disabled on this system"), run the same commands as `npm.cmd ci` / `npm.cmd start`, or use Command Prompt. Registers a least-privilege logon Scheduled Task (`Agent Companion`) hosted by windowless `agent-runner.exe` (no admin required); Emby tokens are protected with Windows DPAPI; notifications use WinRT Toast; Antigravity popover toggle shortcut is `Ctrl+Alt+J` (`⌥⌘J` on macOS).
 - **Linux**: requires `systemd --user`; optional `notify-send` (reopen notifications) and `secret-tool` (Emby token storage; falls back to a `0600` file). Writes `~/.config/systemd/user/agent-companion-agent.service` and `~/.local/share/applications/chatgpt.desktop` (refuses to overwrite a custom entry). Always launch from the application menu; `chatgpt` from a terminal will not carry debugging flags.
 - **FFmpeg**: required for Hongguo playback and for Emby HEVC, EC-3, MKV, very high-bitrate streams, or image-based subtitles (not required for Task Board, Usage, Proxy, or Emby HLS/compatible MP4). Not bundled; resolved from `AGENT_COMPANION_FFMPEG`, `PATH`, or standard package-manager paths (`npm start` auto-installs via Homebrew on macOS and WinGet `Gyan.FFmpeg` on Windows when available; Windows uses `D3D11VA` + `NVENC`/`AMF`/`QSV`/`MediaFoundation` hardware acceleration automatically).
   - Dolby Vision (P5/P8 RPU → BT.709 SDR) and HDR10/HLG tone-mapping require `libplacebo`: `brew install ffmpeg-full molten-vk` on macOS, or full-build `winget install Gyan.FFmpeg` (not `Essentials`) on Windows.
 - **Data directories**: `~/Library/Application Support/agent-companion/` (macOS) · `%APPDATA%\agent-companion\` (Windows) · `~/.config/agent-companion/` (Linux).
-- **Disable Antigravity host**: set `AGENT_COMPANION_ANTIGRAVITY=0`.
+- **Disable Antigravity / T3 Code host**: set `AGENT_COMPANION_ANTIGRAVITY=0` / `AGENT_COMPANION_T3_CODE=0`.
 
 </details>
 
@@ -108,33 +109,36 @@ npm start
 
 ## Built-in Cards
 
-All five built-in cards are packaged using the exact same plugin format as third-party cards and can be toggled or reordered in Companion Settings (the gear icon inside the card panel).
+All six built-in cards are packaged using the exact same plugin format as third-party cards and can be toggled or reordered in Companion Settings (the gear icon inside the card panel).
 
 | Card | Purpose | Hosts | Default |
 |---|---|---|---|
-| **Task Board** | Pin parallel sessions, see live status & plan progress, inspect multi-lane Traces, switch with `⌥Tab` / `⌥J` | ChatGPT, Antigravity | On |
-| **Usage** | Model quota & reset countdowns — compact monochrome progress bars for ChatGPT (`codex app-server`) and Antigravity (Gemini + Claude/GPT) | ChatGPT, Antigravity | Off |
-| **Proxy Status** | Compact single-line indicator for launch proxy & loopback port health, with one-click proxy restart | ChatGPT, Antigravity | On |
-| **Hongguo** | Browse, search, watchlist, season/episode picker, auto-play & persistent playback speed (no login, no ads; requires FFmpeg) | ChatGPT, Antigravity | On |
-| **Emby** | Multi-server self-hosted Emby client: libraries, resume, source/subtitle picker & progress reporting | ChatGPT, Antigravity | On |
+| **Task Board** | Pin parallel sessions, see live status & plan progress, inspect multi-lane Traces with token counts & output speed, switch with `⌥Tab` / `⌥J` | ChatGPT, Antigravity, T3 Code | On |
+| **Usage** | Model quota & reset countdowns — compact monochrome progress bars for ChatGPT (`codex app-server`), Antigravity (Gemini + Claude/GPT), and every provider you allow in T3 Code | ChatGPT, Antigravity, T3 Code | Off |
+| **Proxy Status** | Compact single-line indicator for launch proxy & loopback port health, with one-click proxy restart | ChatGPT, Antigravity, T3 Code | On |
+| **Hongguo** | Browse, search, watchlist, season/episode picker, auto-play & persistent playback speed (no login, no ads; requires FFmpeg) | ChatGPT, Antigravity, T3 Code | On |
+| **Emby** | Multi-server self-hosted Emby client: libraries, resume, source/subtitle picker & progress reporting | ChatGPT, Antigravity, T3 Code | On |
+| **Todo** | A plain hand-maintained checklist in the Task Board's visual style, shared across all hosts | ChatGPT, Antigravity, T3 Code | Off |
 
 ### Task Board & Live Trace
 
 Keep an eye on every running agent without clicking through conversations one by one:
 
 - **Attention-first sorting** — Sessions waiting for input/approval, interrupted, or idle > 15 min float to the top, followed by unread replies and active runs. Sidebar rows mirror each task's color.
-- **Multi-lane Execution Trace** — Hover any task to open a zoomable timeline split by `plan`, `model`, `shell`, `files`, `sub-agents`, and `you`. Concurrent tool calls automatically pack into separate sub-rows so labels never overlap.
+- **Multi-lane Execution Trace** — Hover any task to open a zoomable timeline split by `plan`, `model`, `shell`, `files`, `sub-agents`, and `you`, with per-turn output tokens and token speed (output ÷ model time). Concurrent tool calls automatically pack into separate sub-rows so labels never overlap.
 - **Keyboard-first switching (macOS)** — Hold `⌥` + `Tab` for an MRU task switcher (works even when the panel is collapsed, supports `1–9`, `W` to archive, `Z` to undo); press `⌥J` to jump straight to the next session that needs you.
 - **Optional Plan Progress & Auto-Add** — Displays segmented step progress when ChatGPT uses `update_plan` or structured progress snapshots, and can auto-add new desktop conversations.
+- **Agent control plane** — Agents can read and manage the same board from the terminal: `agent-companion board list|get|add|rename|archive|… --json` (one-shot, read operations never write or launch a host; output is whitelisted and redacted), any card action via `agent-companion action <card> <action>`, and `agent-companion skills install` drops a ready-made `task-board` Agent Skill into each host's skill directory.
 
 ![Task board with a live per-session Trace](assets/readme/task-board-trace.png)
 
 <img src="assets/readme/task-board-switcher.png" alt="Option+Tab session switcher" width="460" />
 
-### Host-Native Integration (ChatGPT & Antigravity)
+### Host-Native Integration (ChatGPT, Antigravity & T3 Code)
 
 - **ChatGPT** — Native top-bar icon that matches official toolbar icon color and stroke weight; cards open in a collapsible drawer or docked inline below ChatGPT's native Summary panel.
 - **Antigravity** — Top-bar icon anchored beside the Overview toggle (falling back seamlessly to the top-right titlebar `⋮` on New Conversation pages), opening a frameless frosted-glass popover (`⌥⌘J`) with feathered edges so underlying chat text stays readable on narrow screens.
+- **T3 Code** — Companion takes the native right-panel slot (where thread details live), sharing its width and frosted surface; opening one closes the other, and the top-bar toggle mirrors the native button's look and pressed state.
 
 ### Watch While You Wait
 
@@ -145,11 +149,12 @@ Long agent turns take minutes. When video is playing in **Hongguo** or **Emby** 
 ![Watching video while an agent runs: task needs input, playback pauses with an alert and jumps straight to the session](assets/readme/demo-hongguo.gif)
 
 <details>
-<summary><strong>Deep dive: Task Board shortcuts, plan-first rules &amp; Antigravity data source</strong></summary>
+<summary><strong>Deep dive: Task Board shortcuts, plan-first rules &amp; Antigravity / T3 Code data sources</strong></summary>
 
 - **Shortcuts**: Option (`⌥Tab` / `⌥J`) can be switched to Control (`⌃Tab` / `⌃J`) or disabled in Task Board settings; you can also include recent non-board conversations in the switcher.
 - **Plan first for long tasks** (ChatGPT, off by default, explicit confirmation required): appends a marked block to `~/.codex/AGENTS.md` (or non-empty `AGENTS.override.md`) and a marked `[tools.update_plan] enabled = true` entry to `~/.codex/config.toml` (skipped if you already configured `update_plan`). Cleanly removed when turned off or uninstalled.
 - **Antigravity sessions**: reads `~/.gemini/antigravity/` conversation summary database and step logs read-only; stores its board separately in `task-board-antigravity.json`. Auto-add only tracks GUI conversations, not `agy` CLI sessions.
+- **T3 Code sessions**: reads `~/.t3/userdata/statev2.sqlite` read-only (never `secrets/`, never writes); stores its board in `task-board-t3-code.v2.json`. Trace tokens come from T3 Code's own per-turn usage; live turns and per-response speed are read incrementally from the provider's local logs (Codex rollouts, Claude project logs under the configured `CLAUDE_CONFIG_DIR`). Antigravity turns inside T3 Code show `—` until they finish.
 
 </details>
 
@@ -184,7 +189,7 @@ Newly installed cards start **disabled by default** — enable them in Companion
 
 ### Let Your AI Build a Card
 
-Once `agent-companion` is installed, open **ChatGPT** or **Antigravity** in any workspace and paste this self-contained prompt (swap in whatever card you want):
+Once `agent-companion` is installed, open **ChatGPT**, **Antigravity**, or **T3 Code** in any workspace and paste this self-contained prompt (swap in whatever card you want):
 
 ```text
 Build an Agent Companion card plugin named "pomodoro" using the local `agent-companion` CLI and hot-load it:
@@ -224,7 +229,7 @@ A card only receives the capabilities it explicitly declares in `manifest.json`:
 | `threads` | Read host sessions, highlight sidebar rows, and open/reveal conversations |
 | `overlay` | Render top-level popovers outside the card frame (used by Trace and the `⌥Tab` switcher) |
 | `attention` | Emit media-aware alerts that can automatically pause active playback across cards |
-| `host` | Read host metadata (`codex` \| `antigravity`) and host-provided APIs (e.g., Antigravity model quota) |
+| `host` | Read host metadata (`codex` \| `antigravity` \| `t3-code`) and host-provided APIs (e.g., Antigravity / T3 Code model quota) |
 
 Full authoring & packaging specification: **[cards/README.md](cards/README.md)** · **[AGENTS.md](AGENTS.md)**.
 
@@ -242,7 +247,7 @@ flowchart LR
     Agent <--> Services
   end
 
-  subgraph Host["Host App (ChatGPT / Antigravity)"]
+  subgraph Host["Host App (ChatGPT / Antigravity / T3 Code)"]
     CDP["Loopback CDP<br/>127.0.0.1"]
     Page["Card Shell<br/>Shadow DOM"]
     CDP <--> Page
@@ -254,7 +259,7 @@ flowchart LR
 
 - **Safe auto-reopen (macOS / Windows)**: `companion-native` (via `NSWorkspace` on macOS; Win32 PEB/window inspection and MSIX `AppExecutionAlias` resolution on Windows) only requests a graceful exit (`NSRunningApplication.terminate()` / `WM_CLOSE`, never `SIGKILL`/`TerminateProcess`) for fresh single instances within 30 seconds of launch (foreground or background), then reopens with a random loopback debugging port (without stealing focus on background launches). Already-running baseline sessions and previously handled instances are persisted in `runtime.json` and never interrupted.
 - **Adaptive host DOM integration**: Entry buttons and layout hooks degrade gracefully across host UI updates; run `npm run check:host` after a ChatGPT update to inspect adapter tiers.
-- **Automatic updates**: Homebrew installations check GitHub Releases every 6 hours and upgrade the background service without restarting ChatGPT or Antigravity (deferring restarts while media is playing).
+- **Automatic updates**: Homebrew installations check GitHub Releases every 6 hours and upgrade the background service without restarting ChatGPT, Antigravity, or T3 Code (deferring restarts while media is playing).
 
 ---
 
@@ -275,7 +280,8 @@ Please report vulnerabilities privately via **[SECURITY.md](SECURITY.md)**.
 
 - **Linux** is a preview (logged-in session layout is unverified); on **Windows**, `Alt+Tab` is OS-reserved so the keyboard task switcher stays macOS-only.
 - **Antigravity** is a macOS / Windows preview; its task board decodes the local protobuf summary database and may need updates when Antigravity changes its schema.
-- Host apps already running without debugging flags before installation need one manual reopen (or `agent-companion antigravity --restart`).
+- **T3 Code** is a macOS / Windows preview; its task board reads T3 Code's local SQLite projections and may need updates when T3 Code changes its schema. Threads from remote T3 environments are shown as unavailable.
+- Host apps already running without debugging flags before installation need one manual reopen (or `agent-companion antigravity --restart` / `agent-companion t3code --restart`).
 - Emby does not support Emby Connect, Live TV, audio libraries, DRM, or self-signed HTTPS certificates.
 - Host DOM updates may occasionally degrade layout placement until adapted (`npm run check:host`).
 
@@ -291,6 +297,7 @@ npm test                                         # run full Node built-in test s
 npm run smoke                                    # Chromium smoke tests
 node scripts/smoke-codex-adapter.mjs             # ChatGPT adapter tier smoke tests
 node scripts/smoke-antigravity-adapter.mjs       # Antigravity adapter tier smoke tests
+node scripts/smoke-t3-code-adapter.mjs           # T3 Code adapter smoke tests
 npm run check:host                               # read-only ChatGPT host compatibility check
 npm run card:create -- my-card --title "My Card" # scaffold a built-in card
 node src/cli.mjs agent                           # run background service in the foreground
@@ -329,4 +336,4 @@ Released under the [MIT License](LICENSE).
 
 ---
 
-<sub><strong>Disclaimer:</strong> Agent Companion is an independent, unofficial project. It is not affiliated with, authorized by, or endorsed by OpenAI, ChatGPT, Codex, Google, Antigravity, ByteDance, Hongguo, or Emby. All product names and trademarks belong to their respective owners.</sub>
+<sub><strong>Disclaimer:</strong> Agent Companion is an independent, unofficial project. It is not affiliated with, authorized by, or endorsed by OpenAI, ChatGPT, Codex, Google, Antigravity, T3 Code, ByteDance, Hongguo, or Emby. All product names and trademarks belong to their respective owners.</sub>

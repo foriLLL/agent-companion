@@ -4,7 +4,7 @@
 
 **可定制优化 AI Agent 桌面端工作流的卡片平台。**
 
-为 **ChatGPT** 与 **Antigravity** 注入可自由扩展的卡片工作台，内置**任务看板**、**红果短剧**与 **Emby**，安装一次后台无感生效。
+为 **ChatGPT**、**Antigravity** 与 **T3 Code** 注入可自由扩展的卡片工作台，内置**任务看板**、**红果短剧**与 **Emby**，安装一次后台无感生效。
 
 <p>
   <a href="https://github.com/foriLLL/agent-companion/releases/latest"><img src="https://img.shields.io/github/v/release/foriLLL/agent-companion?style=flat-square&color=2f9e6e" alt="Latest Release" /></a>
@@ -41,6 +41,7 @@
 |---|---|---|---|
 | **ChatGPT 桌面端** | **已支持** — `launchd` 后台自动安全重开刚启动（30 秒内，含后台与更新重启）的实例 | **已支持** — 计划任务后台常驻 + `companion-native.exe` 安全重开刚启动（30 秒内）的商店版/桌面版实例 | **预览** — 覆盖 `chatgpt.desktop` 菜单入口 + `systemd --user` 常驻（不自动退出） |
 | **Antigravity** | **预览** — 同样支持刚启动（30 秒内，含后台与更新重启）自动重开，或 `agent-companion antigravity [--restart]` | **预览** — 同样支持刚启动（30 秒内）自动重开，或 `node src/cli.mjs antigravity [--restart]`（快捷键 `Ctrl+Alt+J`） | — |
+| **T3 Code** | **预览** — 同样支持刚启动（30 秒内）自动重开，或 `agent-companion t3code [--restart]` | **预览** — 同样支持刚启动（30 秒内）自动重开，或 `node src/cli.mjs t3code [--restart]` | — |
 
 在用 [Paseo](https://paseo.sh)？任务看板、额度与 Emby 卡片另有独立维护的 Paseo 插件：[paseo-agent-companion](https://github.com/foriLLL/paseo-agent-companion)。
 
@@ -57,7 +58,7 @@ brew install agent-companion
 agent-companion agent install
 ```
 
-Homebrew 会自动装好 Node.js 与 FFmpeg、在本地编译原生助手，并在后续有新正式版时自动后台更新。装好后重新打开一次 **ChatGPT** 或 **Antigravity** 即可看到卡片入口。
+Homebrew 会自动装好 Node.js 与 FFmpeg、在本地编译原生助手，并在后续有新正式版时自动后台更新。装好后重新打开一次 **ChatGPT**、**Antigravity** 或 **T3 Code** 即可看到卡片入口。
 
 > **关于 `brew trust` 与安全性**：Agent Companion **绝不修改 `app.asar`、不破坏应用签名**；CDP 调试端口强制只绑本机 `127.0.0.1` 随机端口，Emby 凭据存入系统凭证库，零遥测，MIT 全开源（Homebrew 7 对所有第三方 tap 均要求显式执行 `brew trust`）。详见 [安全与隐私](#安全与隐私)。
 
@@ -75,14 +76,14 @@ npm start
 <details>
 <summary><strong>环境要求、Windows / Linux 说明与可选 FFmpeg / HDR 配置</strong></summary>
 
-- **宿主应用**：macOS 版 ChatGPT 桌面端（`/Applications/ChatGPT.app`）、Windows 商店版 ChatGPT/Codex（`%LOCALAPPDATA%\Microsoft\WindowsApps\chatgpt-desktop.exe`，其它路径用 `AGENT_COMPANION_CODEX_APP` 指定）或 Linux 官方 deb/rpm 版（`/usr/lib/chatgpt/ChatGPT`，其它路径用 `AGENT_COMPANION_CODEX_EXECUTABLE` 指定），以及 macOS / Windows 版 Google Antigravity（`2.35+`）。
+- **宿主应用**：macOS 版 ChatGPT 桌面端（`/Applications/ChatGPT.app`）、Windows 商店版 ChatGPT/Codex（`%LOCALAPPDATA%\Microsoft\WindowsApps\chatgpt-desktop.exe`，其它路径用 `AGENT_COMPANION_CODEX_APP` 指定）或 Linux 官方 deb/rpm 版（`/usr/lib/chatgpt/ChatGPT`，其它路径用 `AGENT_COMPANION_CODEX_EXECUTABLE` 指定），macOS / Windows 版 Google Antigravity（`2.35+`），以及 macOS / Windows 版 T3 Code（其它路径用 `AGENT_COMPANION_T3_CODE_APP` 指定）。
 - **源码依赖**：`git`、Node.js `22+`、npm（devDependencies 内置固定版本 Bun），macOS 另需 Xcode Command Line Tools（`xcode-select --install`）；Windows 无需额外编译器（使用系统自带 `csc.exe`），但需要 Node.js `22.15+`（任务看板用内置 `node:sqlite` 读 Antigravity 会话库、读 Codex 的 zstd 压缩会话）。
 - **Windows**：PowerShell 提示「禁止运行脚本」而无法执行 `npm` 时，改用 `npm.cmd ci` / `npm.cmd start`，或在「命令提示符」里执行。通过当前用户权限注册登录自启计划任务 `Agent Companion`（无需管理员权限），由无窗口 `agent-runner.exe` 托管后台服务；Emby Token 使用系统 DPAPI 加密存放在数据目录；桌面通知使用 WinRT Toast；`Antigravity` 浮层快捷键为 `Ctrl+Alt+J`（macOS 为 `⌥⌘J`）。
 - **Linux**：需 `systemd --user`；可选 `notify-send`（重开提醒）与 `secret-tool`（保存 Emby Token，缺失时退回 `0600` 文件）。安装写入 `~/.config/systemd/user/agent-companion-agent.service` 与 `~/.local/share/applications/chatgpt.desktop`（不会覆盖已有自定义文件）。请从应用菜单打开 ChatGPT，终端直接运行 `chatgpt` 不会带调试参数。
 - **FFmpeg**：红果短剧播放必需；Emby 仅在 HEVC、EC-3、MKV、超高码率或图形字幕烧录时需要（任务看板、额度、代理状态及 Emby HLS / 兼容 MP4 均不需要）。项目不打包 FFmpeg，自动从 `AGENT_COMPANION_FFMPEG`、`PATH` 与常见包管理器目录查找（`npm start` 在 macOS 有 Homebrew、Windows 有 WinGet 时会自动安装完整版 `Gyan.FFmpeg`；Windows 本地转码自动探测 `D3D11VA` + `NVENC`/`AMF`/`QSV`/`MediaFoundation` 硬件加速并带流级背压限速）。
   - 杜比视界（P5/P8 RPU → BT.709 SDR）与 HDR10/HLG 色调映射依赖 `libplacebo`：macOS 需 `brew install ffmpeg-full molten-vk`；Windows 需完整版 `winget install Gyan.FFmpeg`（不要装 `Essentials` 精简版）。
 - **数据目录**：`~/Library/Application Support/agent-companion/`（macOS） · `%APPDATA%\agent-companion\`（Windows） · `~/.config/agent-companion/`（Linux）。
-- **关闭 Antigravity 宿主**：设置 `AGENT_COMPANION_ANTIGRAVITY=0`。
+- **关闭 Antigravity / T3 Code 宿主**：设置 `AGENT_COMPANION_ANTIGRAVITY=0` / `AGENT_COMPANION_T3_CODE=0`。
 
 </details>
 
@@ -106,33 +107,36 @@ npm start
 
 ## 内置卡片
 
-5 张内置卡片与用户自行安装的插件使用同一套规范，可在卡片区设置（齿轮）里自由开关与拖拽排序。
+6 张内置卡片与用户自行安装的插件使用同一套规范，可在卡片区设置（齿轮）里自由开关与拖拽排序。
 
 | 卡片 | 用途 | 适用宿主 | 默认 |
 |---|---|---|---|
-| **任务看板** | 集中跟踪多会话状态、计划进度、多泳道 Trace 与 `⌥Tab` / `⌥J` 极速切换 | ChatGPT、Antigravity | 开启 |
-| **额度** | 剩余额度与重置倒计时：ChatGPT（`codex app-server`）与 Antigravity（Gemini + Claude / GPT）均采用紧凑单色进度条 | ChatGPT、Antigravity | 关闭 |
-| **代理状态** | 单行状态条实时显示启动代理与本机端口连通性，未走代理时支持一键以代理重启 | ChatGPT、Antigravity | 开启 |
-| **红果短剧** | 推荐瀑布流、搜索、片单折叠、选季选集、自动连播与倍速记忆（免登录无广告，需 FFmpeg） | ChatGPT、Antigravity | 开启 |
-| **Emby** | 自建 Emby 客户端：多服务器、媒体库、续播、选源、字幕与播放进度上报 | ChatGPT、Antigravity | 开启 |
+| **任务看板** | 集中跟踪多会话状态、计划进度、带 Token 与输出速度的多泳道 Trace，`⌥Tab` / `⌥J` 极速切换 | ChatGPT、Antigravity、T3 Code | 开启 |
+| **额度** | 剩余额度与重置倒计时：ChatGPT（`codex app-server`）、Antigravity（Gemini + Claude / GPT）与 T3 Code 里已授权的各 Provider，均采用紧凑单色进度条 | ChatGPT、Antigravity、T3 Code | 关闭 |
+| **代理状态** | 单行状态条实时显示启动代理与本机端口连通性，未走代理时支持一键以代理重启 | ChatGPT、Antigravity、T3 Code | 开启 |
+| **红果短剧** | 推荐瀑布流、搜索、片单折叠、选季选集、自动连播与倍速记忆（免登录无广告，需 FFmpeg） | ChatGPT、Antigravity、T3 Code | 开启 |
+| **Emby** | 自建 Emby 客户端：多服务器、媒体库、续播、选源、字幕与播放进度上报 | ChatGPT、Antigravity、T3 Code | 开启 |
+| **待办** | 纯手工维护的清单，视觉与任务看板同一套，三个宿主共用一份 | ChatGPT、Antigravity、T3 Code | 关闭 |
 
 ### 任务看板与实时 Trace
 
 同时跑多个 Agent 任务时，不再需要挨个点开会话查进度：
 
 - **待办优先排序** — 等你回答/授权、已中断或超过 15 分钟无响应的会话排最前，其次是未读新回复和进行中任务；侧栏同步标出任务色。
-- **多泳道执行 Trace** — 鼠标停在任务上弹出可缩放时间线，按「计划 / 模型 / 命令 / 文件 / 子代理 / 你」分道展示；同一泳道内的并发工具调用自动分行排布，文字不重叠。
+- **多泳道执行 Trace** — 鼠标停在任务上弹出可缩放时间线，按「计划 / 模型 / 命令 / 文件 / 子代理 / 你」分道展示，并给出每个回合的输出 token 与 token 速度（输出 ÷ 模型用时）；同一泳道内的并发工具调用自动分行排布，文字不重叠。
 - **快捷键直达（macOS）** — 按住 `⌥` 连按 `Tab` 呼出最近使用排序的会话切换器（卡片收起时也能用，支持数字键 `1–9`、`W` 移出、`Z` 撤销）；按 `⌥J` 直接跳到下一个需要你处理的会话。
 - **计划进度与自动加入** — 自动展示计划步骤进度条，并可选让桌面端新开的会话自动加入看板。
+- **Agent 控制面** — Agent 可以在终端里读写同一份看板：`agent-companion board list|get|add|rename|archive|… --json`（一次执行一次退出，读操作不写盘、不启动宿主，输出经白名单脱敏）、任意卡片动作 `agent-companion action <卡片> <动作>`，`agent-companion skills install` 把现成的 `task-board` Agent Skill 装进各宿主的 Skill 目录。
 
 ![任务看板与单会话实时 Trace](assets/readme/task-board-trace.png)
 
 <img src="assets/readme/task-board-switcher.png" alt="Option+Tab 会话切换器" width="460" />
 
-### 原生级双宿主体验
+### 原生级三宿主体验
 
 - **ChatGPT** — 顶栏入口图标自动对齐官方图标的颜色与线宽；卡片支持独立抽屉或排在原生 Summary 摘要下方。
 - **Antigravity** — 顶栏入口紧贴 Overview 开关左侧（新建会话等无 Overview 页面自动挂到右上角 `⋮` 旁，不遮挡底部发送按钮），以无框羽化毛玻璃浮层（`⌥⌘J`）叠在对话右侧，窄屏下依然清晰不遮字。
+- **T3 Code** — Companion 进入原生右侧面板槽位（会话详情的位置），同宽、复用原生毛玻璃表面，与会话详情互斥；顶栏开关照抄原生按钮的外观与按下状态。
 
 ### 边看边等（红果短剧 / Emby）
 
@@ -143,11 +147,12 @@ npm start
 ![在红果卡片里看剧时，任务需要你会自动暂停并弹窗提醒，点「去处理」直达会话](assets/readme/demo-hongguo.gif)
 
 <details>
-<summary><strong>更多细节：任务看板快捷键、长任务先列计划与 Antigravity 数据源</strong></summary>
+<summary><strong>更多细节：任务看板快捷键、长任务先列计划与 Antigravity / T3 Code 数据源</strong></summary>
 
 - **快捷键定制**：可在任务看板设置里关闭快捷键、把 `⌥` 换成 `⌃`（`⌃Tab` / `⌃J`，适配 AltTab 用户），或让切换器一并列出看板外最近打开过的会话。
 - **长任务先列计划**（仅 ChatGPT，默认关闭，开启前需明确确认）：在 `~/.codex/AGENTS.md`（或非空 `AGENTS.override.md`）追加带标记提示，并在 `~/.codex/config.toml` 写入带标记的 `[tools.update_plan] enabled = true`（已自行配置 `update_plan` 时不覆盖）。关闭开关或卸载时自动清理。
 - **Antigravity 会话**：只读解析 `~/.gemini/antigravity/` 的会话摘要库与步骤记录，看板单独保存在 `task-board-antigravity.json`；自动加入只收桌面端会话，不收 `agy` 命令行会话。
+- **T3 Code 会话**：只读 `~/.t3/userdata/statev2.sqlite`（绝不读 `secrets/`、绝不写库），看板单独保存在 `task-board-t3-code.v2.json`。Trace 的 Token 以 T3 Code 自己记录的回合用量为准；进行中回合与每次响应的速度从 Provider 本机日志增量读取（Codex rollout、按配置的 `CLAUDE_CONFIG_DIR` 找到的 Claude 项目日志）。T3 Code 里的 Antigravity 回合结束前显示「—」。
 
 </details>
 
@@ -182,7 +187,7 @@ agent-companion cards remove <id> [--purge]                              # 卸�
 
 ### 让 AI 为你写一张卡片
 
-装好 `agent-companion` 后，在任意目录打开 **ChatGPT** 或 **Antigravity**，把下面这段自包含提示词直接发给它（按需替换功能描述即可）：
+装好 `agent-companion` 后，在任意目录打开 **ChatGPT**、**Antigravity** 或 **T3 Code**，把下面这段自包含提示词直接发给它（按需替换功能描述即可）：
 
 ```text
 请用本机已安装的 agent-companion CLI 为我开发一张「番茄钟」卡片插件并热加载到界面里：
@@ -221,7 +226,7 @@ agent-companion cards link .                           # 软链进卡片目录�
 | `threads` | 读取宿主会话列表、给侧栏条目打色标并跳转打开会话 |
 | `overlay` | 在卡片外框之外弹出顶层浮层（Trace 与 `⌥Tab` 切换器使用） |
 | `attention` | 发送提醒，可在卡片有视频播放时自动暂停并支持一键「去处理」 |
-| `host` | 获取当前宿主标识（`codex` \| `antigravity`）及宿主数据接口（如 Antigravity 模型额度） |
+| `host` | 获取当前宿主标识（`codex` \| `antigravity` \| `t3-code`）及宿主数据接口（如 Antigravity / T3 Code 模型额度） |
 
 完整开发与发布规范见 **[cards/README.md](cards/README.md)** 与 **[AGENTS.md](AGENTS.md)**。
 
@@ -239,7 +244,7 @@ flowchart LR
     Agent <--> Services
   end
 
-  subgraph Host["宿主桌面端 (ChatGPT / Antigravity)"]
+  subgraph Host["宿主桌面端 (ChatGPT / Antigravity / T3 Code)"]
     CDP["本机回环 CDP<br/>127.0.0.1"]
     Page["卡片平台外壳<br/>Shadow DOM"]
     CDP <--> Page
@@ -251,7 +256,7 @@ flowchart LR
 
 - **安全自动重开（macOS / Windows）**：`companion-native`（macOS 经 `NSWorkspace`，Windows 经 Win32 PEB/窗口检测与 MSIX `AppExecutionAlias` 解析）仅对刚启动 30 秒内的单个普通实例（含后台启动与更新重启）请求温和退出（`NSRunningApplication.terminate()` / `WM_CLOSE`，绝不强杀），再以本机随机调试端口重开并注入（后台实例不激活重开）；已运行中的基线会话与已处理实例 key 会持久化到 `runtime.json`，不会被自动打断。
 - **分级宿主适配**：顶栏锚点与布局让位按稳定性分级降级，宿主页改版时也能保底可用；ChatGPT 升级后可运行 `npm run check:host` 只读自检。
-- **自动更新**：Homebrew 安装每 6 小时检查一次 GitHub Release，发现新正式版后后台升级并重启后台服务（不重启 ChatGPT / Antigravity，视频播放中会等播完再重启）。
+- **自动更新**：Homebrew 安装每 6 小时检查一次 GitHub Release，发现新正式版后后台升级并重启后台服务（不重启 ChatGPT / Antigravity / T3 Code，视频播放中会等播完再重启）。
 
 ---
 
@@ -272,7 +277,8 @@ flowchart LR
 
 - **Linux** 为预览版（登录后会话页的卡片布局尚未完整验证）；**Windows** `Alt+Tab` 由系统保留，任务看板键盘切换器仅在 macOS 启用。
 - **Antigravity** 为 macOS / Windows 预览版；任务看板按字段号解析本地 protobuf 摘要库，Antigravity 升级改动格式时可能需要跟进适配。
-- 安装前已在运行且未带调试参数的宿主，需要手动重开一次（Antigravity 可用 `agent-companion antigravity --restart`）。
+- **T3 Code** 为 macOS / Windows 预览版；任务看板只读 T3 Code 本机 SQLite 投影，T3 Code 改动表结构时可能需要跟进适配；远端环境的会话显示为不可用。
+- 安装前已在运行且未带调试参数的宿主，需要手动重开一次（Antigravity 可用 `agent-companion antigravity --restart`，T3 Code 可用 `agent-companion t3code --restart`）。
 - Emby 不支持 Emby Connect、Live TV、音频库、DRM 及自签名 HTTPS 证书。
 - 宿主 DOM 改版后可能出现局部样式降级，可运行 `npm run check:host` 检查。
 
@@ -288,6 +294,7 @@ npm test                                         # 使用 Node 内置测试运�
 npm run smoke                                    # Chromium 冒烟测试
 node scripts/smoke-codex-adapter.mjs             # ChatGPT 适配分级冒烟
 node scripts/smoke-antigravity-adapter.mjs       # Antigravity 适配分级冒烟
+node scripts/smoke-t3-code-adapter.mjs           # T3 Code 适配冒烟
 npm run check:host                               # ChatGPT 升级后只读适配自检
 npm run card:create -- my-card --title 我的卡片  # 生成内置卡片骨架
 node src/cli.mjs agent                           # 前台运行后台服务
@@ -326,4 +333,4 @@ npm run release -- X.Y.Z                         # 发版：改版本号、整�
 
 ---
 
-<sub><strong>免责声明：</strong>Agent Companion 是独立的非官方项目，与 OpenAI、ChatGPT、Codex、Google、Antigravity、字节跳动、红果短剧及 Emby 均无隶属、授权或背书关系；相关名称和商标归各自权利人所有。</sub>
+<sub><strong>免责声明：</strong>Agent Companion 是独立的非官方项目，与 OpenAI、ChatGPT、Codex、Google、Antigravity、T3 Code、字节跳动、红果短剧及 Emby 均无隶属、授权或背书关系；相关名称和商标归各自权利人所有。</sub>
