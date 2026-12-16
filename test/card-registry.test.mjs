@@ -192,8 +192,9 @@ test("requireEntries 要求 renderer.mjs，service.mjs 可选", async () => {
 test("仓库内置卡片可被发现且能力符合冻结枚举", async () => {
   const cardsDir = fileURLToPath(new URL("../cards/", import.meta.url));
   const discovered = await discoverCards({ cardsDir });
-  assert.deepEqual(discovered.cards.map((card) => card.manifest.id), ["proxy", "usage", "tasks", "hongguo", "emby"]);
-  assert.deepEqual(discovered.cards.map((card) => card.manifest.defaultOrder), [0, 2, 5, 20, 40]);
+  assert.deepEqual(discovered.cards.map((card) => card.manifest.id), ["proxy", "usage", "tasks", "todo", "hongguo", "emby"]);
+  assert.deepEqual(discovered.cards.map((card) => card.manifest.defaultOrder), [0, 2, 5, 10, 20, 40]);
+  assert.deepEqual(discovered.cards.find((card) => card.manifest.id === "todo").manifest.capabilities, ["rpc"]);
   assert.deepEqual(discovered.cards.find((card) => card.manifest.id === "proxy").manifest.capabilities, ["rpc"]);
   assert.deepEqual(discovered.cards.find((card) => card.manifest.id === "usage").manifest.capabilities, ["rpc", "host"]);
   const tasks = discovered.cards.find((card) => card.manifest.id === "tasks").manifest;

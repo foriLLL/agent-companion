@@ -55,7 +55,7 @@ Antigravity（预览，macOS / Windows）与 T3 Code 和 Codex 走同一条桌�
   `src/cards-command.mjs` 是 `agent-companion cards` 命令
 - `cards/` — 内置卡片，与用户安装的插件同一种包（规范见 `cards/README.md`）：emby、hongguo
   （`hongguo-sdk-client.mjs` 封装 openhongguo，wasm 运行时从卡片目录 / `Resources/openhongguo` / 仓库依赖动态 import）、
-  proxy、tasks、usage；`sdk/` 是卡片可引入的公共库（媒体管线等），随卡片一起打包
+  proxy、tasks、todo（纯手工待办，`todo-store.mjs` 文件锁 + 原子写）、usage；`sdk/` 是卡片可引入的公共库（媒体管线等），随卡片一起打包
 - `src/` — 共用核心逻辑。入口 `cli.mjs`；`injection.mjs` 组装注入产物（压缩的 Renderer Core + 当前宿主这一个 Adapter +
   首屏 immediate 卡片；first-visible 卡片与共享资源 media-hls 由页面经 `rpc.load` 按需拉取，bridge 只执行产物里登记过、哈希一致的代码；
   新文档脚本分代码段 / 配置段登记，配置变化只换配置段）；

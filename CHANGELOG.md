@@ -4,6 +4,7 @@
 
 ## Unreleased
 
+- 新增内置卡片「待办」（`todo`，缺省关闭）：纯手工维护的扁平清单，回车新增、勾选完成、点文字原地编辑、删除、拖拽排序（键盘 Alt+↑/↓），已完成排在下面并可一键清除。Codex / Antigravity / T3 Code 共用数据目录下的 `card-data/todo/todo.json`（文件锁 + 原子替换），卡片重新可见或窗口回到前台时重读，不轮询。
 - 修复新版 Codex 将会话映射迁入 SQLite 后，任务看板无法识别当前会话的问题。侧栏恢复任务色条，已读回复会清除「新回复」，已加入的会话不再提示重复加入。兼容旧版 JSON。
 - Paseo 插件拆到独立仓库 [foriLLL/paseo-agent-companion](https://github.com/foriLLL/paseo-agent-companion)（npm 包 `paseo-agent-companion`，按 Paseo 插件库规范：英文默认、中文翻译、图标与截图、`OVERVIEW.md`），本仓库不再包含 `paseo-plugin/`。公开版不带红果，红果仍只在 Codex 注入版里。
 - 共享核心改为 npm 包 `@agent-companion/core`（`packages/companion-core/`）：插件按精确版本依赖，不再在安装时用 Bun 构建、也不再内嵌 openhongguo 运行时；包里附带打进产物的第三方许可证（hls.js、undici）。CI 的 Paseo 插件 job 换成核对这个包的 `core-package` job。

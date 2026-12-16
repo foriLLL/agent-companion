@@ -31,6 +31,7 @@ export const ARTIFACT_BUDGET = Object.freeze({
   hongguo: 85 * KB,
   tasks: 110 * KB,
   usage: 30 * KB,
+  todo: 15 * KB,
   allDefaultCardsWithHls: 1200 * KB,
   hlsCopiesInCards: 0
 });
@@ -52,7 +53,7 @@ await catalog.load();
 if (catalog.problems.length) throw new Error(`内置卡片缺少打包好的 renderer.js：先运行 npm run generate:renderer（${catalog.problems.map((problem) => problem.id ?? problem.dir).join("，")}）`);
 
 const cardCode = {};
-for (const id of ["tasks", "usage", "emby", "hongguo", "proxy"]) {
+for (const id of ["tasks", "usage", "todo", "emby", "hongguo", "proxy"]) {
   cardCode[id] = await readFile(join(ROOT, "cards", id, "renderer.js"), "utf8").catch(() => "");
 }
 const hls = assets["media-hls"]?.source ?? "";
@@ -97,7 +98,7 @@ for (const host of HOSTS) {
   check(`全部默认卡加载并播放 HLS（${host}）`, perHost[host].allDefaultCardsWithHls, ARTIFACT_BUDGET.allDefaultCardsWithHls);
 }
 check("HLS 独立压缩资源", measured.hlsAsset, ARTIFACT_BUDGET.hlsAsset);
-for (const id of ["emby", "hongguo", "tasks", "usage"]) check(`${id} renderer`, measured.cards[id], ARTIFACT_BUDGET[id]);
+for (const id of ["emby", "hongguo", "tasks", "usage", "todo"]) check(`${id} renderer`, measured.cards[id], ARTIFACT_BUDGET[id]);
 check("卡片产物里的 hls.js 副本", measured.hlsCopiesInCards, ARTIFACT_BUDGET.hlsCopiesInCards);
 const failures = checks.filter((entry) => !entry.ok);
 

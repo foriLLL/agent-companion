@@ -466,7 +466,7 @@ test("legacy getter/setter 兼容，配置与 getter 不共享可变 settings", 
   const settings = { nested: { value: 1 } };
   const injector = new CdpInjector(9222, { host: "codex", cards: { emby: false }, cardOrder: ["emby"], artifact: BUILTIN_ARTIFACT });
   assert.equal(injector.cards.emby, false);
-  assert.deepEqual(injector.cardOrder, ["proxy", "usage", "tasks", "hongguo", "emby"]);
+  assert.deepEqual(injector.cardOrder, ["proxy", "usage", "tasks", "todo", "hongguo", "emby"]);
   injector.setConfig({ cards: { emby: { settings } } });
   settings.nested.value = 99;
   assert.equal(injector.cards.emby, false);

@@ -418,7 +418,7 @@ test("CLI t3code [--restart] 参数解析与 openT3Code 温和重启流程", asy
   assert.equal(winSpawns[0].options?.env?.ELECTRON_RUN_AS_NODE, undefined);
 });
 
-test("createCardRuntime({ host: t3-code 渲染端宿主 }) 按能力矩阵挂载 5 张内置卡", async () => {
+test("createCardRuntime({ host: t3-code 渲染端宿主 }) 按能力矩阵挂载 6 张内置卡", async () => {
   class FakeEl extends EventTarget {
     constructor(tag, doc) {
       super();
@@ -543,7 +543,7 @@ test("createCardRuntime({ host: t3-code 渲染端宿主 }) 按能力矩阵挂载
   runtime.setOpen(true);
   await turn();
 
-  assert.deepEqual([...mounted.keys()].sort(), ["emby", "hongguo", "proxy", "tasks", "usage"]);
+  assert.deepEqual([...mounted.keys()].sort(), ["emby", "hongguo", "proxy", "tasks", "todo", "usage"]);
   assert.equal(mounted.get("tasks").hasThreads, true);
   assert.equal(mounted.get("tasks").hasRpc, true);
   assert.equal(mounted.get("usage").hostId, "t3-code");

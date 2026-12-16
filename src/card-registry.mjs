@@ -2,7 +2,7 @@
 // 内置卡片的 manifest 快照：运行时从卡片目录发现卡片，这里只作缺省值（一次性命令、测试）。
 import { validateCatalog } from "./platform/registry/manifest.mjs";
 
-export const CARD_REGISTRY_HASH = "d25d3ee6eb613701a1009600456d7d2eaedefa1dfa2f40586acb8dec3bf5e06b";
+export const CARD_REGISTRY_HASH = "42b99a1cf20e11fc85a6e563347c1692a8a8b25bcf9e2e3ada1d92a5c1ed7699";
 
 export const CARD_MANIFESTS = validateCatalog([
   {
@@ -116,6 +116,34 @@ export const CARD_MANIFESTS = validateCatalog([
     "optionalServiceCapabilities": [
       "planHint"
     ]
+  },
+  {
+    "id": "todo",
+    "title": "待办",
+    "version": 1,
+    "defaultEnabled": false,
+    "defaultOrder": 10,
+    "layout": {
+      "height": "content",
+      "minHeight": 0,
+      "scroll": "outer",
+      "collapsible": true
+    },
+    "lifecycle": {
+      "hidden": "retain",
+      "start": "first-visible"
+    },
+    "state": {
+      "scope": "global",
+      "version": 1
+    },
+    "capabilities": [
+      "rpc"
+    ],
+    "apiVersion": 2,
+    "titles": {
+      "en": "To-do"
+    }
   },
   {
     "id": "hongguo",

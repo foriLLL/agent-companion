@@ -113,8 +113,8 @@ test("服务注册与看板：假宿主的卡片按能力过滤，任务卡片�
   const config = normalizeCompanionConfigV2({});
   const service = new AgentCompanionService({ host: HOST, modules: BUILTIN_SERVICES, configStore: { loadV2: async () => config }, logger, dataRoot });
   t.after(() => service.dispose());
-  // 没有 proxyLaunch / mediaIntercept / quota 的宿主上，代理、Emby、红果与额度卡不出现；任务看板只需要会话数据源。
-  assert.deepEqual(service.manifests.map((manifest) => manifest.id), ["tasks"]);
+  // 没有 proxyLaunch / mediaIntercept / quota 的宿主上，代理、Emby、红果与额度卡不出现；任务看板只需要会话数据源，待办不依赖宿主能力。
+  assert.deepEqual(service.manifests.map((manifest) => manifest.id), ["tasks", "todo"]);
   assert.equal(service.hostInfo.id, HOST);
   const context = { cardId: "tasks", generation: 1, targetId: "page", executionContextId: 1 };
   const added = await service.handleRpc("tasks.add", { threadId: ID }, context);
