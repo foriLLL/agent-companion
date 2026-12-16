@@ -1,13 +1,15 @@
 import { readFile } from "node:fs/promises";
 import { homedir } from "node:os";
-import { basename, dirname, isAbsolute, join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { contentDigest } from "../../core/board/contracts.mjs";
 import { isSafeSessionId } from "../../core/host-contract.mjs";
 import { querySqlite, querySqliteBatch } from "../../sqlite.mjs";
 import { createStatCache, fileIdentity, walIdentity, watchFiles } from "../shared/sessions/file-watch.mjs";
 import { STALLED_AFTER_MS, endsWithQuestion, firstLine } from "../shared/sessions/text.mjs";
+import { defaultT3CodeDataDir } from "./paths.mjs";
+import { T3TokenUsage, mapUsageRows } from "./token-usage.mjs";
 
-export { querySqlite };
+export { querySqlite, defaultT3CodeDataDir };
 
 // 只读 T3 Code 本机 SQLite（~/.t3/userdata/statev2.sqlite），实现统一 SessionSource 契约。
 // 绝不读取 ~/.t3/userdata/secrets/，绝不写入数据库。
@@ -28,10 +30,6 @@ const FAILED_STATUSES = new Set(["failed", "error"]);
 const WAITING_ITEM_TYPES = new Set(["approval_request", "user_input_request", "secret_request", "link_request", "question"]);
 const WAITING_ITEM_STATUSES = new Set(["waiting", "pending", "running", "in_progress"]);
 
-export function defaultT3CodeDataDir({ env = process.env, home = homedir() } = {}) {
-  const custom = env.AGENT_COMPANION_T3_DATA_DIR;
-  return custom && isAbsolute(custom) ? custom : join(home, ".t3", "userdata");
-}
 
 function safeJsonParse(raw) {
   if (typeof raw !== "string" || !raw) return null;
@@ -272,6 +270,22 @@ const SUBAGENTS_SELECT = `SELECT subagent_id, thread_id, run_id, parent_node_id,
     ${jxText("payload_json", "$.prompt", 160)} AS payload_prompt
   FROM orchestration_v2_projection_subagents`;
 
+// 每个 run 的 Provider 回合用量与 Provider 会话（Trace 的 Token / 速度用）：run → run_attempts → provider_turns
+// （turnTokenUsage 只取 output / reasoning 两个数）→ provider_threads（Provider 自己的会话 id）→ provider_sessions（工作目录）。
+const USAGE_SELECT = `SELECT a.run_id, a.thread_id,
+    COALESCE(pt.driver, pt.provider, a.provider) AS driver,
+    COALESCE(pt.provider_instance_id, a.provider_instance_id) AS instance_id,
+    ${jxText("pt.payload_json", "$.nativeThreadRef.nativeId", 160)} AS native_thread_id,
+    ${jxText("pt.payload_json", "$.nativeThreadRef.driver", 64)} AS native_driver,
+    ${jxText("ps.payload_json", "$.cwd", 1024)} AS cwd,
+    ${jx("t.payload_json", "$.turnTokenUsage.outputTokens")} AS usage_output,
+    ${jx("t.payload_json", "$.turnTokenUsage.reasoningTokens")} AS usage_reasoning,
+    ${jxText("t.payload_json", "$.turnTokenUsage.usageStatus", 32)} AS usage_status
+  FROM orchestration_v2_projection_run_attempts a
+  JOIN orchestration_v2_projection_provider_turns t ON t.run_attempt_id = a.attempt_id
+  LEFT JOIN orchestration_v2_projection_provider_threads pt ON pt.provider_thread_id = t.provider_thread_id
+  LEFT JOIN orchestration_v2_projection_provider_sessions ps ON ps.provider_session_id = pt.provider_session_id`;
+
 function mapRunRow(row) {
   return {
     runId: String(row.run_id ?? ""),
@@ -462,8 +476,11 @@ function buildStatusEntry(thread, runs, items) {
  * Trace 中与当前时间无关的部分（可按库版本缓存）：最近 6 个 run 切成回合，条目与子 Agent 归到对应的段。
  * 仍在进行的回合保留 end: null 与游标 cursor，由 finishTrace 按调用时刻判断 stalled 或补「思考中」段。
  */
-function buildTraceBase(thread, { runs: allRuns, items, subagents }) {
+function buildTraceBase(thread, { runs: allRuns, items, subagents, usage = [] }) {
   const selectedRuns = allRuns.slice(-MAX_TRACE_TURNS);
+  const usageByRun = mapUsageRows(usage);
+  // 与 turns 一一对应的 Token 来源（run 是否进行中、T3 记录的回合用量、Provider 会话），由 trace() 读日志后写入 tokens。
+  const tokenRuns = [];
   const subagentById = new Map();
   const subagentByChild = new Map();
   const subagentsByRun = new Map();
@@ -513,8 +530,10 @@ function buildTraceBase(thread, { runs: allRuns, items, subagents }) {
       asking: run.status === "waiting",
       segments: [],
       notes: [],
-      tokens: { input: 0, output: 0, reasoning: 0 }
+      tokens: { input: null, output: null, reasoning: null }
     };
+    const runUsage = usageByRun.get(run.runId);
+    tokenRuns.push({ running, usage: runUsage?.usage ?? null, source: runUsage?.source ?? null });
 
     const matchedSubagents = new Set();
     let cursor = turnStart;
@@ -528,13 +547,15 @@ function buildTraceBase(thread, { runs: allRuns, items, subagents }) {
 
       if (lane === "model") {
         const kind = item.type === "reasoning" ? "think" : "reply";
-        const start = item.startedAt ?? cursor;
-        const end = itemRunning ? null : (item.completedAt ?? item.updatedAt ?? start);
-        const safeStart = Math.max(turnStart, start);
+        const itemStart = Math.max(turnStart, item.startedAt ?? cursor);
+        const end = itemRunning ? null : (item.completedAt ?? item.updatedAt ?? itemStart);
+        // 模型段从上一个事件开始（与 Codex / Antigravity 同一口径）：T3 只记流式输出的那一段，
+        // 首字等待与不外显的思考也是模型用时，否则 token 速度 = 输出 ÷ 模型用时会被严重高估。
+        const safeStart = Math.min(itemStart, Math.max(turnStart, cursor));
         const safeEnd = end === null ? null : Math.max(safeStart, end);
         turn.segments.push({ kind, lane: "model", start: safeStart, end: safeEnd, label });
         if (item.type === "assistant_message" && label && item.payload?.phase !== "final_answer") {
-          turn.notes = [...turn.notes, { at: safeStart, text: label }].slice(-MAX_TURN_NOTES);
+          turn.notes = [...turn.notes, { at: itemStart, text: label }].slice(-MAX_TURN_NOTES);
         }
         if (item.type === "assistant_message" && endsWithQuestion(item.payload?.text ?? "")) {
           turn.asking = true;
@@ -606,7 +627,7 @@ function buildTraceBase(thread, { runs: allRuns, items, subagents }) {
     }
     turns.push(turn);
   }
-  return { model, turns };
+  return { model, turns, tokenRuns };
 }
 
 /** 按调用时刻收尾（不改动缓存，调用方传入副本）：长时间没有进展的进行中回合转 stalled，否则补「思考中」段。 */
@@ -645,18 +666,18 @@ const PLAN_ROW_KEYS = ["plan_id", "run_id", "kind", "status", "steps_json", "run
 
 // 视图读到的同一份投影（一批 SQL、同一快照）：runs 全部、turn_items 只取最近 runCount 个 run（以及不属于任何 run 的条目）、
 // 每个线程的最新计划；Trace 范围另加子 Agent。指纹对同一份规范化结果做摘要，视图看到的内容变了指纹一定变。
-function projectionStatements(ids, { runCount, subagents }) {
+function projectionStatements(ids, { runCount, subagents, usage }) {
   const inList = ids.map(sqlQuote).join(",");
+  const recentRuns = `SELECT run_id FROM (
+         SELECT run_id, ROW_NUMBER() OVER (PARTITION BY thread_id ORDER BY ordinal DESC, requested_at DESC) AS rn
+         FROM orchestration_v2_projection_runs WHERE thread_id IN (${inList})
+       ) WHERE rn <= ${runCount}`;
   const statements = [
     `${RUNS_SELECT}
      WHERE thread_id IN (${inList})
      ORDER BY thread_id ASC, ordinal ASC, requested_at ASC`,
     `${TURN_ITEMS_SELECT}
-     WHERE thread_id IN (${inList}) AND (run_id IS NULL OR run_id IN (
-       SELECT run_id FROM (
-         SELECT run_id, ROW_NUMBER() OVER (PARTITION BY thread_id ORDER BY ordinal DESC, requested_at DESC) AS rn
-         FROM orchestration_v2_projection_runs WHERE thread_id IN (${inList})
-       ) WHERE rn <= ${runCount}))
+     WHERE thread_id IN (${inList}) AND (run_id IS NULL OR run_id IN (${recentRuns}))
      ORDER BY thread_id ASC, ordinal ASC, updated_at ASC`,
     `SELECT thread_id, plan_id, run_id, kind, status, steps_json, run_ordinal, run_status, latest_run_ordinal
      FROM (
@@ -679,13 +700,22 @@ function projectionStatements(ids, { runCount, subagents }) {
      WHERE thread_id IN (${inList})
      ORDER BY thread_id ASC, started_at ASC, subagent_id ASC`);
   }
+  if (usage) {
+    statements.push(`${USAGE_SELECT}
+     WHERE a.thread_id IN (${inList}) AND a.run_id IN (${recentRuns})
+     ORDER BY a.thread_id ASC, a.run_id ASC, a.attempt_ordinal ASC, t.ordinal ASC`);
+  }
   return statements;
 }
 
 const SCOPES = Object.freeze({
-  board: { runCount: 1, subagents: false },
-  trace: { runCount: MAX_TRACE_TURNS, subagents: true }
+  board: { runCount: 1, subagents: false, usage: false },
+  trace: { runCount: MAX_TRACE_TURNS, subagents: true, usage: true }
 });
+// 用量语句的序号（trace 范围）；它依赖的表在较早的 T3 版本里没有，缺表时一段时间内不再带上（见 this.usageSchemaRetryAt）。
+const USAGE_STATEMENT = 4;
+const USAGE_SCHEMA_RETRY_MS = 5 * 60_000;
+const USAGE_ROW_KEYS = ["run_id", "driver", "instance_id", "native_thread_id", "native_driver", "cwd", "usage_output", "usage_reasoning", "usage_status"];
 
 export class T3CodeSessions {
   constructor({
@@ -699,7 +729,8 @@ export class T3CodeSessions {
     localEnvironmentIds = [],
     statCache = createStatCache({ ttlMs: 0, now }),
     watchImpl,
-    watchTiers
+    watchTiers,
+    tokenUsage
   } = {}) {
     // 只给了库路径时，本机环境 id 等旁路文件也在库所在目录（不回落到真实用户目录）。
     this.dataDir = dataDir ?? (dbPath ? dirname(dbPath) : defaultT3CodeDataDir({ env, home }));
@@ -729,6 +760,12 @@ export class T3CodeSessions {
     this.loadGeneration = 0;
     this.cacheGeneration = 0;
     this.batches = { board: null, trace: null };
+    // Trace 的 Token / 速度：T3 投影里的回合用量 + Provider 原生日志的增量读取（见 token-usage.mjs）。
+    this.tokens = tokenUsage ?? new T3TokenUsage({ home, env, dataDir: this.dataDir, now });
+    // 会话引用 → 进行中回合正在读的 Provider 日志路径：Trace 戳带上它们的文件身份，日志追加时悬停中的 Trace 跟着刷新。
+    this.traceLogs = new Map();
+    // 用量语句依赖的表缺失（较早的 T3 版本）时，到这个时刻之前不再带上它，免得每次都整批失败、逐条重查。
+    this.usageSchemaRetryAt = -Infinity;
   }
 
   isValidId(id) {
@@ -971,12 +1008,13 @@ export class T3CodeSessions {
         batch.started = true;
         if (this.batches[scope] === batch) this.batches[scope] = null;
         const ids = [...batch.ids];
-        const options = SCOPES[scope];
+        const options = { ...SCOPES[scope], usage: SCOPES[scope].usage && this.now() >= this.usageSchemaRetryAt };
         const schemaErrors = new Map();
-        const [runRows, itemRows, planRows, subagentRows = []] = await this.batch(projectionStatements(ids, options), stamp, schemaErrors);
+        const [runRows, itemRows, planRows, subagentRows = [], usageRows = []] = await this.batch(projectionStatements(ids, options), stamp, schemaErrors);
+        if (options.usage && schemaErrors.has(USAGE_STATEMENT)) this.usageSchemaRetryAt = this.now() + USAGE_SCHEMA_RETRY_MS;
         // 计划表结构不兼容：这批线程的计划都是「读不出来」，不是「没有计划」。
         const planError = schemaErrors.has(PLAN_STATEMENT) ? planSchemaFailure(schemaErrors.get(PLAN_STATEMENT)) : null;
-        const byThread = new Map(ids.map((threadId) => [threadId, { runs: [], items: [], planRow: null, subagents: [], ...(planError ? { planError } : {}) }]));
+        const byThread = new Map(ids.map((threadId) => [threadId, { runs: [], items: [], planRow: null, subagents: [], usage: [], ...(planError ? { planError } : {}) }]));
         for (const row of runRows) byThread.get(String(row.thread_id ?? ""))?.runs.push(mapRunRow(row));
         for (const row of itemRows) byThread.get(String(row.thread_id ?? ""))?.items.push(mapTurnItemRow(row));
         for (const row of planRows) {
@@ -984,6 +1022,7 @@ export class T3CodeSessions {
           if (entry) entry.planRow = Object.fromEntries(PLAN_ROW_KEYS.map((key) => [key, row[key] ?? null]));
         }
         for (const row of subagentRows) byThread.get(String(row.thread_id ?? ""))?.subagents.push(mapSubagentRow(row));
+        for (const row of usageRows) byThread.get(String(row.thread_id ?? ""))?.usage.push(Object.fromEntries(USAGE_ROW_KEYS.map((key) => [key, row[key] ?? null])));
         if (this.rows.stamp === stamp) for (const [threadId, entry] of byThread) this.rows[scope].set(threadId, entry);
         return byThread;
       });
@@ -1060,12 +1099,26 @@ export class T3CodeSessions {
       this.traceCache.set(id, base);
       while (this.traceCache.size > MAX_TRACE_CACHE) this.traceCache.delete(this.traceCache.keys().next().value);
     }
-    return finishTrace(structuredClone(base.value), thread, this.now());
+    // Token 来自 T3 投影与 Provider 日志（日志按文件身份增量读取，没变时零读取），写在副本上，不改动按库版本缓存的部分。
+    const { tokenRuns, ...trace } = structuredClone(base.value);
+    this.#watchLogs(rawId, await this.tokens.apply(trace.turns, tokenRuns));
+    return finishTrace(trace, thread, this.now());
   }
 
+  #watchLogs(key, paths) {
+    this.traceLogs.delete(key);
+    if (paths.length) this.traceLogs.set(key, paths);
+    while (this.traceLogs.size > MAX_TRACE_CACHE) this.traceLogs.delete(this.traceLogs.keys().next().value);
+  }
+
+  /** Trace 戳：库内容指纹，加上进行中回合所读 Provider 日志的文件身份（一次 stat，不读内容）。 */
   async stamp(id) {
     if (!this.isValidId(id)) return "-";
-    return this.fingerprint([id], { scope: "trace" });
+    const fingerprint = await this.fingerprint([id], { scope: "trace" });
+    const paths = this.traceLogs.get(id);
+    if (!paths) return fingerprint;
+    const identities = await Promise.all(paths.map((path) => this.statCache.stat(path).then(fileIdentity, () => "?")));
+    return `${fingerprint}#${identities.join(",")}`;
   }
 
   /**
@@ -1104,7 +1157,7 @@ export class T3CodeSessions {
       const rows = await this.#projection(index.stamp, scope, id);
       return [id, {
         thread, project, runs: rows.runs, items: rows.items, plan: rows.planRow,
-        ...(scope === "trace" ? { subagents: rows.subagents } : {})
+        ...(scope === "trace" ? { subagents: rows.subagents, usage: rows.usage } : {})
       }];
     }));
     const value = contentDigest({

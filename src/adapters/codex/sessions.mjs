@@ -1,21 +1,21 @@
 import { open, readdir, readFile, stat } from "node:fs/promises";
-import { homedir } from "node:os";
-import { isAbsolute, join } from "node:path";
+import { join } from "node:path";
 import { promisify } from "node:util";
 import zlib from "node:zlib";
 import { querySqlite } from "../../sqlite.mjs";
 import { applyPlanEvents, createPlanState, currentPlan, parsePlanEvents, planFromMessage } from "../../codex-plan.mjs";
 import { createStatCache, fileIdentity, walIdentity, watchFiles } from "../shared/sessions/file-watch.mjs";
+import { dayDir, defaultCodexHome, findRolloutIn as findIn, isRolloutName, isZstdPath, parseCodexTokenCount, threadCreatedAt, walkRollouts as walk } from "../shared/providers/codex-rollouts.mjs";
 import { STALLED_AFTER_MS, endsWithQuestion, firstLine } from "../shared/sessions/text.mjs";
 
 // 测试与 Codex 专用代码从这里取这几个共享辅助（实现都在 shared/sessions/text.mjs）。
 export { STALLED_AFTER_MS, endsWithQuestion, firstLine };
+// 会话记录定位辅助在 shared/providers/codex-rollouts.mjs（T3 Code 的 Codex Driver 共用），这里照旧导出。
+export { defaultCodexHome, threadCreatedAt };
 
 const zstdDecompressAsync = typeof zlib.zstdDecompress === "function" ? promisify(zlib.zstdDecompress) : null;
 const ZSTD_FILE_LIMIT = 16 * 1024 * 1024;
 const ZSTD_OUTPUT_LIMIT = 32 * 1024 * 1024;
-const isZstdPath = (filePath) => typeof filePath === "string" && filePath.endsWith(".jsonl.zst");
-const isRolloutName = (name) => name.startsWith("rollout-") && (name.endsWith(".jsonl") || name.endsWith(".jsonl.zst"));
 
 // 只读 Codex 本机会话数据：session_index.jsonl 里的会话名，以及 rollout 尾部的回合事件。
 // 为了在看板上显示「正在做什么」，会返回一行截短的进度：工具与命令首行、修改的文件名、
@@ -40,24 +40,6 @@ const MAX_TURN_NOTES = 20;
 const META_LINE_LIMIT = 4 * 1024 * 1024;
 const DAY_MS = 86_400_000;
 
-export function defaultCodexHome({ env = process.env, home = homedir() } = {}) {
-  return env.CODEX_HOME && isAbsolute(env.CODEX_HOME) ? env.CODEX_HOME : join(home, ".codex");
-}
-
-// UUIDv7 前 48 位是毫秒时间戳，对应 sessions/YYYY/MM/DD 的本地日期目录。
-export function threadCreatedAt(id) {
-  const hex = String(id).replaceAll("-", "").slice(0, 12);
-  if (!/^[0-9a-f]{12}$/i.test(hex)) return null;
-  const ms = Number.parseInt(hex, 16);
-  return Number.isFinite(ms) && ms > 0 ? ms : null;
-}
-
-const pad = (value) => String(value).padStart(2, "0");
-const dayDir = (root, ms) => {
-  const date = new Date(ms);
-  return join(root, String(date.getFullYear()), pad(date.getMonth() + 1), pad(date.getDate()));
-};
-
 /**
  * 新会话自动加入看板用：session_meta 是否是用户在 Codex 桌面端自己新开的会话。
  * - thread_source 缺省或为 user（自动化、子代理等其它来源不算）；
@@ -72,38 +54,6 @@ export function isDesktopUserSession(payload) {
   if (payload.attached_thread === true) return false;
   return !/tui|exec|cli|vscode/i.test(String(payload.originator ?? ""));
 }
-
-async function findIn(directory, id) {
-  try {
-    const names = await readdir(directory);
-    const plain = `-${id}.jsonl`;
-    const compressed = `-${id}.jsonl.zst`;
-    const name = names.find((entry) => entry.startsWith("rollout-") && entry.endsWith(plain))
-      ?? names.find((entry) => entry.startsWith("rollout-") && entry.endsWith(compressed));
-    return name ? join(directory, name) : null;
-  } catch { return null; }
-}
-
-async function walk(directory, id, depth) {
-  let entries;
-  try { entries = await readdir(directory, { withFileTypes: true }); } catch { return null; }
-  const plain = `-${id}.jsonl`;
-  const compressed = `-${id}.jsonl.zst`;
-  let compressedMatch = null;
-  for (const entry of entries) {
-    if (!entry.isFile() || !entry.name.startsWith("rollout-")) continue;
-    if (entry.name.endsWith(plain)) return join(directory, entry.name);
-    if (!compressedMatch && entry.name.endsWith(compressed)) compressedMatch = join(directory, entry.name);
-  }
-  if (compressedMatch) return compressedMatch;
-  if (depth === 0) return null;
-  for (const entry of entries.filter((item) => item.isDirectory()).sort((a, b) => b.name.localeCompare(a.name))) {
-    const found = await walk(join(directory, entry.name), id, depth - 1);
-    if (found) return found;
-  }
-  return null;
-}
-
 
 // request_user_input 参数里的第一个问题标题。
 function questionTitle(args) {
@@ -327,6 +277,7 @@ export function parseTrace(text) {
   let turn = null;
   let cursor = 0;
   let group = [];
+  let lastTotal = null;
   const pending = new Map();
   const push = (segment) => { turn.segments.push(segment); return segment; };
   const modelSegment = (kind, at, label) => {
@@ -370,18 +321,20 @@ export function parseTrace(text) {
       continue;
     }
     if (event === "token_count") {
-      let usage;
-      try { usage = JSON.parse(line).payload?.info; } catch { continue; }
-      contextWindow = usage?.model_context_window ?? contextWindow;
-      const last = usage?.last_token_usage;
-      if (!last) continue;
-      turn.tokens.input = last.input_tokens ?? turn.tokens.input;
-      turn.tokens.output += last.output_tokens ?? 0;
-      turn.tokens.reasoning += last.reasoning_output_tokens ?? 0;
+      const usage = parseCodexTokenCount(line);
+      if (!usage) continue;
+      contextWindow = usage.contextWindow ?? contextWindow;
+      const last = usage.last;
+      // 同一次响应可能重复写入 token_count（累计值不变）：只计一次。
+      if (!last || (usage.total !== null && usage.total === lastTotal)) continue;
+      lastTotal = usage.total;
+      turn.tokens.input = last.input ?? turn.tokens.input;
+      turn.tokens.output += last.output;
+      turn.tokens.reasoning += last.reasoning;
       const tail = group.at(-1);
       if (tail) {
         const busy = group.reduce((sum, segment) => sum + (segment.end - segment.start), 0);
-        tail.tokens = { output: last.output_tokens ?? 0, reasoning: last.reasoning_output_tokens ?? 0, perSecond: busy > 0 ? Math.round(((last.output_tokens ?? 0) * 1000) / busy) : null };
+        tail.tokens = { output: last.output, reasoning: last.reasoning, perSecond: busy > 0 ? Math.round((last.output * 1000) / busy) : null };
       }
       group = [];
       // 工具在整次响应结束后才执行。

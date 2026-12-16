@@ -1,7 +1,7 @@
 import { readFile } from "node:fs/promises";
 import { homedir } from "node:os";
-import { join } from "node:path";
-import { defaultT3CodeDataDir } from "./sessions.mjs";
+import { isAbsolute, join, resolve } from "node:path";
+import { defaultT3CodeDataDir } from "./paths.mjs";
 
 // T3 Code 写入的额度授权：只认这两个明确值，其余（缺省、拼写不认识、类型不对）一律是 unknown，按未授权处理。
 const USAGE_ACCESS = new Set(["allowed", "denied"]);
@@ -67,4 +67,35 @@ export async function readT3ProviderSettings({ dataDir, home = homedir(), env = 
 export async function readT3EnabledProviders(options = {}) {
   const { providers } = await readT3ProviderSettings(options);
   return providers.filter((provider) => provider.enabled).map(({ enabled, ...provider }) => provider);
+}
+
+/** Driver 属于哪一家：codex / claude / antigravity；其它为 null（Skill 安装与 Token 日志定位共用）。 */
+export function driverFamily(driver) {
+  const value = String(driver ?? "");
+  if (/^(codex|openai|chatgpt)(?:$|[-_:])/i.test(value)) return "codex";
+  if (/^claude/i.test(value)) return "claude";
+  if (/^antigravity/i.test(value)) return "antigravity";
+  return null;
+}
+
+function expandHome(path, home) {
+  return path === "~" ? home : path.startsWith("~/") ? join(home, path.slice(2)) : path;
+}
+
+/**
+ * Provider 实例自己配置的 Home 的绝对路径：未配置为 null（由调用方用该 Driver 的默认 Home），
+ * 配置了但无效（空值、非字符串、展开后不是绝对路径）为 undefined——调用方应跳过，绝不悄悄退回默认目录。
+ */
+export function configuredProviderHome(provider, { home = homedir() } = {}) {
+  if (!provider || provider.home?.kind === "default" || (provider.home === undefined && provider.homePath === undefined)) return null;
+  if (provider.home?.kind === "invalid" || typeof provider.homePath !== "string" || !provider.homePath.trim()) return undefined;
+  const path = resolve(expandHome(provider.homePath.trim(), home));
+  return isAbsolute(path) ? path : undefined;
+}
+
+/** Claude Driver 实例的配置目录（与 T3 的 ClaudeSkills 发现逻辑一致）：homePath → CLAUDE_CONFIG_DIR → ~/.claude；无效配置为 null。 */
+export function claudeProviderHome(provider, { home = homedir(), env = process.env } = {}) {
+  const configured = configuredProviderHome(provider, { home });
+  if (configured === undefined) return null;
+  return configured ?? (env.CLAUDE_CONFIG_DIR && isAbsolute(env.CLAUDE_CONFIG_DIR) ? env.CLAUDE_CONFIG_DIR : join(home, ".claude"));
 }

@@ -31,7 +31,11 @@ Antigravity（预览，macOS / Windows）与 T3 Code 和 Codex 走同一条桌�
   具体宿主之间不得互相 import，共用代码放 `shared/`，如 `shared/sessions/` 的会话文本辅助，`test/core-import-boundaries.test.mjs` 检查），
   `shared/desktop/` 是三个桌面宿主共用的进程层：`snapshot.mjs` 统一 `DesktopSnapshot`、`controller.mjs` 自动重开状态机、
   `host-supervisor.mjs` 监管器、`host-driver.mjs` 按适配器字段（`desktop.*`）组装的 HostDriver、`native-bridge.mjs` 原生助手、
-  `debug-args.mjs` Chromium 调试参数解析
+  `debug-args.mjs` Chromium 调试参数解析；`shared/providers/` 是与宿主无关的 Provider 工具（`codex-usage.mjs` 额度、
+  `codex-rollouts.mjs` rollout 定位与 token_count 解析、`claude-logs.mjs` Claude 项目日志定位与用量解析），
+  `shared/sessions/jsonl-tail.mjs` 是只追加 JSONL 的增量归约缓存（按 path + 文件身份 + offset 只读新增字节，首次只读尾部窗口，
+  条目 / 单行 / 追加量都有上限）；T3 Code 的 Trace Token / 速度在 `t3-code/token-usage.mjs`：已结束回合以 T3 投影里的
+  `provider_turns.turnTokenUsage` 为准，进行中回合与每次响应的速度读 Codex / Claude 原生日志，Antigravity 私有库不读（降级为 null）
 - `src/commands/` — 命令行：`app.mjs` 应用命令（agent、cards、launch …）、`board.mjs` 看板控制面、`action.mjs` 卡片动作、
   `skills.mjs` Skill 管理；`src/adapters/board-hosts.mjs` 是控制面用的轻量宿主注册表（描述符 + 会话数据源 + Skill 目录解析）
 - `skills/` — 随包分发的独立 Agent Skill（`task-board/SKILL.md` 只教 Agent 调用 `agent-companion board … --json`，

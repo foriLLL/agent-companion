@@ -1,14 +1,7 @@
 import { homedir } from "node:os";
-import { isAbsolute, join, resolve } from "node:path";
+import { join } from "node:path";
 import { sharedAgentsSkillsDir } from "../shared/skills.mjs";
-import { readT3EnabledProviders } from "./settings.mjs";
-
-const isCodexDriver = (driver) => /^(codex|openai|chatgpt)(?:$|[-_:])/i.test(driver);
-const isClaudeDriver = (driver) => /^claude/i.test(driver);
-
-function expandHome(path, home) {
-  return path === "~" ? home : path.startsWith("~/") ? join(home, path.slice(2)) : path;
-}
+import { claudeProviderHome, driverFamily, readT3EnabledProviders } from "./settings.mjs";
 
 /**
  * T3 Code 本身不读 Skill，按实际启用的 Provider Driver 解析：
@@ -23,17 +16,17 @@ export async function resolveT3CodeSkillTargets({ home = homedir(), env = proces
   const targets = [];
   const skipped = [];
   for (const provider of providers) {
-    if (isCodexDriver(provider.driver)) {
+    const family = driverFamily(provider.driver);
+    if (family === "codex") {
       targets.push({ root: sharedAgentsSkillsDir({ home }), label: `T3 Code · ${provider.displayName ?? provider.id}（Codex Driver，~/.agents/skills）` });
-    } else if (isClaudeDriver(provider.driver)) {
+    } else if (family === "claude") {
       // 显式配置了但无效的 Home（空值、非字符串）：不知道是哪个配置目录，跳过而不是退回默认目录。
-      if (provider.home?.kind === "invalid") {
+      const claudeHome = claudeProviderHome(provider, { home, env });
+      if (!claudeHome) {
         skipped.push({ provider: provider.id, driver: provider.driver, reason: "这个 Provider 配置的 Home 无效，未安装" });
         continue;
       }
-      const configured = typeof provider.homePath === "string" && provider.homePath.trim() ? resolve(expandHome(provider.homePath.trim(), home)) : null;
-      const fromEnv = env.CLAUDE_CONFIG_DIR && isAbsolute(env.CLAUDE_CONFIG_DIR) ? env.CLAUDE_CONFIG_DIR : null;
-      targets.push({ root: join(configured ?? fromEnv ?? join(home, ".claude"), "skills"), label: `T3 Code · ${provider.displayName ?? provider.id}（Claude Driver）` });
+      targets.push({ root: join(claudeHome, "skills"), label: `T3 Code · ${provider.displayName ?? provider.id}（Claude Driver）` });
     } else {
       skipped.push({ provider: provider.id, driver: provider.driver, reason: "这个 Provider 的 Skill 发现机制未经验证，未安装" });
     }
