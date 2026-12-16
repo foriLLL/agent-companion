@@ -1,12 +1,17 @@
-import { QUOTA_CACHE_MS, QUOTA_MIN_REFRESH_MS, quotaProvider } from "../../core/quota.mjs";
+import { QUOTA_CACHE_MS, QUOTA_MIN_REFRESH_MS, quotaProvider, unavailableQuota } from "../../core/quota.mjs";
 import { antigravityDescriptor } from "./descriptor.mjs";
 
 /**
  * Antigravity 页面里可读的宿主数据，给声明了 host 能力的卡片用（ctx.host）。
  *
- * 额度：调用 Hub 自己的 agentService.retrieveUserQuotaSummary——Hub 的「模型额度」面板用的就是它，
- * 鉴权由 Hub 自己的客户端处理，这里不读、不传任何 token。客户端对象从 React 根节点往下找
- * （带 retrieveUserQuotaSummary 方法的 props），找到后缓存；页面重载或调用失败时重找一次。
+ * 额度来源按能力探测、依次回退（只认对象形状，不认压缩后的变量名，也不认版本号）：
+ * 1. Hub 自己的客户端：带 retrieveUserQuotaSummary 方法的对象——Hub 的「模型额度」面板用的就是它，
+ *    鉴权由 Hub 自己的客户端处理，这里不读、不传任何 token。旧版直接作为组件 props（如 agentService）；
+ *    2.41 起只在服务 Context 的值里（value.core.cloudCodeService）。
+ * 2. Hub 的额度缓存：react-redux Provider 的 store 里 RTK Query 的 modelQuotaApi（getModelQuota 的结果）。
+ *    只读、不发请求，Hub 自己刷新时跟着变；找不到客户端或客户端调用失败时用。
+ * 3. 都没有：返回 unavailable 快照（卡片显示降级提示），不抛错。
+ * 来源从 React 根节点往下一次扫描找到后缓存；页面重载或调用失败时重找一次。
  * 输出在此处归一化为统一 QuotaSnapshot，让额度卡片不写任何宿主分支。
  */
 
@@ -91,12 +96,68 @@ export function normalizeAntigravityQuota(result, { locale = "zh-CN", fetchedAt 
   return { fetchedAt, providers };
 }
 
-// 找 Hub 客户端的 Fiber 扫描：每次最多走这么多个节点，找不到时这段时间内不再重扫（页面改版时不反复全树遍历）。
+// Fiber 扫描：每次最多走这么多个节点，找不到时这段时间内不再重扫（页面改版时不反复全树遍历）。
 const MAX_FIBERS = 8_000;
 const MISS_RETRY_MS = 60_000;
+const QUOTA_METHOD = "retrieveUserQuotaSummary";
+const QUOTA_REDUCER = "modelQuotaApi";
+
+const isObject = (value) => value !== null && typeof value === "object";
+
+// 来源 1：值本身，或服务容器里常见的几处位置（旧版 agentService props；2.41 起 Context 值的 core.cloudCodeService）。
+export function findQuotaClient(value) {
+  if (!isObject(value)) return null;
+  const core = isObject(value.core) ? value.core : null;
+  for (const candidate of [value, value.agentService, value.cloudCodeService, core?.cloudCodeService, core?.agentService]) {
+    if (isObject(candidate) && typeof candidate[QUOTA_METHOD] === "function") return candidate;
+  }
+  return null;
+}
+
+// 来源 2：Redux store（直接是 store，或 react-redux Context 值里的 store），且 state 里挂着额度切片。
+export function findQuotaStore(value) {
+  for (const candidate of [value, isObject(value) ? value.store : null]) {
+    if (!isObject(candidate) || typeof candidate.getState !== "function" || typeof candidate.subscribe !== "function") continue;
+    try { if (isObject(candidate.getState()?.[QUOTA_REDUCER])) return candidate; }
+    catch { /* 不是我们要的 store */ }
+  }
+  return null;
+}
+
+/**
+ * 从额度切片里取 Hub 最近一次读到的额度：只认带 groups 数组的查询结果（不认 endpoint 名），
+ * 优先不分范围的那一份（键 "all"），其次任意不带 scope 的，再其次任意一份。读不到时为 null。
+ */
+export function readQuotaStore(store) {
+  let slice;
+  try { slice = store.getState()?.[QUOTA_REDUCER]; } catch { return null; }
+  const queries = isObject(slice?.queries) ? slice.queries : {};
+  const entries = Object.entries(queries)
+    .filter(([, query]) => isObject(query) && isObject(query.data) && Array.isArray(query.data.groups) && query.data.isInitialized !== false);
+  const rank = ([key]) => (key === "all" ? 0 : key.includes("scope:") ? 2 : 1);
+  const [, best] = entries.sort((a, b) => rank(a) - rank(b))[0] ?? [];
+  if (!best) return null;
+  const at = Number(best.fulfilledTimeStamp);
+  return { raw: best.data, at: Number.isFinite(at) && at > 0 ? at : null };
+}
+
+function quotaMissing(reason) {
+  return Object.assign(new Error(reason === "notLoaded" ? "Antigravity 还没加载模型额度" : "找不到 Antigravity 的额度接口（可能是 Antigravity 改版了）"), { code: "HOST_API_MISSING", reason });
+}
+
+function missingMessage(reason, locale) {
+  const en = locale === "en";
+  if (reason === "notLoaded") {
+    return en ? "Antigravity hasn't loaded model quota yet. Open its model quota panel once, then refresh."
+      : "Antigravity 还没加载模型额度，在 Antigravity 里打开一次模型额度面板后再刷新";
+  }
+  return en ? "No readable quota source in this Antigravity version (it may have changed)."
+    : "这个版本的 Antigravity 里没找到可读的额度来源（可能是 Antigravity 改版了）";
+}
 
 export function createAntigravityHostApi({ document, now = Date.now } = {}) {
-  let service = null;
+  let client = null;
+  let store = null;
   let missedAt = -Infinity;
   // 额度读取节奏与后台一致：缓存 5 分钟，手动刷新至少间隔 60 秒，同一时刻只有一次读取。
   let raw = null;
@@ -105,8 +166,11 @@ export function createAntigravityHostApi({ document, now = Date.now } = {}) {
   let failure = null;
   let inflight = null;
 
-  function findService() {
-    if (now() - missedAt < MISS_RETRY_MS) return null;
+  // 一次扫描同时找两种来源：找到客户端就停（缓存只在没有客户端时才用）。
+  function locate() {
+    if (now() - missedAt < MISS_RETRY_MS) return;
+    client = null;
+    store = null;
     const roots = [document.getElementById("root"), document.body?.firstElementChild].filter(Boolean);
     let steps = 0;
     for (const element of roots) {
@@ -119,32 +183,47 @@ export function createAntigravityHostApi({ document, now = Date.now } = {}) {
         steps += 1;
         if (!fiber || seen.has(fiber)) continue;
         seen.add(fiber);
-        const props = fiber.memoizedProps;
-        if (props && typeof props === "object") {
-          for (const value of [props.agentService, props.value, ...Object.values(props)]) {
-            if (value && typeof value === "object" && typeof value.retrieveUserQuotaSummary === "function") return value;
+        try {
+          const props = fiber.memoizedProps;
+          if (isObject(props)) {
+            for (const value of Object.values(props)) {
+              client ??= findQuotaClient(value);
+              store ??= findQuotaStore(value);
+              if (client) return;
+            }
           }
-        }
+        } catch { /* 读 props 出错的节点跳过 */ }
         if (fiber.child) stack.push(fiber.child);
         if (fiber.sibling) stack.push(fiber.sibling);
       }
     }
-    missedAt = now();
-    return null;
+    if (!store) missedAt = now();
   }
 
-  async function call(force) {
-    service ??= findService();
-    if (!service) throw Object.assign(new Error("找不到 Antigravity 的额度接口（可能是 Antigravity 改版了）"), { code: "HOST_API_MISSING" });
-    try { return await service.retrieveUserQuotaSummary(force === true); }
-    catch (error) {
-      // 页面重载后旧客户端可能失效：重找一次再试。
-      service = null;
-      missedAt = -Infinity;
-      service = findService();
-      if (!service) throw error;
-      return service.retrieveUserQuotaSummary(force === true);
+  const fromClient = async (force) => ({ raw: await client[QUOTA_METHOD](force === true), at: now() });
+
+  function fromStore() {
+    const cached = store ? readQuotaStore(store) : null;
+    return cached ? { raw: cached.raw, at: cached.at ?? now() } : null;
+  }
+
+  async function read(force) {
+    if (!client && !store) locate();
+    if (client) {
+      try { return await fromClient(force); }
+      catch (error) {
+        // 页面重载后旧客户端可能失效：重找一次再试；仍不行时退到 Hub 的额度缓存。
+        missedAt = -Infinity;
+        locate();
+        if (client) return fromClient(force);
+        const cached = fromStore();
+        if (cached) return cached;
+        throw error;
+      }
     }
+    const cached = fromStore();
+    if (cached) return cached;
+    throw quotaMissing(store ? "notLoaded" : "missing");
   }
 
   return Object.freeze({
@@ -163,16 +242,26 @@ export function createAntigravityHostApi({ document, now = Date.now } = {}) {
         if (due) {
           inflight = (async () => {
             attemptedAt = now();
-            try { raw = await call(force && raw !== null); fetchedAt = now(); failure = null; }
+            try { ({ raw, at: fetchedAt } = await read(force && raw !== null)); failure = null; }
             catch (error) { failure = error; }
           })().finally(() => { inflight = null; });
           await inflight;
         }
       }
-      if (!raw) throw failure;
+      const nextRefreshAt = attemptedAt + QUOTA_MIN_REFRESH_MS;
+      if (!raw) {
+        // 没有任何可读来源：降级为带原因的 unavailable 快照，卡片显示提示而不是报错。
+        if (failure?.code === "HOST_API_MISSING") {
+          return {
+            ...unavailableQuota({ id: antigravityDescriptor.id, title: antigravityDescriptor.displayName, message: missingMessage(failure.reason, locale), now }),
+            nextRefreshAt
+          };
+        }
+        throw failure;
+      }
       return {
         ...normalizeAntigravityQuota(raw, { locale, fetchedAt }),
-        nextRefreshAt: attemptedAt + QUOTA_MIN_REFRESH_MS,
+        nextRefreshAt,
         ...(failure ? { stale: true } : {})
       };
     }

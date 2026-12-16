@@ -310,9 +310,16 @@ test("Antigravity 宿主接口：经 Hub 自己的客户端读额度并整理成
   assert.deepEqual(calls, [false, true], "5 分钟内不主动读取");
 });
 
-test("Antigravity 宿主接口：找不到客户端时报 HOST_API_MISSING；Fiber 扫描有上限，找不到时一段时间内不重扫", async () => {
+test("Antigravity 宿主接口：找不到任何额度来源时降级为 unavailable 提示而不报错；Fiber 扫描有上限，找不到时一段时间内不重扫", async () => {
   const api = createAntigravityHostApi({ document: { getElementById: () => ({}), body: null } });
-  await assert.rejects(api.quota(), (error) => error.code === "HOST_API_MISSING");
+  const missing = await api.quota();
+  assert.deepEqual(missing.providers.map((provider) => [provider.id, provider.state]), [["antigravity", "unavailable"]]);
+  assert.match(missing.providers[0].message, /没找到可读的额度来源/);
+  const view = quotaView(missing, { hostId: "antigravity" });
+  assert.equal(view.ok, true, "降级提示不是错误");
+  assert.equal(view.error, null);
+  assert.deepEqual(view.notes.map((note) => note.tone), [""]);
+  assert.match((await createAntigravityHostApi({ document: { getElementById: () => ({}), body: null } }).quota({ locale: "en" })).providers[0].message, /No readable quota source/);
   // 一棵很长的 Fiber 链：最多走 8000 个节点；找不到后 60 秒内再次读取不重新遍历。
   let visited = 0;
   const chain = (depth) => {
@@ -322,15 +329,87 @@ test("Antigravity 宿主接口：找不到客户端时报 HOST_API_MISSING；Fib
   };
   let clock = 0;
   const big = createAntigravityHostApi({ document: { getElementById: () => ({ __reactContainer$x: chain(20_000) }), body: null }, now: () => clock });
-  await assert.rejects(big.quota(), { code: "HOST_API_MISSING" });
+  assert.equal((await big.quota()).providers[0].state, "unavailable");
   assert.ok(visited <= 8_000, `扫描节点数 ${visited}`);
   const first = visited;
   clock += 61_000;
-  await assert.rejects(big.quota(), { code: "HOST_API_MISSING" });
+  await big.quota();
   assert.equal(visited, first * 2, "缓存期满后才重试");
   clock += 10_000;
-  await assert.rejects(big.quota({ force: true }), { code: "HOST_API_MISSING" });
+  const cooled = await big.quota({ force: true });
   assert.equal(visited, first * 2, "60 秒内不重新遍历");
+  assert.equal(cooled.nextRefreshAt, 61_000 + 60_000);
+});
+
+const quotaGroups = (value) => [{ displayName: "Gemini Models", buckets: [
+  { bucketId: "gemini-5h", window: "5h", displayName: "5 hour", remaining: { case: "remainingFraction", value }, resetTime: { seconds: 1_800_000_000n, nanos: 0 }, disabled: false }
+] }];
+
+// 2.41 起：Hub 的服务只在 AgentManagerServicesContext 的值里（value.core.cloudCodeService），不再是组件 props 的直接成员；
+// 额度结果另外缓存在 react-redux Provider 的 store 里（RTK Query 的 modelQuotaApi）。
+function fakeHub241({ cloudCodeService, store, depth = 3 } = {}) {
+  const leaf = { memoizedProps: { className: "x" } };
+  let inner = leaf;
+  for (let index = 0; index < depth; index += 1) inner = { memoizedProps: { children: null }, child: inner };
+  const servicesProvider = { memoizedProps: { value: { core: { cloudCodeService, analyticsService: {} }, toolkit: {} }, children: {} }, child: inner };
+  const reduxProvider = { memoizedProps: { value: store ? { store, subscription: {} } : null, children: {} }, child: servicesProvider };
+  const root = { __reactContainer$abc: { memoizedProps: {}, child: reduxProvider } };
+  return { getElementById: (id) => (id === "root" ? root : null), body: null };
+}
+
+function fakeQuotaStore(queries) {
+  return { getState: () => ({ modelQuotaApi: { queries, mutations: {} }, other: {} }), subscribe: () => () => {}, dispatch() { throw new Error("只读，不应派发"); } };
+}
+
+test("Antigravity 宿主接口：2.41 结构下从服务 Context 的 core.cloudCodeService 读额度（新旧两种结构同一套探测）", async () => {
+  const calls = [];
+  const cloudCodeService = {
+    async retrieveUserQuotaSummary(force) { calls.push(force); return { response: { groups: quotaGroups(0.4) }, overageInfo: { enabled: false } }; }
+  };
+  const store = fakeQuotaStore({ all: { status: "fulfilled", endpointName: "getModelQuota", data: { groups: quotaGroups(0.9), isInitialized: true } } });
+  const api = createAntigravityHostApi({ document: fakeHub241({ cloudCodeService, store }), now: () => 5_000 });
+  const quota = await api.quota();
+  assert.deepEqual(calls, [false]);
+  assert.equal(quota.providers[0].windows[0].remainingPercent, 40, "有客户端时优先用客户端（能强制刷新）");
+  assert.equal(quota.stale, undefined);
+});
+
+test("Antigravity 宿主接口：没有客户端时退到 Hub 的额度缓存（只读 store，不派发），优先不分范围的那一份", async () => {
+  const store = fakeQuotaStore({
+    "scope:agent": { status: "fulfilled", endpointName: "getModelQuota", fulfilledTimeStamp: 3_000, data: { groups: quotaGroups(0.1), isInitialized: true } },
+    all: { status: "fulfilled", endpointName: "getModelQuota", fulfilledTimeStamp: 4_000, data: { groups: quotaGroups(0.75), description: "", isInitialized: true } },
+    "getMcpServerStates(undefined)": { status: "fulfilled", data: { states: [] } }
+  });
+  const api = createAntigravityHostApi({ document: fakeHub241({ store }), now: () => 9_000 });
+  const quota = await api.quota({ force: true });
+  assert.equal(quota.providers[0].state, "ok");
+  assert.equal(quota.providers[0].windows[0].remainingPercent, 75);
+  assert.equal(quota.fetchedAt, 4_000, "取 Hub 读到这份额度的时间");
+});
+
+test("Antigravity 宿主接口：只有额度缓存但 Hub 还没读过额度时提示先打开额度面板", async () => {
+  let clock = 0;
+  let queries = {};
+  const store = { getState: () => ({ modelQuotaApi: { queries } }), subscribe: () => () => {} };
+  const api = createAntigravityHostApi({ document: fakeHub241({ store }), now: () => clock });
+  const pending = await api.quota();
+  assert.equal(pending.providers[0].state, "unavailable");
+  assert.match(pending.providers[0].message, /还没加载模型额度/);
+  queries = { all: { status: "fulfilled", data: { groups: quotaGroups(0.5), isInitialized: true } } };
+  clock += 61_000;
+  assert.equal((await api.quota()).providers[0].windows[0].remainingPercent, 50, "Hub 读过之后冷却期满即可显示");
+});
+
+test("Antigravity 宿主接口：客户端调用失败且重找不到时退到额度缓存", async () => {
+  let calls = 0;
+  const cloudCodeService = { async retrieveUserQuotaSummary() { calls += 1; throw new Error("UNAVAILABLE"); } };
+  const store = fakeQuotaStore({ all: { status: "fulfilled", fulfilledTimeStamp: 1_000, data: { groups: quotaGroups(0.3), isInitialized: true } } });
+  const api = createAntigravityHostApi({ document: fakeHub241({ cloudCodeService, store }), now: () => 2_000 });
+  // 重找时同一个客户端仍在：再试一次仍失败，才抛出；客户端彻底消失时用缓存。
+  await assert.rejects(api.quota(), /UNAVAILABLE/);
+  assert.equal(calls, 2);
+  const gone = createAntigravityHostApi({ document: fakeHub241({ store }), now: () => 2_000 });
+  assert.equal((await gone.quota()).providers[0].windows[0].remainingPercent, 30);
 });
 
 test("圆环下的重置时间用短写法", () => {
