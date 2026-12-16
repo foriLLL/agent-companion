@@ -138,7 +138,8 @@ const ICONS = {
   done: '<path d="M3.5 8.3l2.9 2.9 6.1-6.5"/>',
   pin: '<path d="M9.6 2.6l3.8 3.8-1.6.5-2.3 2.3.3 2.6-1.2 1.2-2.4-2.4-2.9 2.9M6.2 10.6L3.8 8.2 5 7l2.6.3 2.3-2.3z"/>',
   color: '<circle cx="8" cy="8" r="5.1"/><circle cx="8" cy="8" r="1.8" fill="currentColor" stroke="none"/>',
-  archive: '<path d="M2.8 3.6h10.4v2.6H2.8zM3.8 6.2v5.9a1 1 0 0 0 1 1h6.4a1 1 0 0 0 1-1V6.2M6.6 8.8h2.8"/>'
+  archive: '<path d="M2.8 3.6h10.4v2.6H2.8zM3.8 6.2v5.9a1 1 0 0 0 1 1h6.4a1 1 0 0 0 1-1V6.2M6.6 8.8h2.8"/>',
+  parent: '<path d="M6.4 4.2L3.6 7l2.8 2.8M3.8 7h5.6a3.4 3.4 0 0 1 3.4 3.4v1.4"/>'
 };
 // 撤销提示里的会话名最多这么多字：长名字（比如整段首条消息）只留开头，动作本身始终看得见。
 const TOAST_NAME_MAX = 10;
@@ -348,6 +349,7 @@ ${ROW_STYLE}
     .toast button{flex:none;font-size:11.5px;font-weight:500;padding:2px 8px;border-radius:6px;color:inherit;
       background:var(--active);transition:opacity .12s ease}
     .toast button:hover{opacity:.82}
+    .toast[data-kind="notice"] span{white-space:normal;overflow-wrap:anywhere}
     @keyframes toast-in{from{opacity:0;transform:translateY(4px)}to{opacity:1;transform:none}}
     @keyframes toast-drain{from{transform:scaleX(1)}to{transform:scaleX(0)}}
     [hidden]{display:none!important}
@@ -980,21 +982,52 @@ ${TRACE_STYLE}
     }, PEEK_OPEN_MS);
   }
 
+  // 打开前问一次后台「实际落点」：宿主可能把会话改道（T3 的子 Agent 会话没有侧栏入口，改开父会话）。
+  // 后台说这个宿主从不改道（supported=false）后不再问；问不到时照原会话打开，行为与以前一致。
+  let resolveOpenSupported = true;
+  async function openTarget(task) {
+    if (!resolveOpenSupported) return { target: task, fallback: null };
+    let resolved = null;
+    try { resolved = await rpc("resolveOpen", { threadId: task.threadId }); }
+    catch { return { target: task, fallback: null }; }
+    if (resolved?.supported === false) resolveOpenSupported = false;
+    if (!resolved?.fallback || typeof resolved.threadId !== "string" || !resolved.threadId) return { target: task, fallback: null };
+    const aliases = Array.isArray(resolved.aliases) ? resolved.aliases.filter((alias) => typeof alias === "string") : [];
+    return { target: { threadId: resolved.threadId, aliases, projectId: task.projectId }, fallback: resolved.fallback };
+  }
+
+  // 改道打开后的轻提示：看板可见时用看板底部的提示条，抽屉收起（经快捷键切换打开）时用窗口上方的短提示。
+  function noteOpenFallback() {
+    const text = t("这是 subagent 会话，已打开父会话；子会话内容可在父会话里查看",
+      "This is a subagent session — opened its parent instead; the subagent's work is shown there");
+    if (!isVisible() && switcher) { switcher.flash(text); return; }
+    showNotice(text, { glyph: "parent" });
+  }
+
   // item 是看板里被点的条目，液流从它的图标流向侧栏；键盘切换没有起点，只保留侧栏落点高亮。
   async function reveal(task, item = null) {
     if (!threads) return;
-    const ids = idsOf(task);
-    const id = ids.find((item) => threads.has(item)) ?? task.threadId;
+    const { target, fallback } = await openTarget(task);
+    if (signal.aborted) return;
+    const ids = idsOf(target);
+    const id = ids.find((item) => threads.has(item)) ?? target.threadId;
     // aliases：后台确认过的同一会话的其它写法（如 T3 本机环境的复合键）。侧栏折叠、目标行没渲染时 has() 都是 false，
     // 宿主据此仍能直接导航，不退化为「找不到」。
     const result = await threads.reveal(id, {
       source: item ? (item.querySelector(".state:not(:empty), .status") ?? item.querySelector(".name") ?? item) : null,
-      projectId: task.projectId,
+      projectId: target.projectId,
       aliases: ids.filter((alias) => alias !== id)
     });
-    if (signal.aborted || result.ok) return;
-    // 侧栏里找不到（例如会话不在当前列表中）时，交给 Codex 深链打开。
-    try { await rpc("open", { threadId: task.threadId }); } catch (error) { fail(error); }
+    if (signal.aborted) return;
+    if (result.ok) {
+      if (fallback) noteOpenFallback();
+      return;
+    }
+    // 侧栏里找不到（例如会话不在当前列表中）时，交给 Codex 深链打开（后台同样按落点改道）。
+    try {
+      const opened = await rpc("open", { threadId: task.threadId });
+      if (!signal.aborted && opened?.fallback) noteOpenFallback();
+    } catch (error) { fail(error); }
   }
 
   // undo：可撤销的一批操作。完成（移出）用后台给的撤销令牌放回原位；宿主归档带来的看板归档用 unarchive 放回，
@@ -1003,6 +1036,8 @@ ${TRACE_STYLE}
   function offerUndo(entries, text, { glyph = "done" } = {}) {
     cancelUndo();
     undo = { entries };
+    toast.dataset.kind = "undo";
+    undoButton.hidden = false;
     toastGlyph.innerHTML = icon(glyph);
     toastText.textContent = text;
     toast.title = text;
@@ -1010,6 +1045,21 @@ ${TRACE_STYLE}
     void toast.offsetWidth;
     toast.hidden = false;
     cancelUndo = effects.timeout(() => { undo = null; toast.hidden = true; }, UNDO_MS);
+  }
+
+  // 只读提示（没有撤销按钮），与撤销提示共用同一个提示条；它会顶掉还没到期的撤销提示。
+  function showNotice(text, { glyph = "done" } = {}) {
+    cancelUndo();
+    undo = null;
+    toast.dataset.kind = "notice";
+    undoButton.hidden = true;
+    toastGlyph.innerHTML = icon(glyph);
+    toastText.textContent = text;
+    toast.title = text;
+    toast.hidden = true;
+    void toast.offsetWidth;
+    toast.hidden = false;
+    cancelUndo = effects.timeout(() => { toast.hidden = true; }, UNDO_MS);
   }
 
   async function complete(task) {

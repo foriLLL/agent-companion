@@ -208,6 +208,8 @@ const THREADS_SQL = `SELECT thread_id, project_id, title, default_provider, crea
     ${jx("payload_json", "$.deletedAt")} AS payload_deleted_at,
     ${jxText("payload_json", "$.lineage.relationshipToParent", 64)} AS lineage_rel,
     ${jxText("payload_json", "$.relationshipToParent", 64)} AS payload_rel,
+    ${jxText("payload_json", "$.lineage.parentThreadId", 1024)} AS lineage_parent,
+    ${jxText("payload_json", "$.lineage.rootThreadId", 1024)} AS lineage_root,
     ${jx("payload_json", "$.lineage.sideChat")} AS lineage_side_chat,
     ${jx("payload_json", "$.sideChat")} AS payload_side_chat,
     ${jx("payload_json", "$.lineage.workflowStep")} AS lineage_workflow_step,
@@ -908,6 +910,8 @@ export class T3CodeSessions {
             archived: Boolean(row.archived_at || row.payload_archived_at),
             deleted: Boolean(row.deleted_at || row.payload_deleted_at),
             relationshipToParent,
+            parentThreadId: this.isValidId(row.lineage_parent) ? row.lineage_parent : null,
+            rootThreadId: this.isValidId(row.lineage_root) ? row.lineage_root : null,
             sideChat,
             workflowStep,
             delegatedFrom,
@@ -943,6 +947,43 @@ export class T3CodeSessions {
     const ref = await this.resolveRef(id);
     if (!ref || ref.remote || !ref.environmentId) return [];
     return [...new Set([ref.threadId, `${ref.environmentId}:${ref.threadId}`])].filter((alias) => alias !== id);
+  }
+
+  /**
+   * 线程谱系（只读，复用已加载的线程索引，不额外查询）：`{ parentThreadId, rootThreadId, relationshipToParent }`。
+   * 远端环境的线程或本机库里没有的线程返回 null。
+   */
+  async lineage(id) {
+    const ref = await this.resolveRef(id);
+    if (!ref || ref.remote) return null;
+    const { threads } = await this.loadIndex();
+    const thread = threads.get(ref.threadId);
+    if (!thread) return null;
+    return {
+      parentThreadId: thread.parentThreadId ?? null,
+      rootThreadId: thread.rootThreadId ?? null,
+      relationshipToParent: thread.relationshipToParent ?? null
+    };
+  }
+
+  /**
+   * 看板「打开」的落点：T3 的子 Agent 会话没有侧栏入口，直接打开会落到「会话不可用」，改为打开父会话
+   * （父会话缺失、已删除或自己也是子 Agent 时用根会话）。不是子 Agent、或父 / 根会话都打不开时返回 null，
+   * 由调用方照原样打开原会话（原来的错误照常出现，不假装成功）。
+   */
+  async resolveOpenTarget(id) {
+    const ref = await this.resolveRef(id);
+    if (!ref || ref.remote) return null;
+    const lineage = await this.lineage(ref.threadId);
+    if (lineage?.relationshipToParent !== "subagent") return null;
+    const { threads } = await this.loadIndex();
+    for (const candidate of [lineage.parentThreadId, lineage.rootThreadId]) {
+      if (!candidate || candidate === ref.threadId) continue;
+      const thread = threads.get(candidate);
+      if (!thread || thread.deleted || thread.relationshipToParent === "subagent") continue;
+      return { threadId: candidate, reason: "subagent" };
+    }
+    return null;
   }
 
   async titles() {
