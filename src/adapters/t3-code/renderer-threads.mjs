@@ -8,8 +8,15 @@ import { isSafeSessionId } from "../../core/host-contract.mjs";
  * - 会话身份全链路用环境复合键 `${envId}:${threadId}`：路由、侧栏索引、悬停动作、颜色标记与 RPC 都带环境，
  *   只有后台确认属于本机环境时才归一为裸线程 id（后台把本机复合键列为别名，看板两种写法都认）。
  *   远端环境的同名线程因此绝不会被当成本机线程读取；没有环境信息的裸 id 只匹配同样没有环境的侧栏行；
- * - 跳转优先走 TanStack Router 的 `history.pushState({ __TSR_index, key, __TSR_key })` + `PopStateEvent("popstate")` 无刷新导航，
- *   目标路径只用会话自己的环境（绝不从当前页面或最近见过的行猜环境），兜底点击匹配侧栏行；
+ * - 路由自动识别两种形态（不写死）：
+ *   · hash 路由（当前 T3 用 TanStack hash history）：当前会话在 `location.hash` 里，形如 `#/${envId}/${threadId}`，
+ *     pathname 里的 `/threads/<env>/<thread>` 是启动时留下的旧会话、不会再变，此时一律以 hash 为准；
+ *   · pathname 路由（旧版 T3）：`/threads/${envId}/${threadId}`；
+ *   hash 以 `#/` 开头即判为 hash 路由；hash 为空时再看宿主 TanStack history 的 `createHref` 是否生成 `#/` 链接。
+ * - 跳转只用会话自己的环境（绝不从当前页面或最近见过的行猜环境）：
+ *   · hash 路由：设置 `location.hash = "#/<env>/<thread>"`（与 T3 自己的会话链接同形，宿主 hash history 监听 popstate 后完成切换），
+ *     随后确认侧栏当前行确实切到目标；没切过去（设置失败、路由没响应）就点击目标侧栏行兜底；
+ *   · pathname 路由（旧版兼容）：TanStack `history.pushState({ __TSR_index, key, __TSR_key })` + `popstate`，失败兜底点击侧栏行；
  * - 支持侧栏任务色条标记、落点脉冲与避让 T3 原生行按钮（Snooze / Settle / Wake / Un-settle）的悬停「加入/移出看板」按钮。
  */
 export function createT3CodeThreads({ document, onError } = {}) {
@@ -17,6 +24,16 @@ export function createT3CodeThreads({ document, onError } = {}) {
   const COLORS = Object.freeze(["#3fb37f", "#3b8ff0", "#f08a36", "#ee6b8f", "#a07ae8", "#1fb0bc", "#e6b422", "#3f3ca8"]);
   const ROUTE_WITH_ENV = /^\/threads\/([^/?#]+)\/([^/?#]+)(?:[/?#]|$)/;
   const ROUTE_SINGLE = /^\/threads\/([^/?#]+)(?:[/?#]|$)/;
+  // T3 当前路由表里的会话路由是 `/$environmentId/$threadId`；同样两段的静态路由（设置页、草稿、项目、关联线程等）
+  // 优先级高于它，第一段命中这些保留字时不是会话。
+  const ROUTE_ENV_THREAD = /^\/([^/?#]+)\/([^/?#]+)\/?(?:[?#]|$)/;
+  const RESERVED_SEGMENTS = new Set([
+    "threads", "settings", "draft", "projects", "linked", "issues", "pull-requests", "workflows", "usage",
+    "welcome", "pair", "new", "connect", "connect-agent", "approve-agent", "guest", "_chat"
+  ]);
+  // hash 导航后等宿主路由把侧栏当前行切到目标的最长时间；真机一般几十毫秒。
+  const NAV_CONFIRM_MS = 1200;
+  const NAV_POLL_MS = 40;
   const MARK = "data-agent-companion-task";
   const INSET = "data-agent-companion-task-inset";
   const LANDING = "data-agent-companion-task-landing";
@@ -38,14 +55,32 @@ export function createT3CodeThreads({ document, onError } = {}) {
   let styled = false;
   let disposed = false;
   let timer = 0;
-  let lastPath = String(window?.location?.pathname ?? "");
-  let lastRawTitle = String(document.title ?? "");
-  let titleOwnerPath = lastPath;
-  let notifiedKey = `${lastPath}\u0000${lastRawTitle}`;
+  // 见过一次 hash 路由就记住：宿主是 hash history，之后 hash 临时为空也不退回 pathname 导航。
+  let hashRouting = false;
 
   function safeDecode(segment) {
     try { return decodeURIComponent(segment); } catch { return segment; }
   }
+
+  /**
+   * 读当前路由：`#/...` 开头的 hash 才是 hash 路由（`#assistant-citation=...` 这类页内锚点不是）；
+   * hash 路由下 pathname 是过期的旧会话，绝不参与判断。返回的 key 同时编码模式，用于变化检测与标题归属。
+   */
+  function readRoute() {
+    const hash = String(window?.location?.hash ?? "");
+    if (hash.startsWith("#/")) {
+      hashRouting = true;
+      const path = hash.slice(1);
+      return { mode: "hash", path, key: `#${path}` };
+    }
+    const path = String(window?.location?.pathname ?? "");
+    return { mode: "path", path, key: path };
+  }
+
+  let lastRoute = readRoute();
+  let lastRawTitle = String(document.title ?? "");
+  let titleOwnerRoute = lastRoute.key;
+  let notifiedKey = `${lastRoute.key}\u0000${lastRawTitle}`;
 
   const ENV_ID = /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/;
   // 环境 + 线程 → 看板用的会话键：有环境时一律是复合键，没有环境时才是裸线程 id。
@@ -58,7 +93,7 @@ export function createT3CodeThreads({ document, onError } = {}) {
     return isSafeSessionId(id) ? { envId, threadId, id } : null;
   }
 
-  function parseThreadRoute(pathname) {
+  function parseThreadRoute(pathname, mode = "path") {
     const raw = String(pathname ?? "");
     const withEnv = ROUTE_WITH_ENV.exec(raw);
     if (withEnv) {
@@ -67,7 +102,25 @@ export function createT3CodeThreads({ document, onError } = {}) {
     }
     const single = ROUTE_SINGLE.exec(raw);
     if (single) return identity(null, safeDecode(single[1]));
+    // 两段式 `/<env>/<thread>` 只在 hash 路由里认：pathname 可能是 file:// 等真实路径。
+    const envThread = mode === "hash" ? ROUTE_ENV_THREAD.exec(raw) : null;
+    if (envThread && !RESERVED_SEGMENTS.has(safeDecode(envThread[1]).toLowerCase())) {
+      return identity(safeDecode(envThread[1]), safeDecode(envThread[2]));
+    }
     return null;
+  }
+
+  // hash 为空时（例如冷启动还没导航过）判断宿主是不是 hash history：TanStack history 的 createHref 在 hash 模式下生成 `#/...`。
+  function usesHashRouting() {
+    if (readRoute().mode === "hash" || hashRouting) return true;
+    try {
+      const href = window?.__TSR_ROUTER__?.history?.createHref?.("/");
+      if (typeof href === "string" && href.includes("#/")) {
+        hashRouting = true;
+        return true;
+      }
+    } catch {}
+    return false;
   }
 
   /**
@@ -167,13 +220,13 @@ export function createT3CodeThreads({ document, onError } = {}) {
   }
 
   function syncRoute() {
-    const path = String(window?.location?.pathname ?? "");
+    const route = readRoute();
     const raw = String(document.title ?? "");
     if (raw !== lastRawTitle) {
       lastRawTitle = raw;
-      titleOwnerPath = path;
+      titleOwnerRoute = route.key;
     }
-    if (path !== lastPath) lastPath = path;
+    lastRoute = route;
   }
 
   function activeSidebarEntry() {
@@ -184,7 +237,7 @@ export function createT3CodeThreads({ document, onError } = {}) {
 
   function currentId() {
     syncRoute();
-    const fromRoute = parseThreadRoute(lastPath);
+    const fromRoute = parseThreadRoute(lastRoute.path, lastRoute.mode);
     if (fromRoute?.id) return fromRoute.id;
     return activeSidebarEntry()?.id ?? null;
   }
@@ -194,7 +247,7 @@ export function createT3CodeThreads({ document, onError } = {}) {
     const active = activeSidebarEntry();
     const fromRow = active ? rowTitleOf(active.row) : null;
     if (fromRow) return fromRow;
-    if (titleOwnerPath !== lastPath) return null;
+    if (titleOwnerRoute !== lastRoute.key) return null;
     const stripped = lastRawTitle.replace(/\s*[-·—]\s*T3 Code(?:\s*\(Nightly\))?\s*$/i, "").trim();
     return stripped && !/^T3 Code(?:\s*\(Nightly\))?$/i.test(stripped) ? stripped.slice(0, 200) : null;
   }
@@ -475,7 +528,7 @@ export function createT3CodeThreads({ document, onError } = {}) {
   const check = () => {
     syncRoute();
     const active = activeSidebarEntry()?.id ?? "";
-    const key = `${lastPath}\u0000${lastRawTitle}\u0000${active}`;
+    const key = `${lastRoute.key}\u0000${lastRawTitle}\u0000${active}`;
     if (key === notifiedKey) return;
     notifiedKey = key;
     notify();
@@ -485,12 +538,41 @@ export function createT3CodeThreads({ document, onError } = {}) {
     if (!disposed && listeners.size && !timer) {
       timer = window?.setInterval?.(check, 400) ?? 0;
       window?.addEventListener?.("popstate", check);
+      window?.addEventListener?.("hashchange", check);
     } else if ((disposed || !listeners.size) && timer) {
       window?.clearInterval?.(timer);
       timer = 0;
       window?.removeEventListener?.("popstate", check);
+      window?.removeEventListener?.("hashchange", check);
     }
   };
+
+  // T3 自己的会话链接同形：`#/<env>/<thread>`，两段都 encodeURIComponent（线程 id 自身可能含 `:`、`%`）。
+  const hashFor = (target) => `#/${encodeURIComponent(target.envId)}/${encodeURIComponent(target.threadId)}`;
+
+  // 用全局 setTimeout：浏览器里它就是页面自己的定时器；单测里 window 替身的 setTimeout 往往是不会触发的桩。
+  const delay = (ms) => new Promise((resolve) => globalThis.setTimeout(resolve, ms));
+
+  // 宿主路由把侧栏当前行（aria-current="page"）切到目标即视为切换成功。
+  async function confirmActive(key) {
+    const deadline = Date.now() + NAV_CONFIRM_MS;
+    for (;;) {
+      if (disposed) return false;
+      if (activeSidebarEntry()?.id === key) return true;
+      if (Date.now() >= deadline) return false;
+      await delay(NAV_POLL_MS);
+    }
+  }
+
+  /**
+   * hash 路由导航：设置 location.hash，宿主 hash history 收到 popstate / hashchange 后自己完成路由切换，
+   * 不伪造 TanStack 的 history state，也不碰 pathname。返回 hash 是否已落到目标（同步可知）。
+   */
+  function navigateHash(target) {
+    window.location.hash = hashFor(target);
+    const route = readRoute();
+    return route.mode === "hash" && parseThreadRoute(route.path, "hash")?.id === target.id;
+  }
 
   function navigateHistory(targetPath) {
     syncRoute();
@@ -569,9 +651,27 @@ export function createT3CodeThreads({ document, onError } = {}) {
         }
       }
       const key = target.id;
+      const rowFor = () => rowIndex().get(key) ?? rowIndex().get(id) ?? null;
       try {
-        if (currentId() !== key) {
-          const entry = rowIndex().get(key) ?? rowIndex().get(id);
+        const here = currentId();
+        if (here !== key && target.envId && usesHashRouting()) {
+          // hash 路由：设 hash → 确认侧栏当前行切到目标；设置失败或路由没响应就点目标侧栏行兜底。
+          // 目标行没渲染（侧栏折叠）时无从确认，hash 已落到目标就算成功。
+          let landed = false;
+          let navError = null;
+          try { landed = navigateHash(target); } catch (error) { navError = error; }
+          const confirmed = landed && rowFor() ? await confirmActive(key) : landed;
+          if (disposed) return { ok: false, reason: "invalid" };
+          if (!confirmed) {
+            const entry = rowFor();
+            if (!entry?.row) {
+              if (navError) { try { onError?.(navError); } catch {} }
+              return { ok: false, reason: "error" };
+            }
+            entry.row.click?.();
+          }
+        } else if (here !== key) {
+          const entry = rowFor();
           // 只用会话键自己带的环境：裸线程 id 没有环境信息，只能点同样没有环境的那一行，绝不从当前页面或其它行猜环境。
           const targetPath = target.envId
             ? `/threads/${encodeURIComponent(target.envId)}/${encodeURIComponent(target.threadId)}`

@@ -387,6 +387,42 @@ try {
     assert.equal(hoverB.triggered.length, 1);
     assert.equal(hoverB.triggered[0].id, keyB, "悬停动作带环境复合键");
 
+    // 7. hash 路由（当前 T3 是 TanStack hash history）：当前会话以 `#/<env>/<thread>` 为准，pathname 里是过期会话；
+    // reveal 设置 hash 让宿主路由自己切换（这里用一个只听 popstate 的最小假路由模拟宿主），不再 pushState 改 pathname。
+    const hashNav = await evaluate(`(async () => {
+      const rowsByKey = new Map([...document.querySelectorAll('li[data-thread-item]')].map((li) => [li.getAttribute('data-thread-item'), li.querySelector('[data-sidebar-row]')]));
+      const route = () => {
+        const m = /^#\\/([^/?#]+)\\/([^/?#]+)/.exec(location.hash);
+        const key = m ? decodeURIComponent(m[1]) + ':' + decodeURIComponent(m[2]) : null;
+        for (const [rowKey, row] of rowsByKey) {
+          if (rowKey === key) row.setAttribute('aria-current', 'page'); else row.removeAttribute('aria-current');
+        }
+      };
+      addEventListener('popstate', () => setTimeout(route, 10));
+      const stalePath = location.pathname;
+      const pushes = [];
+      const realPush = history.pushState;
+      history.pushState = function (...args) { pushes.push(String(args[2])); return realPush.apply(this, args); };
+      location.hash = '#/local/' + encodeURIComponent(${JSON.stringify(threadA)});
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      const before = threads.current().id;
+      const changesBefore = routeChanges;
+      const toB = await threads.reveal(${JSON.stringify(keyB)});
+      const afterB = { hash: location.hash, current: threads.current().id, active: document.querySelector('[aria-current="page"]')?.id };
+      const toA = await threads.reveal(${JSON.stringify(keyA)});
+      const afterA = { hash: location.hash, current: threads.current().id, active: document.querySelector('[aria-current="page"]')?.id };
+      history.pushState = realPush;
+      return { before, toB, afterB, toA, afterA, pushes, pathUnchanged: location.pathname === stalePath, notified: routeChanges > changesBefore };
+    })()`);
+    assert.equal(hashNav.before, keyA, "pathname 是 remote-env 的过期会话，但当前会话以 hash 为准");
+    assert.deepEqual(hashNav.toB, { ok: true });
+    assert.deepEqual(hashNav.afterB, { hash: `#/local/${encodeURIComponent(threadB)}`, current: keyB, active: "row-b" });
+    assert.deepEqual(hashNav.toA, { ok: true });
+    assert.deepEqual(hashNav.afterA, { hash: `#/local/${threadA}`, current: keyA, active: "row-a" });
+    assert.deepEqual(hashNav.pushes, [], "hash 路由下不再 pushState 改 pathname");
+    assert.equal(hashNav.pathUnchanged, true);
+    assert.equal(hashNav.notified, true, "hashchange / popstate 触发订阅通知");
+
     // 清理后不残留 DOM / 样式 / 错误
     await evaluate("unsub(); threads.dispose(); adapter.dispose()");
     assert.equal(await evaluate("document.getElementById('agent-companion-rail')"), null);
