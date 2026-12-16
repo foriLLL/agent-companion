@@ -183,6 +183,10 @@ try {
       recolor: ({ threadId, color }) => { tasks.find((task) => task.threadId === threadId).color = color; revision += 1; return view(); },
       seen: ({ threadId, at }) => { const task = tasks.find((item) => item.threadId === threadId); if (task.seenAt < at) { task.seenAt = at; revision += 1; } return view(); },
       open: () => ({ opened: true }),
+      // 打开落点：redirectOpen 里登记的会话改开另一个（模拟 T3 子 Agent 会话改开父会话），其余照原会话。
+      resolveOpen: ({ threadId }) => (globalThis.redirectOpen[threadId]
+        ? { supported: true, threadId: globalThis.redirectOpen[threadId], aliases: [], fallback: { from: threadId, reason: 'subagent' } }
+        : { supported: true, threadId, aliases: [], fallback: null }),
       // 最近打开顺序：后台已存着一个看板外打不开的会话，页面接上后排在本页记下的之后。
       recent: () => ({ recent: [...storedRecent] }),
       visit: ({ threadId }) => { visits.push(threadId); storedRecent = [threadId, ...storedRecent.filter((id) => id !== threadId)]; return { recent: [...storedRecent] }; },
@@ -227,6 +231,7 @@ try {
         return view();
       }
     };
+    globalThis.redirectOpen = {};
     globalThis.storedRecent = ['01a18216-3b02-7db0-b394-999999999999'];
     globalThis.visits = [];
     globalThis.unsee = (id) => { tasks.find((task) => task.threadId === id).seenAt = 1; };
@@ -875,6 +880,19 @@ try {
   assert.equal(await watches(), watched, "提醒全关时收起即停止同步");
   assert.equal(await evaluate(`${alertOpen} || video.paused`), false, "提醒全关时不提醒也不暂停");
   await evaluate(`video.pause(); clearInterval(frame); globalThis.visible = true; handle.updateSettings({}); handle.visibilityChanged({ visible: true })`);
+
+  // 子 Agent 会话改道：后台给出父会话时打开父会话，并在看板提示条里轻提示一句（没有撤销按钮、不阻塞）。
+  await evaluate(`${$(".toast")}.hidden = true; ${task("a10")}.querySelector('.main').click()`);
+  await waitFor(`threads.current()?.id === ids.a10`, "普通任务照原会话打开", 6000);
+  assert.equal(await evaluate(`${$(".toast")}.hidden`), true, "普通任务不出改道提示");
+  await evaluate(`redirectOpen[ids.a10] = ids.a3; ${task("a10")}.querySelector('.main').click()`);
+  await waitFor(`threads.current()?.id === ids.a3 && !${$(".toast")}.hidden`, "子 Agent 任务改开父会话并提示", 6000);
+  assert.equal(await evaluate(`${$(".toast")}.dataset.kind`), "notice");
+  assert.match(await evaluate(`${$(".toast span")}.textContent`), /^这是 subagent 会话，已打开父会话/);
+  assert.equal(await evaluate(`${$(".toast button")}.hidden`), true, "改道提示没有撤销按钮");
+  assert.equal(await evaluate(`Boolean(${$(".toast .glyph svg")})`), true, "改道提示带图标");
+  await screenshot("task-board-open-fallback.png");
+  await evaluate(`delete redirectOpen[ids.a10]`);
 
   await evaluate(`controller.abort(); handle.dispose(); threads.dispose(); layer.dispose()`);
   assert.equal(await evaluate(`document.querySelectorAll('[data-agent-companion-task]').length + (document.getElementById('agent-companion-thread-marks') ? 1 : 0)`), 0, "释放后不残留标记");

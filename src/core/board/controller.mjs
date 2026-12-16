@@ -53,6 +53,8 @@ export function createTaskBoardController({
   dataDir,
   isValidId,
   openThread = null,
+  // 可选：宿主给出「打开」的实际落点（例如没有侧栏入口的子 Agent 会话改开父会话）。缺省取数据源的同名可选方法。
+  resolveOpenTarget = typeof source?.resolveOpenTarget === "function" ? (id) => source.resolveOpenTarget(id) : null,
   store = new BoardStore({ paths: boardPaths({ dataDir, storageSuffix: hostInfo?.storageSuffix ?? "" }), isValidId }),
   now = Date.now,
   logger = console,
@@ -573,14 +575,40 @@ export function createTaskBoardController({
     }
   }
 
-  async function open(ref) {
-    if (typeof openThread !== "function") throw boardError("UNSUPPORTED", `当前宿主不支持从看板打开会话`);
+  /**
+   * 「打开」的实际落点（只读、无副作用）：`{ threadId, aliases, fallback }`。宿主没有改道（或没有提供 resolveOpenTarget、
+   * 查询失败、给出的落点不合法）时 threadId 就是原会话、fallback 为 null，照原样打开；改道时 fallback 记下
+   * `{ from, reason }`，由界面提示用户实际打开的是哪个会话。
+   */
+  async function resolveOpen(ref) {
     const id = assertId(ref);
-    await openThread(await source.canonicalId(id));
-    return { opened: true };
+    const canonical = await source.canonicalId(id);
+    let target = null;
+    if (typeof resolveOpenTarget === "function") {
+      try { target = await resolveOpenTarget(canonical); }
+      catch (error) {
+        logger.warn?.(`[agent-companion] 解析会话打开落点失败，照原会话打开：${error?.message ?? error}`);
+        target = null;
+      }
+    }
+    const redirected = typeof target?.threadId === "string" && target.threadId !== canonical && isValidId(target.threadId)
+      ? target.threadId : null;
+    if (!redirected) return { threadId: canonical, aliases: await source.aliases(canonical), fallback: null };
+    const reason = typeof target.reason === "string" && /^[a-z][a-z0-9-]{0,31}$/.test(target.reason) ? target.reason : "redirect";
+    return { threadId: redirected, aliases: await source.aliases(redirected), fallback: { from: canonical, reason } };
   }
 
-  const supports = Object.freeze({ plan: supportsPlan, trace: supportsTrace, discovery: supportsDiscovery, open: typeof openThread === "function" });
+  async function open(ref) {
+    if (typeof openThread !== "function") throw boardError("UNSUPPORTED", `当前宿主不支持从看板打开会话`);
+    const { threadId, fallback } = await resolveOpen(ref);
+    await openThread(threadId);
+    return fallback ? { opened: true, threadId, fallback } : { opened: true };
+  }
+
+  const supports = Object.freeze({
+    plan: supportsPlan, trace: supportsTrace, discovery: supportsDiscovery, open: typeof openThread === "function",
+    openFallback: typeof resolveOpenTarget === "function"
+  });
   // 只读视图：Card Action 的读动作只拿到它（没有 mutate / visit / open / 新会话发现等任何写入或副作用方法）。
   const readOnly = Object.freeze({ hostId, hostInfo, supports, list, get, session, sessions, watch, trace, recent: () => store.readRecent() });
 
@@ -598,6 +626,7 @@ export function createTaskBoardController({
     trace,
     mutate,
     open,
+    resolveOpen,
     recent: () => store.readRecent(),
     visit: (id) => store.visit(assertId(id)),
     /** 新会话自动加入：开启后首轮只取基线，之后新开的用户会话加入看板（尊重手动移除留下的 suppression）。 */

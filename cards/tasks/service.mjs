@@ -165,6 +165,13 @@ export function createService({ board, planHint = null } = {}) {
       async open(input) {
         const { threadId } = params(input, ["threadId"]);
         return guard(() => board.open(threadId));
+      },
+      // 打开前先问落点（只读）：宿主可能把会话改道到别处（如 T3 的子 Agent 会话改开父会话）。
+      // supported=false 表示这个宿主从不改道，页面以后不必再问。
+      async resolveOpen(input) {
+        const { threadId } = params(input, ["threadId"]);
+        if (board.supports?.openFallback !== true || typeof board.resolveOpen !== "function") return { supported: false, fallback: null };
+        return guard(async () => ({ supported: true, ...(await board.resolveOpen(threadId)) }));
       }
     }
   };
