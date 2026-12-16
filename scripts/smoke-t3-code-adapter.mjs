@@ -494,6 +494,7 @@ try {
       const toggle = document.getElementById('details-toggle');
       const canvas = document.getElementById('canvas');
       globalThis.setNativeDetails = (on) => {
+        const toggle = document.getElementById('details-toggle');
         toggle.setAttribute('aria-pressed', String(on));
         if (on) toggle.setAttribute('data-pressed', ''); else toggle.removeAttribute('data-pressed');
         canvas.querySelector('[data-thread-details-panel]')?.remove();
@@ -624,6 +625,64 @@ try {
     await waitFor("!slotAdapter.isOpen()", "原生会话详情被外部打开时 Companion 应让位");
     await evaluate("setNativeDetails(false)");
     await frames();
+
+    // 7e'. popover 呈现（主聊天列放不下内联卡片时）：关掉的 popover 播放退场动画期间仍留在 DOM 里
+    //      （窗口在后台时动画不推进，会一直留着）。以原生开关的状态为准，Companion 不能被这个退场中的节点误判为「原生拒绝关闭」。
+    await evaluate(`(() => {
+      const toggle = document.getElementById('details-toggle');
+      globalThis.popoverMode = true;
+      toggle.replaceWith(toggle.cloneNode(true));
+      const popToggle = document.getElementById('details-toggle');
+      popToggle.addEventListener('click', () => {
+        const next = popToggle.getAttribute('aria-pressed') !== 'true';
+        queueMicrotask(() => {
+          popToggle.setAttribute('aria-pressed', String(next));
+          if (next) popToggle.setAttribute('data-pressed', ''); else popToggle.removeAttribute('data-pressed');
+          const existing = document.getElementById('native-popover');
+          if (next) {
+            existing?.remove();
+            const positioner = document.createElement('div');
+            positioner.id = 'native-popover';
+            positioner.style.cssText = 'position:fixed;z-index:50;top:56px;right:16px;width:288px';
+            positioner.innerHTML = '<div data-open=""><div data-thread-details-panel="popover"><div class="dropdown-glass rounded-2xl" style="height:180px">会话详情</div></div></div>';
+            document.body.append(positioner);
+          } else if (existing) {
+            // 退场动画：标记 data-ending-style / data-closed，节点 1.5s 后才卸载。
+            const popup = existing.firstElementChild;
+            popup.removeAttribute('data-open');
+            popup.setAttribute('data-closed', '');
+            popup.setAttribute('data-ending-style', '');
+            setTimeout(() => existing.remove(), 1500);
+          }
+        });
+      });
+    })()`);
+    await evaluate("document.getElementById('details-toggle').click()");
+    await waitFor("document.getElementById('native-popover') && document.getElementById('details-toggle').getAttribute('aria-pressed') === 'true'", "原生 popover 应打开");
+    await evaluate("document.querySelector('[data-agent-companion-entry]').click()");
+    await waitFor("slotAdapter.isOpen() && document.getElementById('native-popover')?.firstElementChild?.hasAttribute('data-ending-style')", "点入口应关闭原生 popover 并打开 Companion");
+    // 确认窗口（600ms）过后 popover 仍在退场：Companion 必须还开着。
+    await evaluate("new Promise((resolve) => setTimeout(resolve, 900))");
+    await frames();
+    const popoverExit = await evaluate(`({
+      open: slotAdapter.isOpen(),
+      lingering: Boolean(document.getElementById('native-popover')),
+      exclusivity: slotAdapter.getDiagnostics().panel.exclusivity
+    })`);
+    assert.equal(popoverExit.lingering, true, "夹具：退场中的 popover 仍在 DOM 里");
+    assert.equal(popoverExit.open, true, "退场中的原生 popover 不能让 Companion 误让位");
+    assert.equal(popoverExit.exclusivity.closing, false);
+    assert.notEqual(popoverExit.exclusivity.lastYield, "native-refused");
+    await waitFor("!document.getElementById('native-popover')", "退场动画结束后 popover 卸载");
+    // 恢复内联夹具：换回带内联会话详情行为的开关。
+    await evaluate(`(() => {
+      const old = document.getElementById('details-toggle');
+      const fresh = old.cloneNode(true);
+      old.replaceWith(fresh);
+      fresh.addEventListener('click', () => { nativeClicks += 1; const next = fresh.getAttribute('aria-pressed') !== 'true'; queueMicrotask(() => setNativeDetails(next)); });
+    })()`);
+    await evaluate("document.querySelector('[data-agent-companion-entry]').click()");
+    await waitFor("!slotAdapter.isOpen()", "收起 Companion");
 
     // 7f. 右侧工作区面板（另一个会话的分栏）打开：Companion 仍锚定主聊天列的槽位，不跑到分栏上；分栏里的开关不触发互斥。
     await evaluate("document.querySelector('[data-agent-companion-entry]').click()");

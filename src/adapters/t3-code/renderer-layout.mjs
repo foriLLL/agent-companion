@@ -166,12 +166,22 @@ export function createT3CodeAdapter({
     return null;
   };
   const isToggleOn = (button) => button?.getAttribute("aria-pressed") === "true" || button?.hasAttribute?.("data-pressed") === true;
-  // 看得见的原生会话详情面板：主聊天列里的内联卡片，或挂在开关下方的 popover（popover 关闭时可能仍留在 DOM 里，只认可见的）。
+  const reportsState = (button) => Boolean(button?.hasAttribute?.("aria-pressed") || button?.hasAttribute?.("data-pressed"));
+  // 正在退场的弹层（Base UI 的 data-ending-style / data-closed，Radix 的 data-state=closed）：已经关了，只是还在播放退场动画。
+  const CLOSING_SELECTOR = '[data-ending-style], [data-closed], [data-state="closed"], [hidden]';
+  // 看得见的原生会话详情面板：主聊天列里的内联卡片，或挂在开关下方的 popover。只在找不到原生开关时作为后备信号。
   const findNativeDetailsPanel = () => {
     const inline = primaryChatColumn()?.querySelector?.(DETAILS_PANEL_SELECTOR);
-    if (inline && isVisibleRect(inline)) return inline;
+    if (inline && !inline.closest?.(CLOSING_SELECTOR) && isVisibleRect(inline)) return inline;
     const popover = document.querySelector?.(`${DETAILS_PANEL_SELECTOR}[data-thread-details-panel="popover"]`);
-    return popover && !inSidePanel(popover) && isVisibleRect(popover) ? popover : null;
+    return popover && !inSidePanel(popover) && !popover.closest?.(CLOSING_SELECTOR) && isVisibleRect(popover) ? popover : null;
+  };
+  // 原生会话详情是否打开：开关的 aria-pressed / data-pressed 就是 T3 自己的开合状态（内联与 popover 共用），以它为准；
+  // 面板节点在退场动画期间（窗口在后台时动画不推进，会一直留着）仍在 DOM 里，不能拿来判断。
+  const isNativeDetailsOpen = () => {
+    const toggle = findNativeToggle();
+    if (reportsState(toggle?.button)) return isToggleOn(toggle.button);
+    return Boolean(findNativeDetailsPanel());
   };
   const readLength = (name, fallback) => {
     const raw = window?.getComputedStyle?.(document.documentElement)?.getPropertyValue?.(name)?.trim() ?? "";
@@ -194,10 +204,10 @@ export function createT3CodeAdapter({
   };
 
   const nativePanel = {
-    isNativeOpen: () => isToggleOn(findNativeToggle()?.button) || Boolean(findNativeDetailsPanel()),
+    isNativeOpen: isNativeDetailsOpen,
     closeNative: () => {
       const toggle = findNativeToggle();
-      if (!toggle || !(isToggleOn(toggle.button) || findNativeDetailsPanel())) return false;
+      if (!toggle || !isNativeDetailsOpen()) return false;
       toggle.button.click();
       return true;
     },
