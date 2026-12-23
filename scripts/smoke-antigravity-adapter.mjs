@@ -260,7 +260,9 @@ try {
       spinner.style.cssText = 'width:16px;height:16px;animation:host-fade 50ms linear 1, host-spin 80ms linear infinite';
       document.head.append(style);
       document.body.append(spinner);
-      await new Promise((resolve) => setTimeout(resolve, 650));
+      // 上一场景刚移除了对话区，流式变动留下的单次兜底检查（SLOW_CHECK_MS = 1000）
+      // 会在此时重查丢失的节点。等它完成后再统计无限动画是否持续触发帧。
+      await new Promise((resolve) => setTimeout(resolve, 1150));
       const tracking = adapter.getDiagnostics().tracking;
       const origRaf = window.requestAnimationFrame;
       let calls = 0;

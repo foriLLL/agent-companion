@@ -124,7 +124,8 @@ Antigravity（预览，macOS / Windows）与 T3 Code 和 Codex 走同一条桌�
   T3 Code 的额度来源是 `hybrid`（`quota.source: "hybrid"` 同时派生 `backendQuota` 与 `rendererQuota`）：`ctx.host.quota` 只读页面里
   T3 Code 的 serverConfig（`providers[].usageLimits` + `settings.providerInstances[].usageAccess`，只认 allowed），
   读不到时快照带 `fallback: "backend"`，额度卡片改问后台 `status`（Codex CLI），见 `src/adapters/t3-code/renderer-quota.mjs`。
-  未声明的能力不会出现在 `ctx` 上。播放类卡片不用声明任何能力：平台自动识别卡片 ShadowRoot 里的 `<video>` / `<audio>`。
+  未声明的能力不会出现在 `ctx` 上。`target` 范围的存档按窗口隔离，宿主重启后窗口标识会换；界面偏好用
+  `ctx.storage.namespace(name, { validate, inherit: true })`，新窗口沿用最近一次写入的值（最后写入者为准，不要放业务数据）。播放类卡片不用声明任何能力：平台自动识别卡片 ShadowRoot 里的 `<video>` / `<audio>`。
 - `renderer.mjs` 导出 `mount(ctx)`：只在 `ctx.root`（本卡的 ShadowRoot）里渲染，不碰宿主 DOM。
   `ctx` 提供 `manifest`、`settings`、`signal`、`storage`、`rpc`、`effects`、`reportError`、`isVisible()`、
   `requestOpen()`。事件、定时器、观察器和 Object URL 一律经 `ctx.effects`（`listen` / `timeout` / `interval` /

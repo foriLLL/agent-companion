@@ -596,6 +596,101 @@ try {
     })()`);
     assert.deepEqual(slotStream, { syncs: 0, computedCalls: 0 }, "流式输出期间零布局同步、零样式读取");
 
+    // T3 Nightly 的聊天大图是 Base UI Portal，媒体弹窗不依赖 aria-modal。
+    // 保持卡片几何不变，确保由弹窗自身触发同步，不能靠 resize 或手动 syncNav。
+    await evaluate(`(async () => {
+      const { createCardNav } = await import('/src/renderer/shell/card-nav.mjs');
+      const stack = slotHost.shadowRoot.querySelector('#cards');
+      stack.style.height = 'auto';
+      const items = ['任务看板', '待办', '额度', '代理'].map((title, i) => {
+        const element = document.createElement('div');
+        element.style.cssText = 'height:340px;padding:16px;border-bottom:1px solid #bbb';
+        element.textContent = title;
+        return { id: String(i), title, element };
+      });
+      stack.replaceChildren(...items.map(item => item.element));
+      const nav = createCardNav({ document, host: slotHost, stack, getItems: () => items });
+      nav.scheduleSync();
+      const portal = document.createElement('div');
+      portal.setAttribute('data-base-ui-portal', '');
+      portal.innerHTML = \`
+        <div data-slot="dialog-backdrop" role="presentation" data-open style="position:fixed;inset:0;z-index:60;background:#000b"></div>
+        <div data-slot="dialog-viewport" role="presentation" data-open style="position:fixed;inset:0;z-index:60;display:grid;place-items:center">
+          <div data-slot="dialog-popup" role="dialog" tabindex="0">
+            <img alt="聊天大图" style="display:block;width:88vw;height:66vh;background:white;border-radius:8px">
+          </div>
+        </div>\`;
+      const image = portal.querySelector('img');
+      image.src = 'data:image/svg+xml,' + encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 800 400"><rect width="800" height="400" fill="#eff6ff"/><path d="M0 400L300 100L600 400" fill="#94b4dd"/><circle cx="600" cy="100" r="55" fill="#f6c764"/></svg>');
+      const close = (event) => { if (event.key === 'Escape') portal.remove(); };
+      window.addEventListener('keydown', close);
+      globalThis.media = { nav, portal, image, stack, close, outer: slotHost.parentElement };
+    })()`);
+    await frames();
+    const point = await evaluate(`(() => {
+      const root = document.getElementById('agent-companion-nav').shadowRoot;
+      media.rail = root.querySelector('.rail');
+      media.dot = root.querySelector('.dot');
+      media.dot.focus();
+      const { x, y, width, height } = media.dot.getBoundingClientRect();
+      return { x: x + width / 2, y: y + height / 2 };
+    })()`);
+    assert.ok(point.x > 0 && point.y > 0);
+    await connection.send("Input.dispatchMouseEvent", { type: "mouseMoved", ...point });
+    for (let i = 0; i < 2; i++) {
+      await evaluate(`(() => {
+        const backdrop = media.portal.firstElementChild;
+        backdrop.setAttribute('data-starting-style', '');
+        backdrop.style.opacity = 0;
+        document.body.append(media.portal);
+      })()`);
+      await frames();
+      const state = await evaluate(`(() => {
+        media.dot.focus();
+        return { yielded: slotAdapter.getDiagnostics().modalYielded, visible: media.nav.diagnostics().visible,
+          inert: media.rail.inert, focused: media.dot.matches(':focus'), tip: media.dot.querySelector('.tip').getClientRects().length,
+          hit: document.elementFromPoint(${point.x}, ${point.y}) === media.image };
+      })()`);
+      assert.deepEqual(state, { yielded: true, visible: false, inert: true, focused: false, tip: 0, hit: true }, "大图独占命中，圆点与提示立即退出");
+      const streamRuns = await evaluate(`(async () => {
+        const backdrop = media.portal.firstElementChild;
+        backdrop.removeAttribute('data-starting-style');
+        backdrop.style.opacity = 1;
+        media.image.alt = '聊天大图';
+        media.image.onclick = () => media.image.alt = '下一张';
+        media.image.onwheel = () => media.wheel = true;
+        media.wheel = false;
+        const runs = slotAdapter.getDiagnostics().layoutStats.runs;
+        const lane = document.getElementById('lane');
+        for (let i = 0; i < 30; i++) lane.replaceChildren('token ' + i);
+        await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+        return slotAdapter.getDiagnostics().layoutStats.runs - runs;
+      })()`);
+      assert.equal(streamRuns, 0, "大图打开期间正文替换不应触发布局扫描");
+      for (const type of ["mousePressed", "mouseReleased"]) {
+        await connection.send("Input.dispatchMouseEvent", { type, ...point, button: "left", clickCount: 1 });
+      }
+      await connection.send("Input.dispatchMouseEvent", { type: "mouseWheel", ...point, deltaX: 0, deltaY: 110 });
+      await waitFor("media.wheel && media.image.alt === '下一张'", "大图应接收点击和滚轮");
+      await evaluate("media.image.replaceWith(media.image.cloneNode()); media.image = media.portal.querySelector('img')");
+      await frames();
+      assert.equal(await evaluate("!media.nav.diagnostics().visible && media.outer.scrollTop === 0"), true, "切图不闪回，不滚动卡片");
+      if (i === 1) await evaluate("media.stack.focus({ preventScroll: true })");
+      await connection.send("Input.dispatchKeyEvent", { type: "rawKeyDown", code: "Escape", key: "Escape", windowsVirtualKeyCode: 27 });
+      await frames();
+      assert.equal(await evaluate("slotAdapter.isOpen() && media.nav.diagnostics().visible && !media.rail.inert"), true, "Escape 只关闭大图，圆点恢复");
+    }
+    await connection.send("Input.dispatchMouseEvent", { type: "mouseWheel", ...point, deltaX: 0, deltaY: 110 });
+    await waitFor("media.outer.scrollTop > 0", "关闭后圆点重新接收滚轮");
+    await evaluate(`(() => {
+      window.removeEventListener('keydown', media.close);
+      media.nav.dispose();
+      media.stack.style.height = '240px';
+      media.stack.textContent = 'T3 Cards';
+      delete globalThis.media;
+    })()`);
+    await frames();
+
     // 7c. 点原生会话详情开关：Companion 先让位，原生打开并自己让位。
     await evaluate("document.getElementById('details-toggle').click()");
     await waitFor("document.getElementById('native-details') && !slotAdapter.isOpen()", "点原生开关应收起 Companion 并打开原生会话详情");

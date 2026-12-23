@@ -7,6 +7,7 @@ import { createTranslator, localizeTitle } from "../platform/i18n.mjs";
 const COLLAPSE_STORAGE_KEY = "agent-companion.shell.collapsed";
 const VALID_HEADER_TONES = new Set(["", "muted", "warn", "danger", "ok"]);
 const HEADER_TEXT_LIMIT = 80;
+const HEADER_ACTION_LIMIT = 3;
 
 function readCollapsedSet(storage) {
   if (!storage || typeof storage.getItem !== "function") return new Set();
@@ -73,11 +74,11 @@ export function createCardShell({ document: doc = document, hostId = "agent-comp
     /* B1 统一吸顶轻标题条：承载折叠/展开、标题摘要与可选右侧动作按钮，并在鼠标停于标题条上滚动时直接驱动外层容器。 */
     .slot-head {
       position:sticky;top:0;z-index:3;display:flex;align-items:center;min-width:0;
-      background:color-mix(in srgb,var(--cc-card-bg,Canvas) 94%,transparent);
+      background:var(--cc-slot-head-bg,color-mix(in srgb,var(--cc-card-bg,Canvas) 94%,transparent));
       backdrop-filter:blur(8px);-webkit-backdrop-filter:blur(8px);
       transition:background-color .12s ease;
     }
-    .slot-head:hover { background:color-mix(in srgb,var(--cc-card-bg,Canvas) 88%,var(--cc-card-hover,rgba(127,127,127,.08))); }
+    .slot-head:hover { background:color-mix(in srgb,var(--cc-slot-head-bg,var(--cc-card-bg,Canvas)) 88%,var(--cc-card-hover,rgba(127,127,127,.08))); }
     .slot-bar {
       flex:1;display:flex;align-items:center;gap:6px;min-width:0;min-height:36px;
       margin:0;padding:11px var(--cc-card-pad-x,16px) 8px calc(var(--cc-card-pad-x,16px) - 2px);border:0;box-sizing:border-box;text-align:left;cursor:pointer;user-select:none;
@@ -99,6 +100,33 @@ export function createCardShell({ document: doc = document, hostId = "agent-comp
     .slot-action svg { display:block;width:13px;height:13px;fill:none;stroke:currentColor;stroke-width:1.4;stroke-linecap:round;stroke-linejoin:round; }
     .slot-action[data-busy] svg { animation:slot-spin .75s linear infinite; }
     @keyframes slot-spin { to { transform:rotate(360deg); } }
+    /* setHeader({ actions })：摘要左侧的文字小按钮。有按钮时摘要移出标题条、与按钮并排（button 里不能再嵌 button），
+       标题条只留标题与提示；宽度不够时依次压缩提示、摘要、标题，更窄时按钮只留图标，按钮本身始终完整可点。 */
+    .slot-head[data-actions] { container-type:inline-size; }
+    .slot-head[data-actions] .slot-bar { flex:1 1 auto;padding-right:4px; }
+    .slot-head[data-actions] .slot-title { flex:0 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis; }
+    .slot-head[data-actions] .slot-hint { flex:1 1 0;width:0; }
+    .slot-actions { flex:none;display:flex;align-items:center;gap:4px;margin:3px calc(var(--cc-card-pad-x,16px) - 4px) 0 4px; }
+    .slot-actions:has(+ .slot-summary:not(:empty):not([data-collapsed-only="true"])) { margin-right:0; }
+    .slot-actions[hidden], .slot[data-collapsed="true"] .slot-actions { display:none; }
+    .slot-toggle {
+      display:inline-flex;align-items:center;gap:4px;height:20px;padding:0 7px 0 6px;border:0;border-radius:6px;box-sizing:border-box;
+      font:inherit;font-size:11px;font-weight:450;line-height:1;white-space:nowrap;cursor:pointer;
+      background:transparent;color:var(--cc-card-fg-muted,color-mix(in srgb,currentColor 52%,transparent));
+      box-shadow:inset 0 0 0 .5px var(--cc-card-border-strong,color-mix(in srgb,currentColor 16%,transparent));
+      transition:background-color .14s,color .14s;
+    }
+    .slot-toggle svg { flex:none;display:block;width:12px;height:12px;fill:none;stroke:currentColor;stroke-width:1.4;stroke-linecap:round;stroke-linejoin:round; }
+    .slot-toggle:hover:not(:disabled) { background:var(--cc-card-hover,color-mix(in srgb,currentColor 6%,transparent));color:var(--cc-card-fg,currentColor); }
+    .slot-toggle[aria-pressed="true"] { background:var(--cc-card-active,color-mix(in srgb,currentColor 9%,transparent));color:var(--cc-card-fg,currentColor);font-weight:550; }
+    .slot-toggle:focus-visible { outline:2px solid var(--cc-card-focus, #3a83f7);outline-offset:1px; }
+    .slot-toggle:disabled { opacity:.5;cursor:default; }
+    /* 再窄就只剩一两个字的提示残片，不如不显示。 */
+    @container (max-width:350px) { .slot-head[data-actions] .slot-hint { display:none; } }
+    @container (max-width:280px) {
+      .slot-head[data-actions] .slot-toggle:has(svg) { padding:0 5px; }
+      .slot-head[data-actions] .slot-toggle:has(svg) span { display:none; }
+    }
     .slot-chev { flex:none;width:13px;height:13px;color:var(--cc-card-fg-muted,color-mix(in srgb,currentColor 50%,transparent));
       transition:transform .16s cubic-bezier(.22,1,.36,1),color .12s ease; }
     .slot-head:hover .slot-chev { color:var(--cc-card-fg,currentColor); }
@@ -111,12 +139,17 @@ export function createCardShell({ document: doc = document, hostId = "agent-comp
     .slot-summary { flex:0 1 auto;margin-left:auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;
       font-size:11px;font-weight:450;line-height:1.3;color:var(--cc-card-fg-muted,color-mix(in srgb,currentColor 52%,transparent)); }
     .slot-summary:empty { display:none; }
+    .slot-head > .slot-summary { flex:0 9999 auto;min-width:3em;margin-left:0;box-sizing:content-box;text-align:right;cursor:pointer;user-select:none;
+      padding:11px var(--cc-card-pad-x,16px) 8px 8px; }
+    .slot[data-collapsed="true"] .slot-head > .slot-summary { padding-top:10px;padding-bottom:10px; }
+    .slot:not([data-collapsed="true"]) .slot-head:has(.slot-action:not([hidden])) > .slot-summary { padding-right:4px; }
     .slot-summary[data-tone="warn"] { color:var(--cc-warn,#9f4f0c);font-weight:500; }
     .slot-summary[data-tone="danger"] { color:var(--cc-danger,#c42b25);font-weight:500; }
     .slot-summary[data-tone="ok"] { color:var(--cc-ok,#238559);font-weight:500; }
     .slot:not([data-collapsed="true"]) .slot-summary[data-collapsed-only="true"] { display:none; }
     .body { position:relative;display:block;min-width:0; }
     .content { display:block;min-width:0; }
+    .content[data-has-slot-bar] { --cc-card-body-pad-top:6px; }
     /* 折叠保留内部 DOM、scrollTop 与正在播放的媒体（不设 display:none 避免重置滚动与媒体状态）。 */
     .slot[data-collapsed="true"] > .body {
       height:0 !important;min-height:0 !important;max-height:0 !important;overflow:hidden !important;
@@ -204,8 +237,14 @@ export function createCardShell({ document: doc = document, hostId = "agent-comp
     :host([data-surface="unified"]) .slot-action {
       margin:1px 8px 0 0;
     }
+    :host([data-surface="unified"]) .slot-actions { margin-top:1px; }
+    :host([data-surface="unified"]) .slot-head > .slot-summary,
+    :host([data-surface="unified"]) .slot[data-collapsed="true"] .slot-head > .slot-summary { padding:7px 12px 6px 8px; }
     :host([data-surface="unified"]) .slot[data-collapsed="true"] .slot-bar {
       padding-top:7px;padding-bottom:7px;padding-right:12px;
+    }
+    :host([data-surface="unified"]) .content[data-has-slot-bar] {
+      --cc-card-body-pad-top:8px;
     }
     :host([data-surface="unified"]) #companion-settings {
       margin:0;border-radius:0;box-shadow:none;background:transparent;
@@ -213,7 +252,7 @@ export function createCardShell({ document: doc = document, hostId = "agent-comp
     }
     :host([data-surface="unified"]) .platform-bar[hidden] ~ #companion-settings { border-top:0; }
     @media (prefers-reduced-motion:reduce) {
-      .slot, .slot-bar, .slot-chev, .edge-glow { transition:none !important; }
+      .slot, .slot-bar, .slot-toggle, .slot-chev, .edge-glow { transition:none !important; }
     }
   `;
   const shell = doc.createElement("div");
@@ -353,7 +392,8 @@ export function createCardShell({ document: doc = document, hostId = "agent-comp
     outer.setAttribute("aria-label", cardTitle);
 
     const ACTION_ICONS = {
-      refresh: '<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M13.2 8a5.2 5.2 0 1 1-1.3-3.45"/><path d="M13.2 2.8v2.3h-2.3"/></svg>'
+      refresh: '<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M13.2 8a5.2 5.2 0 1 1-1.3-3.45"/><path d="M13.2 2.8v2.3h-2.3"/></svg>',
+      group: '<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M2.6 3.6h6.2M5.2 6.6h8.2M2.6 9.8h6.2M5.2 12.8h8.2"/></svg>'
     };
     let head = null;
     let bar = null;
@@ -362,11 +402,77 @@ export function createCardShell({ document: doc = document, hostId = "agent-comp
     let summaryEl = null;
     let actionEl = null;
     let actionClickHandler = null;
+    let actionsEl = null;
+    const actionButtons = new Map();
     let onBarWheel = null;
     const onActionClick = (event) => {
       event.stopPropagation();
       try { actionClickHandler?.(); } catch {}
     };
+    // 摘要左侧的动作按钮：按 id 复用节点，卡片频繁更新标题时焦点与悬停状态不丢。
+    // 按钮与标题条是兄弟节点，点击、键盘触发都不会折叠卡片；阻止冒泡再防宿主或外层监听误认。
+    function syncActions(next) {
+      const list = (Array.isArray(next) ? next : [])
+        .filter((item, index, all) => item && typeof item.id === "string" && item.id && typeof item.onClick === "function"
+          && sanitizeHeaderText(item.label) && all.findIndex((other) => other?.id === item.id) === index)
+        .slice(0, HEADER_ACTION_LIMIT);
+      const keep = new Set(list.map((item) => item.id));
+      for (const [actionId, record] of actionButtons) {
+        if (keep.has(actionId)) continue;
+        record.element.remove();
+        actionButtons.delete(actionId);
+      }
+      list.forEach((item, index) => {
+        let record = actionButtons.get(item.id);
+        if (!record) {
+          const element = doc.createElement("button");
+          element.type = "button";
+          element.className = "slot-toggle";
+          element.dataset.action = item.id;
+          record = { element, icon: null, label: null, onClick: null };
+          const current = record;
+          element.addEventListener("click", (event) => {
+            event.stopPropagation();
+            try { current.onClick?.(); } catch {}
+          });
+          actionButtons.set(item.id, record);
+        }
+        const { element } = record;
+        record.onClick = item.onClick;
+        const label = sanitizeHeaderText(item.label);
+        const iconName = Object.hasOwn(ACTION_ICONS, item.icon) ? item.icon : "";
+        if (record.label !== label || record.icon !== iconName) {
+          record.label = label;
+          record.icon = iconName;
+          element.innerHTML = iconName ? ACTION_ICONS[iconName] : "";
+          const text = doc.createElement("span");
+          text.textContent = label;
+          element.append(text);
+          element.setAttribute("aria-label", label);
+        }
+        element.title = sanitizeHeaderText(item.title) || label;
+        element.disabled = Boolean(item.disabled);
+        // 给了布尔 active 的是开关按钮；没给的是普通动作，不能带 aria-pressed。
+        if (typeof item.active === "boolean") element.setAttribute("aria-pressed", String(item.active));
+        else element.removeAttribute("aria-pressed");
+        if (actionsEl.children[index] !== element) actionsEl.insertBefore(element, actionsEl.children[index] ?? null);
+      });
+      const shown = list.length > 0;
+      if (shown === (summaryEl.parentNode === head)) return;
+      actionsEl.hidden = !shown;
+      if (shown) {
+        head.dataset.actions = "";
+        head.insertBefore(summaryEl, actionEl);
+        // 摘要移出了标题条，读屏仍要把它和折叠按钮一起念出来。
+        bar.setAttribute("aria-describedby", summaryEl.id);
+      } else {
+        delete head.dataset.actions;
+        bar.append(summaryEl);
+        bar.removeAttribute("aria-describedby");
+      }
+    }
+    // 摘要在标题条外面时，点它照旧折叠 / 展开；还在标题条里时由标题条自己处理。
+    const onSummaryClick = () => { if (summaryEl.parentNode === head) entry.setCollapsed(!entry.collapsed); };
     if (collapsible) {
       head = doc.createElement("div");
       head.className = "slot-head";
@@ -382,6 +488,11 @@ export function createCardShell({ document: doc = document, hostId = "agent-comp
       hintEl.className = "slot-hint";
       summaryEl = doc.createElement("span");
       summaryEl.className = "slot-summary";
+      summaryEl.id = `slot-summary-${id}`;
+      summaryEl.addEventListener("click", onSummaryClick);
+      actionsEl = doc.createElement("div");
+      actionsEl.className = "slot-actions";
+      actionsEl.hidden = true;
       bar.append(titleEl, hintEl, summaryEl);
       actionEl = doc.createElement("button");
       actionEl.type = "button";
@@ -393,7 +504,7 @@ export function createCardShell({ document: doc = document, hostId = "agent-comp
         forwardOuterWheel(event, host);
       };
       head.addEventListener("wheel", onBarWheel, { passive: false });
-      head.append(bar, actionEl);
+      head.append(bar, actionsEl, actionEl);
       outer.append(head);
     }
 
@@ -576,6 +687,7 @@ export function createCardShell({ document: doc = document, hostId = "agent-comp
             actionEl.hidden = false;
           }
         }
+        if (actionsEl && Object.hasOwn(next, "actions")) syncActions(next.actions);
         if (changed) nav.scheduleSync();
       },
       showError(error) {
@@ -596,6 +708,8 @@ export function createCardShell({ document: doc = document, hostId = "agent-comp
         button.removeEventListener("click", retry);
         if (bar) bar.removeEventListener("click", onBarClick);
         if (actionEl) actionEl.removeEventListener("click", onActionClick);
+        if (summaryEl) summaryEl.removeEventListener("click", onSummaryClick);
+        actionButtons.clear();
         if (head && onBarWheel) head.removeEventListener("wheel", onBarWheel);
         content.removeEventListener("wheel", onContentWheel);
         const fTimer = flashTimers.get(id);

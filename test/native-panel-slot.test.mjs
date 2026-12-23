@@ -6,6 +6,7 @@ import {
   mirrorNativeToggle
 } from "../src/renderer/shell/native-panel-slot.mjs";
 import { createFloatingDrawerAdapter } from "../src/renderer/shell/floating-drawer.mjs";
+import { createCardNav } from "../src/renderer/shell/card-nav.mjs";
 
 // ---------- 假时钟与假 DOM（只实现被测代码用到的部分） ----------
 
@@ -64,6 +65,11 @@ class FakeElement {
     this.parentNode.children.splice(this.parentNode.children.indexOf(this), 1);
     this.parentNode = null;
   }
+  get parentElement() { return this.parentNode; }
+  replaceChildren(...nodes) {
+    for (const child of [...this.children]) child.remove();
+    this.append(...nodes);
+  }
   contains(node) { return node === this || this.children.some((child) => child.contains(node)); }
   get isConnected() {
     if (this === this.ownerDocument.documentElement) return true;
@@ -74,29 +80,63 @@ class FakeElement {
     this.listeners.get(type).add(fn);
   }
   removeEventListener(type, fn) { this.listeners.get(type)?.delete(fn); }
+  dispatchEvent(event) {
+    const payload = typeof event === "string" ? { type: event, target: this } : { target: this, ...event };
+    for (const fn of [...(this.listeners.get(payload.type) ?? [])]) fn(payload);
+    return true;
+  }
   click() { for (const fn of this.listeners.get("click") ?? []) fn({ type: "click", target: this }); }
   getBoundingClientRect() { return this.rect ?? { top: 0, left: 0, right: 0, bottom: 0, width: 0, height: 0 }; }
   querySelector(selector) { return this.selectors?.[selector] ?? null; }
+  closest(selector) {
+    for (let cur = this; cur; cur = cur.parentNode) {
+      if (selector === '[data-agent-companion-scroller="true"]' && cur.getAttribute("data-agent-companion-scroller") === "true") return cur;
+    }
+    return null;
+  }
+  querySelectorAll(selector) {
+    const results = [];
+    const walk = (node) => {
+      for (const child of node.children) {
+        if (selector === ".dot" && child.className === "dot") results.push(child);
+        walk(child);
+      }
+    };
+    walk(this);
+    return results;
+  }
   attachShadow() {
     const root = new FakeElement("#shadow-root", this.ownerDocument);
     root.host = this;
     const button = new FakeElement("button", this.ownerDocument);
     root.append(button);
     root.querySelector = (selector) => (selector === "button" ? button : null);
-    Object.defineProperty(root, "innerHTML", { set() {}, get() { return ""; } });
+    let html = "";
+    Object.defineProperty(root, "innerHTML", {
+      set(value) { html = String(value); },
+      get() { return html; }
+    });
     this.shadowRoot = root;
     return root;
   }
 }
 
-function makeDom({ innerWidth = 1600, computed = () => ({}) } = {}) {
+function makeDom({ innerWidth = 1600, computed = () => ({}), localStorage = null, requestAnimationFrame = null } = {}) {
   const listeners = new Map();
   const resizeObservers = [];
   const window = {
     innerWidth,
+    innerHeight: 960,
     navigator: { platform: "MacIntel" },
+    ...(localStorage ? { localStorage } : {}),
+    ...(requestAnimationFrame ? { requestAnimationFrame, cancelAnimationFrame: requestAnimationFrame.cancel } : {}),
+    CustomEvent: class { constructor(type, init = {}) { this.type = type; this.detail = init.detail; } },
     addEventListener(type, fn) { if (!listeners.has(type)) listeners.set(type, new Set()); listeners.get(type).add(fn); },
     removeEventListener(type, fn) { listeners.get(type)?.delete(fn); },
+    dispatchEvent(event) {
+      for (const fn of [...(listeners.get(event.type) ?? [])]) fn(event);
+      return true;
+    },
     matchMedia: () => ({ matches: false }),
     setTimeout: () => 1,
     clearTimeout() {},
@@ -105,23 +145,32 @@ function makeDom({ innerWidth = 1600, computed = () => ({}) } = {}) {
       colorScheme: "light",
       fontFamily: "sans-serif",
       backgroundColor: "rgba(0, 0, 0, 0)",
+      position: el?.style?.cssText?.includes("position:fixed") ? "fixed" : "static",
+      zIndex: el?.style?.zIndex ?? "auto",
+      overflowY: el?.style?.cssText?.includes("overflow:auto") ? "auto" : "visible",
       ...computed(el)
     }),
     ResizeObserver: class {
       constructor(callback) { this.callback = callback; this.targets = new Set(); resizeObservers.push(this); }
       observe(target) { this.targets.add(target); this.callback([{ target }]); }
+      unobserve(target) { this.targets.delete(target); }
       disconnect() { this.targets.clear(); }
     }
   };
   const document = {
     defaultView: window,
+    hidden: false,
     createElement(tag) { return new FakeElement(tag, document); },
     getElementById(id) {
       const walk = (node) => (node.id === id ? node : node.children.map(walk).find(Boolean) ?? null);
       return walk(document.documentElement);
     },
     addEventListener(type, fn) { if (!listeners.has(`doc:${type}`)) listeners.set(`doc:${type}`, new Set()); listeners.get(`doc:${type}`).add(fn); },
-    removeEventListener(type, fn) { listeners.get(`doc:${type}`)?.delete(fn); }
+    removeEventListener(type, fn) { listeners.get(`doc:${type}`)?.delete(fn); },
+    dispatchEvent(event) {
+      for (const fn of [...(listeners.get(`doc:${event.type}`) ?? [])]) fn(event);
+      return true;
+    }
   };
   document.documentElement = new FakeElement("html", document);
   document.head = new FakeElement("head", document);
@@ -162,7 +211,7 @@ const slotOf = (fixture, overrides = {}) => ({
   width: 280,
   layer: 20,
   surfaceClass: "dropdown-glass rounded-2xl",
-  room: () => 261,
+  room: (_containerWidth, cardWidth = 280) => Math.max(0, cardWidth - 19),
   roomVariables: (px) => ({ "--chat-lane-inset-end": `${px}px` }),
   roomProbe: { selector: ".lane", property: "padding-inline-end" },
   ...overrides
@@ -330,7 +379,7 @@ test("槽位：按容器矩形与原生放置算出覆盖层位置，让位经�
   const slot = createNativePanelSlot({ document: dom.document, findSlot: () => slotOf(fixture), onGeometryChange: () => { geometryChanges += 1; } });
   const placed = slot.place();
   assert.deepEqual({ ...placed, container: undefined }, {
-    container: undefined, top: 64, right: 212, width: 280, maxHeight: 876, layer: 20,
+    container: undefined, top: 64, right: 212, width: 280, minWidth: 260, maxWidth: 720, maxHeight: 876, layer: 20,
     surfaceClass: "dropdown-glass rounded-2xl", room: 261, roomTier: "native"
   });
   assert.equal(fixture.container.getAttribute("data-agent-companion-room"), "true", "让位只加自有标记");
@@ -384,6 +433,43 @@ test("槽位：宿主不再消费让位变量时叠放；找不到槽位、容�
   throwing.dispose();
 });
 
+test("槽位：窄容器按实际目标宽度判定，退化后保留 ResizeObserver 并在拉宽后自动回槽", () => {
+  const dom = makeDom({ innerWidth: 1600 });
+  const fixture = makeContainer(dom, { rect: { top: 52, left: 300, right: 590, bottom: 952, width: 290, height: 900 } });
+  dom.window.getComputedStyle = (el) => ({ getPropertyValue: () => "", ...laneComputed(dom, fixture)(el) });
+  let geometryChanges = 0;
+  const slot = createNativePanelSlot({
+    document: dom.document,
+    findSlot: () => slotOf(fixture),
+    onGeometryChange: () => { geometryChanges += 1; }
+  });
+
+  // 默认 280px + 12px = 292 > 290 放不下，但 260px 自定义宽度（260 + 12 = 272 <= 290）可以进槽。
+  assert.equal(slot.place(), null, "默认 280px 在 290px 容器放不下");
+  const narrowed = slot.place({ widthOverride: 260 });
+  assert.equal(narrowed?.width, 260, "260px 自定义宽度在 290px 容器里不被 280px 误杀");
+  assert.equal(narrowed?.room, 241, "让位宽度随 260px 同步计算");
+
+  // 容器进一步缩窄到 200px 退化为 null，但仍 isConnected 时必须保留 ResizeObserver。
+  fixture.container.rect = { top: 52, left: 300, right: 500, bottom: 952, width: 200, height: 900 };
+  assert.equal(slot.place({ widthOverride: 260 }), null);
+  const activeObserver = dom.resizeObservers.at(-1);
+  assert.equal(activeObserver.targets.has(fixture.container), true, "窄容器退化后保留 ResizeObserver");
+
+  // 宿主拉宽容器后，ResizeObserver 触发 onGeometryChange，自动重新进槽。
+  fixture.container.rect = { top: 52, left: 300, right: 1100, bottom: 952, width: 800, height: 900 };
+  activeObserver.callback([{ target: fixture.container }]);
+  assert.equal(geometryChanges, 1);
+  const restored = slot.place({ widthOverride: 260 });
+  assert.equal(restored?.width, 260);
+
+  // 容器真正脱钩时才停止观察。
+  fixture.container.remove();
+  assert.equal(slot.place(), null);
+  assert.equal(activeObserver.targets.size, 0, "脱钩后停止观察");
+  slot.dispose();
+});
+
 // ---------- 入口照抄原生开关 ----------
 
 test("mirrorNativeToggle：照抄原生 class，激活态按原生自己的属性词汇表达", () => {
@@ -424,9 +510,11 @@ test("mirrorNativeToggle：照抄原生 class，激活态按原生自己的属�
 
 // ---------- 浮动抽屉底座接入原生槽位 ----------
 
-function makeDrawer({ native = { open: false }, slotFixture = true } = {}) {
+function makeDrawer({ native = { open: false }, slotFixture = true, innerWidth = 1600, localStorage = null, requestAnimationFrame = null } = {}) {
   const dom = makeDom({
-    innerWidth: 1600,
+    innerWidth,
+    localStorage,
+    requestAnimationFrame,
     computed: (el) => (String(el.className).includes("dropdown-glass") ? { backgroundColor: "rgba(240, 240, 245, 0.84)" } : {})
   });
   const fixture = makeContainer(dom);
@@ -463,6 +551,7 @@ test("浮动抽屉 + 原生槽位：打开时关掉原生面板，与原生同�
   assert.equal(rail.className, "dropdown-glass rounded-2xl", "实测生效后复用原生面板表面");
   assert.equal(backdrop.hidden, true, "槽位里不用自有毛玻璃背板");
   assert.equal(host.style.getPropertyValue("--cc-card-surface"), "transparent", "卡片外框透出原生表面");
+  assert.equal(host.style.getPropertyValue("--cc-slot-head-bg"), "rgba(240, 240, 245, 0.84)", "吸顶标题条跟随原生表面底色");
   assert.equal(fixture.container.getAttribute("data-agent-companion-room"), "true");
   assert.deepEqual(events.at(-1), { visible: true, reason: "native-slot", placement: "standalone-button" });
   const diagnostics = adapter.getDiagnostics().panel;
@@ -488,6 +577,7 @@ test("浮动抽屉 + 原生槽位：打开时关掉原生面板，与原生同�
   assert.equal(fixture.container.hasAttribute("data-agent-companion-room"), false);
   assert.equal(rail.hidden, true);
   adapter.dispose();
+  assert.equal(host.style.getPropertyValue("--cc-slot-head-bg"), "", "销毁后清理原生标题条底色变量");
 });
 
 test("浮动抽屉 + 原生槽位：找不到槽位时退回右上角浮动抽屉，互斥照常；槽位回来后重新进槽", () => {
@@ -502,6 +592,7 @@ test("浮动抽屉 + 原生槽位：找不到槽位时退回右上角浮动抽�
   assert.equal(rail.className, "");
   assert.equal(backdrop.hidden, false);
   assert.notEqual(host.style.getPropertyValue("--cc-card-surface"), "transparent", "浮动抽屉用卡片自己的主题表面");
+  assert.equal(host.style.getPropertyValue("--cc-slot-head-bg"), "", "浮动抽屉不覆盖吸顶标题条底色");
   native.open = true;
   adapter.syncNative();
   assert.equal(adapter.isOpen(), false, "退化路径里互斥照常生效");
@@ -510,10 +601,300 @@ test("浮动抽屉 + 原生槽位：找不到槽位时退回右上角浮动抽�
   setSlot(true);
   adapter.setOpen(true);
   assert.equal(rail.dataset.slot, "native");
+  assert.equal(host.style.getPropertyValue("--cc-slot-head-bg"), "rgba(240, 240, 245, 0.84)");
   setSlot(false);
   adapter.syncLayout();
   assert.equal(rail.dataset.slot, "floating", "槽位消失（换会话、聊天列被挤走）时就地退回浮动抽屉");
   assert.equal(rail.style.padding, "6px 10px 12px");
+  assert.equal(host.style.getPropertyValue("--cc-slot-head-bg"), "", "退回浮动抽屉后移除原生标题条底色");
   adapter.dispose();
   assert.equal(adapter.isPlaced(), false);
+});
+
+test("浮动抽屉 + 原生槽位：平移槽位即时通知 layout、拖拽调宽联动让位并支持双击恢复默认", () => {
+  const native = { open: false };
+  const stored = new Map();
+  const storage = {
+    getItem: (key) => (stored.has(key) ? stored.get(key) : null),
+    setItem: (key, value) => stored.set(key, String(value)),
+    removeItem: (key) => stored.delete(key)
+  };
+  const { dom, fixture, host, adapter } = makeDrawer({ native, localStorage: storage });
+  const { rail, resizer } = adapter.elements;
+  assert.match(resizer.shadowRoot.innerHTML, /:host\(\[hidden\]\)\{display:none !important;pointer-events:none !important\}/, "resizer 样式显式隐藏 hidden 状态");
+  assert.equal(resizer.style.pointerEvents, "none", "关闭状态下禁用 resizer 命中");
+  assert.equal(resizer.style.height, undefined, "关闭状态下不测量或写入 resizer 高度");
+  const layoutEvents = [];
+  host.addEventListener("agent-companion:layout", (event) => { layoutEvents.push(event.detail); });
+
+  adapter.setOpen(true);
+  assert.equal(resizer.hidden, false);
+  assert.equal(resizer.style.pointerEvents, "auto");
+  assert.equal(resizer.style.zIndex, "20");
+  assert.equal(resizer.style.right, "487px", "resizer 紧贴抽屉左边缘（right 212 + width 280 - 5）");
+  assert.match(dom.document.getElementById("agent-companion-panel-room").textContent, /--chat-lane-inset-end:261px !important;/);
+  const beforeShift = layoutEvents.length;
+
+  // 模拟打开右侧分栏：聊天列整体左移（宽高不变或变窄，right 减小），必须立即派发 layout 事件让圆点跟随。
+  fixture.container.rect = { left: 0, top: 52, right: 860, bottom: 952, width: 860, height: 900 };
+  adapter.syncLayout();
+  assert.equal(rail.style.right, "752px");
+  assert.equal(resizer.style.right, "1027px");
+  assert.ok(layoutEvents.length > beforeShift, "抽屉横向平移必须立即派发 agent-companion:layout");
+  assert.deepEqual(layoutEvents.at(-1), { immediate: true, zIndex: "20", left: 568 }, "layout 事件附带即时 left 与 zIndex");
+
+  // 模拟向左拖拽 100px 增宽：宽度变为 380px、写入 localStorage、resizer 同步左移并再次派发 layout。
+  rail.getBoundingClientRect = () => ({ left: 480, top: 64, right: 760, bottom: 940, width: 280, height: 876 });
+  const releasedIds = [];
+  resizer.setPointerCapture = () => {};
+  resizer.releasePointerCapture = (id) => { releasedIds.push(id); };
+  const beforeDrag = layoutEvents.length;
+  resizer.dispatchEvent({ type: "pointerdown", button: 0, clientX: 500, pointerId: 1, preventDefault() {}, stopPropagation() {} });
+  // 非同一 pointerId 的事件必须被忽略。
+  dom.window.dispatchEvent({ type: "pointermove", pointerId: 2, buttons: 1, clientX: 200 });
+  assert.equal(rail.style.width, "280px", "忽略错误 pointerId 的 pointermove");
+  dom.window.dispatchEvent({ type: "pointermove", pointerId: 1, buttons: 1, clientX: 400 });
+  assert.equal(rail.style.width, "380px");
+  assert.match(dom.document.getElementById("agent-companion-panel-room").textContent, /--chat-lane-inset-end:361px !important;/, "调宽后聊天区让位变量随新宽度更新");
+  assert.equal(resizer.style.right, "1127px");
+  assert.ok(layoutEvents.length > beforeDrag);
+  dom.window.dispatchEvent({ type: "pointerup", pointerId: 2 });
+  assert.equal(stored.has("agent-companion:drawer-width"), false, "忽略错误 pointerId 的 pointerup");
+  dom.window.dispatchEvent({ type: "pointerup", pointerId: 1 });
+  assert.equal(stored.get("agent-companion:drawer-width"), "380");
+  assert.deepEqual(releasedIds, [1], "拖拽结束主动释放 pointer capture");
+
+  // 窗口临时缩小不覆盖已保存的 customWidth；拉回宽窗后恢复 380px。
+  fixture.container.rect = { left: 0, top: 52, right: 340, bottom: 952, width: 340, height: 900 };
+  adapter.syncLayout();
+  assert.equal(rail.style.width, "312px", "窄容器下显示宽度按槽位上限夹紧（340 - 12 - 16）");
+  assert.equal(stored.get("agent-companion:drawer-width"), "380", "临时缩小不覆盖已保存宽度");
+  fixture.container.rect = { left: 0, top: 52, right: 860, bottom: 952, width: 860, height: 900 };
+  adapter.syncLayout();
+  assert.equal(rail.style.width, "380px");
+
+  // 双击手柄恢复默认宽度并清除持久化。
+  resizer.dispatchEvent({ type: "dblclick", preventDefault() {}, stopPropagation() {} });
+  assert.equal(rail.style.width, "280px");
+  assert.match(dom.document.getElementById("agent-companion-panel-room").textContent, /--chat-lane-inset-end:261px !important;/);
+  assert.equal(stored.has("agent-companion:drawer-width"), false);
+
+  // 模态压层时手柄隐藏、pointerEvents=none 且拒绝开始拖拽。
+  adapter.setModalCap(5);
+  assert.equal(resizer.hidden, true);
+  assert.equal(resizer.style.pointerEvents, "none");
+  assert.equal(resizer.style.zIndex, "5");
+  resizer.dispatchEvent({ type: "pointerdown", button: 0, clientX: 500, pointerId: 3, preventDefault() {}, stopPropagation() {} });
+  assert.equal(resizer.dataset.resizing, undefined, "模态压层时忽略 pointerdown");
+  adapter.setModalCap(null);
+  assert.equal(resizer.hidden, false);
+  assert.equal(resizer.style.pointerEvents, "auto");
+  assert.equal(resizer.style.zIndex, "20");
+
+  adapter.dispose();
+  assert.equal(resizer.isConnected, false, "销毁时清理拖拽手柄");
+});
+
+test("浮动抽屉：构造时恢复 localStorage 历史宽度并忽略无效值", () => {
+  const stored = new Map([["agent-companion:drawer-width", "440"]]);
+  const storage = {
+    getItem: (key) => (stored.has(key) ? stored.get(key) : null),
+    setItem: (key, value) => stored.set(key, String(value)),
+    removeItem: (key) => stored.delete(key)
+  };
+  const first = makeDrawer({ localStorage: storage });
+  first.adapter.setOpen(true);
+  assert.equal(first.adapter.elements.rail.style.width, "440px", "构造时恢复合法历史宽度");
+  first.adapter.dispose();
+
+  for (const invalid of ["abc", "120", "9999", ""]) {
+    stored.set("agent-companion:drawer-width", invalid);
+    const next = makeDrawer({ localStorage: storage });
+    next.adapter.setOpen(true);
+    assert.equal(next.adapter.elements.rail.style.width, "280px", `无效宽度 ${JSON.stringify(invalid)} 回退默认`);
+    next.adapter.dispose();
+  }
+});
+
+test("浮动抽屉：拖拽中断清理（setOpen(false) / setModalCap / blur / visibilitychange / Escape / rAF 合并与上限对齐）", () => {
+  const stored = new Map();
+  const storage = {
+    getItem: (key) => (stored.has(key) ? stored.get(key) : null),
+    setItem: (key, value) => stored.set(key, String(value)),
+    removeItem: (key) => stored.delete(key)
+  };
+  let nextFrameId = 1;
+  const frames = new Map();
+  const raf = (fn) => { const id = nextFrameId++; frames.set(id, fn); return id; };
+  raf.cancel = (id) => { frames.delete(id); };
+  const flushRaf = () => { for (const [id, fn] of [...frames]) { frames.delete(id); fn(); } };
+
+  const { dom, fixture, adapter } = makeDrawer({ localStorage: storage, requestAnimationFrame: raf });
+  const { rail, resizer } = adapter.elements;
+  dom.document.documentElement.style.userSelect = "text";
+  dom.document.documentElement.style.cursor = "default";
+  rail.getBoundingClientRect = () => ({ left: 480, top: 64, right: 760, bottom: 940, width: 280, height: 876 });
+
+  const startDrag = (pointerId) => {
+    resizer.dispatchEvent({ type: "pointerdown", button: 0, clientX: 500, pointerId, preventDefault() {}, stopPropagation() {} });
+    assert.equal(dom.document.documentElement.style.userSelect, "none");
+    assert.equal(dom.document.documentElement.style.cursor, "ew-resize");
+  };
+  const assertClean = (label) => {
+    assert.equal(dom.document.documentElement.style.userSelect, "text", `${label} 恢复 userSelect`);
+    assert.equal(dom.document.documentElement.style.cursor, "default", `${label} 恢复 cursor`);
+    assert.equal(resizer.dataset.resizing, undefined, `${label} 清理 resizing 标记`);
+    assert.equal(dom.listeners.get("pointermove")?.size ?? 0, 0, `${label} 卸载 pointermove`);
+    assert.equal(dom.listeners.get("pointerup")?.size ?? 0, 0, `${label} 卸载 pointerup`);
+    assert.equal(dom.listeners.get("blur")?.size ?? 0, 0, `${label} 卸载 blur`);
+    assert.equal(stored.has("agent-companion:drawer-width"), false, `${label} 不误写 localStorage`);
+  };
+
+  // 1) setOpen(false) 中断
+  adapter.setOpen(true);
+  startDrag(11);
+  dom.window.dispatchEvent({ type: "pointermove", pointerId: 11, buttons: 1, clientX: 420 });
+  adapter.setOpen(false);
+  assertClean("setOpen(false)");
+
+  // 2) setModalCap(5) 中断
+  adapter.setOpen(true);
+  startDrag(12);
+  dom.window.dispatchEvent({ type: "pointermove", pointerId: 12, buttons: 1, clientX: 420 });
+  adapter.setModalCap(5);
+  assertClean("setModalCap(5)");
+  adapter.setModalCap(null);
+
+  // 3) window.blur 中断
+  startDrag(13);
+  dom.window.dispatchEvent({ type: "pointermove", pointerId: 13, buttons: 1, clientX: 420 });
+  dom.window.dispatchEvent({ type: "blur" });
+  assertClean("window.blur");
+
+  // 4) document.visibilitychange (hidden) 中断
+  startDrag(14);
+  dom.document.hidden = true;
+  dom.document.dispatchEvent({ type: "visibilitychange" });
+  dom.document.hidden = false;
+  assertClean("visibilitychange");
+
+  // 5) Escape 中断
+  startDrag(15);
+  dom.window.dispatchEvent({ type: "keydown", key: "Escape", preventDefault() {} });
+  assertClean("Escape");
+
+  // 6) 原生槽位拖到顶时，显示宽度与保存宽度严格一致；rAF 合并多次 move 并在松手时 flush。
+  fixture.container.rect = { left: 300, top: 52, right: 800, bottom: 952, width: 500, height: 900 };
+  adapter.syncLayout();
+  startDrag(16);
+  dom.window.dispatchEvent({ type: "pointermove", pointerId: 16, buttons: 1, clientX: 200 });
+  dom.window.dispatchEvent({ type: "pointermove", pointerId: 16, buttons: 1, clientX: -300 });
+  assert.equal(frames.size, 1, "同帧多次 pointermove 合并为 1 次 rAF");
+  dom.window.dispatchEvent({ type: "pointerup", pointerId: 16 });
+  assert.equal(frames.size, 0, "松手时立即 flush 待定 rAF");
+  // 槽位最大允许宽度 = 500 - 12 - 16 = 472px
+  assert.equal(rail.style.width, "472px", "槽位模式拖到顶按实际最大宽度夹紧");
+  assert.equal(stored.get("agent-companion:drawer-width"), "472", "保存宽度与显示宽度严格一致");
+  flushRaf();
+  adapter.dispose();
+});
+
+test("card-nav：镜像宿主抽屉 z-index，避免圆点穿透 T3 浮层或图片预览遮罩", () => {
+  const native = { open: false };
+  const { dom, host, adapter } = makeDrawer({ native });
+  const { rail } = adapter.elements;
+  adapter.setOpen(true);
+  Object.defineProperty(rail, "scrollHeight", { configurable: true, value: 1200 });
+  Object.defineProperty(rail, "clientHeight", { configurable: true, value: 400 });
+  Object.defineProperty(rail, "scrollTop", { configurable: true, value: 0, writable: true });
+  rail.getBoundingClientRect = () => ({ left: 400, top: 64, right: 680, bottom: 464, width: 280, height: 400 });
+  host.getBoundingClientRect = () => ({ left: 400, top: 64, right: 680, bottom: 1264, width: 280, height: 1200 });
+  const itemA = dom.document.createElement("div");
+  const itemB = dom.document.createElement("div");
+  itemA.getBoundingClientRect = () => ({ top: 64, bottom: 564, left: 400, right: 680, width: 280, height: 500 });
+  itemB.getBoundingClientRect = () => ({ top: 564, bottom: 1264, left: 400, right: 680, width: 280, height: 700 });
+  const nav = createCardNav({
+    document: dom.document,
+    host,
+    stack: host,
+    getItems: () => [
+      { id: "a", title: "A", summary: "", collapsed: false, element: itemA },
+      { id: "b", title: "B", summary: "", collapsed: false, element: itemB }
+    ]
+  });
+  nav.sync();
+  const navHost = dom.document.getElementById("agent-companion-nav");
+  const navRail = navHost.shadowRoot.children.find((el) => el.className === "rail");
+  assert.ok(navHost, "已挂载圆点导航宿主");
+  assert.equal(navHost.style.getPropertyValue("z-index"), "20", "原生槽位下圆点导航镜像抽屉 z-index=20，不强占顶层");
+  assert.equal(navRail.style.left, "394px");
+
+  // 带 immediate 的 agent-companion:layout 事件同帧更新圆点 left 与 z-index，无需等待 rAF。
+  let rafCount = 0;
+  dom.window.requestAnimationFrame = () => { rafCount += 1; return rafCount; };
+  host.dispatchEvent(new dom.window.CustomEvent("agent-companion:layout", { detail: { immediate: true, left: 320, zIndex: "10" } }));
+  assert.equal(navRail.style.left, "314px", "immediate layout 同帧更新 left");
+  assert.equal(navHost.style.getPropertyValue("z-index"), "10", "immediate layout 同帧更新 z-index");
+  assert.equal(rafCount, 1, "同时通过 scheduleSync 合并完整同步");
+  delete dom.window.requestAnimationFrame;
+
+  // 浮动模式下 host 因 rail padding 右偏 10px，圆点锚定 outerRect.left - 6，与左缘手柄零重叠。
+  rail.getBoundingClientRect = () => ({ left: 400, top: 64, right: 780, bottom: 464, width: 380, height: 400 });
+  host.getBoundingClientRect = () => ({ left: 410, top: 70, right: 770, bottom: 1270, width: 360, height: 1200 });
+  nav.sync();
+  assert.equal(navRail.style.left, "394px", "浮动模式锚定外框左缘 - 6px，不遮挡调宽手柄");
+
+  // Base UI 图片预览遮罩出现时立即让位隐藏。
+  const backdrop = dom.document.createElement("div");
+  backdrop.setAttribute("data-slot", "dialog-backdrop");
+  backdrop.getBoundingClientRect = () => ({ left: 0, top: 0, right: 1400, bottom: 900, width: 1400, height: 900 });
+  dom.document.body.append(backdrop);
+  dom.document.querySelectorAll = (selector) => (selector.includes("dialog-backdrop") && backdrop.isConnected ? [backdrop] : []);
+  nav.sync();
+  assert.equal(nav.diagnostics().visible, false, "检测到 Base UI dialog-backdrop 立即让位隐藏");
+  backdrop.remove();
+  nav.sync();
+  assert.equal(nav.diagnostics().visible, true);
+
+  nav.dispose();
+  adapter.dispose();
+
+  // 嵌套非根容器（模拟 Codex Summary 内部 z-index: 1）不误镜像 z-index，保持默认 2147483646。
+  const embeddedDom = makeDom({
+    innerWidth: 1600,
+    computed: (el) => {
+      if (el === embeddedScroller) return { position: "relative", overflowY: "auto", zIndex: "1" };
+      if (el === embeddedWrap) return { position: "absolute", zIndex: "1" };
+      return {};
+    }
+  });
+  const embeddedWrap = embeddedDom.document.createElement("div");
+  const embeddedScroller = embeddedDom.document.createElement("div");
+  embeddedScroller.setAttribute("data-agent-companion-scroll-root", "summary");
+  Object.defineProperty(embeddedScroller, "scrollHeight", { configurable: true, value: 1200 });
+  Object.defineProperty(embeddedScroller, "clientHeight", { configurable: true, value: 400 });
+  Object.defineProperty(embeddedScroller, "scrollTop", { configurable: true, value: 0, writable: true });
+  embeddedScroller.getBoundingClientRect = () => ({ left: 500, top: 64, right: 800, bottom: 464, width: 300, height: 400 });
+  const embeddedHost = embeddedDom.document.createElement("div");
+  embeddedHost.getBoundingClientRect = () => ({ left: 516, top: 64, right: 800, bottom: 1264, width: 284, height: 1200 });
+  embeddedWrap.append(embeddedScroller);
+  embeddedScroller.append(embeddedHost);
+  embeddedDom.document.body.append(embeddedWrap);
+  const embeddedA = embeddedDom.document.createElement("div");
+  const embeddedB = embeddedDom.document.createElement("div");
+  embeddedA.getBoundingClientRect = () => ({ top: 64, bottom: 564, left: 516, right: 800, width: 284, height: 500 });
+  embeddedB.getBoundingClientRect = () => ({ top: 564, bottom: 1264, left: 516, right: 800, width: 284, height: 700 });
+  const embeddedNav = createCardNav({
+    document: embeddedDom.document,
+    host: embeddedHost,
+    stack: embeddedHost,
+    getItems: () => [
+      { id: "a", title: "A", summary: "", collapsed: false, element: embeddedA },
+      { id: "b", title: "B", summary: "", collapsed: false, element: embeddedB }
+    ]
+  });
+  embeddedNav.sync();
+  const embeddedNavHost = embeddedDom.document.getElementById("agent-companion-nav");
+  assert.equal(embeddedNavHost.style.getPropertyValue("z-index"), "2147483646", "非根级固定抽屉不误镜像内部 z-index: 1");
+  embeddedNav.dispose();
 });

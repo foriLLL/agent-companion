@@ -14,7 +14,7 @@ const READING_LINE_OFFSET_PX = 48;
 const PIN_SETTLE_IDLE_MS = 160;
 const PIN_SETTLE_MAX_MS = 1200;
 // 通用模态语义（ARIA、原生 dialog 与常见组件库遮罩）；宿主自己的模态遮罩由适配器的 isModalOpen() 判断。
-const MODAL_SELECTOR = '[aria-modal="true"], [role="alertdialog"], dialog[open], [data-radix-dialog-overlay], [data-base-ui-backdrop]';
+const MODAL_SELECTOR = '[aria-modal="true"], [role="alertdialog"], dialog:modal, [data-radix-dialog-overlay], [data-base-ui-backdrop], [data-slot="dialog-overlay"], [data-slot="dialog-backdrop"]';
 
 const STYLE = `
   :host {
@@ -52,6 +52,7 @@ const STYLE = `
     opacity: 0;
     pointer-events: none;
   }
+  .rail[hidden] { display: none; }
   .rail:hover,
   .rail:focus-within {
     background: color-mix(in srgb, var(--nav-bg) 90%, transparent);
@@ -158,6 +159,8 @@ export function createCardNav({
   let railEl = null;
   let outerScroller = null;
   let resizeObserver = null;
+  let modalObserver = null;
+  let activeModal = null;
   let disposed = false;
   let visible = false;
   let activeId = null;
@@ -241,7 +244,6 @@ export function createCardNav({
   const ensureMounted = () => {
     if (!supported || disposed) return false;
     if (navHost?.isConnected) return true;
-    navHost?.remove();
     navHost = doc.createElement("div");
     navHost.id = "agent-companion-nav";
     navHost.style.cssText = "all:initial !important;position:fixed !important;inset:0 !important;z-index:2147483646 !important;"
@@ -255,6 +257,7 @@ export function createCardNav({
     railEl.inert = true;
     railEl.setAttribute("aria-label", t("卡片快速定位", "Quick jump to cards"));
     railEl.addEventListener("wheel", (event) => {
+      if (!visible) return;
       clearPin();
       forwardOuterWheel(event, host);
     }, { passive: false });
@@ -302,6 +305,7 @@ export function createCardNav({
       tip.append(title, meta);
       button.append(mark, tip);
       button.addEventListener("click", (event) => {
+        if (!visible) return;
         event.preventDefault();
         event.stopPropagation();
         pinnedId = item.id;
@@ -352,13 +356,18 @@ export function createCardNav({
     return true;
   };
 
+  const adapterYielded = () => host?.dataset?.modalYielded === "true" || host?.dataset?.modalScrim === "true";
   const hasHostModal = () => {
-    if (host?.dataset?.modalYielded === "true" || host?.dataset?.modalScrim === "true") return true;
+    activeModal = null;
+    if (adapterYielded()) return true;
     try { if (isModalOpen()) return true; } catch {}
     const candidates = doc.querySelectorAll?.(MODAL_SELECTOR);
     if (candidates) {
       for (const el of candidates) {
-        if (isModalVisible(el)) return true;
+        if (isModalVisible(el)) {
+          activeModal = el;
+          return true;
+        }
       }
       return false;
     }
@@ -373,13 +382,36 @@ export function createCardNav({
     }
   };
 
+  // 导航在文档根上，不会随抽屉降层。模态出现时跳过淡出，连同当前悬停的提示立即退出命中和布局。
+  const yieldToModal = () => {
+    clearPin();
+    attachOuter(null);
+    hide();
+    if (railEl) railEl.hidden = true;
+  };
+
+  const resolveHostLayer = () => {
+    if (!outerScroller) return "2147483646";
+    const parent = outerScroller.parentElement;
+    if ((parent !== doc.documentElement && parent !== doc.body)
+      || !outerScroller.hasAttribute?.("data-agent-companion-scroller")) {
+      return "2147483646";
+    }
+    const style = win?.getComputedStyle?.(outerScroller);
+    if (style?.position !== "fixed") return "2147483646";
+    const rawZ = style?.zIndex ?? outerScroller.style?.zIndex ?? "";
+    const parsed = Number.parseInt(rawZ, 10);
+    return Number.isFinite(parsed) ? String(parsed) : "2147483646";
+  };
+
   const sync = () => {
     if (!supported || disposed) return;
-    if (!host?.isConnected || isSuppressed() || doc.fullscreenElement || hasHostModal()) {
+    if (!host?.isConnected || isSuppressed()) {
       attachOuter(null);
       hide();
       return;
     }
+    if (doc.fullscreenElement || hasHostModal()) return yieldToModal();
     const items = getItems();
     const outer = findOuterScroller(host);
     attachOuter(outer);
@@ -390,12 +422,16 @@ export function createCardNav({
     const hostRect = host.getBoundingClientRect();
     const outerRect = outer.getBoundingClientRect();
     const overflow = outer.scrollHeight > outer.clientHeight + OVERFLOW_THRESHOLD_PX;
-    const anchorX = hostRect.left - 6;
+    const anchorX = Math.min(hostRect.left, outerRect.left) - 6;
     if (!overflow || hostRect.width < 1 || hostRect.height < 1 || outerRect.height < 1 || anchorX < MIN_LEFT_GUTTER_PX) {
       hide();
       return;
     }
     if (!ensureMounted()) return;
+    const nextLayer = resolveHostLayer();
+    if (navHost.style.getPropertyValue("z-index") !== nextLayer) {
+      navHost.style.setProperty("z-index", nextLayer, "important");
+    }
     mirror?.sync();
     renderDots(items);
     const centerY = Math.round(Math.max(48, Math.min(win.innerHeight - 48, outerRect.top + outerRect.height / 2)));
@@ -404,6 +440,7 @@ export function createCardNav({
     if (railEl.style.left !== leftPx) railEl.style.left = leftPx;
     if (railEl.style.top !== topPx) railEl.style.top = topPx;
     visible = true;
+    railEl.hidden = false;
     railEl.dataset.hidden = "false";
     railEl.inert = false;
     updateSpy();
@@ -421,13 +458,64 @@ export function createCardNav({
     }
   };
 
+  // 弹窗不一定改变抽屉尺寸。只检查增删的子树和模态属性，避免正文流式输出触发全页查询。
+  const modalChanged = ({ type, target, addedNodes, attributeName }) => {
+    if (type === "childList") {
+      if (activeModal && !activeModal.isConnected) return true;
+      for (const node of addedNodes) {
+        if (node.nodeType === 1 && (node.matches(MODAL_SELECTOR) || node.querySelector(MODAL_SELECTOR))) return true;
+      }
+      return false;
+    }
+    // 也要识别撤销模态属性的情况，此时选择器已不再匹配。
+    return target === host || target === activeModal || target.matches(MODAL_SELECTOR)
+      || (attributeName === "hidden" && target.querySelector(MODAL_SELECTOR));
+  };
+
   // 使用 scheduleSync（rAF 合并）避免在 adapter.position() 同步重排循环内触发嵌套强制布局。
-  const onHostLayout = () => scheduleSync();
+  const onHostLayout = (event) => {
+    const detail = event?.detail;
+    if (detail?.immediate && visible && railEl && navHost?.isConnected && !disposed && !isSuppressed()) {
+      if (Number.isFinite(detail.left)) {
+        const anchorX = Math.round(detail.left - 6);
+        if (anchorX < MIN_LEFT_GUTTER_PX) {
+          hide();
+        } else {
+          const leftPx = `${anchorX}px`;
+          if (railEl.style.left !== leftPx) railEl.style.left = leftPx;
+        }
+      }
+      if (detail.zIndex !== undefined && detail.zIndex !== "") {
+        const parsed = Number.parseInt(String(detail.zIndex), 10);
+        if (Number.isFinite(parsed)) {
+          const nextLayer = String(parsed);
+          if (navHost.style.getPropertyValue("z-index") !== nextLayer) {
+            navHost.style.setProperty("z-index", nextLayer, "important");
+          }
+        }
+      }
+    }
+    scheduleSync();
+  };
   if (supported) {
     if (typeof win.ResizeObserver === "function") {
       resizeObserver = new win.ResizeObserver(scheduleSync);
       if (host) resizeObserver.observe(host);
       if (stack) resizeObserver.observe(stack);
+    }
+    if (typeof win.MutationObserver === "function" && host) {
+      modalObserver = new win.MutationObserver((records) => {
+        // 适配器可能在 rAF 内才写入让位标记，不能再等下一帧才隐藏。
+        if (disposed || isSuppressed()) return;
+        if (adapterYielded()) {
+          if (visible) yieldToModal();
+        } else if (records.some(modalChanged)) scheduleSync();
+      });
+      modalObserver.observe(host, { attributes: true, attributeFilter: ["data-modal-yielded", "data-modal-scrim"] });
+      if (doc.body) modalObserver.observe(doc.body, {
+        subtree: true, childList: true, attributes: true,
+        attributeFilter: ["aria-modal", "role", "open", "aria-hidden", "hidden", "data-state", "data-slot", "data-open", "data-radix-dialog-overlay", "data-base-ui-backdrop"]
+      });
     }
     host?.addEventListener?.("agent-companion:layout", onHostLayout);
     win.addEventListener("resize", scheduleSync);
@@ -448,6 +536,8 @@ export function createCardNav({
         syncFrame = 0;
       }
       attachOuter(null);
+      modalObserver?.disconnect();
+      activeModal = null;
       resizeObserver?.disconnect();
       resizeObserver = null;
       host?.removeEventListener?.("agent-companion:layout", onHostLayout);

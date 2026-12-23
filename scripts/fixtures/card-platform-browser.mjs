@@ -911,28 +911,54 @@ export async function scrollCollapseAndNav() {
     await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
     equal(shell.diagnostics().nav.visible, true, "关闭 Companion 设置页后应恢复左侧圆点条");
 
-    // 宿主弹窗退让（modalYielded / alertdialog / 可见 backdrop）期间隐藏圆点条；已关闭的 backdrop 不误隐藏。
+    // 不派发额外的布局事件，不主动 syncNav，确保模态变化本身驱动让位和恢复。
+    const navFrame = () => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
     shell.host.dataset.modalYielded = "true";
-    shell.host.dispatchEvent(new CustomEvent("agent-companion:layout"));
-    await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
-    equal(shell.diagnostics().nav.visible, false, "宿主标记 modalYielded 时应隐藏左侧圆点条");
+    await Promise.resolve();
+    equal(shell.diagnostics().nav.visible, false, "宿主标记 modalYielded 时应当帧隐藏左侧圆点条");
     delete shell.host.dataset.modalYielded;
-    shell.host.dispatchEvent(new CustomEvent("agent-companion:layout"));
-    await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+    await navFrame();
     equal(shell.diagnostics().nav.visible, true, "宿主撤掉 modalYielded 后应恢复左侧圆点条");
+
+    const preview = document.createElement("div");
+    preview.innerHTML = '<div role="dialog"><img alt="普通预览"></div>';
+    document.body.append(preview);
+    await navFrame();
+    equal(shell.diagnostics().nav.visible, true, "非模态预览不应误隐藏圆点条");
+    preview.firstElementChild.setAttribute("aria-modal", "true");
+    await navFrame();
+    equal(shell.diagnostics().nav.visible, false, "已有预览进入模态时隐藏圆点条");
+    preview.firstElementChild.removeAttribute("aria-modal");
+    await navFrame();
+    equal(shell.diagnostics().nav.visible, true, "移除模态属性后恢复圆点条");
+    preview.remove();
+
+    const nativeDialog = document.createElement("dialog");
+    document.body.append(nativeDialog);
+    nativeDialog.show();
+    await navFrame();
+    equal(shell.diagnostics().nav.visible, true, "非模态 dialog.show() 保留圆点条");
+    nativeDialog.close();
+    nativeDialog.showModal();
+    await navFrame();
+    equal(shell.diagnostics().nav.visible, false, "原生 showModal() 隐藏圆点条");
+    nativeDialog.close();
+    await navFrame();
+    equal(shell.diagnostics().nav.visible, true, "关闭原生模态框恢复圆点条");
+    nativeDialog.remove();
 
     const closedBackdrop = document.createElement("div");
     closedBackdrop.setAttribute("data-base-ui-backdrop", "");
     closedBackdrop.setAttribute("data-state", "closed");
     closedBackdrop.style.cssText = "position:fixed;inset:0";
     document.body.append(closedBackdrop);
-    shell.syncNav();
+    await navFrame();
     equal(shell.diagnostics().nav.visible, true, "已关闭的 backdrop 不应误隐藏左侧圆点条");
     closedBackdrop.setAttribute("data-state", "open");
-    shell.syncNav();
+    await navFrame();
     equal(shell.diagnostics().nav.visible, false, "打开态的 backdrop 应隐藏左侧圆点条");
     closedBackdrop.remove();
-    shell.syncNav();
+    await navFrame();
     equal(shell.diagnostics().nav.visible, true, "移除 backdrop 后应恢复左侧圆点条");
 
     // 折叠全部可折叠卡，总高度小于外层一屏 → 圆点条自动隐藏。

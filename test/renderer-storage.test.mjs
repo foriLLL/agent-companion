@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { createStore, resolveScopeId, STATE_CONFLICT, STORAGE_CORRUPT, STORAGE_INVALID, STORAGE_QUOTA } from "../src/renderer/platform/storage.mjs";
+import { createInheritedStore, createStore, resolveScopeId, STATE_CONFLICT, STORAGE_CORRUPT, STORAGE_INVALID, STORAGE_QUOTA } from "../src/renderer/platform/storage.mjs";
 
 function memory(initial = {}) {
   const data = new Map(Object.entries(initial));
@@ -90,4 +90,29 @@ test("session scope 稳定，写入失败不会返回虚假的持久 scope", () 
   const broken = memory();
   broken.setItem = () => { throw Object.assign(Error("denied"), { name: "SecurityError" }); };
   assert.throws(() => resolveScopeId(broken, { randomUUID: () => "new" }), error => error.code === STORAGE_INVALID);
+});
+
+test("inherit 存档：新窗口沿用最近一次写入的值，已有记录的窗口互不影响", () => {
+  const storage = memory();
+  const open = scopeId => createInheritedStore(
+    createStore({ storage, namespace: "view", version: 1, scopeId }), createStore({ storage, namespace: "view", version: 1 }));
+  const a = open("a"), b = open("b");
+  assert.deepEqual(a.read("缺省"), { ok: true, value: "缺省", revision: null, error: null });
+  a.write(1);
+  b.write(2);
+  assert.deepEqual([a.read().value, b.read().value, open("c").read().value], [1, 2, 2]);
+  assert.equal(storage.getItem("view::c"), null, "只读不写，新窗口不留下多余记录");
+  const c = open("c");
+  c.update(value => value + 10);
+  assert.deepEqual([c.read().value, a.read().value, open("d").read().value], [12, 1, 12], "update 以沿用的值为基础");
+  assert.throws(() => a.write(5, { expectedRevision: null }), { code: STATE_CONFLICT });
+  assert.equal(open("d").read().value, 12, "本窗口没写成时不更新种子");
+});
+
+test("inherit 存档：种子损坏时回到缺省值，本窗口仍可读写", () => {
+  const storage = memory({ view: "{broken" });
+  const store = createInheritedStore(createStore({ storage, namespace: "view", version: 1, scopeId: "a" }), createStore({ storage, namespace: "view", version: 1 }));
+  assert.equal(store.read("缺省").value, "缺省");
+  store.write("x");
+  assert.equal(store.read("缺省").value, "x");
 });

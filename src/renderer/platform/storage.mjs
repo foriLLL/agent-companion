@@ -63,7 +63,7 @@ export function createStore({ storage, namespace, version, scopeId, validate, mi
   }
   function compatible(record) {
     if (!record) return null;
-    if (record.version > version) throw new StorageError("存档来自较新版本，已保留原数据", STORAGE_INVALID);
+    if (record.version > version) throw new StorageError("存档来自较新版本，已保留原数据", STORAGE_INVALID, { newerVersion: true });
     let next = record;
     if (record.version !== version) {
       next = migrate?.(record, { from: record.version, to: version, key });
@@ -98,7 +98,13 @@ export function createStore({ storage, namespace, version, scopeId, validate, mi
   }
   function write(value, options = {}) {
     try {
-      const current = compatible(rawRecord(key));
+      let current;
+      try {
+        current = compatible(rawRecord(key));
+      } catch (cause) {
+        if (!options.recoverCorrupt || cause?.newerVersion) throw cause;
+        current = null;
+      }
       const revision = current?.revision ?? null;
       if (own(options, "expectedRevision") && options.expectedRevision !== revision) {
         throw new StorageError("存档已由其他实例更新", STATE_CONFLICT, {
@@ -130,4 +136,28 @@ export function createStore({ storage, namespace, version, scopeId, validate, mi
     }
   }
   return { key, read, write, update, copyLegacy, diagnostics: () => ({ ...status }) };
+}
+
+/**
+ * 界面偏好用的存档：宿主重启后窗口标识会换，只按窗口隔离的记录随之失效。
+ * 每个窗口仍只改自己的记录（revision 判断不变），写成功后另抄一份到种子记录；本窗口还没有记录时读种子，
+ * 于是新窗口沿用最近一次写入的值，已有记录的窗口互不影响。种子是最后写入者为准，只适合偏好，不能放业务数据。
+ */
+export function createInheritedStore(store, seed) {
+  function read(defaultValue) {
+    const own = store.read(defaultValue);
+    return own.ok && own.revision === null ? { ...own, value: seed.read(defaultValue).value } : own;
+  }
+  function write(value, options) {
+    const result = store.write(value, options);
+    // 种子写不进去（错误已由它自己上报）只影响以后的新窗口，本窗口已经存好。
+    try { seed.write(value, { recoverCorrupt: true }); } catch {}
+    return result;
+  }
+  function update(updater) {
+    const current = read(undefined);
+    if (!current.ok) throw current.error;
+    return write(updater(current.value, { revision: current.revision }), { expectedRevision: current.revision });
+  }
+  return { ...store, read, write, update };
 }

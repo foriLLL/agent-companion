@@ -87,7 +87,7 @@ manifest：
 | `defaultEnabled` / `defaultOrder` | 缺省开关（用户安装的卡片一律按关闭处理）与排序 |
 | `layout` | `height`: `content` \| `viewport`，`minHeight`（非负数），`scroll`: `outer` \| `inner`（`inner` 卡片由平台自动提供「边界停顿 + 二次续滑」外层接力，卡内 `position: fixed` / `popover` 浮层不参与接力）；可选 `collapsible`（布尔，缺省 `false`，设为 `true` 时启用平台吸顶折叠标题条；注意旧版平台会拒绝该字段，使用前请确认面向支持的 Agent Companion 版本） |
 | `lifecycle` | `hidden`: `retain`（收起时保留）\| `suspend`（收起时暂停经 `ctx.effects` 登记的计时器）；`start`: `immediate` \| `first-visible` |
-| `state` | 存档范围 `scope`: `target`（每个窗口）\| `session` \| `global`（页面只读，只能由后台服务写）；`version`（正整数） |
+| `state` | 存档范围 `scope`: `target`（每个窗口；界面偏好可用 `ctx.storage.namespace(name, { inherit: true })` 让新窗口沿用最近一次的值）\| `session` \| `global`（页面只读，只能由后台服务写）；`version`（正整数） |
 | `capabilities` | 用到的平台能力：`storage`、`rpc`、`threads`、`overlay`、`attention`、`host` |
 | `hosts` | 可选：只在某些宿主出现（如 `codex`、`antigravity`、`t3-code` 等合法宿主 id），缺省为全部 |
 | `requires` | 可选：卡片依赖的宿主能力列表（如 `sessions`、`quota`、`proxyLaunch`、`placement`、`planHint`、`autoRelaunch`、`sidebarThreads`、`deepLinkOpen`），宿主不具备其中任一能力时自动过滤 |
@@ -98,7 +98,7 @@ manifest：
 
 `renderer.mjs` 导出 `mount(ctx)`，在 `ctx.root`（本卡的 ShadowRoot）里渲染，只用 `ctx` 给的接口，不碰宿主页面：
 `ctx` 有 `manifest`、`settings`、`signal`、`effects`（事件、定时器、观察器统一登记，卸载时平台回收）、`reportError`、
-`isVisible()`、`requestOpen()`、`setHeader({ title?, summary?, tone?, collapsedOnly? })`（可选，向平台吸顶标题栏同步标题/摘要；宿主显示标题条时 `:host([data-has-slot-bar])` 命中，卡片可借此隐藏重复大标题），以及按 `capabilities` 提供的 `storage`、`rpc`、`threads`、`overlay`、`attention`、`host`。
+`isVisible()`、`requestOpen()`、`setHeader({ title?, summary?, tone?, collapsedOnly? })`（可选，向平台吸顶标题栏同步标题/摘要；另可传 `actions: [{ id, label, title?, icon?, active?, disabled?, onClick }]`，在摘要左侧放最多 3 个文字小按钮：`active` 为布尔值时是带 `aria-pressed` 的开关，`icon` 目前有 `group` / `refresh`，点击不会折叠卡片，折叠后隐藏，传 `[]` 撤下；宿主显示标题条时 `:host([data-has-slot-bar])` 命中，卡片可借此隐藏重复大标题），以及按 `capabilities` 提供的 `storage`、`rpc`、`threads`、`overlay`、`attention`、`host`。
 `mount` 可以返回 `{ updateSettings, visibilityChanged, dispose }`。动态内容用 `textContent`，不要拼进 `innerHTML`。
 `cards build` 把它和它 import 的文件、
 npm 依赖一起打成一个压缩的 IIFE；平台注入时用自己的函数接住 `__companionDefine`，卡片代码看不到也不需要任何页面全局。
@@ -120,6 +120,7 @@ npm 依赖一起打成一个压缩的 IIFE；平台注入时用自己的函数�
 | 变量 | 用途 |
 |---|---|
 | `--cc-card-bg` / `--cc-card-surface` | 卡片底色 / 表面色（Antigravity 统一面板下为半透明表面） |
+| `--cc-slot-head-bg` / `--cc-card-body-pad-top` | 吸顶标题条底色（原生槽位下自动跟随宿主表面）/ 带平台标题条时的内容区顶部留白 |
 | `--cc-card-fg` / `--cc-card-fg-muted` | 主文字 / 次要与辅助文字色 |
 | `--cc-card-border` / `--cc-card-border-strong` | 细边与分隔线 / 强调边框 |
 | `--cc-card-hover` / `--cc-card-active` / `--cc-card-input-bg` | 悬停底色 / 选中按压底色 / 输入框底色 |

@@ -1,7 +1,7 @@
 import { unknownHostError } from "../../core/host-contract.mjs";
 import { effectiveCardCapabilities, matchesHost } from "../../platform/registry/manifest.mjs";
 import { createCardLifecycle } from "../platform/lifecycle.mjs";
-import { createStore, resolveScopeId } from "../platform/storage.mjs";
+import { createInheritedStore, createStore, resolveScopeId } from "../platform/storage.mjs";
 import { createRpcClient } from "../platform/rpc-client.mjs";
 import { createCardShell } from "../shell/card-shell.mjs";
 import { createSettingsPanel } from "../shell/settings-panel.mjs";
@@ -179,15 +179,22 @@ export function createCardRuntime({
             throw Object.assign(new Error("同一状态命名空间不能重复声明不同 schema"), { code: "STATE_SCHEMA_CONFLICT" });
           }
         }
+        if (Boolean(options.inherit) !== Boolean(existing.options.inherit)) {
+          throw Object.assign(new Error("同一状态命名空间不能重复声明不同 schema"), { code: "STATE_SCHEMA_CONFLICT" });
+        }
         return existing.guarded;
       }
-      const store = createStore({
-        ...options, storage: manifest.state.scope === "session" ? sessionBackend : localBackend,
+      const { inherit = false, ...schema } = options;
+      const openStore = (storeScope) => createStore({
+        ...schema, storage: manifest.state.scope === "session" ? sessionBackend : localBackend,
         namespace: `agent-companion.card.${manifest.id}.${encodeURIComponent(name)}`,
-        scopeId: manifest.state.scope === "global" ? undefined : scopeId,
+        scopeId: storeScope,
         version: options.version ?? manifest.state.version,
         onError: (error) => report(error, { cardId: manifest.id, phase: "storage" })
       });
+      let store = openStore(manifest.state.scope === "global" ? undefined : scopeId);
+      // inherit：界面偏好在宿主重启、换了窗口标识后沿用最近一次写入的值；只对 target 范围有意义。
+      if (inherit && manifest.state.scope === "target") store = createInheritedStore(store, openStore(undefined));
       // 改名前的存档在 codex-companion.card.* 下：新 key 还没有记录时复制一次，旧记录原样保留供回退。
       const legacyNamespace = `codex-companion.card.${manifest.id}.${encodeURIComponent(name)}`;
       const scoped = manifest.state.scope === "global" ? undefined : scopeId;

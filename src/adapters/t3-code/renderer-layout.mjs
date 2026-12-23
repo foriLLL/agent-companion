@@ -38,7 +38,8 @@ export function createT3CodeAdapter({
   const FIND_BAR_SELECTOR = "[data-thread-find-bar]";
   const EXPLICIT_TOPBAR_SELECTOR = '[data-testid="topbar-actions"], [data-slot="header-actions"], header [data-slot="actions"]';
   const HEADER_SCOPE_SELECTOR = 'header[data-chat-header], header, [data-slot="header"], [role="banner"]';
-  const MODAL_SELECTOR = '[aria-modal="true"], [role="alertdialog"], dialog[open], [data-radix-dialog-overlay], [data-base-ui-backdrop], [data-slot="dialog-overlay"]';
+  // 聊天图片 / 视频预览使用 Base UI 的独立遮罩与视口，不能把普通非模态 role=dialog 一并算进去。
+  const MODAL_SELECTOR = '[aria-modal="true"], [role="alertdialog"], dialog:modal, [data-radix-dialog-overlay], [data-base-ui-backdrop], [data-slot="dialog-overlay"], [data-slot="dialog-backdrop"], [data-slot="dialog-viewport"]';
   const STREAMING_IGNORE_SELECTOR = '[data-workspace-area="conversation"], .messages-timeline-scroll, [data-timeline-row-kind], [data-slot="sidebar"]';
   // 槽位结构节点：出现 / 消失都可能让 Companion 换位置（换会话时 T3 重建聊天列、查找栏顶开会话详情的位置）。
   const SLOT_NODES_SELECTOR = `${CHAT_COLUMN_SELECTOR}, ${CHAT_CANVAS_SELECTOR}, ${FIND_BAR_SELECTOR}, ${THREAD_PANEL_TOGGLE_SELECTOR}`;
@@ -69,6 +70,7 @@ export function createT3CodeAdapter({
   let entryWrapper = null;
   let entryTier = null;
   let cachedTopbarTop = 48;
+  const activeModals = new Set();
   let modalYielded = false;
   let syncFrame = 0;
   let throttleTimer = 0;
@@ -80,6 +82,7 @@ export function createT3CodeAdapter({
     if (!el) return false;
     const elements = drawer?.elements;
     return (elements && (el === elements.rail || el === elements.backdrop || el === elements.floating
+      || el === elements.resizer
       || elements.rail.contains(el) || elements.floating.contains(el)))
       || el.hasAttribute?.(ENTRY_MARK) || Boolean(el.closest?.(`[${ENTRY_MARK}]`))
       || (typeof el.id === "string" && el.id.startsWith("agent-companion"));
@@ -136,10 +139,10 @@ export function createT3CodeAdapter({
     };
   };
 
-  const isVisibleRect = (el) => {
+  const isVisibleRect = (el, { entering = false } = {}) => {
     if (!el?.isConnected || typeof el.getBoundingClientRect !== "function") return null;
     const style = window?.getComputedStyle?.(el);
-    if (style && (style.display === "none" || style.visibility === "hidden" || Number.parseFloat(style.opacity) <= 0.01)) return null;
+    if (style && (style.display === "none" || style.visibility === "hidden" || (!entering && Number.parseFloat(style.opacity) <= 0.01))) return null;
     const rect = el.getBoundingClientRect();
     return rect.width > 0 && rect.height > 0 ? rect : null;
   };
@@ -230,7 +233,7 @@ export function createT3CodeAdapter({
         width,
         layer: DETAILS_LAYER,
         surfaceClass: DETAILS_SURFACE_CLASS,
-        room: (containerWidth) => detailsRoom(containerWidth, width, chatMaxWidth),
+        room: (containerWidth, cardWidth = width) => detailsRoom(containerWidth, cardWidth, chatMaxWidth),
         roomVariables: (px) => ({ "--chat-lane-inset-end": `${px}px` }),
         roomProbe: { selector: ".messages-timeline-scroll", property: "padding-inline-end" }
       };
@@ -381,15 +384,17 @@ export function createT3CodeAdapter({
 
   const detectHostModal = () => {
     if (typeof document.querySelectorAll !== "function") return null;
-    let found = false;
+    activeModals.clear();
     let minZ = Infinity;
     for (const el of document.querySelectorAll(MODAL_SELECTOR)) {
-      if (isOwnNode(el) || !isVisibleRect(el)) continue;
-      found = true;
+      // 淡入第一帧透明度为零，关闭动画结束并卸载前仍须让位。
+      if (isOwnNode(el) || el.hidden || el.getAttribute("data-state") === "closed"
+        || !isVisibleRect(el, { entering: el.hasAttribute("data-starting-style") || el.hasAttribute("data-open") })) continue;
+      activeModals.add(el);
       const z = effectiveRootZIndex(el);
       if (z !== null && z < minZ) minZ = z;
     }
-    if (!found) return null;
+    if (!activeModals.size) return null;
     return { modalZ: Number.isFinite(minZ) ? minZ : 0 };
   };
 
@@ -466,11 +471,13 @@ export function createT3CodeAdapter({
     let urgent = false;
     let layoutMayChange = false;
     const drawerOpen = drawer?.isOpen() === true;
+    for (const el of activeModals) if (!el.isConnected) return { urgent: true, layoutMayChange };
     for (const record of records) {
       const target = record.target;
       if (isOwnNode(target)) continue;
       if (record.type === "attributes") {
-        if (nodeMatchesOrContains(target, MODAL_SELECTOR) || modalYielded) {
+        if (activeModals.has(target) || target.matches?.(MODAL_SELECTOR)
+          || (record.attributeName === "hidden" && target.querySelector?.(MODAL_SELECTOR))) {
           urgent = true;
           break;
         }
@@ -506,10 +513,6 @@ export function createT3CodeAdapter({
       if (urgent) break;
       for (const node of record.removedNodes ?? []) {
         if (isOwnNode(node)) continue;
-        if (modalYielded || nodeMatchesOrContains(node, MODAL_SELECTOR)) {
-          urgent = true;
-          break;
-        }
         if (topbarButton && (node === topbarButton || node.contains?.(topbarButton))) {
           urgent = true;
           break;
@@ -533,7 +536,7 @@ export function createT3CodeAdapter({
   };
 
   const onEscapeKey = (event) => {
-    if (disposed || event.defaultPrevented || event.key !== "Escape" || !drawer.isOpen()) return;
+    if (disposed || event.defaultPrevented || event.key !== "Escape" || modalYielded || !drawer.isOpen()) return;
     const active = document.activeElement;
     const inDrawer = active === host
       || Boolean(host.shadowRoot?.activeElement)
@@ -561,7 +564,8 @@ export function createT3CodeAdapter({
       childList: true,
       subtree: true,
       attributes: true,
-      attributeFilter: ["open", "aria-modal", "data-state", "hidden", "aria-pressed", "data-pressed", "data-chat-column-maximized-away"]
+      attributeFilter: ["open", "aria-modal", "role", "data-slot", "data-open", "data-state", "hidden",
+        "data-base-ui-backdrop", "data-radix-dialog-overlay", "aria-pressed", "data-pressed", "data-chat-column-maximized-away"]
     });
   }
 
@@ -600,6 +604,7 @@ export function createT3CodeAdapter({
       if (throttleTimer) window?.clearTimeout?.(throttleTimer);
       themeObserver?.disconnect();
       domObserver?.disconnect();
+      activeModals.clear();
       mediaQuery?.removeEventListener?.("change", onMediaChange);
       window?.removeEventListener?.("keydown", onEscapeKey);
       topbarButton?.remove();

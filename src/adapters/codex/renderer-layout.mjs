@@ -520,7 +520,7 @@ export function createCodexAdapter({ host, placement = "standalone-button", onVi
   const SHELL_TOP_LAYER = "2147483646";
   const syncShellLayer = () => {
     // 类名之外再认 ARIA 语义，遮罩改名后模态弹窗仍能盖过抽屉。
-    const hasModal = Boolean(document.querySelector('.codex-dialog-overlay, [aria-modal="true"], [role="alertdialog"], dialog[open]'));
+    const hasModal = Boolean(document.querySelector('.codex-dialog-overlay, [aria-modal="true"], [role="alertdialog"], dialog:modal'));
     const layer = hasModal ? "auto" : SHELL_TOP_LAYER;
     const prevYielded = host.dataset.modalYielded === "true";
     if (hasModal) host.dataset.modalYielded = "true";

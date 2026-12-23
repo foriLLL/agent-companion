@@ -280,7 +280,7 @@ export function createAntigravityAdapter({ host, placement = "standalone-button"
   const BACKDROP_TOP_LAYER = "2147483644";
   const FLOATING_TOP_LAYER = "2147483645";
   const RAIL_TOP_LAYER = "2147483646";
-  const MODAL_SELECTOR = '[aria-modal="true"], [role="alertdialog"], dialog[open], [data-radix-dialog-overlay], [data-base-ui-backdrop]';
+  const MODAL_SELECTOR = '[aria-modal="true"], [role="alertdialog"], dialog:modal, [data-radix-dialog-overlay], [data-base-ui-backdrop]';
   let modalYielded = false;
   let modalScrimFallback = false;
   const effectiveRootZIndex = (el) => {
@@ -350,7 +350,7 @@ export function createAntigravityAdapter({ host, placement = "standalone-button"
         if (hitCount >= 2) consider(el, true);
       }
     }
-    // 2) 语义选择器（含原生 <dialog open>、aria-modal、alertdialog、Radix/Base UI 遮罩）。
+    // 2) 语义选择器（含原生 showModal()、aria-modal、alertdialog、Radix/Base UI 遮罩）。
     for (const el of document.querySelectorAll(MODAL_SELECTOR)) {
       if (!isVisibleElement(el) || el.closest?.(OVERVIEW_PANEL_SELECTOR)) continue;
       consider(el, isFullscreenBackdrop(el));

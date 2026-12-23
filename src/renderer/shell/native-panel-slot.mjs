@@ -24,7 +24,7 @@
  *       width: number,                              原生面板宽度（px）
  *       layer?: number,                             原生面板在根层叠上下文里的 z-index（缺省 20）
  *       surfaceClass?: string,                      原生面板表面的 class，覆盖层直接复用宿主样式
- *       room?: (containerWidth) => number,          该宽度下原生面板让正文让出的宽度（0 = 叠放）
+ *       room?: (containerWidth, cardWidth) => number, 该宽度下原生面板让正文让出的宽度（0 = 叠放）
  *       roomVariables?: (px) => Record<string,string>, 让位时覆盖到容器上的宿主 CSS 变量
  *       roomProbe?: { selector, property } }        实测让位是否生效：容器内某节点的某个计算样式会随变量变化
  *
@@ -288,31 +288,46 @@ export function createNativePanelSlot({
     return rect.width > 0 && rect.height > 0 ? rect : null;
   };
 
-  const place = () => {
+  const place = ({ widthOverride = null } = {}) => {
     if (disposed) return null;
     let slot = null;
     try { slot = findSlot(); } catch (error) { report(error); slot = null; }
-    const rect = slot ? rectOf(slot.container) : null;
+    const container = slot?.container ?? null;
+    const connected = Boolean(container?.isConnected);
+    const rect = connected ? rectOf(container) : null;
     const offsets = { top: 12, right: 12, bottom: 12, ...(slot?.offsets ?? {}) };
-    const width = Number(slot?.width);
+    const baseWidth = Number(slot?.width);
+    const minWidth = Number.isFinite(slot?.minWidth) ? slot.minWidth : Math.min(260, baseWidth);
+    const requiredWidth = Number.isFinite(widthOverride) && widthOverride > 0 && widthOverride < baseWidth
+      ? Math.min(baseWidth, Math.max(minWidth, Math.round(widthOverride)))
+      : baseWidth;
     const height = rect ? Math.floor(rect.height - offsets.top - offsets.bottom) : 0;
-    // 容器不可见、或连原生面板都放不下（太窄 / 太矮）时不进槽位。
-    if (!slot || !rect || !(width > 0) || rect.width < width + offsets.right || height < 120) {
+    // 容器不可见、或连目标宽度都放不下（太窄 / 太矮）时不进槽位；容器仍在场时保留观察，等宿主拉宽后自动回槽。
+    if (!slot || !rect || !(baseWidth > 0) || rect.width < requiredWidth + offsets.right || height < 120) {
       current = null;
       clearRoom();
-      observe(null);
+      observe(connected ? container : null);
       return null;
     }
+    const maxWidthCap = Number.isFinite(slot.maxWidth) ? slot.maxWidth : 720;
+    const maxAvailable = Math.floor(rect.width - offsets.right);
+    const maxFitWidth = Math.min(maxAvailable, Math.max(baseWidth, Math.floor(rect.width - offsets.right - 16)));
+    const maxWidth = Math.max(minWidth, Math.min(maxWidthCap, maxFitWidth));
+    const width = Number.isFinite(widthOverride) && widthOverride > 0
+      ? Math.max(minWidth, Math.min(maxWidth, Math.round(widthOverride)))
+      : Math.round(baseWidth);
     const viewportWidth = window?.innerWidth || document.documentElement?.clientWidth || rect.right;
     let room = 0;
-    try { room = Math.max(0, Math.round(Number(slot.room?.(rect.width)) || 0)); } catch (error) { report(error); room = 0; }
+    try { room = Math.max(0, Math.round(Number(slot.room?.(rect.width, width)) || 0)); } catch (error) { report(error); room = 0; }
     const roomed = applyRoom(slot, room);
-    observe(slot.container);
+    observe(container);
     current = {
-      container: slot.container,
+      container,
       top: Math.round(rect.top + offsets.top),
       right: Math.max(0, Math.round(viewportWidth - rect.right + offsets.right)),
-      width: Math.round(width),
+      width,
+      minWidth,
+      maxWidth,
       maxHeight: height,
       layer: Number.isFinite(slot.layer) ? slot.layer : 20,
       surfaceClass: typeof slot.surfaceClass === "string" ? slot.surfaceClass : "",

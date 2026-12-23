@@ -13,7 +13,7 @@ import { createNativePanelExclusivity, createNativePanelSlot } from "./native-pa
  * - 完整实现 CardRuntime 约定的适配器契约：setOpen / isOpen / setPlacement / setHasCards / isPlaced / getDiagnostics / dispose。
  */
 
-const DEFAULT_ICON = '<svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.15" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">'
+export const DEFAULT_ICON = '<svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.15" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">'
   + '<rect x="2.25" y="2.25" width="4.75" height="4.75" rx="1.4"/><rect x="2.25" y="9" width="4.75" height="4.75" rx="1.4"/><rect x="9" y="9" width="4.75" height="4.75" rx="1.4"/>'
   + '<path d="M11.4 1.9c.2 1.55.8 2.15 2.35 2.35-1.55.2-2.15.8-2.35 2.35-.2-1.55-.8-2.15-2.35-2.35 1.55-.2 2.15-.8 2.35-2.35Z"/></svg>';
 
@@ -50,6 +50,25 @@ export function createFloatingDrawerAdapter({
     && (isMac ? (event.metaKey && !event.ctrlKey) : (event.ctrlKey && !event.metaKey));
   const reportError = (error) => { try { onError?.(error); } catch {} };
   const timed = (kind, fn) => (typeof measure === "function" ? measure(kind, fn) : fn());
+  const WIDTH_STORAGE_KEY = "agent-companion:drawer-width";
+  const MIN_PANEL_WIDTH = 260;
+  const MAX_PANEL_WIDTH = 720;
+
+  const readSavedWidth = () => {
+    try {
+      const raw = window?.localStorage?.getItem?.(WIDTH_STORAGE_KEY);
+      const parsed = Number.parseInt(raw ?? "", 10);
+      return Number.isFinite(parsed) && parsed >= MIN_PANEL_WIDTH && parsed <= MAX_PANEL_WIDTH ? parsed : null;
+    } catch {
+      return null;
+    }
+  };
+  const writeSavedWidth = (value) => {
+    try {
+      if (value === null) window?.localStorage?.removeItem?.(WIDTH_STORAGE_KEY);
+      else window?.localStorage?.setItem?.(WIDTH_STORAGE_KEY, String(value));
+    } catch {}
+  };
 
   let disposed = false;
   let open = false;
@@ -60,6 +79,12 @@ export function createFloatingDrawerAdapter({
   let slotted = null;
   let nativeSurface = "";
   let modalCap = null;
+  let customWidth = readSavedWidth();
+  let lastLayoutSig = "";
+  let lastResizerMaxHeight = 0;
+  let cachedRailHeight = 0;
+  let lastFloatingRight = rightOffset;
+  let activeDrag = null;
   const surfaceVerdicts = new Map();
   const hostStyles = new Map();
 
@@ -99,6 +124,25 @@ export function createFloatingDrawerAdapter({
   const FLOATING_RAIL = Object.freeze({ width: `min(${panelWidth}px, calc(100vw - 16px))`, padding: "6px 10px 12px", background: "transparent" });
   const TOP_LAYERS = Object.freeze({ backdrop: 2147483644, floating: 2147483645, rail: 2147483646 });
 
+  const resizer = document.createElement("div");
+  resizer.id = `${railId}-resizer`;
+  resizer.hidden = true;
+  resizer.setAttribute("aria-hidden", "true");
+  resizer.title = "拖动调整宽度（双击恢复默认）";
+  resizer.style.cssText = [
+    "position:fixed", "z-index:2147483646", "width:10px", "cursor:ew-resize",
+    "pointer-events:none", "box-sizing:border-box", "touch-action:none", "user-select:none", "-webkit-app-region:no-drag"
+  ].join(";");
+  const resizerRoot = resizer.attachShadow({ mode: "open" });
+  resizerRoot.innerHTML = `<style>
+    :host{display:flex;align-items:center;justify-content:center}
+    :host([hidden]){display:none !important;pointer-events:none !important}
+    .bar{width:3px;height:44px;max-height:50%;border-radius:999px;background:var(--cc-resizer-color,#3a83f7);opacity:0;transition:opacity .15s ease,height .15s ease}
+    :host(:hover) .bar{opacity:.55}
+    :host([data-resizing="true"]) .bar{opacity:.9;height:72px}
+  </style><div class="bar"></div>`;
+  document.documentElement.append(resizer);
+
   const floating = document.createElement("div");
   floating.id = entryId;
   floating.hidden = true;
@@ -116,6 +160,11 @@ export function createFloatingDrawerAdapter({
     if (!value || host.style.getPropertyValue(name) === value) return;
     if (!hostStyles.has(name)) hostStyles.set(name, { value: host.style.getPropertyValue(name), priority: host.style.getPropertyPriority(name) });
     host.style.setProperty(name, value);
+  };
+  const clearHostVar = (name) => {
+    if (!host.style.getPropertyValue(name)) return;
+    if (!hostStyles.has(name)) hostStyles.set(name, { value: host.style.getPropertyValue(name), priority: host.style.getPropertyPriority(name) });
+    host.style.removeProperty(name);
   };
 
   const syncTheme = () => {
@@ -140,6 +189,8 @@ export function createFloatingDrawerAdapter({
     const shadow = custom.shadow || `0 0 0 1px ${border}`;
     // 原生槽位且复用了原生面板的表面 class：卡片外框透明、无描边，透出宿主自己的面板表面（毛玻璃、描边、圆角）。
     const native = Boolean(slotted && nativeSurface);
+    const nativeBg = native ? (window.getComputedStyle(rail)?.backgroundColor ?? "").trim() : "";
+    const slotHeadBg = nativeBg && nativeBg !== "transparent" && nativeBg !== "rgba(0, 0, 0, 0)" ? nativeBg : "";
     const cardSurface = native ? "transparent" : custom.cardSurface || `color-mix(in srgb, ${bg} ${dark ? "94%" : "92%"}, transparent)`;
     const railSurface = custom.surface || bg;
     if (surface) host.dataset.surface = surface;
@@ -154,6 +205,8 @@ export function createFloatingDrawerAdapter({
     setHostVar("--hg-card-bg", cardSurface);
     setHostVar("--cc-card-bg", bg);
     setHostVar("--cc-card-surface", cardSurface);
+    if (slotHeadBg) setHostVar("--cc-slot-head-bg", slotHeadBg);
+    else clearHostVar("--cc-slot-head-bg");
     setHostVar("--cc-card-fg", fg);
     setHostVar("--cc-card-fg-muted", muted);
     setHostVar("--cc-card-border", border);
@@ -176,6 +229,41 @@ export function createFloatingDrawerAdapter({
       rail.style.setProperty(name, host.style.getPropertyValue(name));
       floating.style.setProperty(name, host.style.getPropertyValue(name));
     }
+    resizer.style.setProperty("--cc-resizer-color", focus);
+  };
+
+  const notifyHostLayout = () => {
+    const viewportWidth = window?.innerWidth || document.documentElement?.clientWidth || 0;
+    const left = open && viewportWidth > 0
+      ? (slotted
+        ? Math.round(viewportWidth - slotted.right - slotted.width)
+        : Math.round(viewportWidth - lastFloatingRight - Math.min(customWidth ?? panelWidth, Math.max(0, viewportWidth - 16))))
+      : null;
+    const sig = `${open ? 1 : 0}|${rail.style.top}|${rail.style.right}|${rail.style.width}|${rail.style.maxHeight}|${rail.style.zIndex}|${left ?? ""}`;
+    if (sig === lastLayoutSig) return;
+    lastLayoutSig = sig;
+    if (typeof window?.CustomEvent === "function") {
+      const detail = {
+        immediate: true,
+        zIndex: rail.style.zIndex,
+        ...(left !== null ? { left } : {})
+      };
+      try { host.dispatchEvent(new window.CustomEvent("agent-companion:layout", { detail })); } catch {}
+    }
+  };
+
+  const syncResizerHeight = (maxHeight) => {
+    if (!open) return;
+    if (Number.isFinite(maxHeight) && maxHeight > 0) lastResizerMaxHeight = maxHeight;
+    const fallback = lastResizerMaxHeight || 320;
+    let measured = cachedRailHeight;
+    if (!(measured > 0)) {
+      measured = rail.offsetHeight || rail.getBoundingClientRect?.().height || 0;
+      if (measured > 0) cachedRailHeight = Math.round(measured);
+    }
+    const height = measured > 0 ? Math.min(Math.round(measured), fallback) : fallback;
+    const nextHeight = `${Math.max(48, height)}px`;
+    if (resizer.style.height !== nextHeight) resizer.style.height = nextHeight;
   };
 
   const applyLayers = () => {
@@ -185,9 +273,7 @@ export function createFloatingDrawerAdapter({
       rail.style.zIndex = String(cap === null ? slotted.layer : Math.max(0, Math.min(slotted.layer, cap)));
       floating.style.zIndex = cap === null ? String(TOP_LAYERS.floating) : (cap > 1 ? String(cap - 1) : "auto");
       backdrop.style.zIndex = "0";
-      return;
-    }
-    if (cap === null) {
+    } else if (cap === null) {
       backdrop.style.zIndex = String(TOP_LAYERS.backdrop);
       floating.style.zIndex = String(TOP_LAYERS.floating);
       rail.style.zIndex = String(TOP_LAYERS.rail);
@@ -196,6 +282,11 @@ export function createFloatingDrawerAdapter({
       floating.style.zIndex = cap > 1 ? String(cap - 1) : (cap > 0 ? "1" : "auto");
       backdrop.style.zIndex = cap > 2 ? String(cap - 2) : "0";
     }
+    resizer.style.zIndex = rail.style.zIndex;
+    const resizerHidden = !open || cap !== null;
+    resizer.hidden = resizerHidden;
+    resizer.style.pointerEvents = resizerHidden ? "none" : "auto";
+    notifyHostLayout();
   };
 
   // 复用原生面板表面的 class：只在实测生效（背景不透明）时采用，否则退回卡片自己的主题表面。结论按 class 缓存。
@@ -226,22 +317,33 @@ export function createFloatingDrawerAdapter({
     rail.style.padding = "0";
     rail.dataset.slot = "native";
     backdrop.hidden = true;
+    if (open) {
+      resizer.style.top = `${placed.top}px`;
+      resizer.style.right = `${placed.right + placed.width - 5}px`;
+    }
     return applyNativeSurface(placed.surfaceClass);
   };
 
   const placeFloating = (anchor) => {
     const top = Number.isFinite(anchor?.top) ? anchor.top : topOffset;
     const right = Number.isFinite(anchor?.right) ? anchor.right : rightOffset;
+    lastFloatingRight = right;
+    const widthExpr = customWidth === null ? FLOATING_RAIL.width : `min(${customWidth}px, calc(100vw - 16px))`;
     rail.style.top = `${top}px`;
     rail.style.right = `${right}px`;
-    rail.style.width = FLOATING_RAIL.width;
+    rail.style.width = widthExpr;
     rail.style.maxHeight = `calc(100vh - ${top + 16}px)`;
     rail.style.padding = FLOATING_RAIL.padding;
     rail.dataset.slot = "floating";
     backdrop.style.top = `${top}px`;
     backdrop.style.right = `${right}px`;
+    backdrop.style.width = widthExpr;
     backdrop.style.height = `calc(100vh - ${top + 16}px)`;
     backdrop.hidden = !open;
+    if (open) {
+      resizer.style.top = `${top}px`;
+      resizer.style.right = `calc(${right}px + ${widthExpr} - 5px)`;
+    }
     return applyNativeSurface("");
   };
 
@@ -253,20 +355,56 @@ export function createFloatingDrawerAdapter({
     floatingButton.setAttribute("aria-expanded", String(open));
     // 只在打开时找槽位：关闭期间不观察、不让位，也不读任何几何。
     let placed = null;
-    if (open && slot) placed = slot.place();
+    if (open && slot) placed = slot.place({ widthOverride: customWidth });
     else slot?.release();
     const wasSlotted = Boolean(slotted);
     slotted = placed;
     const surfaceChanged = placed ? placeInSlot(placed) : placeFloating(anchor);
-    applyLayers();
     rail.hidden = !open;
+    applyLayers();
+    if (open) syncResizerHeight(placed ? placed.maxHeight : Math.max(120, (window?.innerHeight || 720) - (Number.isFinite(anchor?.top) ? anchor.top : topOffset) - 16));
     if (surfaceChanged || wasSlotted !== Boolean(slotted)) syncTheme();
+    notifyHostLayout();
+  };
+
+  const endDrag = ({ commit = true } = {}) => {
+    if (!activeDrag) return;
+    const drag = activeDrag;
+    activeDrag = null;
+    if (drag.frame) {
+      window?.cancelAnimationFrame?.(drag.frame);
+      drag.frame = 0;
+    }
+    delete resizer.dataset.resizing;
+    if (drag.prevUserSelect !== undefined) document.documentElement.style.userSelect = drag.prevUserSelect;
+    if (drag.prevCursor !== undefined) document.documentElement.style.cursor = drag.prevCursor;
+    window?.removeEventListener?.("pointermove", drag.onMove);
+    window?.removeEventListener?.("pointerup", drag.onUp);
+    window?.removeEventListener?.("pointercancel", drag.onCancel);
+    window?.removeEventListener?.("blur", drag.onBlur);
+    document?.removeEventListener?.("visibilitychange", drag.onVisibilityChange);
+    resizer.removeEventListener("lostpointercapture", drag.onLostCapture);
+    if (drag.pointerId !== undefined) {
+      try {
+        if (typeof resizer.hasPointerCapture !== "function" || resizer.hasPointerCapture(drag.pointerId)) {
+          resizer.releasePointerCapture?.(drag.pointerId);
+        }
+      } catch {}
+    }
+    const flushPending = commit && drag.pendingSync && !disposed && open;
+    drag.pendingSync = false;
+    if (flushPending) timed("geometry", syncLayout);
+    if (commit && drag.changed && customWidth !== null) writeSavedWidth(customWidth);
   };
 
   const setOpen = (next, reason = null) => {
     if (disposed) return false;
     const desired = Boolean(next) && (cardsAvailable || hasSettings);
     if (desired === open) return open;
+    if (!desired) {
+      endDrag({ commit: false });
+      cachedRailHeight = 0;
+    }
     // 互斥：开之前用宿主自己的开关关掉原生面板；关时撤销确认窗口。
     if (desired) exclusivity?.beforeCompanionOpen();
     else exclusivity?.cancel();
@@ -301,8 +439,146 @@ export function createFloatingDrawerAdapter({
     : null;
 
   const onFloatingClick = () => { setOpen(!open); };
+  const resolveDragBounds = () => {
+    if (slotted) {
+      return {
+        min: Number.isFinite(slotted.minWidth) ? slotted.minWidth : MIN_PANEL_WIDTH,
+        max: Number.isFinite(slotted.maxWidth) ? Math.min(MAX_PANEL_WIDTH, slotted.maxWidth) : MAX_PANEL_WIDTH
+      };
+    }
+    const viewportWidth = window?.innerWidth || document.documentElement?.clientWidth || 1200;
+    return {
+      min: MIN_PANEL_WIDTH,
+      max: Math.min(MAX_PANEL_WIDTH, Math.max(MIN_PANEL_WIDTH, Math.floor(viewportWidth - 16)))
+    };
+  };
+  const scheduleDragSync = (drag) => {
+    if (typeof window?.requestAnimationFrame !== "function") {
+      timed("geometry", syncLayout);
+      return;
+    }
+    drag.pendingSync = true;
+    if (drag.frame) return;
+    drag.frame = window.requestAnimationFrame(() => {
+      drag.frame = 0;
+      if (!drag.pendingSync) return;
+      drag.pendingSync = false;
+      if (!disposed && open) timed("geometry", syncLayout);
+    });
+  };
+  const onResizerPointerDown = (event) => {
+    if (disposed || !open || modalCap !== null || (typeof event.button === "number" && event.button !== 0)) return;
+    event.preventDefault?.();
+    event.stopPropagation?.();
+    endDrag({ commit: false });
+    const measuredWidth = rail.getBoundingClientRect?.().width || 0;
+    const startWidth = Math.round(measuredWidth > 0 ? measuredWidth : (slotted?.width ?? customWidth ?? panelWidth));
+    const startX = Number(event.clientX) || 0;
+    const pointerId = event.pointerId;
+    const prevUserSelect = document.documentElement.style.userSelect;
+    const prevCursor = document.documentElement.style.cursor;
+    document.documentElement.style.userSelect = "none";
+    document.documentElement.style.cursor = "ew-resize";
+    resizer.dataset.resizing = "true";
+    if (pointerId !== undefined) {
+      try { resizer.setPointerCapture?.(pointerId); } catch {}
+    }
+    const isSamePointer = (e) => pointerId === undefined || e?.pointerId === pointerId;
+    const onMove = (moveEvent) => {
+      if (!activeDrag || activeDrag !== drag) return;
+      if (!isSamePointer(moveEvent)) return;
+      if (disposed || !open || modalCap !== null) {
+        endDrag({ commit: false });
+        return;
+      }
+      if (typeof moveEvent.buttons === "number" && (moveEvent.buttons & 1) === 0) {
+        endDrag({ commit: true });
+        return;
+      }
+      const delta = Math.round(startX - (Number(moveEvent.clientX) || 0));
+      if (!drag.changed && delta === 0) return;
+      const { min, max } = resolveDragBounds();
+      const next = Math.max(min, Math.min(max, Math.round(startWidth + delta)));
+      if (next === (customWidth ?? startWidth)) return;
+      customWidth = next;
+      drag.changed = true;
+      scheduleDragSync(drag);
+    };
+    const onUp = (upEvent) => {
+      if (!activeDrag || activeDrag !== drag || !isSamePointer(upEvent)) return;
+      endDrag({ commit: true });
+    };
+    const onCancel = (cancelEvent) => {
+      if (!activeDrag || activeDrag !== drag || !isSamePointer(cancelEvent)) return;
+      endDrag({ commit: false });
+    };
+    const onBlur = () => {
+      if (activeDrag === drag) endDrag({ commit: false });
+    };
+    const onVisibilityChange = () => {
+      if (activeDrag === drag && document.hidden) endDrag({ commit: false });
+    };
+    const onLostCapture = (lostEvent) => {
+      if (activeDrag === drag && (lostEvent?.pointerId === undefined || isSamePointer(lostEvent))) {
+        endDrag({ commit: false });
+      }
+    };
+    const drag = {
+      pointerId,
+      changed: false,
+      frame: 0,
+      pendingSync: false,
+      onMove,
+      onUp,
+      onCancel,
+      onBlur,
+      onVisibilityChange,
+      onLostCapture,
+      prevUserSelect,
+      prevCursor
+    };
+    activeDrag = drag;
+    window?.addEventListener?.("pointermove", onMove);
+    window?.addEventListener?.("pointerup", onUp);
+    window?.addEventListener?.("pointercancel", onCancel);
+    window?.addEventListener?.("blur", onBlur);
+    document?.addEventListener?.("visibilitychange", onVisibilityChange);
+    resizer.addEventListener("lostpointercapture", onLostCapture);
+  };
+  const onResizerDoubleClick = (event) => {
+    if (disposed || !open) return;
+    event.preventDefault?.();
+    event.stopPropagation?.();
+    endDrag({ commit: false });
+    if (customWidth === null) return;
+    customWidth = null;
+    writeSavedWidth(null);
+    timed("geometry", syncLayout);
+  };
+  const railResizeObserver = typeof window?.ResizeObserver === "function"
+    ? new window.ResizeObserver((entries) => {
+      if (disposed || !open) return;
+      const entry = entries?.[0];
+      const observedHeight = entry?.borderBoxSize?.[0]?.blockSize
+        ?? entry?.borderBoxSize?.blockSize
+        ?? entry?.contentRect?.height
+        ?? 0;
+      if (observedHeight > 0) cachedRailHeight = Math.round(observedHeight);
+      else {
+        const measured = rail.offsetHeight || rail.getBoundingClientRect?.().height || 0;
+        if (measured > 0) cachedRailHeight = Math.round(measured);
+      }
+      syncResizerHeight();
+    })
+    : null;
+  railResizeObserver?.observe(rail);
   const onKeyDown = (event) => {
     if (disposed) return;
+    if (activeDrag && event.key === "Escape") {
+      event.preventDefault?.();
+      endDrag({ commit: false });
+      return;
+    }
     if (isToggleShortcut(event)) {
       event.preventDefault();
       setOpen(!open);
@@ -311,6 +587,8 @@ export function createFloatingDrawerAdapter({
   const onResize = () => { timed("geometry", syncLayout); };
 
   floatingButton.addEventListener("click", onFloatingClick);
+  resizer.addEventListener("pointerdown", onResizerPointerDown);
+  resizer.addEventListener("dblclick", onResizerDoubleClick);
   window?.addEventListener?.("keydown", onKeyDown, true);
   window?.addEventListener?.("resize", onResize);
 
@@ -328,10 +606,17 @@ export function createFloatingDrawerAdapter({
     // 宿主模态弹窗的层级上限（null 为没有弹窗）：抽屉与入口压到弹窗之下。
     setModalCap(cap) {
       modalCap = Number.isFinite(cap) ? cap : null;
+      if (modalCap !== null) endDrag({ commit: false });
       applyLayers();
     },
     isSlotted: () => Boolean(slotted),
-    elements: Object.freeze({ rail, backdrop, floating }),
+    elements: Object.freeze({ rail, backdrop, floating, resizer }),
+    setCustomWidth(next) {
+      const parsed = next === null || next === undefined ? null : Math.max(MIN_PANEL_WIDTH, Math.min(MAX_PANEL_WIDTH, Math.round(Number(next))));
+      customWidth = Number.isFinite(parsed) ? parsed : null;
+      writeSavedWidth(customWidth);
+      syncLayout();
+    },
     setPlacement(next) {
       placement = next ?? placement;
       syncLayout();
@@ -357,9 +642,13 @@ export function createFloatingDrawerAdapter({
       if (disposed) return;
       disposed = true;
       open = false;
+      endDrag({ commit: false });
+      railResizeObserver?.disconnect();
       exclusivity?.dispose();
       slot?.dispose();
       floatingButton.removeEventListener("click", onFloatingClick);
+      resizer.removeEventListener("pointerdown", onResizerPointerDown);
+      resizer.removeEventListener("dblclick", onResizerDoubleClick);
       window?.removeEventListener?.("keydown", onKeyDown, true);
       window?.removeEventListener?.("resize", onResize);
       for (const [name, original] of hostStyles) {
@@ -368,6 +657,7 @@ export function createFloatingDrawerAdapter({
       }
       hostStyles.clear();
       if (surface && host.dataset.surface === surface) delete host.dataset.surface;
+      resizer.remove();
       rail.remove();
       backdrop.remove();
       floating.remove();
