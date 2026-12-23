@@ -8,8 +8,8 @@
 class AgentCompanion < Formula
   desc "Card drawer for Codex, Antigravity and T3 Code desktop apps: task board, usage and more"
   homepage "https://github.com/foriLLL/agent-companion"
-  url "https://github.com/foriLLL/agent-companion/releases/download/v0.8.1/agent-companion-0.8.1.tar.gz"
-  sha256 "ff9e43c59d73be971335a1f9b16002ebc7925c72cfe6adf8290d5693a437dd1f"
+  url "https://github.com/foriLLL/agent-companion/releases/download/v0.8.2/agent-companion-0.8.2.tar.gz"
+  sha256 "1b38665fb6ce71488f4eb575ff868b32590bc57b18b04c5e7e2a87d00d97a339"
   license "MIT"
   head "https://github.com/foriLLL/agent-companion.git", branch: "main"
 
