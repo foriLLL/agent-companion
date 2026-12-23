@@ -108,7 +108,7 @@ test("T3 页面额度：归一化为 QuotaSnapshot——只读已启用且 usage
   assert.equal(view.limitReached, false, "Codex 用完、Antigravity 还有余量：不是全局不可用");
   assert.deepEqual(view.notes.map((note) => [note.text, note.tone]), [
     ["codex：额度已用完，重置前不可用", "bad"],
-    ["claudeAgent：已在 T3 Code 里关闭这个 Provider 的额度读取", ""]
+    ["已关闭额度读取：claudeAgent", ""]
   ], "用完的提示只点名用完的 Provider");
 });
 

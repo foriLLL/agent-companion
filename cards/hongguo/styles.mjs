@@ -46,6 +46,7 @@ export const cardStyles = `
           color: var(--cc-card-fg, var(--hg-panel-color, #1a1c1f));
         }
         :host([data-has-slot-bar]) .hg-view[data-view="home"] > .hg-toolbar { display: none; }
+        :host([data-has-slot-bar]) .hg-view[data-view="home"] > .hg-content { padding-top: var(--cc-card-body-pad-top, 8px); }
         .hg-toolbar-title {
           min-width: 0;
           flex: 1;

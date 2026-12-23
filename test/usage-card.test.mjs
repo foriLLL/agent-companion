@@ -471,11 +471,29 @@ test("QuotaSnapshot → 分组：宿主自己的 provider 不显示组标题；�
   ], "剩余百分比钳到 0..100，非数字重置时间置空");
   assert.deepEqual(multi.notes, [
     { text: "Kimi：这个 Provider 的额度来源还没有接入", tone: "" },
-    { text: "Codex：已关闭额度读取", tone: "" },
-    { text: "Gemini：网络错误", tone: "warn" }
+    { text: "Gemini：网络错误", tone: "warn" },
+    { text: "已关闭额度读取：Codex", tone: "" }
   ]);
   const none = quotaView({ providers: [{ id: "t3-code", title: "T3 Code", state: "error", message: "读取 T3 Code 的 Provider 设置失败", windows: [] }] }, { hostId: "t3-code" });
   assert.deepEqual([none.ok, none.error, none.sections], [false, "读取 T3 Code 的 Provider 设置失败", []]);
+});
+
+test("关闭额度读取按状态合并并保留名称，其他错误独立展示，连续失败不会沿用过期原因", () => {
+  const providers = [
+    { title: "Codex (AIRouter)", state: "denied", message: "权限已关闭" },
+    { title: "Other", state: "error", message: "读取失败 · 请稍后再试" },
+    { id: "Claude", state: "denied" }
+  ];
+  const view = quotaView({ providers });
+  assert.equal(view.ok, false);
+  assert.deepEqual(view.notes, [
+    { text: "Other：读取失败 · 请稍后再试", tone: "warn" },
+    { text: "已关闭额度读取：Codex (AIRouter)、Claude", tone: "" }
+  ]);
+  assert.deepEqual(failedUsageData(view, "offline").notes, []);
+  const en = quotaView({ providers: providers.filter((provider) => provider.state === "denied") }, { locale: "en" });
+  assert.equal(en.ok, true);
+  assert.deepEqual(en.notes, [{ text: "Usage access off: Codex (AIRouter), Claude", tone: "" }]);
 });
 
 test("remainingColor 从绿经橙到红连续过渡，端点就是宿主的语义色", () => {

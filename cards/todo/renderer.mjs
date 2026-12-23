@@ -27,8 +27,8 @@ export function mount({ root, rpc, effects, signal, setHeader, locale = "zh-CN" 
       --radius:var(--cc-card-row-radius,8px);
       font-family:var(--cc-card-font,inherit);letter-spacing:-.006em;-webkit-font-smoothing:antialiased}
     *{box-sizing:border-box}
-    .wrap{padding:10px calc(var(--cc-card-pad-x,13px) - 6px) 10px;font-size:12.5px;line-height:18px}
-    :host([data-has-slot-bar]) .wrap{padding-top:2px}
+    .wrap{padding:10px calc(var(--cc-card-pad-x,13px) - 6px) 12px;font-size:12.5px;line-height:18px}
+    :host([data-has-slot-bar]) .wrap{padding-top:var(--cc-card-body-pad-top,8px)}
     :host([data-has-slot-bar]) header{display:none}
     header{display:flex;align-items:center;gap:6px;padding:0 8px 7px;min-height:22px}
     h2{margin:0;font-size:var(--cc-section-title-size,13px);font-weight:var(--cc-section-title-weight,600);color:var(--cc-section-title-color,inherit)}

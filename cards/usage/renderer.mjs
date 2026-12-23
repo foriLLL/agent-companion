@@ -127,7 +127,7 @@ function providerSection(provider, { titled, locale }) {
 }
 
 /**
- * QuotaSnapshot → 界面数据：能读到的 provider 各成一组窗口；读不到的（unavailable / denied / error）各带一条原因。
+ * QuotaSnapshot → 界面数据：能读到的 provider 各成一组窗口；已关闭读取的合并列出名称，其余失败分别展示原因。
  * hostId：与宿主同名的 provider（例如 Codex 宿主自己的 Codex 额度）不再显示组标题。
  */
 export function quotaView(snapshot, { hostId = null, locale = "zh-CN" } = {}) {
@@ -136,10 +136,24 @@ export function quotaView(snapshot, { hostId = null, locale = "zh-CN" } = {}) {
   const failed = providers.filter((provider) => provider?.state !== "ok");
   const titled = providers.length > 1 || usable.some((provider) => provider.id !== hostId);
   const sections = usable.map((provider) => providerSection(provider, { titled, locale })).filter(Boolean);
-  const notes = failed.map((provider) => ({
-    text: [providers.length > 1 ? provider.title : "", provider.message || stateText(provider.state, locale)].filter(Boolean).join("："),
-    tone: provider.state === "error" ? "warn" : ""
-  }));
+  const notes = [];
+  const denied = [];
+  for (const provider of failed) {
+    if (provider.state === "denied") {
+      denied.push(provider.title || provider.id);
+      continue;
+    }
+    const reason = provider.message || stateText(provider.state, locale);
+    const name = providers.length > 1 && (provider.title || provider.id);
+    notes.push({
+      text: name ? name + (locale === "en" ? ": " : "：") + reason : reason,
+      tone: provider.state === "error" ? "warn" : ""
+    });
+  }
+  if (denied.length) {
+    const names = denied.join(locale === "en" ? ", " : "、");
+    notes.push({ text: locale === "en" ? `Usage access off: ${names}` : `已关闭额度读取：${names}`, tone: "" });
+  }
   const single = usable.length === 1 && !titled ? usable[0] : null;
   const ok = usable.length > 0 || (providers.length > 0 && failed.every((provider) => provider.state !== "error"));
   // 已用完额度按 provider / 额度族各自说明：只有能读到的都用完了才是全局「无法继续使用」；
@@ -153,19 +167,18 @@ export function quotaView(snapshot, { hostId = null, locale = "zh-CN" } = {}) {
   return {
     ok,
     stale: snapshot?.stale === true,
-    error: ok ? (snapshot?.stale ? usable.map((provider) => provider.message).find(Boolean) ?? null : null) : notes.map((entry) => entry.text).join(" · ") || null,
+    error: ok ? (snapshot?.stale ? usable.map((provider) => provider.message).find(Boolean) ?? null : null) : notes.map((entry) => entry.text).join("\n") || null,
     fetchedAt: Number.isFinite(snapshot?.fetchedAt) ? snapshot.fetchedAt : null,
     plan: single?.plan ?? null,
     limitReached,
     credits: single && Number.isFinite(single.credits) ? single.credits : null,
-    notes: ok ? [...limitNotes, ...notes] : [],
+    notes: [...limitNotes, ...notes],
     sections
   };
 }
 
 function stateText(state, locale) {
   const en = locale === "en";
-  if (state === "denied") return en ? "Usage access is turned off" : "已关闭额度读取";
   if (state === "unavailable") return en ? "No usage source available" : "暂时没有可读的额度来源";
   return en ? "Failed to load usage" : "额度读取失败";
 }
@@ -186,7 +199,7 @@ export const shouldUseRings = shouldUseCompactGrid;
 // 连续失败时上一份已经是 ok:false + stale:true，仍要保持 stale，不能让旧的额度条看起来像是最新的。
 export function failedUsageData(previous, message, locale = "zh-CN") {
   return {
-    ...(previous ?? { sections: [], notes: [] }),
+    ...(previous?.ok || previous?.stale ? previous : { sections: [], notes: [] }),
     ok: false,
     stale: Boolean(previous?.ok || previous?.stale),
     error: message || (locale === "en" ? "Failed to load. Please retry." : "读取失败，请稍后重试")
@@ -232,8 +245,8 @@ export function mount({ root, rpc, effects, signal, host, setHeader, isVisible, 
       --bar-low:var(--cc-bar-low,light-dark(#e0514c,#d05550));
       font-family:var(--cc-card-font,var(--hg-font-family,inherit));letter-spacing:-.006em;-webkit-font-smoothing:antialiased}
     *{box-sizing:border-box}
-    .wrap{padding:12px var(--cc-card-pad-x,13px) 14px;display:flex;flex-direction:column;gap:8px;font-size:12px;line-height:1.35}
-    :host([data-has-slot-bar]) .wrap{padding-top:2px}
+    .wrap{padding:12px var(--cc-card-pad-x,13px) 14px;display:flex;flex-direction:column;gap:10px;font-size:12px;line-height:1.35}
+    :host([data-has-slot-bar]) .wrap{padding-top:var(--cc-card-body-pad-top,8px)}
     :host([data-has-slot-bar]) .head{display:none}
     .head{display:flex;align-items:center;gap:6px;min-height:22px}
     .head strong{font-size:var(--cc-section-title-size,13px);font-weight:var(--cc-section-title-weight,600);
@@ -250,7 +263,7 @@ export function mount({ root, rpc, effects, signal, host, setHeader, isVisible, 
     .refresh svg{display:block;width:13px;height:13px;fill:none;stroke:currentColor;stroke-width:1.4;stroke-linecap:round;stroke-linejoin:round}
     .refresh[data-busy] svg{animation:spin .75s linear infinite}
     @keyframes spin{to{transform:rotate(360deg)}}
-    .sections{display:flex;flex-direction:column;gap:9px}
+    .sections{display:flex;flex-direction:column;gap:10px}
     .section{display:flex;flex-direction:column;gap:5px;min-width:0}
     .title{display:flex;align-items:center;gap:5px;min-width:0;font-size:11px;font-weight:500;color:var(--text);white-space:nowrap}
     .title-text{min-width:0;overflow:hidden;text-overflow:ellipsis}
@@ -268,25 +281,26 @@ export function mount({ root, rpc, effects, signal, host, setHeader, isVisible, 
     .bar-pct{flex:none;margin-left:auto;font-size:11.5px;font-weight:500;font-variant-numeric:tabular-nums;color:var(--pct-color)}
     .bar-track{height:3px;border-radius:999px;background:var(--bar-track);overflow:hidden}
     .bar-fill{height:100%;border-radius:inherit;background:var(--fill,var(--tone));transition:width .26s ease,background-color .26s ease}
-    .note{font-size:11.5px;line-height:1.45;color:var(--text);overflow-wrap:anywhere}
+    .notes{display:grid;gap:4px}
+    .notes:empty{display:none}
+    .note{min-width:0;font-size:11.5px;line-height:1.45;color:var(--text);overflow-wrap:anywhere}
     .note[data-tone=warn],.note[data-tone=bad]{display:flex;align-items:flex-start;gap:7px;padding:7px 9px;border-radius:9px;
       color:var(--cc-card-fg,currentColor);background:color-mix(in srgb,currentColor 3.2%,transparent);border:1px solid var(--line)}
     .note-ico{flex:none;width:14px;height:14px;margin-top:1px;fill:none;stroke:currentColor;stroke-width:1.85;stroke-linecap:round;stroke-linejoin:round}
     .note[data-tone=warn] .note-ico{color:var(--warn)}
     .note[data-tone=bad] .note-ico{color:var(--danger)}
     .note-text{min-width:0;flex:1}
-    .note:empty{display:none}
     @media (prefers-reduced-motion:reduce){*,*::before,*::after{animation:none!important;transition:none!important}}
   </style><div class="wrap">
     <div class="head"><strong>${headerTitle}</strong><span class="plan"></span><span class="ago" role="status">${t("正在读取额度…", "Loading usage…")}</span>
       <button type="button" class="refresh" aria-label="${t("刷新额度", "Refresh usage")}" title="${t("刷新", "Refresh")}">${REFRESH_ICON}</button></div>
     <div class="sections"></div>
-    <div class="note"></div>
+    <div class="notes"></div>
   </div>`;
   const plan = root.querySelector(".plan");
   const ago = root.querySelector(".ago");
   const list = root.querySelector(".sections");
-  const note = root.querySelector(".note");
+  const notes = root.querySelector(".notes");
   const button = root.querySelector("button");
   const doc = root.ownerDocument;
   const el = (tag, cls, text) => {
@@ -346,41 +360,36 @@ export function mount({ root, rpc, effects, signal, host, setHeader, isVisible, 
     } else {
       list.replaceChildren(...sections.flatMap((section) => section.items.map((item) => bar(item, now, false))));
     }
-    const notes = [];
-    let tone = "";
-    if (data.limitReached) { notes.push(t("已用完额度，重置前无法继续使用", "Quota reached. Wait for reset to continue.")); tone = "bad"; }
-    if (data.credits !== null && data.credits !== undefined) notes.push(t("积分余额 {n}", "Credits: {n}", { n: Math.floor(data.credits).toLocaleString() }));
-    // 多 provider 宿主附带的说明（余额、单个 provider 读取失败、已达限额）：tone 为 warn / bad 时用提示样式。
-    for (const extra of Array.isArray(data.notes) ? data.notes : []) {
-      const text = typeof extra === "string" ? extra : extra?.text;
-      if (typeof text !== "string" || !text) continue;
-      notes.push(text);
-      if (extra?.tone === "bad") tone = "bad";
-      else if (extra?.tone === "warn") tone ||= "warn";
-    }
-    if (!data.ok || data.stale) { notes.push(data.stale ? t("刷新失败，显示的是上次结果：{err}", "Refresh failed, showing cached data: {err}", { err: data.error }) : data.error); tone ||= "warn"; }
-    if (data.ok && !sections.length && !notes.length) notes.push(t("这个账号没有返回额度窗口", "No usage windows returned for this account"));
-    const message = notes.join(" · ");
-    note.dataset.tone = tone;
-    note.replaceChildren();
-    if (message) {
+    notes.replaceChildren();
+    let hasWarning = false;
+    function addNote(text, tone = "") {
+      if (!text) return;
+      const note = el("div", "note");
+      note.dataset.tone = tone;
+      if (tone === "warn") hasWarning = true;
       if (tone === "warn" || tone === "bad") {
         const iconWrap = el("span", "note-ico-wrap");
         iconWrap.setAttribute("aria-hidden", "true");
         iconWrap.innerHTML = tone === "bad"
           ? '<svg class="note-ico" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><line x1="12" x2="12" y1="8" y2="12"/><line x1="12" x2="12.01" y1="16" y2="16"/></svg>'
           : '<svg class="note-ico" viewBox="0 0 24 24"><path d="m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3"/><path d="M12 9v4"/><path d="M12 17h.01"/></svg>';
-        note.append(iconWrap, el("span", "note-text", message));
-      } else {
-        note.textContent = message;
+        note.append(iconWrap);
       }
+      note.append(el("span", "note-text", text));
+      notes.append(note);
     }
+    if (data.limitReached) addNote(t("已用完额度，重置前无法继续使用", "Quota reached. Wait for reset to continue."), "bad");
+    if (data.credits != null) addNote(t("积分余额 {n}", "Credits: {n}", { n: Math.floor(data.credits).toLocaleString() }));
+    for (const extra of data.notes) addNote(extra.text, extra.tone);
+    if (data.stale) addNote(t("刷新失败，显示的是上次结果：{err}", "Refresh failed, showing cached data: {err}", { err: data.error }), "warn");
+    else if (!data.ok && !data.notes.length) addNote(data.error, "warn");
+    if (data.ok && !sections.length && !notes.childElementCount) addNote(t("这个账号没有返回额度窗口", "No usage windows returned for this account"));
     const items = sections.flatMap((section) => section.items).filter((item) => !item.disabled && item.remaining !== null);
     const collapsedSummary = data.limitReached
       ? t("已用完额度", "Quota reached")
       : items.slice(0, 2).map((item) => `${item.label} ${item.remaining}%`).join(" · ");
     const updatedLabel = ago.textContent || (pending ? t("正在读取…", "Loading…") : "");
-    syncSlotHeader(updatedLabel, collapsedSummary, data.limitReached ? "danger" : tone === "warn" ? "warn" : "");
+    syncSlotHeader(updatedLabel, collapsedSummary, data.limitReached ? "danger" : hasWarning ? "warn" : "");
   }
 
   function syncSlotHeader(expandedSummary, collapsedSummary = null, collapsedTone = "") {

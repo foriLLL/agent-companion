@@ -482,10 +482,10 @@ test("usage 卡片不依赖 host.id === 'antigravity'，直接消费任意宿主
   const btn = doc.createElement("button");
   const sections = doc.createElement("div");
   sections.className = "sections";
-  const note = doc.createElement("div");
-  note.className = "note";
+  const notes = doc.createElement("div");
+  notes.className = "notes";
   head.append(plan, ago, btn);
-  wrap.append(head, sections, note);
+  wrap.append(head, sections, notes);
   root.append(wrap);
 
   const headers = [];
@@ -504,7 +504,10 @@ test("usage 卡片不依赖 host.id === 'antigravity'，直接消费任意宿主
         return {
           fetchedAt: Date.now(),
           providers: [
-            { id: "claude", title: "Claude", plan: "Max", state: "ok", windows: [{ label: "5h", remainingPercent: 82, resetsAtMs: null }] }
+            { id: "claude", title: "Claude", plan: "Max", state: "ok", windows: [{ label: "5h", remainingPercent: 82, resetsAtMs: null }] },
+            { id: "a", title: "A", state: "denied" },
+            { id: "b", title: "B", state: "error", message: "网络错误" },
+            { id: "c", title: "C", state: "denied" }
           ]
         };
       }
@@ -518,6 +521,10 @@ test("usage 卡片不依赖 host.id === 'antigravity'，直接消费任意宿主
     assert.equal(headers[0].title, "自定义额度");
     assert.ok(sections.textContent.includes("Claude"));
     assert.ok(sections.textContent.includes("82%"));
+    assert.deepEqual(notes.children.map((row) => [row.textContent, row.dataset.tone]), [
+      ["B：网络错误", "warn"],
+      ["已关闭额度读取：A、C", ""]
+    ]);
   } finally {
     controller.abort();
     await effects.dispose();
