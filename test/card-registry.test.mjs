@@ -198,7 +198,7 @@ test("仓库内置卡片可被发现且能力符合冻结枚举", async () => {
   assert.deepEqual(discovered.cards.find((card) => card.manifest.id === "proxy").manifest.capabilities, ["rpc"]);
   assert.deepEqual(discovered.cards.find((card) => card.manifest.id === "usage").manifest.capabilities, ["rpc", "host"]);
   const tasks = discovered.cards.find((card) => card.manifest.id === "tasks").manifest;
-  assert.deepEqual(tasks.capabilities, ["rpc", "overlay", "attention"]);
+  assert.deepEqual(tasks.capabilities, ["storage", "rpc", "overlay", "attention"]);
   assert.deepEqual(tasks.optionalCapabilities, ["threads"]);
   assert.deepEqual(tasks.optionalServiceCapabilities, ["planHint"]);
   assert.deepEqual(discovered.cards.find((card) => card.manifest.id === "emby").manifest.capabilities, ["rpc", "storage"]);

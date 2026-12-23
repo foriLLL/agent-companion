@@ -135,6 +135,7 @@ test("turnStats：速度 = 输出 token ÷ 模型用时；token 没上报显示�
   assert.deepEqual([zero[2][0], zero[3][0]], ["0", "—"]);
   assert.match(zero[3][3], /还没有输出 token/);
   const noModel = turnStats({ start: 0, end: 5000, segments: [], tokens: { output: 10 } }, 5000, t);
+  assert.equal(noModel[1][0], "—", "没有模型段不能显示模型用时为零");
   assert.match(noModel[3][3], /还没有结束的模型段/);
   const ttft = turnStats({ ...base, ttftMs: 1500, tokens: { output: 10 } }, 20_000, t);
   assert.deepEqual([ttft[1][0], ttft[1][1]], ["1.5s", "首字"]);

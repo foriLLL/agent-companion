@@ -220,6 +220,7 @@ const SPINNER = Array.from({ length: 8 }, (_, index) => {
 
 export const TRACE_STYLE = `
   .trace{display:grid;gap:9px}
+  .trace-body{display:contents}
   .trace-head{display:flex;align-items:center;gap:8px;min-width:0;padding:0 2px}
   .trace-title{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-weight:600;font-size:14px;letter-spacing:-.01em}
   .trace-model{flex:none;padding:1px 6px;border-radius:6px;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:11px;line-height:17px;
@@ -232,17 +233,20 @@ export const TRACE_STYLE = `
   .trace-live[data-tone=idle]{color:var(--muted);background:color-mix(in srgb,currentColor 5%,transparent);box-shadow:inset 0 0 0 1px var(--line)}
   .trace-live[data-tone=danger]{color:var(--danger);background:color-mix(in srgb,var(--danger) 10%,transparent);box-shadow:inset 0 0 0 1px color-mix(in srgb,var(--danger) 24%,transparent)}
   .trace-live svg .ray,.seg-bar svg .ray,.plan-mark svg .ray{opacity:.18;animation:ray .8s linear infinite}
-  .stats{display:grid;grid-template-columns:repeat(4,1fr);border-radius:10px;
-    background:color-mix(in srgb,currentColor 2.6%,transparent);box-shadow:inset 0 0 0 1px var(--line);overflow:hidden}
+  .stats{position:relative;display:grid;grid-template-columns:repeat(4,1fr);border-radius:10px;
+    background:color-mix(in srgb,currentColor 2.6%,transparent);box-shadow:inset 0 0 0 1px var(--line)}
   .stat{min-width:0;padding:7px 10px;box-shadow:-1px 0 0 var(--line)}
-  .stat:first-child{box-shadow:none}
+  .stat:first-child{box-shadow:none;border-radius:10px 0 0 10px}
+  .stat:last-child{border-radius:0 10px 10px 0}
   .stat b{display:block;font-size:14px;font-weight:600;line-height:1.3;font-variant-numeric:tabular-nums;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
   .stat span{display:block;font-size:11px;color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-  .stat{cursor:help;outline:none}
+  .stat{cursor:help}
+  .stat:focus-visible{outline:2px solid var(--running);outline-offset:-2px}
   .stat:hover,.stat:focus-visible{background:color-mix(in srgb,currentColor 3.5%,transparent)}
-  .stat-tip{margin-top:-4px;padding:6px 10px;border-radius:8px;font-size:11.5px;line-height:1.45;color:var(--muted);
-    background:color-mix(in srgb,currentColor 3%,transparent);box-shadow:inset 0 0 0 1px var(--line)}
-  .stat-tip[hidden]{display:none}
+  .stat-tip{display:none;position:absolute;z-index:5;top:calc(100% + 5px);inset-inline:0;pointer-events:none;
+    padding:6px 10px;border-radius:8px;font-size:11.5px;line-height:1.45;overflow-wrap:anywhere;
+    background:var(--cc-card-bg,Canvas);box-shadow:0 0 0 1px var(--line),0 4px 12px rgba(0,0,0,.12)}
+  .stat:focus-visible .stat-tip,.stats:not(:has(:focus-visible)) .stat:hover .stat-tip{display:block}
   .tl{display:grid;grid-template-columns:auto 1fr;border-radius:10px;box-shadow:inset 0 0 0 1px var(--line);overflow:hidden}
   .tl-labels{display:grid;grid-auto-rows:34px;grid-template-rows:28px;box-shadow:1px 0 0 var(--line);z-index:1}
   .tl-controls{display:flex;align-items:center;gap:4px;padding:0 7px;background:color-mix(in srgb,currentColor 2.2%,transparent);box-shadow:inset 0 -1px 0 var(--line)}
@@ -407,7 +411,9 @@ export function turnStats(turn, current, t) {
   const output = Number.isFinite(tokens.output) ? Math.max(0, tokens.output) : null;
   const reasoning = Number.isFinite(tokens.reasoning) ? tokens.reasoning : 0;
   const closed = turn.segments.filter((segment) => segment.end !== null);
-  const busy = unionMs(closed.filter((segment) => segment.lane === "model"));
+  const modelSegments = closed.filter((segment) => segment.lane === "model");
+  const busy = unionMs(modelSegments);
+  const modelTime = modelSegments.length ? seconds(busy) : "—";
   const toolMs = closed.filter((segment) => segment.kind === "tool").reduce((sum, segment) => sum + segment.end - segment.start, 0);
   const running = turn.end === null;
   const elapsed = (turn.end ?? current) - turn.start;
@@ -416,11 +422,11 @@ export function turnStats(turn, current, t) {
 
   const elapsedHint = [
     running ? t("本回合到现在的用时", "Elapsed time so far in this turn") : t("本回合从开始到结束的用时", "Total turn duration"),
-    t("其中模型 {model}、工具 {tool}（并行的工具时间会重叠计算）。", "Model {model}, tools {tool} (parallel tools overlap).", { model: seconds(busy) || "0s", tool: seconds(toolMs) || "0s" }),
+    t("其中模型 {model}、工具 {tool}（并行的工具时间会重叠计算）。", "Model {model}, tools {tool} (parallel tools overlap).", { model: modelTime, tool: seconds(toolMs) || "0s" }),
   ].join("。");
   const second = Number.isFinite(turn.ttftMs)
     ? [seconds(turn.ttftMs), t("首字", "TTFT"), null, t("首字（TTFT）：从回合开始到模型输出第一个 token 的时间。", "Time from turn start to the first output token.")]
-    : [seconds(busy), t("模型", "Model"), null, t("模型用时：模型泳道里思考与回复段的时长之和，不含工具与等你。", "Model time: sum of thinking and reply segments, excluding tools and waiting.")];
+    : [modelTime, t("模型", "Model"), null, t("模型用时：模型泳道里思考与回复段的时长之和，不含工具与等你。", "Model time: sum of thinking and reply segments, excluding tools and waiting.")];
   const outputCell = output === null
     ? ["—", t("输出 token", "Output"), null, t("这个 provider 没有上报输出 token（如 Paseo 里经 ACP 接入的 Antigravity），无法统计。", "This provider does not report output tokens (e.g. Antigravity over ACP in Paseo).")]
     : [compact(output), t("输出 token", "Output"), null, t("本回合输出 {out} token，其中推理 {reason}。", "{out} output tokens this turn ({reason} reasoning).", { out: output, reason: reasoning })];
@@ -524,8 +530,10 @@ export function createTraceView({ rpc, effects, signal, threads, element, fail, 
   function statOf(turn) {
     return turnStats(turn, now(), t);
   }
-  // 正在悬停 / 聚焦的统计格序号：浮层定时重画时据此恢复说明，不会一闪而过。
-  let hoveredStat = null;
+  // 时间轴重画时只更新统计格里的文字，保留鼠标命中位置和键盘焦点。
+  const head = element("div", "trace-head");
+  const stats = element("div", "stats");
+  const body = element("div", "trace-body");
 
   function segmentTitle(segment, current) {
     const duration = (segment.end ?? current) - segment.start;
@@ -706,8 +714,7 @@ export function createTraceView({ rpc, effects, signal, threads, element, fail, 
     });
     const lanes = lanesOf(turns, steps.length > 0);
 
-    const head = element("div", "trace-head");
-    head.append(element("span", "trace-title", title));
+    head.replaceChildren(element("span", "trace-title", title));
     if (data.model) head.append(element("span", "trace-model", data.model));
     head.title = t("最近 {n} 个回合", "Last {n} turns", { n: turns.length });
     const status = element("span", "trace-live");
@@ -739,26 +746,23 @@ export function createTraceView({ rpc, effects, signal, threads, element, fail, 
     }
     head.append(status);
 
-    const stats = element("div", "stats");
-    // 悬停 / 聚焦某一格时，在统计条下方显示这一格的口径说明（原生 title 要等约 1 秒，且 .stats 会裁掉浮层）。
-    const statTip = element("div", "stat-tip");
-    statTip.setAttribute("role", "note");
-    statTip.hidden = true;
-    const showTip = (index, hint) => { hoveredStat = index; statTip.textContent = hint; statTip.hidden = false; };
-    const hideTip = () => { hoveredStat = null; statTip.hidden = true; };
     for (const [index, [value, label, key, hint]] of statOf(lastTurn).entries()) {
-      const cell = element("div", "stat");
-      cell.tabIndex = 0;
-      cell.setAttribute("aria-label", `${label} ${value}：${hint}`);
-      const strong = element("b", "", value);
-      cell.append(strong, element("span", "", label));
-      cell.addEventListener("mouseenter", () => showTip(index, hint));
-      cell.addEventListener("focus", () => showTip(index, hint));
-      if (hoveredStat === index) showTip(index, hint);
-      cell.addEventListener("mouseleave", hideTip);
-      cell.addEventListener("blur", hideTip);
+      let cell = stats.children[index];
+      if (!cell) {
+        cell = element("div", "stat");
+        cell.tabIndex = 0;
+        const tip = element("div", "stat-tip");
+        tip.id = `stat-tip-${index}`;
+        tip.setAttribute("role", "tooltip");
+        cell.setAttribute("aria-describedby", tip.id);
+        cell.append(element("b"), element("span"), tip);
+        stats.append(cell);
+      }
+      const [strong, name, tip] = cell.children;
+      strong.textContent = value;
+      name.textContent = label;
+      tip.textContent = hint;
       if (key === "elapsed" && lastTurn.end === null) live.push({ kind: "elapsed", node: strong, turn: lastTurn });
-      stats.append(cell);
     }
 
     const labels = element("div", "tl-labels");
@@ -983,7 +987,8 @@ export function createTraceView({ rpc, effects, signal, threads, element, fail, 
     const timeline = element("div", "tl");
     timeline.append(labels, scrollBox);
     const plan = planSection(data.plan, lastTurn, current);
-    root.replaceChildren(...[head, stats, statTip, plan, timeline, foot].filter(Boolean));
+    body.replaceChildren(...[plan, timeline, foot].filter(Boolean));
+    if (stats.parentNode !== root) root.replaceChildren(head, stats, body);
     // 停在最右边时跟随最新进度；用户往回翻看时不打扰。
     if (pinned) scrollBox.scrollLeft = scrollBox.scrollWidth;
     else scrollBox.scrollLeft = previousLeft;

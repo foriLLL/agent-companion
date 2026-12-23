@@ -1,6 +1,7 @@
 import { TRACE_STYLE, createTraceView } from "./trace.mjs";
 import { MODIFIERS, createSwitcher, isMac, mergeRecent, modifierOf, orderByRecent, touchRecent } from "./switcher.mjs";
 import { alertLevel, alertText, taskAlerts } from "./alerts.mjs";
+import { DEFAULT_GROUP_VIEW, groupTasks, groupingMode, isGroupView, toggleCollapsed } from "./groups.mjs";
 import { createTranslator } from "../../sdk/renderer.mjs";
 
 // Companion 设置面板里本卡的一节。
@@ -125,6 +126,9 @@ export function waitingOrder(ordered) {
 }
 function statusLabel(task, locale = "zh-CN") {
   if (task.status === "idle" && task.unread) return locale === "en" ? "New unread reply" : "有新回复，还没看";
+  if (task.status === "asking" && task.activity?.kind === "waitingApproval") {
+    return locale === "en" ? "Waiting for approval" : "正在等待审批";
+  }
   const info = STATUS[task.status];
   if (!info) return task.status;
   return locale === "en" ? info.en : info.label;
@@ -139,6 +143,8 @@ const ICONS = {
   pin: '<path d="M9.6 2.6l3.8 3.8-1.6.5-2.3 2.3.3 2.6-1.2 1.2-2.4-2.4-2.9 2.9M6.2 10.6L3.8 8.2 5 7l2.6.3 2.3-2.3z"/>',
   color: '<circle cx="8" cy="8" r="5.1"/><circle cx="8" cy="8" r="1.8" fill="currentColor" stroke="none"/>',
   archive: '<path d="M2.8 3.6h10.4v2.6H2.8zM3.8 6.2v5.9a1 1 0 0 0 1 1h6.4a1 1 0 0 0 1-1V6.2M6.6 8.8h2.8"/>',
+  group: '<path d="M2.6 3.6h6.2M5.2 6.6h8.2M2.6 9.8h6.2M5.2 12.8h8.2"/>',
+  chevron: '<path d="M4.6 6.4L8 9.8l3.4-3.4"/>',
   parent: '<path d="M6.4 4.2L3.6 7l2.8 2.8M3.8 7h5.6a3.4 3.4 0 0 1 3.4 3.4v1.4"/>'
 };
 // 撤销提示里的会话名最多这么多字：长名字（比如整段首条消息）只留开头，动作本身始终看得见。
@@ -239,15 +245,15 @@ function agoFull(ms, now = Date.now(), locale = "zh-CN") {
 // macOS 上按住 Option（settings.switcherKey 为 ctrl 时是 Control）连按 Tab 在看板会话之间切换，同一修饰键加 J 跳到需要你处理的会话；
 // settings.switcher 为 false 时都关闭，settings.switcherAll 为 true 时切换面板也列出看板外最近打开的会话。
 // 卡片里有视频在播时，任务需要你或完成会经平台提醒层弹出提醒（settings.alertAttention / alertDone）。
-export function mount({ root, rpc, effects, signal, threads, isVisible, overlay, attention, settings, setHeader, locale = "zh-CN" }) {
+export function mount({ root, rpc, effects, signal, threads, isVisible, overlay, attention, settings, setHeader, storage, locale = "zh-CN" }) {
   const t = createTranslator(locale);
   const doc = root.ownerDocument;
   root.innerHTML = `<style>
     :host{display:block;${TOKENS};
       font-family:var(--cc-card-font,var(--hg-font-family,inherit));letter-spacing:-.006em;-webkit-font-smoothing:antialiased}
     *{box-sizing:border-box}
-    .board{padding:10px calc(var(--cc-card-pad-x,13px) - 6px) 11px;font-size:12.5px;line-height:1.4}
-    :host([data-has-slot-bar]) .board{padding-top:2px}
+    .board{padding:10px calc(var(--cc-card-pad-x,13px) - 6px) 12px;font-size:12.5px;line-height:1.4}
+    :host([data-has-slot-bar]) .board{padding-top:var(--cc-card-body-pad-top,8px)}
     :host([data-has-slot-bar]) header{display:none}
     header{display:flex;align-items:center;gap:6px;padding:0 8px 7px;min-height:22px}
     h2{flex:none;margin:0;font-size:var(--cc-section-title-size,13px);font-weight:var(--cc-section-title-weight,600);
@@ -256,18 +262,38 @@ export function mount({ root, rpc, effects, signal, threads, isVisible, overlay,
     .count:empty{display:none}
     .hint{flex:0 2 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:11px;font-weight:400;color:var(--muted);opacity:.78}
     .hint:empty{display:none}
+    /* 独立标题栏（宿主没有平台标题条）里的分组开关；有平台标题条时由 setHeader({ actions }) 画在摘要左侧。 */
+    .group-toggle{flex:none;margin-left:auto;display:inline-flex;align-items:center;gap:4px;height:20px;padding:0 7px 0 6px;border-radius:6px;
+      font-size:11px;line-height:1;white-space:nowrap;color:var(--muted);box-shadow:inset 0 0 0 .5px var(--line-strong);transition:background-color .14s ease,color .14s ease}
+    .group-toggle svg{width:12px;height:12px}
+    .group-toggle:hover{background:var(--hover);color:var(--cc-card-fg,CanvasText)}
+    .group-toggle[aria-pressed=true]{background:var(--active);color:var(--cc-card-fg,CanvasText);font-weight:550}
+    .group-toggle:focus-visible,.section-head:focus-visible{outline:2px solid var(--cc-card-focus,color-mix(in srgb,currentColor 35%,transparent));outline-offset:-1px}
+    .group-toggle:not([hidden])+.chips{margin-left:2px}
     .chips{flex:0 1 auto;min-width:0;margin-left:auto;display:flex;align-items:center;gap:8px;overflow:hidden;font-size:11px;color:var(--muted);font-variant-numeric:tabular-nums}
     .chip{display:inline-flex;align-items:center;white-space:nowrap}
     .chip[data-kind=human]{color:var(--attention)}
     button{font:inherit;color:inherit;border:0;background:none;padding:0;cursor:pointer;letter-spacing:inherit}
-    .add{display:flex;align-items:center;gap:7px;width:calc(100% - 8px);margin:0 4px 5px;padding:6px 9px;
+    .add{display:flex;align-items:center;gap:7px;width:calc(100% - 8px);margin:0 4px 6px;padding:6px 9px;
       border:1px dashed var(--line-strong);border-radius:var(--cc-card-row-radius,8px);color:var(--muted);font-size:12px;text-align:left;
       transition:background-color .14s ease,color .14s ease,border-color .14s ease}
     .add:hover{background:var(--hover);color:inherit;border-color:var(--muted)}
     .add svg{flex:none}
     .add .title{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
     .add b{font-weight:500;color:var(--text)}
-    ul{list-style:none;margin:0;padding:0;display:grid;gap:1px}
+    ul{list-style:none;margin:0;padding:0;display:grid;gap:2px}
+    /* 分组视图：组头与条目同在一个列表里（条目节点在平铺与分组之间复用），一行小字 + 条数，不加底色。 */
+    .section:not(:first-child){margin-top:6px}
+    .section-head{display:flex;align-items:center;gap:5px;width:100%;height:24px;padding:0 9px 0 1px;border-radius:6px;
+      font-size:11px;font-weight:550;line-height:1;text-align:left;color:var(--text);transition:background-color .12s ease,color .12s ease}
+    .section-head:hover{background:var(--hover);color:inherit}
+    .section-head svg{flex:none;width:11px;height:11px;color:var(--muted);transition:transform .16s var(--ease)}
+    .section-head[aria-expanded=false] svg{transform:rotate(-90deg)}
+    .section-name{min-width:0;line-height:1.4;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+    .section-count{flex:none;font-weight:400;color:var(--muted);font-variant-numeric:tabular-nums}
+    .section-alert{flex:none;margin-left:auto;font-weight:500;color:var(--attention)}
+    /* 组头已经写了分组名，行内的同名小标签不再重复，把宽度让给任务名。 */
+    ul[data-grouped] .group{display:none}
     /* 条目：左侧 3px 圆角竖条与侧栏标记粗细/样式完全一致；需要人处理且未读时，指示条与右侧状态圆点同速脉冲。 */
     .task{--task:#8b8d98;--row-pad-y:7.5px;--line1-h:19px;--meta-gap:2px;--meta-h:18px;--action-size:20px;
       position:relative;display:flex;align-items:stretch;border-radius:var(--cc-card-row-radius,8px);
@@ -374,7 +400,7 @@ ${TRACE_STYLE}
     @keyframes edge-urgent{0%,100%{opacity:.42;transform:scaleY(.8)}14%{opacity:1;transform:scaleY(1.22)}28%{opacity:.45;transform:scaleY(.84)}44%{opacity:1;transform:scaleY(1.22)}60%{opacity:.42;transform:scaleY(.8)}}
     @media (prefers-reduced-motion:reduce){*,*::before,*::after{animation:none!important;transition:none!important}}
   </style><section class="board" aria-label="${t("任务看板", "Task Board")}">
-    <header><h2>${t("任务看板", "Task Board")}</h2><span class="count"></span><span class="hint"></span><span class="chips"></span></header>
+    <header><h2>${t("任务看板", "Task Board")}</h2><span class="count"></span><span class="hint"></span><button type="button" class="group-toggle" hidden>${icon("group")}<span></span></button><span class="chips"></span></header>
     <button type="button" class="add" hidden>${icon("plus")}<span class="title">${t("加入当前会话 · ", "Pin current chat · ")}<b></b></span></button>
     <ul></ul>
     <div class="peek" popover="manual" aria-label="${t("会话 Trace", "Session Trace")}"></div>
@@ -385,6 +411,7 @@ ${TRACE_STYLE}
   const count = root.querySelector(".count");
   const hint = root.querySelector(".hint");
   const chips = root.querySelector(".chips");
+  const groupToggle = root.querySelector(".group-toggle");
   const addButton = root.querySelector(".add");
   const addTitle = addButton.querySelector("b");
   const list = root.querySelector("ul");
@@ -410,6 +437,25 @@ ${TRACE_STYLE}
   const undoButton = toast.querySelector("button");
   const colors = threads?.colors ?? [];
   let board = null;
+  // 分组视图是界面偏好：只存「是否分组、收起了哪些组」，读不到或存不进时按缺省（平铺）工作，不影响看板本身。
+  let groupStore = null;
+  let groupView = DEFAULT_GROUP_VIEW;
+  try {
+    groupStore = storage?.namespace?.("group-view", { version: 1, validate: isGroupView, inherit: true }) ?? null;
+    groupView = groupStore?.read(DEFAULT_GROUP_VIEW).value ?? DEFAULT_GROUP_VIEW;
+  } catch {
+    groupStore = null;
+    groupView = DEFAULT_GROUP_VIEW;
+  }
+  function setGroupView(patch) {
+    groupView = { ...groupView, ...patch };
+    // 键盘收起正在选颜色的任务所在的组时，色板随条目一起消失，状态也要清掉，否则会一直挡住 Trace 浮层。
+    picking = null;
+    // 存储错误由平台记录；本次切换照常生效。
+    try { groupStore?.write(groupView); } catch {}
+    render();
+  }
+  const toggleGrouped = () => setGroupView({ grouped: !groupView.grouped });
   let editing = null;
   let picking = null;
   const seeing = new Set();
@@ -495,7 +541,18 @@ ${TRACE_STYLE}
         return chip;
       }));
     }
+    // 按钮直接写出这次会用哪种分法：有任务设了分组就按分组，都没设时按运行状态。空看板没有可分的，不显示。
+    const byStatus = groupingMode(board?.tasks ?? []) === "status";
+    const groupLabel = byStatus ? t("按状态", "By status") : t("按分组", "By group");
+    const groupTitle = groupView.grouped ? t("恢复平铺列表", "Back to flat list")
+      : byStatus ? t("按运行状态分组显示（还没有任务设置分组）", "Group tasks by run status (no task has a group yet)")
+        : t("按任务分组显示", "Show tasks by group");
+    groupToggle.hidden = !total;
+    groupToggle.lastElementChild.textContent = groupLabel;
+    groupToggle.title = groupTitle;
+    groupToggle.setAttribute("aria-pressed", String(groupView.grouped));
     setHeader?.({
+      actions: total ? [{ id: "group-view", icon: "group", label: groupLabel, title: groupTitle, active: groupView.grouped, onClick: toggleGrouped }] : [],
       title: total ? t("任务看板 {n}", "Task Board {n}", { n: total }) : t("任务看板", "Task Board"),
       hint: hintText,
       hintTitle,
@@ -587,7 +644,7 @@ ${TRACE_STYLE}
   function tagOf(task) {
     if (!STATUS[task.status]?.human) return null;
     return task.status === "asking"
-      ? { text: task.unread ? t("待确认", "Confirm") : t("待回复", "Reply") }
+      ? { text: task.activity?.kind === "waitingApproval" ? t("待审批", "Approve") : task.unread ? t("待确认", "Confirm") : t("待回复", "Reply") }
       : { text: task.status === "stalled" ? t("没动静", "Stalled") : t("已中断", "Stopped"), tone: "danger" };
   }
   const iconOf = (task) => (task.status === "idle" && task.unread ? "unread" : STATUS[task.status]?.icon ?? "gone");
@@ -609,7 +666,7 @@ ${TRACE_STYLE}
     if (task.status === "asking") {
       node.dataset.tone = task.unread ? "warn" : "warn-read";
       if (task.unread) node.append(beacon());
-      node.append(element("span", "state-text", task.unread ? t("待确认", "Confirm") : t("待回复", "Reply")));
+      node.append(element("span", "state-text", tagOf(task).text));
     } else if (task.status === "interrupted" || task.status === "stalled") {
       node.dataset.tone = "danger";
       if (task.unread) node.append(beacon());
@@ -761,6 +818,31 @@ ${TRACE_STYLE}
     return item;
   }
 
+  // 组头：名称 + 条数，点击收起 / 展开。收起的组里有等人处理的任务时在右侧写出来，不会因为收起而漏看。
+  function renderSection(section) {
+    const item = element("li", "section");
+    item.dataset.section = section.key;
+    const head = element("button", "section-head");
+    head.type = "button";
+    head.innerHTML = icon("chevron");
+    head.append(element("span", "section-name"), element("span", "section-count"), element("span", "section-alert"));
+    head.addEventListener("click", () => setGroupView({ collapsed: toggleCollapsed(groupView.collapsed, section.key) }));
+    item.append(head);
+    return item;
+  }
+  function syncSection(item, { key, label, tasks }) {
+    const open = !groupView.collapsed.includes(key);
+    const human = open ? 0 : tasks.filter((task) => STATUS[task.status]?.human).length;
+    const head = item.firstElementChild;
+    head.setAttribute("aria-expanded", String(open));
+    head.title = open ? t("收起「{name}」", 'Collapse "{name}"', { name: label }) : t("展开「{name}」", 'Expand "{name}"', { name: label });
+    for (const [name, text] of [["name", label], ["count", String(tasks.length)], ["alert", human ? t("{n} 待处理", "{n} waiting", { n: human }) : ""]]) {
+      const node = head.querySelector(`.section-${name}`);
+      if (node.textContent !== text) node.textContent = text;
+    }
+    return open;
+  }
+
   // 用户正停在某个任务的会话里，就当作已经看过这次结果。
   function markSeen() {
     const current = threads?.current();
@@ -797,7 +879,8 @@ ${TRACE_STYLE}
     const ordered = displayOrder();
     // 按条目复用节点：只有第二行变了就原地换文字，不重建条目，跳动、扫光和悬停状态都不被打断。
     const existing = new Map([...list.children].map((node) => [node.dataset.id, node]));
-    const nodes = ordered.map((task) => {
+    const heads = new Map([...list.children].map((node) => [node.dataset.section, node]));
+    const nodeOf = (task) => {
       // 分组标签与置顶标记在条目重建时才画：CLI / RPC 改了分组或置顶也要换节点，不能复用旧条目。
       const key = JSON.stringify([editing === task.threadId, picking === task.threadId, task.color, task.status, task.unread, displayName(task), tagOf(task),
         task.group ?? null, task.pinned === true]);
@@ -819,7 +902,12 @@ ${TRACE_STYLE}
       const node = renderTask(task);
       node.dataset.key = key;
       return node;
-    });
+    };
+    const nodes = groupView.grouped ? groupTasks(ordered, { rankOf, locale }).flatMap((section) => {
+      const head = heads.get(section.key) ?? renderSection(section);
+      return syncSection(head, section) ? [head, ...section.tasks.map(nodeOf)] : [head];
+    }) : ordered.map(nodeOf);
+    list.toggleAttribute("data-grouped", groupView.grouped);
     placeChildren(list, nodes);
     // 条目重建后把浮层的锚点换到新节点上；任务已移出就关掉浮层。
     if (peekItem && !peekItem.isConnected) {
@@ -1114,6 +1202,7 @@ ${TRACE_STYLE}
     return entries.map(({ task }) => task);
   }
   effects.listen(undoButton, "click", () => { undoLast(); });
+  effects.listen(groupToggle, "click", toggleGrouped);
   effects.listen(addButton, "click", () => {
     const current = threads?.current();
     if (!current) return;

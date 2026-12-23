@@ -511,6 +511,37 @@ try {
   await evaluate(`document.documentElement.dataset.theme = 'dark'`);
   await screenshot("task-board-8-plan-trace-dark.png");
   await evaluate(`delete document.documentElement.dataset.theme`);
+  // 说明浮在统计条下方，切换长短说明、刷新数据、使用键盘都不改变面板或正文几何位置。
+  const traceRects = () => evaluate(`['.peek', '.stats', '.plan', '.tl'].map(selector => {
+    const { x, y, width, height } = card.querySelector(selector).getBoundingClientRect();
+    return [x, y, width, height];
+  })`);
+  const visibleTips = `[...card.querySelectorAll('.stat-tip')].filter(tip => tip.offsetHeight)`;
+  const beforeTips = await traceRects();
+  for (const index of [1, 3]) {
+    await pointAt(`card.querySelectorAll('.stat')[${index}]`);
+    await waitFor(`${visibleTips}.length === 1 && ${visibleTips}[0].id === 'stat-tip-${index}'`, "只显示当前指标的说明");
+    assert.equal(await evaluate(`(() => {
+      const tip = ${visibleTips}[0];
+      const rect = tip.getBoundingClientRect();
+      const peek = card.querySelector('.peek').getBoundingClientRect();
+      return getComputedStyle(tip).pointerEvents === 'none' && rect.top >= card.querySelector('.stats').getBoundingClientRect().bottom
+        && rect.left >= peek.left && rect.right <= peek.right && rect.bottom <= peek.bottom && tip.scrollWidth <= tip.clientWidth;
+    })()`), true, "提示不遮挡鼠标、不超出浮层");
+    assert.deepEqual(await traceRects(), beforeTips, "悬停说明不挤动计划和时间轴");
+    await screenshot(`task-board-stat-${index}.png`);
+  }
+  await pointAt(`card.querySelector('.trace-title')`);
+  await waitFor(`${visibleTips}.length === 0`, "移出统计条隐藏说明");
+  await evaluate(`card.querySelector('.stat').focus()`);
+  for (const type of ["rawKeyDown", "keyUp"]) await connection.send("Input.dispatchKeyEvent", { type, key: "Tab", code: "Tab", windowsVirtualKeyCode: 9 });
+  await waitFor(`card.activeElement?.matches('.stat:focus-visible') && ${visibleTips}[0]?.id === 'stat-tip-1'`, "Tab 聚焦显示对应说明");
+  await evaluate(`globalThis.oldScroll = card.querySelector('.tl-scroll'); globalThis.traceRevision = 3`);
+  await waitFor(`card.querySelector('.tl-scroll') !== oldScroll`, "键盘聚焦时刷新 Trace");
+  assert.equal(await evaluate(`card.activeElement?.getAttribute('aria-describedby') === ${visibleTips}[0]?.id && ${visibleTips}.length === 1`), true, "刷新保留焦点和关联说明");
+  assert.deepEqual(await traceRects(), beforeTips, "键盘聚焦、刷新均不改变布局");
+  await evaluate(`card.activeElement.blur()`);
+  assert.equal(await evaluate(`${visibleTips}.length`), 0, "失焦隐藏说明");
   // 有计划时 Trace 可能覆盖窗口中下部，移到浮层预留的窗口边距。
   await connection.send("Input.dispatchMouseEvent", { type: "mouseMoved", x: 2, y: 2 });
   await waitFor(`!card.querySelector('.peek').matches(':popover-open') && !card.querySelector('[data-peek]')`, "移出后关闭浮层");
